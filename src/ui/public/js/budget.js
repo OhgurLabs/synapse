@@ -54,7 +54,7 @@
     }
   }
 
-  function renderQuotaPanel(agents) {
+  function renderQuotaPanel(agents, quotas = {}) {
     if (!budgetPanel) return;
 
     // Group non-governor, dispatchable agents by provider. Skip lifecycle
@@ -80,6 +80,19 @@
     ];
 
     let html = '<div class="budget-panel-header">Quota Health</div>';
+    for (const [id, quota] of Object.entries(quotas)) {
+      const windows = quota.windows || [];
+      const parts = (quota.metering === 'electricity') ? ['local'] : windows.length ? windows.map(window => {
+        const remaining = Number.isFinite(window.remainingPct) ? window.remainingPct.toFixed(0) + '%' : 'unknown';
+        const reset = Number.isFinite(window.hoursUntilReset) ? ' · reset ' + window.hoursUntilReset.toFixed(1) + 'h' : '';
+        return window.id + ' ' + remaining + reset;
+      }) : ['unknown'];
+      if (quota.authoritative?.resetAt && !windows.some(window => window.resetAt === quota.authoritative.resetAt)) {
+        parts.push('reset ' + new Date(quota.authoritative.resetAt).toLocaleString());
+      }
+      html += `<div class="quota-row"><span class="quota-prov">${escapeHtml(id)}</span><span>${escapeHtml(parts.join(' · '))}</span></div>`;
+    }
+    if (Object.keys(quotas).length) { budgetPanel.innerHTML = html; return; }
 
     for (const prov of allProviders) {
       const provAgents = byProvider[prov];
@@ -128,7 +141,7 @@
     budgetPanel.innerHTML = html;
   }
 
-  function updateQuotaWidget(agents) {
+  function updateQuotaWidget(agents, quotas = {}) {
     if (!budgetWidget) return;
 
     let available = 0;
@@ -166,7 +179,15 @@
     //   .empty  — nothing to show (no agents, or all inactive/paused)
     budgetWidget.className = 'budget-widget' +
       (available === 0 && hasCooling ? ' danger' : available === 0 ? ' empty' : '');
-    budgetWidget.textContent = `${available} ready`;
+    const cloud = Object.values(quotas).filter(quota => quota.metering !== 'electricity');
+    if (cloud.length) {
+      const remaining = cloud.flatMap(quota => quota.windows || []).map(window => window.remainingPct).filter(Number.isFinite);
+      budgetWidget.textContent = remaining.length ? Math.min(...remaining).toFixed(0) + '% quota' : 'Quota unknown';
+      budgetWidget.title = available + ' agents ready';
+    } else if (Object.keys(quotas).length) {
+      budgetWidget.textContent = 'Local';
+      budgetWidget.title = available + ' agents ready';
+    } else budgetWidget.textContent = `${available} ready`;
   }
 
   /**
@@ -182,7 +203,7 @@
    */
   function updateBudgetWidget() {
     fetchHealthData().then(data => {
-      if (data) updateQuotaWidget(data.agents || {});
+      if (data) updateQuotaWidget(data.agents || {}, data.quotas);
     });
   }
 
@@ -192,8 +213,8 @@
   function renderBudgetPanel() {
     fetchHealthData().then(data => {
       if (!data) return;
-      renderQuotaPanel(data.agents || {});
-      updateQuotaWidget(data.agents || {});
+      renderQuotaPanel(data.agents || {}, data.quotas);
+      updateQuotaWidget(data.agents || {}, data.quotas);
     }).catch(err => {
       console.error('Quota panel render error:', err);
     });

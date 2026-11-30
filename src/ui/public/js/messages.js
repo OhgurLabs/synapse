@@ -26,7 +26,7 @@
  *          window.SynapseHealth.formatTimestamp
  * @init init() — call after DOMContentLoaded
  */
-import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdown-sanitize.js';
+import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } from './markdown-sanitize.js';
 
 (function () {
   'use strict';
@@ -93,46 +93,134 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
   }
 
   function renderMarkdown(text) {
-    // Simple markdown → HTML. Handles: code blocks, inline code, bold, italic,
-    // headers, lists, blockquotes, links. NOT a full parser — good enough for agent output.
-    // Links are scheme-allowlisted (http/https + path-absolute only).
-    let html = escapeHtml(text);
+    return renderSafeMarkdown(text);
+  }
 
-    // Fenced code blocks (```lang\n...\n```)
-    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) =>
-      `<pre><code>${code.replace(/\n$/, '')}</code></pre>`
-    );
-    // Inline code
-    html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-    // Headers
-    html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-    html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
-    html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
-    // Bold + italic
-    html = html.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-    html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
-    // Blockquotes
-    html = html.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
-    // Unordered lists
-    html = html.replace(/^- (.+)$/gm, '<li>$1</li>');
-    html = html.replace(/(<li>.*<\/li>\n?)+/g, '<ul>$&</ul>');
-    // Ordered lists
-    html = html.replace(/^\d+\. (.+)$/gm, '<li>$1</li>');
-    // Links — scheme allowlist (no javascript:/data:/vbscript:)
-    html = applySafeMarkdownLinks(html);
-    // Paragraphs — wrap remaining loose lines
-    html = html.replace(/\n\n/g, '</p><p>');
-    // Single newlines within paragraphs
-    html = html.replace(/\n/g, '<br>');
+  function speakerInitials(name) {
+    const parts = String(name || '').trim().split(/[\s._-]+/).filter(Boolean);
+    const letters = parts.length >= 2 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2);
+    return letters.toUpperCase();
+  }
 
-    return html;
+  function resolveSpeakerAccent(speaker, provider) {
+    const colors = (window.SynapseAgents && window.SynapseAgents.agentColors) || {};
+    const sp = String(speaker || '');
+    if (colors[sp]) return colors[sp];
+    if (colors[sp.toLowerCase()]) return colors[sp.toLowerCase()];
+    const key = String(provider || '').toLowerCase();
+    if (key === 'claude' || key === 'anthropic') return 'var(--provider-claude, #d97757)';
+    if (key === 'codex' || key === 'openai') return 'var(--provider-codex, #10a37f)';
+    if (key === 'gemini' || key === 'google' || key === 'antigravity') return 'var(--provider-gemini, #4285f4)';
+    if (key === 'grok' || key === 'xai') return 'var(--provider-opencode, #a855f7)';
+    if (key === 'local' || key === 'llama' || key === 'llamacpp' || key === 'ollama') return 'var(--provider-llama, #10b981)';
+    return 'var(--accent)';
+  }
+
+  let stickToBottom = true;
+  let unreadActivityCount = 0;
+
+  function nearBottom() {
+    if (!messagesEl) return true;
+    return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= 96;
+  }
+
+  function updateJump() {
+    const button = document.getElementById('jump-to-latest');
+    if (!button || !messagesEl) return;
+    const overflow = messagesEl.scrollHeight > messagesEl.clientHeight + 96;
+    button.hidden = !(overflow && !nearBottom());
+  }
+
+  function followLatest() {
+    if (!messagesEl) return;
+    if (stickToBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateJump();
+  }
+
+  function jumpToLatest() {
+    if (!messagesEl) return;
+    stickToBottom = true;
+    const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
+    updateJump();
+  }
+
+  function setActivity(mode, text) {
+    const row = document.getElementById('live-activity');
+    if (!row) return;
+    if (!text) {
+      if (!mode || row.dataset.mode === mode || !row.dataset.mode) {
+        row.hidden = true;
+        row.textContent = '';
+        delete row.dataset.mode;
+      }
+      return;
+    }
+    row.hidden = false;
+    row.dataset.mode = mode;
+    row.textContent = text;
   }
 
   // --- Message Rendering ---
+  const liveMessages = new Map();
+
+  function appendDelta(msg) {
+    if (!messagesEl || typeof msg.delta !== 'string' || !msg.turnId || !Number.isInteger(msg.seq)) return;
+    let live = liveMessages.get(msg.turnId);
+    if (!live) {
+      removeEmptyState();
+      const bubble = document.createElement('div');
+      bubble.className = 'message agent streaming';
+      bubble.setAttribute('aria-busy', 'true');
+      if (msg.threadId) {
+        bubble.dataset.threadId = msg.threadId;
+        bubble.classList.add('threaded');
+        bubble.style.setProperty('--thread-color', getThreadColor(msg.threadId));
+        if (activeThreadFilter && msg.threadId !== activeThreadFilter) bubble.classList.add('thread-hidden');
+      }
+
+      const provider = msg.provider || window.SynapseAgents?.agentProviders?.[msg.agentId] || '';
+      const color = resolveSpeakerAccent(msg.agentId, provider);
+      bubble.style.setProperty('--speaker-color', color);
+      if (provider) bubble.dataset.speakerProvider = String(provider).toLowerCase();
+
+      const speaker = document.createElement('div');
+      speaker.className = 'speaker';
+      speaker.style.color = color;
+      speaker.textContent = msg.agentId;
+      bubble.dataset.speaker = msg.agentId || '';
+      const content = document.createElement('div');
+      content.className = 'content';
+      content.style.whiteSpace = 'pre-wrap';
+      const text = document.createTextNode('');
+      content.appendChild(text);
+      bubble.append(speaker, content);
+      messagesEl.appendChild(bubble);
+      live = { bubble, text, seq: 0 };
+      liveMessages.set(msg.turnId, live);
+    }
+    if (msg.seq <= live.seq) return;
+    live.seq = msg.seq;
+    live.text.appendData(msg.delta);
+    setActivity('streaming', 'Streaming');
+    followLatest();
+  }
+
+  function endDelta(turnId) {
+    liveMessages.get(turnId)?.bubble.remove();
+    liveMessages.delete(turnId);
+    if (!liveMessages.size) setActivity('streaming', '');
+    if (messagesEl && !messagesEl.children.length) renderEmptyState();
+  }
+
+  function clearDeltas() {
+    for (const turnId of liveMessages.keys()) endDelta(turnId);
+  }
+
   function appendMessage(msg) {
     if (!messagesEl) return;
     removeEmptyState();
+    const live = liveMessages.get(msg.turnId);
 
     const formatTimestamp = window.SynapseHealth?.formatTimestamp || ((t) => '');
     const agentColors = window.SynapseAgents?.agentColors || {};
@@ -154,7 +242,7 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
     }
 
     // Thread separator when thread changes between messages
-    if (msg.threadId && lastRenderedThreadId && msg.threadId !== lastRenderedThreadId) {
+    if (!live && msg.threadId && lastRenderedThreadId && msg.threadId !== lastRenderedThreadId) {
       const sepColor = getThreadColor(msg.threadId);
       const sepSlug = msg.threadId.replace(/^thread_\d+_/, '').replace(/-/g, ' ');
       const sep = document.createElement('div');
@@ -192,12 +280,18 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       inner += `<div class="thread-context" style="--thread-color:${tColor}"><span class="thread-ctx-dot" style="background:${tColor}"></span>in thread <span class="thread-ctx-label">${escapeHtml(slug)}</span></div>`;
     }
 
-    const color = agentColors[msg.speaker] || '#888';
+    const provider = msg.provider || window.SynapseAgents?.agentProviders?.[msg.speaker] || '';
+    const color = isUser ? 'var(--accent)' : resolveSpeakerAccent(msg.speaker, provider);
+    div.style.setProperty('--speaker-color', color);
+    if (provider) div.dataset.speakerProvider = String(provider).toLowerCase();
     const model = msg.model || '';
     const fallbackTag = msg.fallback ? ` <span class="fallback-tag" title="Fallback from ${escapeHtml(msg.fallbackFrom || 'primary')}">fallback</span>` : '';
-    const modelTag = (!isUser && model) ? ` <span class="model-tag">${shortModel(model)}</span>${fallbackTag}` : '';
+    const pill = [provider, model ? shortModel(model) : ''].filter(Boolean).join(' · ');
+    const modelTag = (!isUser && pill) ? `<span class="model-tag">${escapeHtml(pill)}</span>${fallbackTag}` : '';
     const ts = formatTimestamp(msg.timestamp);
-    const tsTag = ts ? `<span class="timestamp">${ts}</span>` : '';
+    const parsedTs = msg.timestamp ? new Date(msg.timestamp) : null;
+    const iso = parsedTs && !Number.isNaN(parsedTs.getTime()) ? parsedTs.toISOString() : '';
+    const tsTag = ts ? `<time class="timestamp" datetime="${escapeHtml(iso)}">${escapeHtml(ts)}</time>` : '';
 
     // Thread label pill
     let threadLabelHtml = '';
@@ -208,8 +302,15 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       threadLabelHtml = `<span class="thread-label" style="background:${tColor}22;color:${tColor};border:1px solid ${tColor}44" data-thread-id="${escapeHtml(msg.threadId)}">${escapeHtml(label)}</span>`;
     }
 
+    const previous = live ? live.bubble.previousElementSibling : messagesEl.lastElementChild;
+    const grouped = !!(previous && previous.classList.contains('message')
+      && previous.dataset.speaker === String(msg.speaker || '')
+      && (previous.dataset.threadId || '') === (msg.threadId || '')
+      && !msg.replyTo);
+    if (grouped) div.classList.add('message-grouped');
+    div.dataset.speaker = msg.speaker || '';
     const contentHtml = isUser ? escapeHtml(msg.content) : renderMarkdown(msg.content);
-    inner += `<div class="speaker" style="color: ${color}">${escapeHtml(msg.speaker)}${modelTag}${threadLabelHtml}${tsTag}</div><div class="content">${contentHtml}</div>`;
+    inner += `<div class="msg-row"><span class="msg-avatar" aria-hidden="true">${escapeHtml(speakerInitials(msg.speaker))}</span><div class="msg-main"><div class="speaker" style="color: ${color}"><span class="speaker-name">${escapeHtml(msg.speaker)}</span>${modelTag}${threadLabelHtml}${tsTag}</div><div class="content">${contentHtml}</div></div></div>`;
 
     // Reply action button
     if (msg.id) {
@@ -250,8 +351,14 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       };
     }
 
-    messagesEl.appendChild(div);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (live) {
+      live.bubble.replaceWith(div);
+      liveMessages.delete(msg.turnId);
+    } else {
+      messagesEl.appendChild(div);
+    }
+    if (!liveMessages.size) setActivity('streaming', '');
+    followLatest();
   }
 
   // ─── System messages — now rendered in the right-side #system-column ──────
@@ -301,6 +408,10 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
 
     // Update the count badge
     updateSystemCount();
+    if (document.body.classList.contains('system-hidden')) {
+      unreadActivityCount += 1;
+      updateToggleButton();
+    }
   }
 
   function dismissSystem(transientKey) {
@@ -316,13 +427,17 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
     const body = document.getElementById('system-column-body');
     const count = document.getElementById('system-column-count');
     if (body && count) count.textContent = body.children.length;
+    const logCount = document.getElementById('activity-log-count');
+    if (logCount && body) logCount.textContent = String(body.children.length);
   }
 
   function clearSystemColumn() {
     const body = document.getElementById('system-column-body');
     if (body) body.innerHTML = '';
     transientSystemMessages.clear();
+    unreadActivityCount = 0;
     updateSystemCount();
+    updateToggleButton();
   }
 
   function appendVoteResult(msg) {
@@ -350,7 +465,7 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       ${details}
     `;
     messagesEl.appendChild(div);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    followLatest();
   }
 
   function appendDeadlockNotice(msg) {
@@ -364,13 +479,16 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       <div class="deadlock-hint">Agents debated for ${msg.responseCount || '?'} responses without converging. Try <code>/vote "question"</code> to force a decision.</div>
     `;
     messagesEl.appendChild(div);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    followLatest();
   }
 
   function clearMessages() {
     if (!messagesEl) return;
     messagesEl.innerHTML = '';
     messageCache.clear();
+    liveMessages.clear();
+    stickToBottom = true;
+    setActivity('', '');
     transientSystemMessages.clear();
     activeThreadFilter = null;
     lastRenderedThreadId = null;
@@ -386,22 +504,45 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
   const SYS_COL_HIDDEN_KEY = 'synapse:ui:system-column-hidden';
   const SYS_COL_WIDTH_KEY = 'synapse:ui:system-column-width';
 
+  const SYS_COL_MIN_PX = 220;
+  const SYS_COL_MAX_PX = 800;
+
   function initSystemColumn() {
-    // Restore persisted width
+    // Restore the dragged width only. With no saved value the CSS default
+    // (including the 1440px token) applies, and an inline value always wins.
     try {
-      const w = parseInt(localStorage.getItem(SYS_COL_WIDTH_KEY) || '320', 10);
-      if (w >= 200 && w <= 800) {
-        document.body.style.setProperty('--system-column-width', w + 'px');
+      const raw = localStorage.getItem(SYS_COL_WIDTH_KEY);
+      const w = parseInt(raw, 10);
+      if (raw != null && !isNaN(w)) {
+        const clamped = Math.max(SYS_COL_MIN_PX, Math.min(SYS_COL_MAX_PX, w));
+        document.body.style.setProperty('--system-column-width', clamped + 'px');
       }
     } catch (_) {}
 
-    // Restore persisted hidden state
-    try {
-      if (localStorage.getItem(SYS_COL_HIDDEN_KEY) === '1') {
-        document.body.classList.add('system-hidden');
+    // Activity inspector defaults OPEN on desktop (>= 1280px) unless persisted as '1'.
+    // Viewports <= 1024px always start closed and never overwrite desktop's persisted state.
+    const syncSystemColumnForViewport = () => {
+      try {
+        if (window.innerWidth <= 1024) {
+          document.body.classList.add('system-hidden');
+        } else {
+          const savedHidden = localStorage.getItem(SYS_COL_HIDDEN_KEY);
+          const shouldHide = savedHidden === '1' || (savedHidden === null && window.innerWidth < 1280);
+          document.body.classList.toggle('system-hidden', shouldHide);
+        }
+      } catch (_) {}
+      updateToggleButton();
+      window.SynapseSidebar?.syncMobileBackdrop?.();
+    };
+    syncSystemColumnForViewport();
+    let lastCompactViewport = window.innerWidth <= 1024;
+    window.addEventListener('resize', () => {
+      const compactNow = window.innerWidth <= 1024;
+      if (compactNow !== lastCompactViewport) {
+        lastCompactViewport = compactNow;
+        syncSystemColumnForViewport();
       }
-    } catch (_) {}
-    updateToggleButton();
+    });
 
     // Toggle button
     const toggle = document.getElementById('system-column-toggle');
@@ -409,15 +550,19 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
       toggle.addEventListener('click', () => {
         const nowHidden = !document.body.classList.contains('system-hidden');
         document.body.classList.toggle('system-hidden', nowHidden);
-        try { localStorage.setItem(SYS_COL_HIDDEN_KEY, nowHidden ? '1' : '0'); } catch (_) {}
+        if (!nowHidden) unreadActivityCount = 0;
+        if (window.innerWidth > 1024) {
+          try { localStorage.setItem(SYS_COL_HIDDEN_KEY, nowHidden ? '1' : '0'); } catch (_) {}
+        }
         updateToggleButton();
+        window.SynapseSidebar?.syncMobileBackdrop?.();
       });
     }
 
-    // Resize handle — drag the left edge of the column to widen/narrow
+    // Resize handle — drag the left edge of the column to widen/narrow.
     const handle = document.getElementById('system-column-resize');
     if (handle) {
-      handle.addEventListener('mousedown', startResize);
+      bindSystemColumnResize(handle);
     }
 
     // Clear button — wipes the COLUMN, not the server. Server messages remain
@@ -432,42 +577,74 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
     const toggle = document.getElementById('system-column-toggle');
     if (!toggle) return;
     const hidden = document.body.classList.contains('system-hidden');
-    toggle.textContent = hidden ? '‹' : '›';
-    toggle.title = hidden ? 'Show system messages' : 'Hide system messages';
+    const chevron = toggle.querySelector('.toggle-chevron');
+    if (chevron) {
+      chevron.textContent = hidden ? '‹' : '›';
+    } else {
+      toggle.textContent = hidden ? '‹' : '›';
+    }
+    const badge = document.getElementById('system-toggle-badge');
+    const violationsCount = window.SynapseGuardrails?.getViolationCount?.() || 0;
+    const totalUnread = hidden ? (unreadActivityCount + violationsCount) : 0;
+    if (badge) {
+      badge.hidden = totalUnread <= 0;
+      badge.textContent = totalUnread > 99 ? '99+' : String(totalUnread);
+      badge.classList.toggle('has-violations', violationsCount > 0);
+    }
+    const titleSuffix = hidden && totalUnread > 0 ? ` (${totalUnread} unread)` : '';
+    toggle.title = (hidden ? 'Show activity' : 'Hide activity') + titleSuffix;
+    toggle.setAttribute('aria-label', hidden ? 'Show activity inspector' + titleSuffix : 'Hide activity inspector');
   }
 
-  let resizeStartX = 0;
-  let resizeStartWidth = 0;
-  function startResize(e) {
-    e.preventDefault();
-    const col = document.getElementById('system-column');
-    if (!col) return;
-    resizeStartX = e.clientX;
-    resizeStartWidth = col.offsetWidth;
-    document.body.classList.add('resizing-system-column');
-    const handle = document.getElementById('system-column-resize');
-    if (handle) handle.classList.add('dragging');
-    document.addEventListener('mousemove', doResize);
-    document.addEventListener('mouseup', endResize);
+  function resetSystemColumnWidth() {
+    try { localStorage.removeItem(SYS_COL_WIDTH_KEY); } catch (_) {}
+    document.body.style.removeProperty('--system-column-width');
   }
-  function doResize(e) {
-    // System column grows when dragged LEFTWARD (its left edge moves left)
-    const delta = resizeStartX - e.clientX;
-    let newWidth = resizeStartWidth + delta;
-    newWidth = Math.max(200, Math.min(800, newWidth));
-    document.body.style.setProperty('--system-column-width', newWidth + 'px');
-  }
-  function endResize() {
-    document.removeEventListener('mousemove', doResize);
-    document.removeEventListener('mouseup', endResize);
-    document.body.classList.remove('resizing-system-column');
-    const handle = document.getElementById('system-column-resize');
-    if (handle) handle.classList.remove('dragging');
-    // Persist the final width
-    try {
-      const w = parseInt(getComputedStyle(document.body).getPropertyValue('--system-column-width'), 10) || 320;
-      localStorage.setItem(SYS_COL_WIDTH_KEY, String(w));
-    } catch (_) {}
+
+  function bindSystemColumnResize(handle) {
+    let lastTouchAt = 0;
+    handle.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth <= 1024) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const now = Date.now();
+      const doubleTap = e.detail >= 2 || (e.pointerType !== 'mouse' && now - lastTouchAt < 400);
+      if (e.pointerType !== 'mouse') lastTouchAt = now;
+      if (doubleTap) {
+        e.preventDefault();
+        resetSystemColumnWidth();
+        return;
+      }
+      const col = document.getElementById('system-column');
+      if (!col) return;
+      e.preventDefault();
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      handle.classList.add('dragging');
+      document.body.classList.add('resizing-system-column');
+      const startX = e.clientX;
+      const startWidth = parseInt(getComputedStyle(document.body).getPropertyValue('--system-column-width'), 10) || col.offsetWidth;
+      let live = startWidth;
+      const onMove = (ev) => {
+        // Grows when the left edge is dragged left.
+        const next = startWidth + (startX - ev.clientX);
+        live = Math.max(SYS_COL_MIN_PX, Math.min(SYS_COL_MAX_PX, next));
+        document.body.style.setProperty('--system-column-width', live + 'px');
+      };
+      const onUp = () => {
+        handle.classList.remove('dragging');
+        document.body.classList.remove('resizing-system-column');
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
+        try { localStorage.setItem(SYS_COL_WIDTH_KEY, String(live)); } catch (_) {}
+      };
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
+    });
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      resetSystemColumnWidth();
+    });
   }
 
   function renderEmptyState() {
@@ -623,11 +800,35 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); clearReplyTo(); }
       });
     }
+
+    if (messagesEl) {
+      messagesEl.addEventListener('scroll', () => {
+        stickToBottom = nearBottom();
+        updateJump();
+      }, { passive: true });
+    }
+    document.getElementById('jump-to-latest')?.addEventListener('click', jumpToLatest);
+    document.addEventListener('click', (event) => {
+      const copyButton = event.target.closest?.('.md-code-copy');
+      if (!copyButton) return;
+      event.preventDefault();
+      const code = copyButton.closest('.md-codeblock')?.querySelector('code');
+      if (!code || !navigator.clipboard?.writeText) return;
+      navigator.clipboard.writeText(code.textContent || '').then(() => {
+        copyButton.textContent = 'Copied';
+        window.setTimeout(() => {
+          if (copyButton.isConnected) copyButton.textContent = 'Copy';
+        }, 1500);
+      }).catch(() => {});
+    });
   }
 
   // --- Public API ---
   window.SynapseMessages = {
     appendMessage,
+    appendDelta,
+    endDelta,
+    clearDeltas,
     appendSystem,
     dismissSystem,
     appendVoteResult,
@@ -639,6 +840,8 @@ import { escapeHtml as localEscapeHtml, applySafeMarkdownLinks } from './markdow
     clearReplyTo,
     showToast,
     renderMarkdown,
+    setActivity,
+    updateSystemToggleBadge: updateToggleButton,
     get messageCache() { return messageCache; },
     get pendingReplyTo() { return pendingReplyTo; },
     set lastRenderedThreadId(value) { lastRenderedThreadId = value; },

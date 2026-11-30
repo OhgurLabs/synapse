@@ -6,6 +6,8 @@
 // returns { text, sessionId?, error? }. The runner combines this with the
 // token-reader output to produce the final ResponseObject.
 
+import { StringDecoder } from 'node:string_decoder';
+
 // ─── Utility: dotted-path access ────────────────────────────────────────────
 function getPath(obj, path) {
   if (!obj || !path) return undefined;
@@ -94,6 +96,7 @@ function parseStdoutNdjson(ctx, desc) {
   const textPath = cfg.textPath || 'item.text';
 
   let lastText = '';
+  let sessionId = null;
   let error = null;
   for (const rawLine of stdout.split('\n')) {
     const line = rawLine.trim();
@@ -101,6 +104,7 @@ function parseStdoutNdjson(ctx, desc) {
     let evt;
     try { evt = JSON.parse(line); } catch { continue; }
     if (!evt) continue;
+    if (evt.type === 'thread.started' && typeof evt.thread_id === 'string') sessionId = evt.thread_id;
     if (evt.type === eventType) {
       const itType = getPath(evt, itemTypeField);
       if (itType === itemTypeValue) {
@@ -113,7 +117,7 @@ function parseStdoutNdjson(ctx, desc) {
       if (eMsg) error = String(eMsg);
     }
   }
-  return { text: lastText, sessionId: null, error };
+  return { text: lastText, sessionId, error };
 }
 
 // ─── Strategy 5b: stdout-text-marker (aider-style structured-text output) ─
@@ -249,6 +253,92 @@ function parseStdoutOmpJson(ctx /*, desc */) {
   return { text: lastText, sessionId, error };
 }
 
+function parseClaudeEvents({ stdout = '' }) {
+  let text = '';
+  let error = null;
+  let sessionId = null;
+  for (const row of stdout.split('\n')) {
+    let event;
+    try { event = JSON.parse(row); } catch { continue; }
+    if (event?.type !== 'result') continue;
+    sessionId = event.session_id || null;
+    if (event.is_error || event.subtype !== 'success') {
+      error = (Array.isArray(event.errors) && event.errors.join('\n')) || event.result || event.subtype || 'Claude turn failed';
+    } else if (typeof event.result === 'string') {
+      text = event.result;
+    }
+  }
+  return { text, sessionId, error };
+}
+
+// ─── Strategy 8: stdout-grok-stream (grok --output-format streaming-json) ──
+// NDJSON events. Concatenate event.data for every {type:'text'} event where
+// data is a string; sessionId from the trailing {type:'end'} event
+// (event.sessionId || event.session_id); error from {type:'error'} events
+// (event.message || event.error). When zero text/end events parse — e.g. the
+// CLI emitted its non-streaming single JSON object or plain text — fall back
+// cleanly to the stdout-json / stdout-text strategies rather than returning
+// an empty reply. A multi-line NDJSON payload with no recognized text/end
+// event is neither: it is an unrecognized streaming schema, and its raw
+// lines must never be mistaken for the reply.
+const GROK_STREAM_KNOWN_EVENTS = new Set([
+  'available_commands', 'usage', 'end', 'error', 'thinking', 'status', 'init', 'tool_use', 'tool_result', 'system',
+]);
+
+function parseStdoutGrokStream(ctx, desc) {
+  const stdout = ctx.stdout || '';
+  let text = '';
+  let sessionId = null;
+  let error = null;
+  let sawStreamEvent = false;
+  let sawText = false;
+  let sawEnd = false;
+  let unknownEventCount = 0;
+  let jsonLines = 0;
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    let evt;
+    try { evt = JSON.parse(line); } catch { continue; }
+    if (!evt || typeof evt !== 'object') continue;
+    jsonLines++;
+    if (typeof evt.type !== 'string') continue;
+    if (evt.type === 'text') {
+      sawStreamEvent = true;
+      sawText = true;
+      if (typeof evt.data === 'string') text += evt.data;
+    } else if (evt.type === 'end') {
+      sawStreamEvent = true;
+      sawEnd = true;
+      const sid = evt.sessionId || evt.session_id || null;
+      if (sid) sessionId = sid;
+    } else if (evt.type === 'error') {
+      const raw = evt.message || evt.error || null;
+      if (raw) error = typeof raw === 'string' ? raw : (raw.message || JSON.stringify(raw));
+    } else if (!GROK_STREAM_KNOWN_EVENTS.has(evt.type)) {
+      if (!sawEnd) unknownEventCount++;
+    }
+  }
+  if (sawEnd && !sawText && unknownEventCount > 0 && !error) {
+    // The stream closed cleanly, but an event type this parser does not
+    // read carried the turn and no text frame ever arrived: an empty
+    // success here would swallow the reply.
+    return { text: '', sessionId, error: 'unrecognized grok streaming-json schema' };
+  }
+  if (!sawStreamEvent && !error) {
+    if (jsonLines >= 2) {
+      return { text: '', sessionId: null, error: 'unrecognized grok streaming-json schema' };
+    }
+    // No NDJSON text/end events parsed. If the output looks like a single
+    // JSON object, try the grok JSON strategy (which itself degrades to raw
+    // text when JSON.parse fails); otherwise take stdout at face value.
+    const trimmed = stdout.trim();
+    if (trimmed.startsWith('{')) return parseStdoutJson(ctx, desc);
+    return parseStdoutText(ctx, desc);
+  }
+  return { text, sessionId, error };
+}
+
 // ─── Dispatch table ─────────────────────────────────────────────────────────
 const STRATEGIES = {
   'stdout-text': parseStdoutText,
@@ -258,6 +348,8 @@ const STRATEGIES = {
   'stdout-ndjson': parseStdoutNdjson,
   'stdout-event-stream': parseStdoutEventStream,
   'stdout-omp-json': parseStdoutOmpJson,
+  'stdout-claude-events': parseClaudeEvents,
+  'stdout-grok-stream': parseStdoutGrokStream,
 };
 
 /**
@@ -276,3 +368,62 @@ export function parseResponse(ctx, desc) {
 }
 
 export const REGISTERED_RESPONSE_PARSERS = Object.freeze(Object.keys(STRATEGIES));
+
+// Only harness events that explicitly identify assistant response text may
+// enter the transcript preview. Tool data and reasoning events stay private.
+export function createStdoutPreview(source, emit, limit = 256 * 1024) {
+  if (!['stdout-text', 'stdout-omp-json', 'stdout-event-stream', 'stdout-ndjson', 'stdout-claude-events', 'stdout-grok-stream'].includes(source)) return null;
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  let bytes = 0;
+  let ompHasDeltas = false;
+  let disabled = false;
+
+  function parseLine(line) {
+    if (source === 'stdout-text') return line;
+    let event;
+    try { event = JSON.parse(line); } catch { return ''; }
+    if (source === 'stdout-grok-stream') return event?.type === 'text' && typeof event.data === 'string' ? event.data : '';
+    if (source === 'stdout-claude-events' && event?.type === 'stream_event') {
+      const { type, delta } = event.event || {};
+      return type === 'content_block_delta' && delta?.type === 'text_delta' ? delta.text : '';
+    }
+    if (source === 'stdout-event-stream' && event?.type === 'text') return event.part?.text;
+    if (source === 'stdout-ndjson' && event?.type === 'item.completed' && event.item?.type === 'agent_message') {
+      return event.item.text;
+    }
+    if (source !== 'stdout-omp-json' || event?.message?.role !== 'assistant') return '';
+    if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
+      ompHasDeltas = true;
+      return event.assistantMessageEvent.delta;
+    }
+    if (event.type === 'turn_end' && !ompHasDeltas && Array.isArray(event.message.content)) {
+      return event.message.content.filter(block => block?.type === 'text').map(block => block.text).join('');
+    }
+    return '';
+  }
+
+  function consume(text, flush = false) {
+    pending += text;
+    const lines = pending.split(/(?<=\n)/);
+    pending = !flush && !pending.endsWith('\n') ? lines.pop() || '' : '';
+    const delta = lines.map(parseLine).filter(value => typeof value === 'string').join('');
+    if (delta) emit(delta);
+  }
+
+  return {
+    write(chunk) {
+      if (disabled) return;
+      bytes += chunk.length;
+      if (bytes > limit) {
+        disabled = true;
+        pending = '';
+        return;
+      }
+      consume(decoder.write(chunk));
+    },
+    end() {
+      if (!disabled) consume(decoder.end(), true);
+    },
+  };
+}

@@ -602,9 +602,17 @@ export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoC
       log.error('Campaign branch not found for merge', { branchName });
       return { success: false, error: 'Branch not found' };
     }
+    let currentSourceSha = null;
+    try {
+      currentSourceSha = String(runGit(projectDir, ['rev-parse', branchName]) || '').trim() || null;
+    } catch { currentSourceSha = null; }
     const mergeMsg = `Merge campaign: ${campaignTitle}\n\nCampaign-ID: ${campaignId}\nBranch: ${branchName}\nMerged-by: synapse`;
     runGit(projectDir, ['merge', '--no-ff', branchName, '-m', mergeMsg]);
-    log.info('Merged campaign branch', { branchName, campaignId });
+    let mergeCommit = null;
+    try {
+      mergeCommit = String(runGit(projectDir, ['rev-parse', 'HEAD']) || '').trim() || null;
+    } catch { mergeCommit = null; }
+    log.info('Merged campaign branch', { branchName, campaignId, mergeCommit });
 
     // GitHub push (gated). The flag is OFF by default for beta — the schema
     // and configuration are present, but the actual push is held back until
@@ -619,10 +627,10 @@ export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoC
         log.error('GitHub push failed (merge already committed locally)', {
           branchName, remote: cfg.remote, error: pushErr.message,
         });
-        return { success: true, pushFailed: true, pushError: pushErr.message };
+        return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushErr.message };
       }
     }
-    return { success: true };
+    return { success: true, mergeCommit, currentSourceSha };
   } catch (err) {
     log.error('Failed to merge campaign branch', { branchName, error: err.message });
     return { success: false, error: err.message };

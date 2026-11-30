@@ -523,6 +523,7 @@ export function initAgents(config, operatorAuditStore = null, metricsStore = nul
     inst.skills = agentDef.skills || [];
     inst.provider = agentDef.provider;
     inst.harness = agentDef.harness || null;
+    if (typeof agentDef.backend === 'string' && agentDef.backend.trim()) inst.backend = agentDef.backend.trim();
     inst.role = agentDef.role || null;
     inst._permissions = agentDef.permissions || [];
     inst._denyActions = agentDef.denyActions || [];
@@ -595,6 +596,7 @@ export function buildAgentsConfigObject(config) {
     }
     const entry = { id, name: agent.name, provider: provider || 'unknown', model: agent.model, color: agent.color };
     if (agent.harness) entry.harness = agent.harness;
+    if (agent.backend) entry.backend = agent.backend;
     if (agent.displayModel) entry.displayModel = agent.displayModel;
     if (agent.baseUrl) entry.baseUrl = agent.baseUrl;
     else if (agent.endpoint) entry.baseUrl = agent.endpoint;

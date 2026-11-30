@@ -706,6 +706,7 @@ export class CampaignManager {
   }
 
   _saveWithRetry(projectId, mutator) {
+    this.stateManager.assertProjectCommittedWritable?.(projectId);
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
       const data = this.load(projectId);
       if (data._loadFailed) {
@@ -810,6 +811,9 @@ export class CampaignManager {
 
     // Validate that all projectIds exist
     const validation = validateProjectIds(this.stateManager, projectIds);
+    if (validation.valid) {
+      for (const id of projectIds) this.stateManager.assertProjectWritable?.(id);
+    }
     if (!validation.valid) {
       throw new Error(`Project validation failed: ${validation.error} - ${validation.details?.join('; ') || ''}`);
     }
@@ -1720,6 +1724,7 @@ export class CampaignManager {
    * Returns the promoted campaign or null.
    */
   promoteNextCampaign(projectId) {
+    if (this.stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) return null;
     const queued = this.listCampaigns(projectId, 'queued');
     if (queued.length === 0) return null;
 

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, readdirSync, copyFileSync, renameSync, rmSync, watchFile, unwatchFile, realpathSync, lstatSync } from 'fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, readdirSync, copyFileSync, renameSync, rmSync, watchFile, unwatchFile, realpathSync, lstatSync, openSync, fstatSync, readSync, closeSync, statSync } from 'fs';
 import { join, dirname, resolve as pathResolve, relative as pathRelative, sep } from 'path';
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -6,6 +6,13 @@ import config from './config.js';
 import { createLogger } from './logger.js';
 import { normalizeRosterSpec, resolveEffectiveRosterChain, resolveAncestorParams } from './roster.js';
 import { SAFE_ID_RE } from './safe-id.js';
+
+import { ProjectCatalog } from './orchestrator/project-catalog.js';
+import { ProjectLifecycle } from './orchestrator/project-lifecycle.js';
+import { ExecutionWindows } from './orchestrator/execution-windows.js';
+import { ProviderQuotaStore } from './orchestrator/provider-quota-store.js';
+import { controlPlaneError } from './orchestrator/atomic-json-store.js';
+import { normalizeProjectOverride } from './orchestrator/escalation-policy.js';
 
 const log = createLogger('state');
 
@@ -308,6 +315,7 @@ export function normalizeContextConfig(input) {
       path: vaultPath,
     },
     memory: { enabled: memory.enabled === true, budgetChars },
+    ...(Object.hasOwn(c, 'rag') ? { rag: { enabled: own('rag').enabled === true } } : {}),
     // maxAgeHours bounds how stale a session may be before a resume is refused.
     // Uses lastDispatch.at, which is already recorded, so it needs no filesystem
     // access and works for every harness regardless of where it stores sessions.
@@ -337,6 +345,13 @@ export class StateManager {
     this.projectsDir = join(this.baseDir, 'projects');
     this.config = { version: 1, defaultProject: null, agents: [] };
     this.projects = new Map();
+    // threads.json read cache, validated by (mtimeMs, size) so external
+    // writes invalidate it. Callers get clones, never the cached object.
+    this._threadsCache = new Map();
+    this.executionWindows = new ExecutionWindows(this.baseDir);
+    this.providerQuotas = new ProviderQuotaStore(this.baseDir, { executionWindows: this.executionWindows });
+    this.projectCatalog = new ProjectCatalog(this.baseDir, () => this.listProjects());
+    this.projectLifecycle = new ProjectLifecycle(this.baseDir, this);
   }
 
   init() {
@@ -361,6 +376,7 @@ export class StateManager {
     // user deletes every project, create a starter project called `default`.
     // This is a regular project — user can rename, reconfigure, or delete it.
     this._ensureDefaultStarterProject();
+    this.projectCatalog.sync();
 
     // Validate projectDir exists on disk for each project (skipped when the
     // project's repoConfig is set to mode='none' — those projects don't touch
@@ -615,7 +631,39 @@ export class StateManager {
       this._saveConfig();
     }
 
+    this.syncProjectCatalog();
     return cfg;
+  }
+
+  syncProjectCatalog() {
+    try { this.projectCatalog.sync(); }
+    catch (error) { log.warn('Project placement will be reconciled on the next layout read', { error: error.message }); }
+  }
+
+  projectAdmission(projectId, options = {}) {
+    if (projectId && this.projectLifecycle.isHeld(projectId)) {
+      return { allowed: false, code: 'project_lifecycle_hold' };
+    }
+    return this.executionWindows.evaluate(projectId, options);
+  }
+
+  isProjectAdmittedForAutonomousWork(projectId, now = Date.now(), provider = null) {
+    return this.projectAdmission(projectId, { now, provider }).allowed;
+  }
+
+  assertProjectWritable(id) {
+    if (this.projectLifecycle.isReadOnly(id)) {
+      throw controlPlaneError(409, 'PROJECT_READ_ONLY', 'This project is read-only');
+    }
+  }
+
+  assertProjectCommittedWritable(id) {
+    const { state } = this.projectLifecycle.get(id) || {};
+    if (!['completed', 'abandoned', 'archived'].includes(state) || this.projectLifecycle.retirementRevival.has(id)) return;
+    const lifecycle = this.projectLifecycle.get(id);
+    const operation = this.projectLifecycle.operation(lifecycle.operationId);
+    if (operation?.phase === 'applying' && operation.to === 'active' && this.projectLifecycle.running.has(id)) return;
+    this.assertProjectWritable(id);
   }
 
   getProject(id) {
@@ -646,6 +694,7 @@ export class StateManager {
     repoConfig = undefined,
   } = {}) {
     validateId(parentProjectId, 'parent project ID');
+    this.assertProjectWritable(parentProjectId);
     const parent = this.projects.get(parentProjectId);
     if (!parent) {
       throw new Error(`Parent project not found: "${parentProjectId}"`);
@@ -806,6 +855,7 @@ export class StateManager {
       writeFileSync(join(stagingDir, 'config.json'), JSON.stringify(cfg, null, 2) + '\n');
       renameSync(stagingDir, finalProjDir);
       this.projects.set(childId, cfg);
+      this.syncProjectCatalog();
       return { id: childId, ...cfg };
     } catch (err) {
       try { if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true }); } catch {}
@@ -919,6 +969,7 @@ export class StateManager {
   }
 
   setProjectVision(id, vision, { source = 'user', campaignId = null } = {}) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     const previous = cfg.vision || null;
@@ -955,6 +1006,7 @@ export class StateManager {
    * project created static with a vision sat inert forever.
    */
   setProjectMode(id, mode) {
+    this.assertProjectCommittedWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (mode !== 'static' && mode !== 'continuous' && mode !== 'oneshot') {
@@ -970,6 +1022,7 @@ export class StateManager {
    * Default every project to `on_request`. Accept `auto` ONLY for `research` projects.
    */
   setProjectCouncilConfig(id, { projectType, councilMode, councilMaxTokens } = {}) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     const nextType = projectType !== undefined ? projectType : (cfg.projectType || 'general');
@@ -1009,6 +1062,7 @@ export class StateManager {
    * showdowns, and tier-per-role setups ("opus reviews what sol builds").
    */
   setProjectAgents(id, rosterInput, { inherit = false } = {}) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (inherit && cfg.parentProjectId) {
@@ -1025,6 +1079,7 @@ export class StateManager {
   }
 
   setProjectFirstBuildHold(id, val) {
+    this.assertProjectCommittedWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     cfg.firstBuildHold = val === true;
@@ -1033,6 +1088,13 @@ export class StateManager {
   }
 
   setProjectAllocation(id, pct) {
+    if (pct > 0 && this.projectLifecycle.isHeld(id)) {
+      throw controlPlaneError(409, 'PROJECT_HELD', 'Revive the project before changing its allocation');
+    }
+    return this.restoreProjectAllocation(id, pct);
+  }
+
+  restoreProjectAllocation(id, pct) {
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     // Number.isFinite, not typeof: NaN is typeof 'number' and slips past both
@@ -1080,6 +1142,7 @@ export class StateManager {
   }
 
   setProjectRepoConfig(id, patch) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (patch && patch.mode && !REPO_MODES.includes(patch.mode)) {
@@ -1109,6 +1172,7 @@ export class StateManager {
   // { vault: { path: 'x' } } therefore clears `enabled` back to its opt-in
   // default rather than leaving a half-specified grant standing.
   setProjectContextConfig(id, patch) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     cfg.contextConfig = normalizeContextConfig({ ...(cfg.contextConfig || {}), ...(patch || {}) });
@@ -1124,6 +1188,7 @@ export class StateManager {
    * an unbounded blob would bloat every dispatch on the project.
    */
   setProjectSystemInstructions(id, text) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (text === null || text === undefined || String(text).trim() === '') {
@@ -1171,6 +1236,7 @@ export class StateManager {
   }
 
   setProjectAgentPriority(id, priority) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (priority === null || priority === undefined) {
@@ -1189,6 +1255,7 @@ export class StateManager {
    * is available. Default false. null/undefined clears (⇒ false).
    */
   setProjectReviewDeveloperFallback(id, enabled) {
+    this.assertProjectWritable(id);
     const cfg = this.projects.get(id);
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (enabled === null || enabled === undefined) {
@@ -1204,6 +1271,27 @@ export class StateManager {
   getProjectReviewDeveloperFallback(id) {
     const cfg = this.projects.get(id);
     return cfg?.reviewDeveloperFallback === true;
+  }
+
+  /**
+   * Per-project escalation override. Null clears it so the project inherits
+   * the global policy field by field. Unknown keys are rejected.
+   */
+  setProjectEscalationPolicy(id, policy) {
+    this.assertProjectWritable(id);
+    const cfg = this.projects.get(id);
+    if (!cfg) throw new Error(`Project not found: ${id}`);
+    const cleaned = normalizeProjectOverride(policy);
+    if (cleaned == null) delete cfg.escalationPolicy;
+    else cfg.escalationPolicy = cleaned;
+    this._saveProjectConfig(id);
+    return cfg.escalationPolicy ?? null;
+  }
+
+  getProjectEscalationPolicy(id) {
+    const cfg = this.projects.get(id);
+    if (!cfg || cfg.escalationPolicy == null) return null;
+    return cfg.escalationPolicy;
   }
 
   /**
@@ -1266,7 +1354,7 @@ export class StateManager {
       retired: cfg.retired || null,
       channels: cfg.channels,
       projectDir: cfg.projectDir,
-      allocation: cfg.allocation ?? 100,
+      allocation: this.projectLifecycle.isHeld(id) ? 0 : cfg.allocation ?? 100,
       mode: cfg.mode || 'static',
       // #105: normalised (null unless a valid override is set) so the
       // settings UI can render the per-project priority editor.
@@ -1275,6 +1363,7 @@ export class StateManager {
         : null,
       // Operator ruling 2026-08-15: developers never review unless this project opts in.
       reviewDeveloperFallback: cfg.reviewDeveloperFallback === true,
+      escalationPolicy: cfg.escalationPolicy || null,
       repoConfig: repoConfigOrDefault(cfg),
       // Normalised here for the same reason repoConfig is: anything reading
       // this off listProjects() must see real booleans, not undefined.
@@ -1328,6 +1417,7 @@ export class StateManager {
   }
 
   createChannel(projectId, channelId) {
+    this.assertProjectWritable(projectId);
     validateId(channelId, 'channel ID');
     const proj = this.projects.get(projectId);
     if (!proj) throw new Error(`Project "${projectId}" not found`);
@@ -1339,6 +1429,7 @@ export class StateManager {
   }
 
   deleteChannel(projectId, channelId) {
+    this.assertProjectWritable(projectId);
     const proj = this.projects.get(projectId);
     if (!proj) throw new Error(`Project "${projectId}" not found`);
     const idx = proj.channels.indexOf(channelId);
@@ -1386,7 +1477,8 @@ export class StateManager {
 
   // --- Messages ---
 
-  addMessage(projectId, channelId, { type = 'message', speaker, content, model, threadId, replyTo, fallback, fallbackFrom, userId }) {
+  addMessage(projectId, channelId, { type = 'message', speaker, content, model, threadId, replyTo, fallback, fallbackFrom, userId, turnId }) {
+    this.assertProjectCommittedWritable(projectId);
     const msg = {
       type,
       speaker,
@@ -1400,6 +1492,7 @@ export class StateManager {
     if (model) msg.model = model;
     if (threadId) msg.threadId = threadId;
     if (replyTo) msg.replyTo = replyTo;
+    if (turnId) msg.turnId = turnId;
     if (fallback) { msg.fallback = true; msg.fallbackFrom = fallbackFrom; }
 
     const path = this._transcriptPath(projectId, channelId);
@@ -1412,16 +1505,73 @@ export class StateManager {
     const path = this._transcriptPath(projectId, channelId);
     if (!existsSync(path)) return [];
 
-    const lines = readFileSync(path, 'utf-8').trim().split('\n').filter(Boolean);
-    const msgs = [];
-    let corruptCount = 0;
-    for (const line of lines) {
-      try { msgs.push(JSON.parse(line)); } catch { corruptCount++; }
+    // Blank / whitespace-only lines are neither messages nor corruption.
+    const fullRead = () => {
+      const lines = readFileSync(path, 'utf-8').trim().split('\n').filter(line => line.trim());
+      const msgs = [];
+      let corruptCount = 0;
+      for (const line of lines) {
+        try { msgs.push(JSON.parse(line)); } catch { corruptCount++; }
+      }
+      if (corruptCount > 0) {
+        log.warn('Skipped corrupt JSONL lines', { path, count: corruptCount });
+      }
+      return msgs.slice(-limit);
+    };
+
+    // Small-limit reads on large transcripts must not slurp the whole file:
+    // walk 64 KB blocks backward from EOF (same shape as getThreadMessages)
+    // until `limit` valid JSONL messages are collected or byte 0 is reached.
+    // Full read stays the path for limit >= 1000, non-integer/<=0 limits, and
+    // files <= 64 KB.
+    if (!Number.isInteger(limit) || limit <= 0 || limit >= 1000) return fullRead();
+
+    const blockBytes = 64 * 1024;
+    let fd;
+    try {
+      fd = openSync(path, 'r');
+      let position = fstatSync(fd).size;
+      if (position <= blockBytes) return fullRead();
+      const messages = [];
+      let scanned = 0;
+      let pending = [];
+      let corruptCount = 0;
+      const consume = (prefix) => {
+        const bytes = pending.length ? Buffer.concat([prefix, ...pending.reverse()]) : prefix;
+        pending = [];
+        if (!bytes.length) return;
+        const line = bytes.toString('utf8').trim();
+        if (!line) return; // whitespace-only: skip, same as fullRead
+        try {
+          messages.push(JSON.parse(line));
+          scanned++;
+        } catch {
+          corruptCount++;
+        }
+      };
+
+      while (position > 0 && messages.length < limit && scanned < 9999) {
+        const size = Math.min(position, blockBytes);
+        position -= size;
+        const block = Buffer.allocUnsafe(size);
+        if (readSync(fd, block, 0, size, position) !== size) return fullRead();
+        let end = size;
+        for (let i = size - 1; i >= 0 && messages.length < limit && scanned < 9999; i--) {
+          if (block[i] !== 10) continue;
+          consume(block.subarray(i + 1, end));
+          end = i;
+        }
+        pending.push(block.subarray(0, end));
+      }
+      if (position === 0 && messages.length < limit && scanned < 9999) consume(Buffer.alloc(0));
+      if (corruptCount) log.warn('Skipped corrupt JSONL lines', { path, count: corruptCount });
+      return messages.reverse();
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
-    if (corruptCount > 0) {
-      log.warn('Skipped corrupt JSONL lines', { path, count: corruptCount });
-    }
-    return msgs.slice(-limit);
   }
 
   getMessageCount(projectId, channelId) {
@@ -1433,9 +1583,56 @@ export class StateManager {
   }
 
   getThreadMessages(projectId, channelId, threadId, limit = config.state.defaultThreadLimit) {
-    const all = this.getMessages(projectId, channelId, 9999);
-    const filtered = all.filter(m => m.threadId === threadId);
-    return filtered.slice(-limit);
+    const fullRead = () => this.getMessages(projectId, channelId, 9999)
+      .filter(m => m.threadId === threadId).slice(-limit);
+    if (!Number.isInteger(limit) || limit <= 0 || limit >= 1000) return fullRead();
+
+    const path = this._transcriptPath(projectId, channelId);
+    const blockBytes = 64 * 1024;
+    let fd;
+    try {
+      fd = openSync(path, 'r');
+      let position = fstatSync(fd).size;
+      if (position <= blockBytes) return fullRead();
+      const matches = [];
+      let scanned = 0;
+      let pending = [];
+      let corruptCount = 0;
+      const consume = (prefix) => {
+        const bytes = pending.length ? Buffer.concat([prefix, ...pending.reverse()]) : prefix;
+        pending = [];
+        if (!bytes.length) return;
+        try {
+          const message = JSON.parse(bytes.toString('utf8').trim());
+          scanned++;
+          if (message.threadId === threadId) matches.push(message);
+        } catch {
+          corruptCount++;
+        }
+      };
+
+      while (position > 0 && matches.length < limit && scanned < 9999) {
+        const size = Math.min(position, blockBytes);
+        position -= size;
+        const block = Buffer.allocUnsafe(size);
+        if (readSync(fd, block, 0, size, position) !== size) return fullRead();
+        let end = size;
+        for (let i = size - 1; i >= 0 && matches.length < limit && scanned < 9999; i--) {
+          if (block[i] !== 10) continue;
+          consume(block.subarray(i + 1, end));
+          end = i;
+        }
+        pending.push(block.subarray(0, end));
+      }
+      if (position === 0 && matches.length < limit && scanned < 9999) consume(Buffer.alloc(0));
+      if (corruptCount) log.warn('Skipped corrupt JSONL lines', { path, count: corruptCount });
+      return matches.reverse();
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
   }
 
   getThreadMessageCount(projectId, channelId, threadId) {
@@ -1451,15 +1648,51 @@ export class StateManager {
 
   loadThreads(projectId) {
     const path = this._threadsPath(projectId);
-    if (!existsSync(path)) return { threads: {}, channelActiveThread: {} };
-    try { return JSON.parse(readFileSync(path, 'utf-8')); } catch (err) { log.warn('Corrupt JSON file, using defaults', { path, error: err.message }); return { threads: {}, channelActiveThread: {} }; }
+    if (!this._threadsCache) this._threadsCache = new Map();
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        this._threadsCache.delete(projectId);
+        return { threads: {}, channelActiveThread: {} };
+      }
+      throw err;
+    }
+    const cached = this._threadsCache.get(projectId);
+    // Cache validity = (mtimeMs, size) of the file. Any external write that
+    // changes either dimension forces a disk re-read.
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return structuredClone(cached.data);
+    }
+    this._threadsCache.delete(projectId);
+    try {
+      const data = JSON.parse(readFileSync(path, 'utf-8'));
+      // Store a clone so the object handed to the caller (which callers are
+      // free to mutate before saveThreads) can never alias the cache.
+      this._threadsCache.set(projectId, { mtimeMs: stat.mtimeMs, size: stat.size, data: structuredClone(data) });
+      return data;
+    } catch (err) {
+      log.warn('Corrupt JSON file, using defaults', { path, error: err.message });
+      return { threads: {}, channelActiveThread: {} };
+    }
   }
 
   saveThreads(projectId, data) {
+    this.assertProjectCommittedWritable(projectId);
     const path = this._threadsPath(projectId);
     const tmp = path + '.tmp.' + process.pid;
     writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
     renameSync(tmp, path);
+    // Prime/refresh the cache from the file we just wrote so the recorded
+    // mtimeMs+size match what's on disk, not what we assumed.
+    if (!this._threadsCache) this._threadsCache = new Map();
+    try {
+      const stat = statSync(path);
+      this._threadsCache.set(projectId, { mtimeMs: stat.mtimeMs, size: stat.size, data: structuredClone(data) });
+    } catch {
+      this._threadsCache.delete(projectId);
+    }
   }
 
   createThread(projectId, { id, label, channel, userId, taskId }) {
@@ -1590,6 +1823,7 @@ export class StateManager {
   }
 
   saveProjectContext(projectId, content) {
+    this.assertProjectCommittedWritable(projectId);
     const path = this._contextPath(projectId);
     writeFileSync(path, content);
   }

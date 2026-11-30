@@ -30,7 +30,7 @@ const log = createLogger('context');
 export function createContextSystem(deps) {
   const { getAgents, stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused, config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore = null, eventBus = null } = deps;
 
-  function agentSystemPrompt(forAgent, projectId, channelId, threadLabel = null, routingSuffix = '') {
+  function agentSystemPrompt(forAgent, projectId, channelId, threadLabel = null, routingSuffix = '', chatOnly = false) {
     const agents = getAgents();
     const agentId = forAgent.toLowerCase();
     const agent = agents[agentId];
@@ -67,8 +67,9 @@ export function createContextSystem(deps) {
     // contextConfig.vault, declared rather than inferred from what happens to
     // exist on disk.
     const ctxCfg = stateManager.getProjectContextConfig?.(projectId) || null;
+    const vaultDescription = chatOnly ? '' : ' — durable project knowledge. Read from it before asking or assuming; it is not injected into this prompt.';
     const vaultPart = ctxCfg?.vault?.enabled
-      ? `\nKnowledge vault: ${ctxCfg.vault.path || './vault'} (relative to the project dir) — durable project knowledge. Read from it before asking or assuming; it is not injected into this prompt.`
+      ? `\nKnowledge vault: ${ctxCfg.vault.path || './vault'} (relative to the project dir)${vaultDescription}`
       : '';
 
     // Communication rules — injected into every agent's system prompt
@@ -102,6 +103,12 @@ export function createContextSystem(deps) {
       ? `\n\n## Project Instructions\n${String(projectInstructions).slice(0, 4000)}`
       : '';
 
+    if (chatOnly) {
+      const persona = agent?.persona ? `\n${agent.persona.slice(0, 1200)}` : '';
+      const rules = 'Answer concisely in chat. Stay in your role, honor @mention scope and explicit requests for silence. Share conclusions, never private reasoning. Do not use tools or modify files.';
+      return `You are ${forAgent} (${agent?.role || 'agent'}) in project "${projectId}", #${channelId}.${threadPart}${persona}\n${rules}${injectionDefense}${routingSuffix}${instructionsPart}${vaultPart}`;
+    }
+
     // Use persona if available, otherwise generic
     if (agent?.persona) {
       return `${agent.persona}\n${commRules}${injectionDefense}${routingSuffix}${instructionsPart}\n\n---\nSession context: project "${projectId}", channel #${channelId}.${threadPart}\nProject dir: ${projectDir}${vaultPart}\nTeam: ${otherAgents}`;
@@ -109,9 +116,12 @@ export function createContextSystem(deps) {
     return `You are ${forAgent} in a multi-agent workspace (project "${projectId}", #${channelId}).${threadPart} Project dir: ${projectDir}.${vaultPart} Team: ${otherAgents}.\n${commRules}${injectionDefense}${routingSuffix}${instructionsPart}`;
   }
 
-  async function formatContext(projectId, channelId, forAgent, userMessage, crossRef = null, directedSegment = null, threadId = null, threadLabel = null, reviewContext = null, retrievedMemories = null) {
+  async function formatContext(projectId, channelId, forAgent, userMessage, crossRef = null, directedSegment = null, threadId = null, threadLabel = null, reviewContext = null, retrievedMemories = null, chat = null) {
     const lines = [];
-    lines.push(agentSystemPrompt(forAgent, projectId, channelId, threadLabel));
+    const projContextCfg = stateManager.getProjectContextConfig?.(projectId);
+    const userInput = `\n[USER_INPUT_START]\n[${config.operator?.name || 'operator'}]${directedSegment ? ' (to you specifically)' : ''}: ${directedSegment || userMessage}\n[USER_INPUT_END]`;
+    if (chat?.resumed && !crossRef && !projContextCfg?.rag?.enabled && !retrievedMemories?.length) return userInput;
+    lines.push(agentSystemPrompt(forAgent, projectId, channelId, threadLabel, '', !!chat));
 
     // NO tool catalog injection - deliberate. MCP for agents lives on the
     // HARNESS, configured in the harness's own config.
@@ -122,7 +132,7 @@ export function createContextSystem(deps) {
     // could invoke them. Do not re-add: no configuration can make it correct.
 
     // Inject agenda if one exists — agents should be aware of tracked items
-    const agendaContext = agendaManager.formatForContext(projectId);
+    const agendaContext = chat ? null : agendaManager.formatForContext(projectId);
     if (agendaContext) lines.push('\n' + agendaContext);
 
     // Inject review context if present (reviewer output or feedback)
@@ -160,7 +170,20 @@ export function createContextSystem(deps) {
     }
 
     // If threaded, inject recent thread history so agents have context
-    if (threadId) {
+    if (threadId && chat) {
+      const messages = stateManager.getThreadMessages(projectId, channelId, threadId, 50);
+      const history = [];
+      let budget = 3000;
+      for (const msg of messages.reverse()) {
+        if (msg.type !== 'message' || !msg.content || msg.id === chat.replyTo || chat.excludeMessage?.(msg.id)) continue;
+        const header = `[${msg.speaker}]: `;
+        if (budget <= header.length) break;
+        history.push(header + msg.content.slice(0, budget - header.length));
+        budget -= history.at(-1).length + 1;
+      }
+      if (history.length) lines.push('\n[CONTEXT_DATA_START] --- Thread history ---',
+        ...history.reverse(), '--- End thread history --- [CONTEXT_DATA_END]');
+    } else if (threadId) {
       const threadMsgs = stateManager.getThreadMessages(projectId, channelId, threadId, 15);
       // Skip the most recent user message (we'll show it separately below)
       const historyMsgs = threadMsgs.filter(m => m.type === 'message' && m.content).slice(0, -1);
@@ -176,8 +199,9 @@ export function createContextSystem(deps) {
 
     // RAG: inject semantically relevant messages from other threads/sessions
     const queryText = directedSegment || userMessage;
-    const store = getVectorStore(projectId);
+    const store = !chat || projContextCfg?.rag?.enabled === true ? getVectorStore(projectId) : null;
     if (store && store.count() > 0 && queryText && !embedIsPaused()) {
+      const started = Date.now();
       try {
         const ragResults = await ragSearch(queryText, store, {
           topK: config.embeddings.topK,
@@ -186,7 +210,7 @@ export function createContextSystem(deps) {
         });
         if (ragResults.length > 0) {
           let ragChars = 0;
-          const RAG_BUDGET = config.embeddings.ragBudget || 4000;
+          const RAG_BUDGET = config.chat?.ragBudget ?? config.embeddings.ragBudget ?? 4000;
           lines.push('\n[CONTEXT_DATA_START] --- Relevant prior context (semantic search) ---');
           for (const r of ragResults) {
             // Use stored snippet (avoids O(N) transcript scan per result)
@@ -202,11 +226,12 @@ export function createContextSystem(deps) {
       } catch (err) {
         // RAG failure should never block context building
         log.error('RAG context injection failed', { error: err.message });
+      } finally {
+        chat?.onRagTiming?.(Date.now() - started);
       }
     }
 
     // Phase 1B.2: Freeze unmeasured agentMemoryStore push injection behind contextConfig.memory.enabled (default false)
-    const projContextCfg = stateManager?.getProjectContextConfig?.(projectId) || null;
     const memoryEnabled = projContextCfg?.memory?.enabled === true;
     let memoryInjected = false;
     if (memoryEnabled && agentMemoryStore && retrievedMemories && retrievedMemories.length > 0) {

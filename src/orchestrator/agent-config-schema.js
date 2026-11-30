@@ -30,6 +30,8 @@ const ALLOWED_FIELDS = new Set([
   'apiKeyEnv',
   'lastValidationError',
   'bypassCodeExecutionCheck',
+  'escalationTier',
+  'canConsult',
   // 'provider' is immutable, handled separately for specific validation
 ]);
 
@@ -289,6 +291,20 @@ export function validateAgentConfig(patch, existingAgent, rolesConfig, providerD
   if ('bypassCodeExecutionCheck' in patch) {
     if (patch.bypassCodeExecutionCheck !== null && typeof patch.bypassCodeExecutionCheck !== 'boolean') {
       errors.push('Field "bypassCodeExecutionCheck" must be a boolean or null.');
+    }
+  }
+
+  // escalationTier: L1, L2, L3, or null (inherit defaultTierByRole / L1)
+  if ('escalationTier' in patch) {
+    if (patch.escalationTier !== null && patch.escalationTier !== '' && !['L1', 'L2', 'L3'].includes(patch.escalationTier)) {
+      errors.push('Field "escalationTier" must be "L1", "L2", "L3", or null.');
+    }
+  }
+
+  // canConsult: whether this agent may be selected as a consultant
+  if ('canConsult' in patch) {
+    if (patch.canConsult !== null && typeof patch.canConsult !== 'boolean') {
+      errors.push('Field "canConsult" must be a boolean or null.');
     }
   }
 

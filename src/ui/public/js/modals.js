@@ -631,6 +631,10 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
     // Bind Escape key handler and focus trap
     document.addEventListener('keydown', (e) => {
+      // A native dialog handles its own Escape. Do not also close the modal
+      // or detail panel sitting underneath it.
+      if (document.querySelector('dialog[open]')) return;
+
       // Find all visible legacy modals
       const visibleLegacyModals = Array.from(document.querySelectorAll('.modal-overlay.visible'));
 
@@ -748,11 +752,26 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         const projectDir = document.getElementById('proj-dir')?.value.trim();
         const modeRadio = document.querySelector('input[name="proj-mode"]:checked');
         const mode = modeRadio?.value || 'static';
-        if (!id) return;
+        const formError = document.getElementById('proj-form-error');
+        const showFormError = (message, field) => {
+          if (formError) {
+            formError.hidden = false;
+            formError.textContent = message;
+          }
+          field?.classList?.add('is-invalid');
+          field?.setAttribute?.('aria-invalid', 'true');
+          if (typeof field?.focus === 'function') field.focus();
+        };
+        document.getElementById('proj-id')?.classList.remove('is-invalid');
+        if (formError) formError.hidden = true;
+        if (!id) {
+          showFormError('Enter a project ID.', document.getElementById('proj-id'));
+          return;
+        }
         // Required roster choice — block create until one is made.
         const rosterRadio = document.querySelector('input[name="proj-roster"]:checked');
         if (!rosterRadio) {
-          window.SynapseMessages?.showToast?.('Choose which agents may work this project (All agents, or pick some)', 'error');
+          showFormError('Choose which agents may work this project (All agents, or pick some).', document.querySelector('[aria-label="Project agents"]'));
           return;
         }
         let rosterValue = null; // 'all' → explicitly all agents
@@ -761,7 +780,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           const agentsSel = [...(picker?.querySelectorAll('input[data-kind="agent"]:checked') || [])].map(i => i.value);
           const classesSel = [...(picker?.querySelectorAll('input[data-kind="class"]:checked') || [])].map(i => i.value);
           if (!agentsSel.length && !classesSel.length) {
-            window.SynapseMessages?.showToast?.('Pick at least one agent or model class (or choose All agents)', 'error');
+            showFormError('Pick at least one agent or model class (or choose All agents).', picker);
             return;
           }
           rosterValue = {

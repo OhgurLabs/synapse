@@ -10,6 +10,8 @@ import { tokenize, jaccard } from '../threading.js';
 import { recordDispatch, routedPromptSuffix, isLowConfidence, shouldAudit, selectAgent } from '../router.js';
 import { isAgentPaused } from './agents.js';
 import { FAILURE_RESPONSES } from './agent-interaction.js';
+import { providerRouteAllowed } from './provider-route.js';
+import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { calculateCost } from './costModel.js';
 import { analyzeConversation, outcomeToState, formatEscalationContext, TERMINAL_STATES } from './conversation-resolver.js';
 import { ConversationResolverState } from './conversation-resolver-state.js';
@@ -112,7 +114,7 @@ export function createConversationSystem(deps) {
   const { config: cfg, getAgents, execCapable, stateManager, addMessage, broadcastToChannel,
     formatContext, formatFollowUp, agentSystemPrompt, getAgentResponse, isAgentCoolingDown,
     taskManager, auditDispatch, filterByPermission, PROJECT_DIR, getUserId,
-    conversationStore } = deps;
+    conversationStore, agentCooldowns } = deps;
 
   const projectsDir = PROJECT_DIR ? join(PROJECT_DIR, '.synapse', 'projects') : null;
   const MAX_TOTAL_TURNS = cfg.orchestrator.maxTotalTurns;
@@ -125,6 +127,26 @@ export function createConversationSystem(deps) {
   // NOTE: the section is `campaigns` (plural). `cfg.campaign` is undefined and
   // reading through it would TypeError on every conversation round.
   const MAX_TURNS_ESCALATION = cfg.campaigns?.maxTurnsEscalation ?? DEFAULT_MAX_TURNS_ESCALATION;
+
+  function turnSucceeded(result) {
+    return Boolean(result?.response) && !result.deferred && !result.cancelled && !FAILURE_RESPONSES.has(result.response);
+  }
+
+  // Quota deferrals and operator pauses are not answers and not capability misses.
+  function routingFailure(result) {
+    return result?.deferred || result?.cancelled ? 'infrastructure' : undefined;
+  }
+
+  function postDeferred(agentId, projectId, channelId, threadMeta) {
+    addMessage(projectId, channelId, 'System',
+      `@${agentId} was deferred by a provider quota or execution window.`, 'system', { threadId: threadMeta.threadId });
+  }
+
+  async function respondToTurn(agentId, agent, projectId, channelId, text, crossRef, context, threadMeta) {
+    const result = await getAgentResponse(agentId, agent, projectId, channelId, text, crossRef, context, threadMeta);
+    if (result?.deferred) postDeferred(agentId, projectId, channelId, threadMeta);
+    return result ?? {};
+  }
 
   // ── ConversationResolver helpers ─────────────────────────────────
   // The resolver's persisted state is keyed {projectId}:{threadId}, so it is
@@ -255,14 +277,14 @@ export function createConversationSystem(deps) {
     }
 
     recordDispatch(primary, agents);
-    const suffix = routedPromptSuffix('solo', 'primary');
-    const context = await formatContext(projectId, channelId, agent.name, text, crossRef, null, threadMeta.threadId, threadMeta.threadLabel);
-    const contextWithRouting = context + suffix;
-
+    const soloMeta = { ...threadMeta, replyTo: threadMeta.replyTo || userMsgId,
+      chatOnly: threadMeta.chatOnly ?? (threadMeta.interactiveChat !== false), chatMode: 'solo' };
     const start = Date.now();
-    const primaryResponse = await getAgentResponse(primary, agent, projectId, channelId, text, crossRef, contextWithRouting, threadMeta);
+    const primaryResponse = await respondToTurn(primary, agent, projectId, channelId, text, crossRef, null, {
+      ...soloMeta, routingSuffix: routedPromptSuffix('solo', 'primary'),
+    });
     const duration = Date.now() - start;
-    const success = !FAILURE_RESPONSES.has(primaryResponse.response);
+    const success = turnSucceeded(primaryResponse) && !FAILURE_RESPONSES.has(primaryResponse.response);
     const primaryInputTokens = primaryResponse.inputTokens || 0;
     const primaryOutputTokens = primaryResponse.outputTokens || 0;
     const primaryCost = calculateCost(primaryResponse.provider, primaryResponse.model, primaryInputTokens, primaryOutputTokens);
@@ -277,23 +299,21 @@ export function createConversationSystem(deps) {
       model: primaryResponse.model,
       provider: primaryResponse.provider,
       confidence: primaryResponse.confidence,
+      failureType: routingFailure(primaryResponse),
     });
 
-    if (escalation && primaryResponse.response !== 'rate_limited' && primaryResponse.response !== 'timed_out') {
-      const recentMsgs = getRecentAgentMessages(projectId, channelId, threadMeta.threadId, 1);
-      const lastMsg = recentMsgs[recentMsgs.length - 1];
-      if (lastMsg && isLowConfidence(lastMsg.content) && plan.confidence < cfg.router.confidenceThreshold) {
+    if (escalation && !primaryResponse.deferred && !primaryResponse.cancelled && primaryResponse.response !== 'rate_limited' && primaryResponse.response !== 'timed_out') {
+      if (primaryResponse.response && isLowConfidence(primaryResponse.response) && plan.confidence < cfg.router.confidenceThreshold) {
         log.info('Low confidence, escalating', { primary, escalation });
         const escAgent = agents[escalation];
         if (escAgent && !isAgentCoolingDown(escalation)) {
           recordDispatch(escalation, agents);
-          const escSuffix = routedPromptSuffix('solo', 'escalation (second opinion)');
-          const escContext = await formatContext(projectId, channelId, escAgent.name, text, crossRef, null, threadMeta.threadId, threadMeta.threadLabel);
-          
           const escStart = Date.now();
-          const escResponse = await getAgentResponse(escalation, escAgent, projectId, channelId, text, crossRef, escContext + escSuffix, threadMeta);
+          const escResponse = await respondToTurn(escalation, escAgent, projectId, channelId, text, crossRef, null, {
+            ...soloMeta, routingSuffix: routedPromptSuffix('solo', 'escalation (second opinion)'),
+          });
           const escDuration = Date.now() - escStart;
-          const escSuccess = !FAILURE_RESPONSES.has(escResponse.response);
+          const escSuccess = turnSucceeded(escResponse) && !FAILURE_RESPONSES.has(escResponse.response);
           const escInputTokens = escResponse.inputTokens || 0;
           const escOutputTokens = escResponse.outputTokens || 0;
           const escCost = calculateCost(escResponse.provider, escResponse.model, escInputTokens, escOutputTokens);
@@ -308,6 +328,7 @@ export function createConversationSystem(deps) {
             model: escResponse.model,
             provider: escResponse.provider,
             confidence: escResponse.confidence,
+            failureType: routingFailure(escResponse),
           });
         }
       }
@@ -342,9 +363,9 @@ export function createConversationSystem(deps) {
     const primaryContextWithRouting = primaryContext + primarySuffix;
 
     const primaryStart = Date.now();
-    const primaryResponse = await getAgentResponse(primary, primaryAgent, projectId, channelId, text, crossRef, primaryContextWithRouting, threadMeta);
+    const primaryResponse = await respondToTurn(primary, primaryAgent, projectId, channelId, text, crossRef, primaryContextWithRouting, threadMeta);
     const primaryDuration = Date.now() - primaryStart;
-    const primarySuccess = !FAILURE_RESPONSES.has(primaryResponse.response);
+    const primarySuccess = turnSucceeded(primaryResponse) && !FAILURE_RESPONSES.has(primaryResponse.response);
     const primaryInputTokens = primaryResponse.inputTokens || 0;
     const primaryOutputTokens = primaryResponse.outputTokens || 0;
     const primaryCost = calculateCost(primaryResponse.provider, primaryResponse.model, primaryInputTokens, primaryOutputTokens);
@@ -360,10 +381,11 @@ export function createConversationSystem(deps) {
       model: primaryResponse.model,
       provider: primaryResponse.provider,
       confidence: primaryResponse.confidence,
+      failureType: routingFailure(primaryResponse),
     });
 
-    // Secondary agent dispatch (if exists and not rate_limited/timed_out)
-    if (secondary && primaryResponse.response !== 'rate_limited' && primaryResponse.response !== 'timed_out') {
+    // Secondary agent dispatch (if exists and not deferred, paused, rate_limited, or timed_out)
+    if (secondary && !primaryResponse.deferred && !primaryResponse.cancelled && primaryResponse.response !== 'rate_limited' && primaryResponse.response !== 'timed_out') {
       const secondaryAgentObj = agents[secondary];
       if (secondaryAgentObj && !isAgentCoolingDown(secondary)) {
         recordDispatch(secondary, agents);
@@ -380,9 +402,9 @@ export function createConversationSystem(deps) {
         const secondaryContextWithRouting = secondaryContext + secondarySuffix + primaryAnswerBlock;
 
         const secondaryStart = Date.now();
-        const secondaryResponse = await getAgentResponse(secondary, secondaryAgentObj, projectId, channelId, text, crossRef, secondaryContextWithRouting, threadMeta);
+        const secondaryResponse = await respondToTurn(secondary, secondaryAgentObj, projectId, channelId, text, crossRef, secondaryContextWithRouting, threadMeta);
         const secondaryDuration = Date.now() - secondaryStart;
-        const secondarySuccess = !FAILURE_RESPONSES.has(secondaryResponse.response);
+        const secondarySuccess = turnSucceeded(secondaryResponse) && !FAILURE_RESPONSES.has(secondaryResponse.response);
         const secondaryInputTokens = secondaryResponse.inputTokens || 0;
         const secondaryOutputTokens = secondaryResponse.outputTokens || 0;
         const secondaryCost = calculateCost(secondaryResponse.provider, secondaryResponse.model, secondaryInputTokens, secondaryOutputTokens);
@@ -398,10 +420,11 @@ export function createConversationSystem(deps) {
           model: secondaryResponse.model,
           provider: secondaryResponse.provider,
           confidence: secondaryResponse.confidence,
+          failureType: routingFailure(secondaryResponse),
         });
 
         // Escalation if both agents have low confidence
-        if (escalation && primaryResponse.confidence < cfg.router.confidenceThreshold && secondaryResponse.confidence < cfg.router.confidenceThreshold) {
+        if (escalation && primarySuccess && secondarySuccess && primaryResponse.confidence < cfg.router.confidenceThreshold && secondaryResponse.confidence < cfg.router.confidenceThreshold) {
           const escAgent = agents[escalation];
           if (escAgent && !isAgentCoolingDown(escalation)) {
             recordDispatch(escalation, agents);
@@ -409,9 +432,9 @@ export function createConversationSystem(deps) {
             const escContext = await formatContext(projectId, channelId, escAgent.name, text, crossRef, null, threadMeta.threadId, threadMeta.threadLabel);
             
             const escStart = Date.now();
-            const escResponse = await getAgentResponse(escalation, escAgent, projectId, channelId, text, crossRef, escContext + escSuffix, threadMeta);
+            const escResponse = await respondToTurn(escalation, escAgent, projectId, channelId, text, crossRef, escContext + escSuffix, threadMeta);
             const escDuration = Date.now() - escStart;
-            const escSuccess = !FAILURE_RESPONSES.has(escResponse.response);
+            const escSuccess = turnSucceeded(escResponse) && !FAILURE_RESPONSES.has(escResponse.response);
             const escInputTokens = escResponse.inputTokens || 0;
             const escOutputTokens = escResponse.outputTokens || 0;
             const escCost = calculateCost(escResponse.provider, escResponse.model, escInputTokens, escOutputTokens);
@@ -427,6 +450,7 @@ export function createConversationSystem(deps) {
               model: escResponse.model,
               provider: escResponse.provider,
               confidence: escResponse.confidence,
+              failureType: routingFailure(escResponse),
             });
           }
         }
@@ -461,7 +485,33 @@ export function createConversationSystem(deps) {
     }
 
     // Audit: log dispatch decision
-    const mode = budget ? (respondents.length > 2 ? 'council' : 'pair') : 'legacy';
+    const mode = threadMeta.chatMode ?? (budget ? (respondents.length > 2 ? 'council' : 'pair') : 'legacy');
+    const turnMeta = {
+      ...threadMeta,
+      intent: threadMeta.intent ?? 'interactive',
+      chatOnly: threadMeta.chatOnly ?? (threadMeta.interactiveChat !== false),
+      chatMode: mode,
+    };
+    const roster = stateManager.getProject?.(projectId)?.agents;
+    const invited = new Set(threadMeta.invitedSeats ?? (hasMentions ? participants : []));
+    const noticed = new Set();
+
+    function eligibleSeat(name, round) {
+      const agent = agents[name];
+      if (!agent || !rosterAllowsAgentAnyRole(roster, name, agent)) return false;
+      let reason;
+      if (isAgentPaused(name)) reason = 'paused';
+      else if (isAgentCoolingDown(name)) {
+        const until = new Date(agentCooldowns?.get(name)?.until ?? NaN);
+        reason = Number.isFinite(until.getTime()) ? `cooldown until ${until.toISOString()}` : 'provider cooldown';
+      } else if (agent._status && agent._status !== 'active') reason = agent._status;
+      else if (!providerRouteAllowed(stateManager, projectId, agent, turnMeta.intent)) reason = 'provider quota or execution window';
+      if (reason && round === 0 && invited.has(name) && !noticed.has(name)) {
+        noticed.add(name);
+        addMessage(projectId, targetChannel, 'System', `Skipped @${name} (${reason}).`, 'system', { threadId });
+      }
+      return !reason;
+    }
     if (auditDispatch && projectsDir) {
       auditDispatch(projectsDir, projectId, {
         type: 'conversation_dispatch', mode,
@@ -473,7 +523,6 @@ export function createConversationSystem(deps) {
     let totalResponses = 0;
     let lastMessageCount = getAgentMessageCount(projectId, targetChannel, threadId);
     let roundNewMsgs = [];
-    let inFlightPromises = [];
 
     const roundFingerprints = [];
     const allSeenTokens = new Set();
@@ -485,19 +534,18 @@ export function createConversationSystem(deps) {
     const resolverState = createResolverState(projectId, threadId);
     let resolverTerminal = isResolverTerminal(resolverState);
     let resolverResult = null;
+    let failureRetryUsed = false;
 
     for (let round = 0; round < effectiveBudget; round++) {
       const recentMsgs = threadId
         ? stateManager.getThreadMessages(projectId, targetChannel, threadId, 10)
         : stateManager.getMessages(projectId, targetChannel, 10);
+      if (round === 0) {
+        for (const name of invited) if (!respondents.includes(name)) eligibleSeat(name, round);
+      }
       const eligible = respondents.filter(name => {
+        if (!eligibleSeat(name, round)) return false;
         const agent = agents[name];
-        if (!agent) return false;
-        if (agent._status && agent._status !== 'active') return false;
-        // Pause state is tracked separately from _status. Check it each round
-        // so a pause during a debate takes effect on the next round.
-        if (isAgentPaused(name)) return false;
-        if (isAgentCoolingDown(name)) return false;
         let consecutive = 0;
         for (let i = recentMsgs.length - 1; i >= 0; i--) {
           if (recentMsgs[i].speaker === agent.name) consecutive++;
@@ -516,7 +564,8 @@ export function createConversationSystem(deps) {
           if (directed[name]) {
             const preamble = broadcastText ? `${broadcastText}\n\n` : '';
             const directedMsg = `${preamble}Your task: ${directed[name]}`;
-            roundContexts[name] = await formatContext(projectId, targetChannel, agents[name].name, text, crossRef, directedMsg, threadId, threadLabel);
+            roundContexts[name] = await formatContext(projectId, targetChannel, agents[name].name, text, crossRef,
+              directedMsg, threadId, threadLabel, null, null, turnMeta.chatOnly ? { replyTo: turnMeta.replyTo } : null);
           }
         }
       } else if (round > 0 && roundNewMsgs.length > 0) {
@@ -573,14 +622,11 @@ export function createConversationSystem(deps) {
           // explicitly addressed to @Claude, five times (operator: "it was
           // not sol's place to do so"), and in round-tables it gives one
           // participant a double voice.
-          return getAgentResponse(name, agents[name], projectId, targetChannel, text, crossRef, ctx,
-            { ...threadMeta, _noHandoff: true, _explicitlyAddressed: !!directed[name] });
+          return respondToTurn(name, agents[name], projectId, targetChannel, text, crossRef, ctx,
+            { ...turnMeta, _noHandoff: true, _explicitlyAddressed: invited.has(name) });
         });
-      inFlightPromises = roundPromises;
       const roundResults = await Promise.all(roundPromises);
-      inFlightPromises = [];
-      const hadRateLimits = roundResults.some(r => r === 'rate_limited');
-      const hadFailures = hadRateLimits || roundResults.some(r => r === 'timed_out');
+      const hadFailures = roundResults.some(r => r.response === 'rate_limited' || r.response === 'timed_out');
 
       const currentCount = getAgentMessageCount(projectId, targetChannel, threadId);
       const newCount = currentCount - lastMessageCount;
@@ -739,7 +785,10 @@ export function createConversationSystem(deps) {
 
       // ── Early exit conditions ──
       if (newCount === 0) {
-        if (hadFailures && round <= 1 && !hasMentions) {
+        if (hadFailures && round <= 1 && !hasMentions && !failureRetryUsed) {
+          // One shot only. Resetting round to -1 inside `for (round++)` otherwise
+          // repeats forever when the retried seats stay rate-limited or timed out.
+          failureRetryUsed = true;
           // Failure retry must stay within the originally invited seats.
           // Reseating from the full agent map here dispatched governors and
           // off-roster agents into councils (they were never in the routing
@@ -795,10 +844,6 @@ export function createConversationSystem(deps) {
     const hitBudget = totalResponses >= maxBudget;
     if (hitBudget) {
       log.info('Loop terminated, budget exhausted', { projectId, channel: targetChannel, totalResponses, maxBudget, hardCap: MAX_TOTAL_TURNS, wrapUp: wrapUpInjected });
-    }
-
-    for (const p of inFlightPromises) {
-      if (typeof p?.abort === 'function') p.abort();
     }
 
     // Budget exhaustion notice (legacy path only — most messages use solo/pair dispatch now)

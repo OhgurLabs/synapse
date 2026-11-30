@@ -8,7 +8,7 @@ import { parseStructuredJson } from './structured-json.js';
 import { ingestCampaignPerformance } from '../closeout-pipeline.js';
 import { isWithinTimeWindow } from '../utils/time.js';
 import { rosterAllowsAgent } from '../roster.js';
-import { rateLimitBreakerKey } from './agent-interaction.js';
+import { quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import { isLocalInference } from '../provider-capabilities.js';
 import { resolveAutoMergeBlock } from './pr-merge-dispatcher.js';
 import { runValidationPipeline } from './code-validation.js';
@@ -76,7 +76,8 @@ export function createStrategistSystem(deps) {
   // a closeout callback or an architect response can outlive a project pause.
   function isProjectHeld(project) {
     return !!project && ((project.allocation ?? 100) === 0
-      || project.sealed === true || Boolean(project.retired));
+      || project.sealed === true || Boolean(project.retired)
+      || stateManager.isProjectAdmittedForAutonomousWork?.(project.id ?? project.name) === false);
   }
 
   function providerConcurrencyCap(provider) {
@@ -315,8 +316,10 @@ export function createStrategistSystem(deps) {
       if (isProjectHeld(stateManager.getProject?.(projectId))) return null;
       const [, architect] = candidates[i];
       const provider = architect.provider || getAgentId(architect) || 'unknown';
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(architect)) === false) continue;
       if (_paceGate) {
-        const paceCheck = _paceGate.isPaceAllowed(provider, architect.model);
+        const paceCheck = _paceGate.isPaceAllowed(provider, architect.model, { agent: architect,
+          inFlight: providerInFlight.get(provider) ?? 0, concurrencyCap: providerConcurrencyCap(provider) });
         if (!paceCheck.allowed) {
           log.info('Strategist architect pace cap reached; trying fallback', {
             projectId, phaseLabel, architect: architect.name, provider, model: architect.model,
@@ -334,7 +337,7 @@ export function createStrategistSystem(deps) {
         continue;
       }
       acquiredSlot = true;
-      if (_paceGate) _paceGate.recordPaceDispatch(provider, architect.model);
+      if (_paceGate) _paceGate.recordPaceDispatch(provider, architect.model, architect);
       // Mark agent as thinking so cookie reconciler doesn't kill it as orphan
       const thinkingKey = thinkingAgents ? `strategist:${projectId}#${(architect.id || architect.name).toLowerCase()}` : null;
       if (thinkingKey) {
@@ -360,6 +363,7 @@ export function createStrategistSystem(deps) {
           log.warn('Strategist planner rate limited; trying fallback', { projectId, phaseLabel, architect: architect.name, attempt: i + 1 });
           continue;
         }
+        recordProviderTurn(stateManager, architect, rawResponse);
         if (typeof responseValidator === 'function') {
           let validation;
           try {
@@ -1927,7 +1931,8 @@ export function createStrategistSystem(deps) {
 
       try {
         const researcherProvider = researcher.provider || getAgentId(researcher) || 'unknown';
-        const researcherPace = _paceGate ? _paceGate.isPaceAllowed(researcherProvider, researcher.model) : { allowed: true };
+        const researcherPace = _paceGate ? _paceGate.isPaceAllowed(researcherProvider, researcher.model, { agent: researcher }) : { allowed: true };
+        if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(researcher)) === false) researcherPace.allowed = false;
         if (!researcherPace.allowed) {
           log.info('Closeout research skipped due to pace cap', {
             projectId, campaignId, researcher: researcher.name, provider: researcherProvider,
@@ -1943,13 +1948,14 @@ export function createStrategistSystem(deps) {
             'system');
           researchReport = '';
         } else {
-        if (_paceGate) _paceGate.recordPaceDispatch(researcherProvider, researcher.model);
+        if (_paceGate) _paceGate.recordPaceDispatch(researcherProvider, researcher.model, researcher);
         addMessage(projectId, channelId, 'System',
           `Research phase: ${researcher.name} analyzing product state and landscape...`, 'system');
         const rawResearchReport = await withTimeout(
           researcher.send(researchPrompt, workingDir(projectId), { maxTurns: config.campaigns.decomposeMaxTurns }),
           config.campaigns.decomposeTimeoutMs, researcher.name
         );
+        if (!RATE_LIMIT_RE.test(String(rawResearchReport?.text ?? rawResearchReport))) recordProviderTurn(stateManager, researcher, rawResearchReport);
         // Normalize ResponseObject → string before researchReport feeds the
         // subsequent architect prompt (it gets concatenated into the next
         // dispatch's context). [object Object] in the architect's prompt

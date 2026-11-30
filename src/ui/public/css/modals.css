@@ -21,12 +21,12 @@
   background: var(--surface-1);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
-  width: 100%;
-  max-width: 600px;
+  width: min(940px, 94vw);
+  max-width: 94vw;
   max-height: 90vh;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.2), 0 10px 10px -5px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.35), 0 8px 16px -6px rgba(0, 0, 0, 0.2);
   transform: translateY(20px);
   transition: transform 0.2s ease-out;
 }
@@ -92,14 +92,23 @@
 }
 
 @media (max-width: 768px) {
+  .modal-base-overlay {
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
+  }
   .modal-base {
-    max-width: 90vw;
-    max-height: 90vh;
-    width: 90vw;
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    margin: 0;
   }
 
   .modal-base-body {
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
 
   .modal-base-header,
@@ -110,8 +119,12 @@
 
 @media (max-width: 640px) {
   .modal-base {
-    width: 95vw;
-    max-height: 95vh;
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    margin: 0;
   }
 }
 

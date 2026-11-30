@@ -9,6 +9,7 @@
 //   - Graceful cleanup: SIGTERM → grace → SIGKILL on all tracked processes
 
 import { spawn, execFileSync } from 'child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 let _cachedSandboxCaps = null;
 
@@ -226,28 +227,29 @@ export class CappedBuffer {
     this._data = '';
     this._bytes = 0;
     this._truncated = false;
+    this._decoder = new StringDecoder('utf8');
   }
 
   append(chunk) {
     if (this._truncated) return;
-    const str = typeof chunk === 'string' ? chunk : chunk.toString();
-    const chunkBytes = Buffer.byteLength(str);
-    if (this._bytes + chunkBytes > this._maxBytes) {
-      // Take what fits
-      const remaining = this._maxBytes - this._bytes;
-      if (remaining > 0) {
-        this._data += str.slice(0, remaining);
-        this._bytes = this._maxBytes;
-      }
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const remaining = Math.max(0, this._maxBytes - this._bytes);
+    const accepted = bytes.subarray(0, remaining);
+    this._data += this._decoder.write(accepted);
+    this._bytes += accepted.length;
+    if (accepted.length < bytes.length) {
       this._truncated = true;
-      this._data += `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
-      return;
+      this._data += this._decoder.end() + `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
     }
-    this._data += str;
-    this._bytes += chunkBytes;
   }
 
-  toString() { return this._data; }
+  toString() {
+    // Decoding is incremental. A read while the child is live must not flush
+    // the partial character held by the decoder.
+    return this._data;
+  }
+  end() { this._data += this._decoder.end(); }
+  get maxBytes() { return this._maxBytes; }
   get truncated() { return this._truncated; }
   get bytes() { return this._bytes; }
 }
@@ -281,7 +283,9 @@ export class ProcessSandbox {
     this._instanceId = `${process.pid}:${processStartTime}:${randomUUID()}`;
 
     // Global registry: pid → { child, agent, cmd, startedAt, stdout, stderr }
+    // Virtual slots (warm RPC workers) are keyed 'vslot:<seq>' and carry no pid.
     this._processes = new Map();
+    this._vslotSeq = 0;
     // Track last process group ID per agent — reaper backstop kills orphaned groups
     this._lastPgid = new Map(); // agentId (lowercase) → pgid (= root pid for detached processes)
     this._onEvent = null;
@@ -395,6 +399,11 @@ export class ProcessSandbox {
     this._reaperInterval = setInterval(() => {
       const now = Date.now();
       for (const [pid, info] of this._processes) {
+        // Virtual slots (warm omp RPC workers) have no numeric pid to probe,
+        // signal, or lifetime-kill — the OmpRpcPool owns their lifecycle. The
+        // liveness probe below would classify the string key as dead and
+        // silently unregister a slot that is still held by a live turn.
+        if (info.virtual) continue;
         // Check if process is actually alive (not just a zombie/stale PID)
         let alive = true;
         try {
@@ -465,7 +474,7 @@ export class ProcessSandbox {
    * @param {string} cmd - command to run
    * @param {string[]} args - command arguments
    * @param {Object} spawnOpts - options for child_process.spawn (cwd, env, stdio, detached)
-   * @param {Object} meta - metadata: { agent, taskId }
+   * @param {Object} meta - process metadata, including an optional defaultBackend pool
    * @returns {{ child, stdout, stderr, promise, abort }}
    *   - child: the ChildProcess
    *   - stdout: CappedBuffer
@@ -546,16 +555,19 @@ export class ProcessSandbox {
     // (observed 2026-08-01: 4 agents stacked on one GPU). Same falsy-zero
     // semantics as the provider cap, deliberately (pinned in the
     // characterization suite; fixing it is its own decision).
-    if (this._enabled && meta.backend && this._maxPerBackend[meta.backend]) {
-      const cap = this._maxPerBackend[meta.backend];
-      const group = [...this._processes.values()].filter(p => p.backend === meta.backend);
+    const backend = meta.backend && !Object.hasOwn(this._maxPerBackend, meta.backend)
+      ? meta.defaultBackend || meta.backend
+      : meta.backend || null;
+    if (this._enabled && backend && Object.hasOwn(this._maxPerBackend, backend) && this._maxPerBackend[backend]) {
+      const cap = this._maxPerBackend[backend];
+      const group = [...this._processes.values()].filter(p => p.backend === backend);
       if (group.length >= cap) {
         const err = new Error(
-          `Sandbox: per-backend limit reached for ${meta.backend} (${cap}). ` +
+          `Sandbox: per-backend limit reached for ${backend} (${cap}). ` +
           `Active: ${group.map(p => `${p.agent}(${p.provider})`).join(', ')}`
         );
         log.warn('Per-backend concurrent limit reached', {
-          backend: meta.backend, limit: cap, active: group.length, agent: meta.agent, provider: meta.provider,
+          backend, limit: cap, active: group.length, agent: meta.agent, provider: meta.provider,
         });
         return {
           child: null,
@@ -629,7 +641,7 @@ export class ProcessSandbox {
       agent: meta.agent || 'unknown',
       agentId: meta.agentId || null,
       provider: meta.provider || null,
-      backend: meta.backend || null,
+      backend,
       taskId: meta.taskId || null,
       kind: meta.kind || null,  // 'probe' = validation/introduction/test dispatch
       // Per-process lifetime override (ms). Verbatim one-shot dispatches run
@@ -652,6 +664,7 @@ export class ProcessSandbox {
 
     // Pipe stdout/stderr through capped buffers
     if (child.stdout) {
+      child.stdout.once('end', () => stdoutBuf.end());
       child.stdout.on('data', (chunk) => {
         stdoutBuf.append(chunk);
         if (stdoutBuf.truncated) {
@@ -665,6 +678,7 @@ export class ProcessSandbox {
       });
     }
     if (child.stderr) {
+      child.stderr.once('end', () => stderrBuf.end());
       child.stderr.on('data', (chunk) => {
         stderrBuf.append(chunk);
       });
@@ -768,12 +782,119 @@ export class ProcessSandbox {
   }
 
   /**
+   * Acquire a virtual concurrency slot for a warm RPC worker (omp-rpc-pool).
+   *
+   * Warm workers are long-lived children the sandbox did not spawn itself,
+   * but while a turn is in flight they consume exactly the same resources a
+   * spawned CLI does: the agent's exclusivity slot, the global concurrent
+   * limit, and the per-provider/per-backend (local-gpu) pools. This method
+   * enforces the same caps as spawn() and registers a virtual entry under a
+   * 'vslot:<seq>' key so those checks — and monitoring — see the worker.
+   *
+   * @param {Object} meta - same shape as spawn()'s meta (agent/provider/backend)
+   * @returns {string} slotId for releaseVirtualSlot()
+   * @throws when any cap is exceeded (same messages as spawn())
+   */
+  acquireVirtualSlot(meta = {}) {
+    // Per-agent exclusivity: one process per agent at all times — real or virtual.
+    if (this._enabled && meta.agent) {
+      const agentId = meta.agent.toLowerCase();
+      const alreadyRunning = [...this._processes.values()].some(
+        p => p.agent && p.agent.toLowerCase() === agentId
+      );
+      if (alreadyRunning) {
+        log.warn('Per-agent exclusivity: duplicate virtual slot blocked', { agent: meta.agent });
+        throw new Error(
+          `Sandbox: agent ${meta.agent} already has an active process`
+        );
+      }
+    }
+
+    // Concurrent process limit check (virtual entries count — they occupy a worker)
+    if (this._enabled && this._processes.size >= this._maxConcurrent) {
+      log.warn('Concurrent limit reached', {
+        limit: this._maxConcurrent,
+        active: this._processes.size,
+        agent: meta.agent,
+      });
+      throw new Error(
+        `Sandbox: concurrent process limit reached (${this._maxConcurrent}). ` +
+        `Active: ${[...this._processes.values()].map(p => p.agent || p.cmd).join(', ')}`
+      );
+    }
+
+    // Per-provider concurrency limit
+    if (this._enabled && meta.provider && this._maxPerProvider[meta.provider]) {
+      const cap = this._maxPerProvider[meta.provider];
+      const active = [...this._processes.values()].filter(p => p.provider === meta.provider).length;
+      if (active >= cap) {
+        log.warn('Per-provider concurrent limit reached', {
+          provider: meta.provider, limit: cap, active, agent: meta.agent,
+        });
+        throw new Error(
+          `Sandbox: per-provider limit reached for ${meta.provider} (${cap}). ` +
+          `Active: ${[...this._processes.values()].filter(p => p.provider === meta.provider).map(p => p.agent).join(', ')}`
+        );
+      }
+    }
+
+    // Per-BACKEND concurrency limit — same normalization as spawn()
+    const backend = meta.backend && !Object.hasOwn(this._maxPerBackend, meta.backend)
+      ? meta.defaultBackend || meta.backend
+      : meta.backend || null;
+    if (this._enabled && backend && Object.hasOwn(this._maxPerBackend, backend) && this._maxPerBackend[backend]) {
+      const cap = this._maxPerBackend[backend];
+      const group = [...this._processes.values()].filter(p => p.backend === backend);
+      if (group.length >= cap) {
+        log.warn('Per-backend concurrent limit reached', {
+          backend, limit: cap, active: group.length, agent: meta.agent, provider: meta.provider,
+        });
+        throw new Error(
+          `Sandbox: per-backend limit reached for ${backend} (${cap}). ` +
+          `Active: ${group.map(p => `${p.agent}(${p.provider})`).join(', ')}`
+        );
+      }
+    }
+
+    const slotId = 'vslot:' + (++this._vslotSeq);
+    this._processes.set(slotId, {
+      child: null,
+      agent: meta.agent || 'unknown',
+      agentId: meta.agentId || null,
+      provider: meta.provider || null,
+      backend,
+      taskId: meta.taskId || null,
+      kind: meta.kind || 'chat',
+      maxLifetimeMs: null,
+      cmd: 'omp-rpc',
+      startedAt: Date.now(),
+      stdout: new CappedBuffer(0),
+      stderr: new CappedBuffer(0),
+      virtual: true,
+    });
+    return slotId;
+  }
+
+  /**
+   * Release a virtual slot acquired via acquireVirtualSlot(). Deleting the
+   * entry frees the agent/provider/backend capacity it was holding.
+   */
+  releaseVirtualSlot(slotId) {
+    if (slotId == null) return false;
+    const entry = this._processes.get(slotId);
+    if (!entry || entry.virtual !== true) return false;
+    this._processes.delete(slotId);
+    return true;
+  }
+
+  /**
    * Get snapshot of all active processes for monitoring/health endpoint.
    */
   getActiveProcesses() {
     const now = Date.now();
     return [...this._processes.entries()].map(([pid, entry]) => ({
-      pid,
+      pid: entry.virtual ? null : pid,
+      virtual: entry.virtual === true,
       agent: entry.agent,
       ...(entry.agentId ? { agentId: entry.agentId } : {}),
       taskId: entry.taskId,
@@ -796,6 +917,14 @@ export class ProcessSandbox {
     const info = this._processes.get(pid);
     if (!info) {
       log.debug('killProcess: pid not in registry', { pid, reason });
+      return;
+    }
+
+    // Virtual slots have no numeric pid — process.kill would throw on the
+    // 'vslot:<seq>' string key. Just unregister; the pool owns the worker.
+    if (info.virtual || !Number.isInteger(pid)) {
+      this._processes.delete(pid);
+      log.debug('Unregistered virtual slot', { slotId: pid, agent: info.agent, reason });
       return;
     }
 
@@ -840,8 +969,9 @@ export class ProcessSandbox {
     const count = this._processes.size;
     log.info('Killing all processes', { count, reason });
 
-    // Phase 1: SIGTERM all process groups
-    for (const [pid] of this._processes) {
+    // Phase 1: SIGTERM all process groups (virtual slots skipped — no real pid)
+    for (const [pid, info] of this._processes) {
+      if (info.virtual) continue;
       try { process.kill(-pid, 'SIGTERM'); } catch (e) { /* already dead */ }
     }
 
@@ -850,7 +980,8 @@ export class ProcessSandbox {
 
     // Phase 3: SIGKILL survivors
     let forced = 0;
-    for (const [pid] of this._processes) {
+    for (const [pid, info] of this._processes) {
+      if (info.virtual) continue;
       try {
         process.kill(-pid, 0); // check alive
         process.kill(-pid, 'SIGKILL');

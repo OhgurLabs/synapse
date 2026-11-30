@@ -1,3 +1,4 @@
+import { providerRouteAllowed } from './agent-interaction.js';
 import { randomUUID } from 'node:crypto';
 import { parseMentions, parseDirectedSegments } from '../context.js';
 import { buildRoutingPlan } from '../router.js';
@@ -7,6 +8,7 @@ import { createLogger } from '../logger.js';
 import { isAgentPaused } from './agents.js';
 import { FAILURE_RESPONSES } from './agent-interaction.js';
 import { isNoiseResponse, rankAgentsByRelevance } from './conversation.js';
+import { createChatTurn } from './chat-latency.js';
 import { parseConversationOptions, runChatProtocol } from './chat-protocol.js';
 
 const log = createLogger('chat-protocol');
@@ -57,14 +59,14 @@ export function createChatProtocolDispatch({
     return !!agent && agent.role !== 'governor' && rosterAllowsAgentAnyRole(roster, id, agent);
   }
 
-  function canAnswer(id, projectId) {
+  function canAnswer(id, projectId, intent = 'interactive') {
     const project = stateManager.getProject(projectId);
     return !!project && matchesRoster(id, project.agents ?? null)
       && (!agents[id]._status || agents[id]._status === 'active')
-      && !isAgentPaused(id);
+      && !isAgentPaused(id) && providerRouteAllowed(stateManager, projectId, agents[id], intent);
   }
 
-  function selectParticipants(options, mode, text, roster) {
+  function selectParticipants(options, mode, text, roster, projectId, intent) {
     const fixed = options.order || options.sides?.map(side => side.opener);
     if (fixed) {
       const excluded = fixed.filter(id => !matchesRoster(id, roster));
@@ -72,7 +74,7 @@ export function createChatProtocolDispatch({
       return fixed;
     }
     const candidates = Object.fromEntries(Object.entries(agents).filter(([id, agent]) =>
-      matchesRoster(id, roster) && (!agent._status || agent._status === 'active') && !isAgentPaused(id)));
+      matchesRoster(id, roster) && canAnswer(id, projectId, intent)));
     const mentions = parseMentions(text, candidates);
     const { directed } = parseDirectedSegments(text, candidates);
     const available = Object.keys(candidates);
@@ -147,7 +149,7 @@ export function createChatProtocolDispatch({
         throw new Error('This conversation is taking scheduled turns. Wait for the current run to finish.');
       }
       const startRun = !agentPost && (!thread?.conversation || isDiscussion || !!requested);
-      const participants = startRun ? selectParticipants(options, meta.mode, text, project.agents ?? null) : [];
+      const participants = startRun ? selectParticipants(options, meta.mode, text, project.agents ?? null, projectId, meta.intent) : [];
       const history = isDiscussion && thread
         ? stateManager.getThreadMessages(projectId, channelId, threadId, 12)
           .filter(message => message.type === 'message')
@@ -167,7 +169,10 @@ export function createChatProtocolDispatch({
         messageCount: (thread.messageCount || 0) + 1,
       });
 
-      const msg = addMessage(projectId, channelId, speaker, text, 'message', { threadId, replyTo: ref?.id, userId });
+      const receipt = meta.chatReceipt || { t0: Date.now() };
+      const msg = addMessage(projectId, channelId, speaker, text, 'message', {
+        threadId, replyTo: ref?.id, userId, onBroadcast: () => { receipt.t_echo = Date.now(); },
+      });
       const postSystem = content => addMessage(projectId, channelId, 'System', content, 'system', { threadId, replyTo: msg.id });
       if (!isDiscussion && thread.conversationRun?.state === 'active' && !activeRuns.has(key)) {
         stateManager.updateThread(projectId, threadId, {
@@ -189,13 +194,20 @@ export function createChatProtocolDispatch({
         await runChatProtocol({
           options, participants,
           respond: async (agentId, turn) => {
-            if (!canAnswer(agentId, projectId) || activeSeats.has(agentId)) return { status: 'unavailable' };
+            if (!canAnswer(agentId, projectId, meta.intent) || activeSeats.has(agentId)) return { status: 'unavailable' };
             activeSeats.add(agentId);
+            const chatTurn = createChatTurn({
+              projectId, channelId, threadId, agentId, agent: agents[agentId],
+              mode: options.mode, receipt: { ...receipt, startedAt: Date.now() }, broadcastToChannel,
+            });
+            let answered = false;
             try {
               const result = await getAgentResponse(agentId, agents[agentId], projectId, channelId, text, null,
                 turnPrompt(text, turn, history), {
                   threadId, threadLabel, replyTo: msg.id,
                   silent: true, sealed: !isDiscussion, _noHandoff: true, chatOnly: true,
+                  chatMode: options.mode, chatTurn, intent: meta.intent,
+                  resumeContext: isDiscussion ? turnPrompt(text, turn, []) : null,
                   turnTimeoutMs: options.turnTimeoutMs, localTurnTimeoutMs: options.localTurnTimeoutMs,
                 });
               const response = result?.response?.trim();
@@ -204,13 +216,22 @@ export function createChatProtocolDispatch({
                 return { status: 'unavailable' };
               }
               if (isNoiseResponse(response) || /^pass[.!]?$/i.test(response)) return { status: 'passed' };
-              return { status: 'answered', content: response };
+              answered = true;
+              return { status: 'answered', content: response, chatTurn };
             } finally {
+              if (!answered) chatTurn.finish();
               activeSeats.delete(agentId);
             }
           },
-          publish: (agentId, result) => addMessage(projectId, channelId, agents[agentId]?.name || agentId,
-            result.content, 'message', { model: agents[agentId]?.model, threadId, replyTo: msg.id }),
+          publish: (agentId, result) => {
+            try {
+              addMessage(projectId, channelId, agents[agentId]?.name || agentId, result.content, 'message', {
+                model: agents[agentId]?.model, threadId, replyTo: msg.id, ...result.chatTurn.messageMeta,
+              });
+            } finally {
+              result.chatTurn.finish();
+            }
+          },
           announce: event => {
             if (!isDiscussion) announceTurn(event, options, participants, postSystem, projectId, threadId);
           },

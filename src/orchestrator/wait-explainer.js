@@ -9,13 +9,49 @@ function withCooldown(code, message, cooldownUntil, now) {
   return reason(code, message, resetAt ? { resetAt } : {});
 }
 
+function escalationAgeMs(escalation, now) {
+  const stamp = Date.parse(escalation?.updatedAt || escalation?.createdAt || '');
+  return Number.isFinite(stamp) ? Math.max(0, now - stamp) : null;
+}
+
+/**
+ * Consult and upward-escalation waits. These win over roster and pace blockers
+ * because the task is already held or parked for a specific next step.
+ */
+export function explainEscalation(escalation, now = Date.now()) {
+  if (!escalation?.phase || escalation.phase === 'resolved') return null;
+  const details = {
+    consultId: escalation.consultId || null,
+    escalationId: escalation.escalationId || escalation.id || null,
+    targetTier: escalation.targetTier || escalation.toTier || null,
+    targetAgent: escalation.targetAgent || null,
+    ageMs: escalationAgeMs(escalation, now),
+  };
+  if (escalation.phase === 'consulting') {
+    return reason('awaiting_l2_consult', 'Waiting on an L2 consult. Owner still holds the task.', details);
+  }
+  if (escalation.phase === 'escalated') {
+    const tier = escalation.toTier || escalation.targetTier || escalation.tier;
+    if (tier === 'human') {
+      return reason('escalated_to_human', 'Waiting for an operator.', details);
+    }
+    if (tier === 'L2' || tier === 'L3') {
+      return reason('escalated_to_l2', 'Ownership moved to the next tier.', details);
+    }
+  }
+  return null;
+}
+
 /** Explain current observed blockers without claiming slots, probing providers or mutating state. */
 export function explainWait({
   run = null, manifest = null, project = null, roster = project?.agents, priority = null,
   agents = {}, isPaused = () => false, getPool = () => null, getCooldown = () => null,
-  now = Date.now(),
+  projectAdmission = null, getWindow = () => null, getQuota = () => null,
+  intent = 'autonomous', now = Date.now(), task = null, escalation = null,
 } = {}) {
   if (run?.phase === 'terminal' || run?.phase === 'cancelling' || run?.phase === 'finalizing') return null;
+  const escalationWait = explainEscalation(escalation || task?.escalation, now);
+  if (escalationWait) return escalationWait;
   if (run?.phase === 'awaiting_approval') {
     return reason('awaiting_approval', 'Waiting for operator approval of the verified source.');
   }
@@ -24,6 +60,12 @@ export function explainWait({
       node.kind === 'anchor' && !run.selectedAttempts?.[node.nodeId] &&
       (node.dependsOn || []).every(id => Boolean(run.selectedAttempts?.[id])));
     return pending ? reason('pending_anchor', 'Waiting for Anchor proof.', { nodeId: pending.nodeId }) : null;
+  }
+  if (projectAdmission?.allowed === false) {
+    if (projectAdmission.code === 'outside_execution_window') {
+      return reason('outside_execution_window', 'The project is outside its execution window.', { nextWakeAt: projectAdmission.nextWakeAt ?? null });
+    }
+    if (projectAdmission.code === 'project_lifecycle_hold') return reason('project_lifecycle_hold', 'The project is on a lifecycle hold.');
   }
   if (project?.allocation === 0) {
     return reason('allocation_zero', 'Project allocation is 0%.');
@@ -43,10 +85,21 @@ export function explainWait({
 
   const blockers = candidates.map(([id, agent]) => {
     if (isPaused(id)) return reason('operator_pause', 'Eligible agents are paused by an operator.');
+    const window = getWindow(id, agent, now);
+    if (window?.allowed === false && window.code === 'provider_peak_window') {
+      return reason('provider_peak_window', 'The provider is outside its off-peak window.', { nextOffPeakAt: window.nextOffPeakAt ?? null });
+    }
     const cooldown = getCooldown(id, agent, now);
     if (cooldown?.blocked) {
       return withCooldown('provider_cooldown', 'Eligible routes are blocked by provider or agent cooldown.',
         cooldown.pinCooldownUntil ?? cooldown.cooldownUntil, now);
+    }
+    const quota = getQuota(id, agent, now);
+    if (intent === 'autonomous' && ['reserve_only', 'exhausted'].includes(quota?.paceState)) {
+      return withCooldown('provider_quota_reserve', 'The remaining provider quota is reserved or exhausted.', quota.resetAt, now);
+    }
+    if (intent === 'autonomous' && quota?.paceState === 'throttled' && quota.allowed !== true) {
+      return withCooldown('provider_pacing_throttle', 'Provider dispatch is pacing to its remaining quota.', quota.resetAt, now);
     }
     const pool = getPool(id, agent, now);
     if (pool?.evicted) {

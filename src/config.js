@@ -84,6 +84,7 @@
 
 import { PROVIDER_DEFAULT_MODELS } from './model-defaults.js';
 import { knownProviderIds } from './harnesses/registry.js';
+import { localProviders } from './provider-inference.js';
 
 function envInt(key, fallback, min, max) {
   const v = process.env[key];
@@ -431,6 +432,7 @@ const config = Object.freeze({
     dynamicRoutingEnabled:  process.env.SYNAPSE_ORCHESTRATOR_DYNAMIC_ROUTING_ENABLED !== 'false',  // default: on
   }),
 
+  chat: {},
   agents: Object.freeze({
     stopGraceMs: envInt('SYNAPSE_AGENT_STOP_GRACE_MS', 5000),
     defaultMaxTurns: envInt('SYNAPSE_AGENT_DEFAULT_MAX_TURNS', 20),
@@ -440,7 +442,15 @@ const config = Object.freeze({
       maxBackoffMs: envInt('SYNAPSE_NETWORK_RETRY_MAX_BACKOFF_MS', 10000, 1, 120000),
     }),
     chatTimeoutMs: envInt('SYNAPSE_CHAT_TIMEOUT_MS', 180000, 1000, 1800000),
+    localChatThinking: process.env.SYNAPSE_LOCAL_CHAT_THINKING || 'off',
     localChatTimeoutMs: envInt('SYNAPSE_LOCAL_CHAT_TIMEOUT_MS', 900000, 1000, 1800000),
+    // Chat-mode knobs (Sprint D): thinking level for cloud-harness chat turns,
+    // and warm-worker pool for omp-backed chat dispatches. Warm workers avoid
+    // cold-start latency on interactive turns; idle TTL reaps them.
+    cloudChatThinking: process.env.SYNAPSE_CLOUD_CHAT_THINKING || 'low',
+    warmOmpChatWorkers: process.env.SYNAPSE_WARM_OMP_CHAT_WORKERS !== 'false',
+    warmOmpIdleTtlMs: parseInt(process.env.SYNAPSE_WARM_OMP_IDLE_TTL_MS || '300000', 10),
+    warmOmpMaxWorkers: parseInt(process.env.SYNAPSE_WARM_OMP_MAX_WORKERS || '8', 10),
     timeouts: Object.freeze({
       claude:   envInt('SYNAPSE_TIMEOUT_CLAUDE_MS', 900000),   // 15 min
       codex:    envInt('SYNAPSE_TIMEOUT_CODEX_MS', 360000),    // 6 min
@@ -672,9 +682,7 @@ const config = Object.freeze({
     weeklyWindowMs: envInt('SYNAPSE_PACE_WEEKLY_WINDOW_MS', 7 * 86_400_000), // 7-day rolling window
     // Providers that run locally (no rate limits, no cloud quotas) — never pace-gated.
     // ENV: SYNAPSE_PACE_LOCAL_PROVIDERS=ollama,llama,llama-cpp (comma-separated, overrides default)
-    localProviders: new Set(
-      (process.env.SYNAPSE_PACE_LOCAL_PROVIDERS ?? 'ollama,llama,llama-cpp,llamacpp,local').split(',').map(s => s.trim()).filter(Boolean)
-    ),
+    localProviders,
     // Cloud provider/bucket caps per rolling 1h window. Tune live via PATCH /api/settings/pace.
     // Gemini uses maxPerModel (below) instead — provider-level entry kept for unknown Gemini models.
     maxPerProvider: Object.freeze({

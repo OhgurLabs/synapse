@@ -33,9 +33,11 @@ export function createMessagingSystem(deps) {
        type, speaker, content, model: meta.model,
        threadId: meta.threadId, replyTo: meta.replyTo,
        fallback: meta.fallback, fallbackFrom: meta.fallbackFrom,
+       turnId: meta.turnId,
        userId: meta.userId || 'default',
      });
      broadcastToChannel(projectId, channelId, msg);
+     meta.onBroadcast?.();
 
     // Send unread notification to clients NOT on this channel
     if (type === 'message' && speaker !== 'System') {

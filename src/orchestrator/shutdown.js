@@ -1,4 +1,5 @@
 import { shutdownTracing as defaultShutdownTracing } from '../tracing.js';
+import { resetOmpRpcPool as defaultResetOmpRpcPool } from '../agents/omp-rpc-pool.js';
 import { join } from 'path';
 import { writeFileSync, mkdirSync } from 'fs';
 
@@ -37,6 +38,7 @@ export function createShutdownHandler(deps = {}) {
     getWss,
     closeApiServer,
     closeables = [],
+    closeOmpRpcPool = defaultResetOmpRpcPool,
     exit = code => process.exit(code),
     shutdownTracing = defaultShutdownTracing,
   } = deps;
@@ -106,6 +108,9 @@ export function createShutdownHandler(deps = {}) {
     await runStep('telemetry cleanup timer stop', () => telemetryStore?.stopCleanupTimer?.());
     await runStep('performance store flush', () => performanceStore?.flush?.());
     await runStep('MCP disconnection', () => mcpConnectionManager?.disconnectAll?.());
+    // Warm omp RPC workers are detached children outside the sandbox's process
+    // map — close them BEFORE killAll so none outlives the shutdown.
+    await runStep('warm omp rpc pool close', closeOmpRpcPool);
     await runStep('sandbox process cleanup', () => sandbox?.killAll?.('shutdown'));
 
     await runStep('circuit-breaker transition store close', () => cbTransitionStore?.close?.());

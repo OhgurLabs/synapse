@@ -326,49 +326,95 @@
     clearOpenDispatchDetailRow();
   }
 
-  function refreshCampaigns() {
-    const projects = window.SynapseInput ? window.SynapseInput.projects : [];
-    if (!Array.isArray(projects) || projects.length === 0) return;
-    const promises = [];
-    for (let i = 0; i < projects.length; i++) {
-      const proj = projects[i];
-      const projId = proj.id || proj;
-      promises.push(
-        new Promise(function (resolve) {
-          refreshCampaignList(projId, resolve);
-        })
-      );
-    }
-    Promise.all(promises).then(function () {
-      renderCampaigns();
+  let campaignsRefreshPromise = null;
+  const TERMINAL_CAMPAIGN_STATES = { completed: 1, retired: 1, cancelled: 1, abandoned: 1, rejected: 1, failed: 1 };
+
+  function backfillCheckpointsForProject(projectId) {
+    if (!projectId || !window.SynapseCheckpoints || !window.SynapseCheckpoints.loadCheckpoints) return;
+    if (window.SynapseInput && window.SynapseInput.activeProject && projectId !== window.SynapseInput.activeProject) return;
+    var cps = campaignsCache[projectId] || [];
+    var activeCps = cps.filter(function (c) {
+      return c && c.id && !TERMINAL_CAMPAIGN_STATES[String(c.status || '').toLowerCase()];
+    }).slice(0, 4);
+    activeCps.forEach(function (cp, idx) {
+      setTimeout(function () {
+        if (window.SynapseCheckpoints && window.SynapseCheckpoints.loadCheckpoints) {
+          window.SynapseCheckpoints.loadCheckpoints(projectId, cp.id);
+        }
+      }, idx * 80);
     });
   }
 
-  function refreshCampaignList(projectId, callback) {
+  function refreshCampaigns() {
+    if (campaignsRefreshPromise) return campaignsRefreshPromise;
+    const projects = window.SynapseInput ? window.SynapseInput.projects : [];
+    if (!Array.isArray(projects) || projects.length === 0) return Promise.resolve();
+    const activeId = window.SynapseInput && window.SynapseInput.activeProject;
+    const eligible = projects
+      .filter(function (p) { return p && p.sealed !== true; })
+      .map(function (p) { return p.id || p; })
+      .filter(Boolean);
+    if (eligible.length === 0) return Promise.resolve();
+
+    eligible.sort(function (a, b) {
+      if (a === activeId) return -1;
+      if (b === activeId) return 1;
+      return 0;
+    });
+
+    // Concurrency=2 with 60ms inter-batch stagger avoids startup HTTP 429 bursts.
+    let cursor = 0;
+    function runQueue() {
+      const batch = [];
+      for (let slot = 0; slot < 2 && cursor < eligible.length; slot++) {
+        const projId = eligible[cursor++];
+        batch.push(new Promise(function (resolve) { refreshCampaignList(projId, resolve); }));
+      }
+      if (batch.length === 0) return Promise.resolve();
+      return Promise.all(batch).then(function () {
+        if (cursor >= eligible.length) return;
+        return new Promise(function (r) { setTimeout(r, 60); }).then(runQueue);
+      });
+    }
+
+    campaignsRefreshPromise = runQueue().then(function () {
+      renderCampaigns();
+    }).finally(function () {
+      campaignsRefreshPromise = null;
+    });
+    return campaignsRefreshPromise;
+  }
+
+  function refreshCampaignList(projectId, callback, attempt) {
     // Callers pass either a callback OR `true` meaning "re-render the
-    // sidebar when done" (the JSDoc's original shouldRender flag). Invoking
-    // `true()` threw a swallowed TypeError, so the campaign sidebar never
-    // re-rendered after pause/resume/approve/reject.
+    // sidebar when done" (the JSDoc's original shouldRender flag).
     if (callback === true) callback = function () { renderCampaigns(); };
     else if (typeof callback !== 'function') callback = null;
+    const retryAttempt = attempt || 0;
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
     if (!authFetch || !projectId) { if (callback) callback(); return; }
     authFetch('/api/projects/' + encodeURIComponent(projectId) + '/campaigns')
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (r && r.status === 429 && retryAttempt < 2) {
+          const retryAfterSec = parseInt(r.headers?.get?.('Retry-After') || '0', 10);
+          const delayMs = Math.max(500, (retryAfterSec || (retryAttempt + 1)) * 1000);
+          return new Promise(function (resolve) {
+            setTimeout(function () {
+              refreshCampaignList(projectId, resolve, retryAttempt + 1);
+            }, delayMs);
+          }).then(function () { return null; });
+        }
+        if (r && !r.ok) return null;
+        return r.json();
+      })
       .then(function (data) {
+        if (!data) { if (callback) callback(); return; }
         if (Array.isArray(data)) {
           campaignsCache[projectId] = data;
         } else if (data && Array.isArray(data.campaigns)) {
           campaignsCache[projectId] = data.campaigns;
         }
-        // U9b: seed the Checkpoints panel from the API for this project's
-        // campaigns (loadCheckpoints dedupes + only fetches each once).
-        var cps = campaignsCache[projectId] || [];
-        if (window.SynapseCheckpoints && window.SynapseCheckpoints.loadCheckpoints) {
-          for (var i = 0; i < cps.length; i++) {
-            if (cps[i] && cps[i].id) window.SynapseCheckpoints.loadCheckpoints(projectId, cps[i].id);
-          }
-        }
+        backfillCheckpointsForProject(projectId);
         if (callback) callback();
       })
       .catch(function (e) {
@@ -1652,6 +1698,10 @@
   function init() {
     if (!campActionListenerBound) {
       document.addEventListener('click', handleCampAction);
+      window.addEventListener('synapse:project-changed', function (e) {
+        const pid = e?.detail?.projectId;
+        if (pid) backfillCheckpointsForProject(pid);
+      });
       campActionListenerBound = true;
     }
     if (campaignOverlayListenersBound) return;

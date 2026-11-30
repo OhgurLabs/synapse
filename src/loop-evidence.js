@@ -13,7 +13,6 @@ import {
   GIT_SHA_RE, SHA256_RE, canonicalJson, sha256Buffer, sha256Hex,
 } from './loop-store.js';
 import { LoopError, normalizeSafeRelativePath } from './loops.js';
-import { withRepoIntegrationLock } from './orchestrator/git-worktrees.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 
@@ -643,6 +642,9 @@ export async function approveLoopRun({
     });
 
     const finalRun = loopStore.updateRunAtomic(runId, (r) => {
+      if (r.phase === 'cancelling' || r.phase === 'terminal') {
+        throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be finalized from phase "${r.phase}"`, { statusCode: 409 });
+      }
       r.phase = 'terminal';
       r.verdict = 'passed';
       r.reasonCode = null;
@@ -666,7 +668,9 @@ export async function approveLoopRun({
     };
   };
 
-  return projectDir ? withRepoIntegrationLock(projectDir, finalizeUnderLock) : finalizeUnderLock();
+  if (!projectDir) return finalizeUnderLock();
+  const { withRepoIntegrationLock } = await import('./orchestrator/git-worktrees.js');
+  return withRepoIntegrationLock(projectDir, finalizeUnderLock);
 }
 
 /**

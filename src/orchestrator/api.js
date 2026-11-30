@@ -1,3 +1,11 @@
+import { controlPlaneError, requireRecord } from './atomic-json-store.js';
+import { providerId } from './execution-windows.js';
+import { quotaWorkDemand } from './provider-quota-store.js';
+import { readChatSettings, validateChatSettings } from './chat-settings.js';
+import { isRepoIntegrationBusy } from './git-worktrees.js';
+import { isLocalInference } from '../provider-capabilities.js';
+import { canRoleHandleSuggestedRole } from './lifecycle.js';
+import { summarizeChatLatency } from './chat-latency.js';
 import { detectSandboxCapabilities, validateSandboxLimits } from '../sandbox.js';
 import { createServer } from 'http';
 import { readFileSync, writeFileSync, chmodSync, existsSync, createReadStream, statSync, lstatSync, realpathSync, readdirSync } from 'fs';
@@ -33,7 +41,22 @@ import { parseConversationOptions } from './chat-protocol.js';
 import { createLoopService, projectAttemptLineage } from '../loop-service.js';
 import { explainWait } from './wait-explainer.js';
 import { resolveAgentPoolKey } from './execution-contract.js';
-import { rateLimitBreakerKey } from './agent-interaction.js';
+import { abortChatTurns, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey } from './agent-interaction.js';
+import { providerRouteAllowed } from './provider-route.js';
+import {
+  validateConsultPacket,
+  validateConsultResponse,
+  replayEscalationResolution,
+  selectConsultant,
+  nextTier,
+  ConsultProtocolError,
+} from './consult-protocol.js';
+import {
+  createEscalationStore,
+  resolvePolicy,
+  tierForAgent,
+  EscalationPolicyError,
+} from './escalation-policy.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
 import { GitHubBridgeError, readGitHubWebhookBody } from './github-bridge.js';
 import { listLoopTemplates, instantiateLoopFromTemplate, createMemoryTemplateIdempotencyStore, createFileTemplateIdempotencyStore, createSqliteTemplateIdempotencyStore, createTemplateRegistries } from '../templates/loop-templates.js';
@@ -92,7 +115,7 @@ import { TemplateRegistry, initializeReportTemplates, TemplateValidationError } 
 import { generatePdfReport } from './report-generator.js';
 import { createWriteStream } from 'fs';
 import { TemporalCorrelationDetector } from './pattern-detector.js';
-import { availableClasses, rosterAllowsAgentAnyRole } from '../roster.js';
+import { availableClasses, rosterAllowsAgent, rosterAllowsAgentAnyRole } from '../roster.js';
 import { isValidTimezone } from '../scheduler.js';
 import { listTimezones } from '../timezones.js';
 import { analyzeConversation, outcomeToState } from './conversation-resolver.js';
@@ -114,6 +137,11 @@ const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  */
 export function mutationActionForRoute(method, path) {
   if (!MUTATING_HTTP_METHODS.has(method) || path === '/mcp') return null;
+  if (/^\/api\/(?:project-tree\/(?:move|bulk-move)|project-groups(?:\/[^/]+)?)$/.test(path)) return 'project_layout';
+  if (/^\/api\/projects\/[^/]+\/(?:lifecycle\/transitions|retire|revive)$/.test(path)) return 'project_lifecycle';
+  if (/^\/api\/(?:projects\/[^/]+\/window(?:\/override)?|provider-windows(?:\/[^/]+\/override)?)$/.test(path)) return 'execution_windows';
+  if (/^\/api\/provider-quotas(?:\/|$)/.test(path)) return 'provider_quota';
+  if (path === '/api/config/chat') return 'chat_config';
   if (path === '/api/auth/rotate') return 'auth_token_rotate';
   if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/pause$/.test(path)) {
     return 'campaign_pause';
@@ -276,7 +304,7 @@ function transformEventToEnvelope(row) {
 }
 
 
-async function computeReviewerAccuracyAcrossProjects(stateManager, windowStart, windowEnd, reviewerId = null) {
+export async function computeReviewerAccuracyAcrossProjects(stateManager, windowStart, windowEnd, reviewerId = null, scopedProjectId = null) {
   let projects = [];
   try {
     projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
@@ -288,6 +316,7 @@ async function computeReviewerAccuracyAcrossProjects(stateManager, windowStart, 
 
   for (const project of projects) {
     const projectId = project?.id || null;
+    if (scopedProjectId && projectId !== scopedProjectId) continue;
     const projectDir = project?.projectDir || (projectId ? stateManager?.getProject?.(projectId)?.projectDir : null);
     if (!projectDir || !stateDbExists(projectDir)) continue;
 
@@ -1086,6 +1115,7 @@ export function broadcast(msg, options = {}) {
     if (client.readyState !== 1) continue;
     const sub = clientSubs.get(client);
     if (userId && sub?.userId !== userId) continue;
+    if (options?.unscopedOnly && (!sub || sub.scopedProjectId)) continue;
     if (projectId && sub?.scopedProjectId && sub.scopedProjectId !== projectId) continue;
     client.send(data);
   }
@@ -1675,6 +1705,92 @@ export function createHandleApi(deps) {
   const agentTemplateStore = deps.agentTemplateStore || new AgentTemplateStore(
     join(stateManager.synapseDir || stateManager.baseDir || '.synapse', 'agent-templates.json')
   );
+  const escalationStore = deps.escalationStore || createEscalationStore(
+    stateManager?.baseDir || stateManager?.synapseDir || join(PROJECT_ROOT, '..', '.synapse')
+  );
+
+  function sendEscalationError(res, err) {
+    if (err instanceof ConsultProtocolError || err instanceof EscalationPolicyError || err instanceof LoopError) {
+      json(res, { error: err.message, code: err.code }, err.statusCode || 400);
+      return;
+    }
+    throw err;
+  }
+
+  function escalationPolicyFor(projectId) {
+    const globalPolicy = escalationStore.getPolicy();
+    const override = projectId ? stateManager?.getProjectEscalationPolicy?.(projectId) : null;
+    return resolvePolicy(globalPolicy, override);
+  }
+
+  function consultantPool() {
+    return Object.entries(agents || {}).filter(([, agent]) => agent).map(([id, agent]) => ({ ...agent, id }));
+  }
+
+  // Quota telemetry is the live pace signal (reserve_only / exhausted block
+  // autonomous consults). Local inference is never pace-gated. The lifecycle
+  // window counter, when this process has one, is a second veto.
+  function consultantPaceAllowed(agent) {
+    if (!agent) return false;
+    if (isLocalInference(agent) || agent.local === true || agent.inference === 'local') return true;
+    const key = quotaKeyForAgent(agent);
+    const quotas = stateManager?.providerQuotas;
+    if (key && quotas && typeof quotas.telemetry === 'function') {
+      try {
+        const current = quotas.telemetry(key, { intent: 'autonomous' });
+        if (current && (current.allowed === false || current.paceState === 'reserve_only' || current.paceState === 'exhausted')) {
+          return false;
+        }
+      } catch {
+        // An unreadable quota store must not turn consultant selection into a 500.
+      }
+    }
+    if (typeof getPaceGateStatus === 'function') {
+      try {
+        const status = getPaceGateStatus() || {};
+        const paceKey = quotaBucketKey(agent.provider, agent.model) || agent.provider;
+        const row = (paceKey && status[paceKey]) || (agent.provider ? status[agent.provider] : null);
+        if (row?.blocked) return false;
+      } catch {
+        // The quota signal above already ran.
+      }
+    }
+    if (typeof deps.isPaceAllowed === 'function') {
+      try {
+        const result = deps.isPaceAllowed(agent.provider, agent.model, { agent, intent: 'autonomous' });
+        return typeof result === 'boolean' ? result : result?.allowed !== false;
+      } catch {
+        return true;
+      }
+    }
+    return true;
+  }
+
+  function pickConsultant({ projectId, fromAgent, fromProvider, toTier, policy }) {
+    return selectConsultant({
+      agents: consultantPool(),
+      fromAgent,
+      fromProvider,
+      toTier,
+      preferCrossProvider: policy.preferCrossProvider !== false,
+      tierOf: agent => tierForAgent(agent, policy),
+      providerRouteAllowed: agent => providerRouteAllowed(stateManager, projectId, agent, 'autonomous') !== false,
+      isPaceAllowed: consultantPaceAllowed,
+      isPaused: id => (typeof isAgentPaused === 'function' ? isAgentPaused(id) : false),
+      isCoolingDown: agent => {
+        if (typeof isAgentCoolingDown === 'function' && isAgentCoolingDown(agent.id)) return true;
+        const cooldown = agentCooldowns?.get?.(agent.id);
+        const until = cooldown?.until ?? cooldown?.cooldownUntil;
+        const resetMs = typeof until === 'string' ? Date.parse(until) : until;
+        return Number.isFinite(resetMs) && resetMs > Date.now();
+      },
+      isCircuitOpen: agent => {
+        if (!circuitBreaker?.peekProviderWait) return false;
+        const key = rateLimitBreakerKey(agent.provider, agent.model);
+        return Boolean(circuitBreaker.peekProviderWait(key) || circuitBreaker.peekProviderWait(agent.provider));
+      },
+    });
+  }
 
   // A user who just created or reconfigured a project should see agents move
   // within seconds — not after the strategist's periodic tick (~5 minutes of
@@ -1921,6 +2037,90 @@ export function createHandleApi(deps) {
     }
   }
 
+  const projectLifecycle = stateManager.projectLifecycle;
+  const projectCatalog = stateManager.projectCatalog;
+  const executionWindows = stateManager.executionWindows;
+  const providerQuotas = stateManager.providerQuotas;
+  function sprintNotify(message, options) {
+    try { (deps.broadcastSprintEvent ?? broadcast)(message, options); }
+    catch (error) { log.warn('Sprint B event delivery failed', { type: message.type, error: error.message }); }
+  }
+
+  function notifyNewProjectPlacement() {
+    if (!projectCatalog) return;
+    try {
+      const { revision } = projectCatalog.read();
+      sprintNotify({ type: 'project_layout_changed', revision }, { unscopedOnly: true });
+    } catch (error) { log.warn('Project layout notification failed', { error: error.message }); }
+  }
+
+  function registerQuotaBuckets() {
+    if (!providerQuotas) return;
+    for (const agent of Object.values(agents ?? {})) {
+      const key = quotaKeyForAgent(agent);
+      if (!key) continue;
+      try {
+        providerQuotas.register(key, { local: isLocalInference(agent),
+          modelCap: config.pace?.maxPerModel?.[agent.model] });
+      } catch (error) { log.debug('Skipping unknown quota bucket', { key, error: error.message }); }
+    }
+  }
+  const quotaDemand = () => quotaWorkDemand({
+    stateManager, taskManager, campaignManager, agents, bucketFor: quotaKeyForAgent,
+    allowsRole: canRoleHandleSuggestedRole, allowsRoster: rosterAllowsAgent, isPaused: isAgentPaused,
+  });
+  function getQuotas({ includeDemand = false } = {}) {
+    if (!providerQuotas) return { budgets: {}, telemetry: {} };
+    registerQuotaBuckets();
+    const demand = includeDemand ? quotaDemand() : null;
+    return providerQuotas.all({ needsProvider: id => demand?.has(id) ?? false });
+  }
+  if (providerQuotas) {
+    providerQuotas.onReset = (bucketKey, reset) => {
+      deps.wakePacedAgents?.(bucketKey);
+      log.info('Provider reset ledger updated', { bucketKey, kind: reset.kind, id: reset.id });
+      sprintNotify({ type: 'provider_quota_reset', bucketKey, reset }, { unscopedOnly: true });
+    };
+    providerQuotas.tickAutoClaims = () => {
+      const ids = Object.entries(providerQuotas.store.value.buckets)
+        .filter(([, { budget }]) => budget.autoClaim.enabled && budget.bankedResets.length)
+        .map(([id]) => id);
+      if (!ids.length) return;
+      const demand = quotaDemand();
+      for (const id of ids) {
+        try { providerQuotas.maybeAutoClaim(id, { queuedWorkNeedsProvider: demand.has(id) }); }
+        catch (error) { log.warn('Provider auto-claim could not be applied', { id, error: error.message }); }
+      }
+    };
+    registerQuotaBuckets();
+  }
+  projectLifecycle?.configure({
+    campaignManager, taskManager, snapshotManager, scheduleManager, loopStore: deps.loopStore, prStore,
+    listLiveAttempts(projectId) {
+      const live = Array.from(deps.thinkingAgents ?? []).filter(key =>
+        key.startsWith(projectId + '#') || key.startsWith('strategist:' + projectId + '#'));
+      return live.concat(Array.from(turnQueues?.keys?.() ?? []).filter(key => key.split('#')[1] === projectId));
+    },
+    isRepoBusy(projectId) {
+      return isRepoIntegrationBusy(stateManager.resolveGitRepoRoot?.(projectId) || stateManager.getProject(projectId)?.projectDir);
+    },
+    skipLoopOccurrences(projectId, resumedAt) {
+      for (const armed of deps.loopStore?.listArmedLoopSchedules?.() ?? []) {
+        const pinned = deps.loopStore.getLoopVersion(armed.loopId, armed.loopVersion);
+        if (pinned?.manifest?.scope?.projectId === projectId && armed.cursorUtc < resumedAt) {
+          deps.loopStore.setLoopScheduleArming(armed.loopId, { ...armed, cursorUtc: resumedAt });
+        }
+      }
+    },
+    onChange(projectId) {
+      const lifecycle = projectLifecycle.get(projectId);
+      const project = stateManager.getProject(projectId);
+      const changes = { allocation: projectLifecycle.isHeld(projectId) ? 0 : project.allocation ?? 100, retired: project.retired ?? null, mode: project.mode };
+      sprintNotify({ type: 'project_updated', projectId, lifecycle, ...changes, changes });
+    },
+    onError(projectId, error) { log.warn('Project lifecycle operation could not advance', { projectId, error: error.message }); },
+  });
+
   function describeWait(projectId, run, manifest) {
     const project = projectId ? stateManager?.getProject?.(projectId) : null;
     const roster = projectId ? stateManager?.getEffectiveProjectRoster?.(projectId)?.roster ?? project?.agents : null;
@@ -1928,9 +2128,22 @@ export function createHandleApi(deps) {
     const now = Date.now();
     const pool = deps.poolArbiter;
     const evictions = pool?.exportEvictions(now);
+    let escalationTask = null;
+    if (projectId && taskManager?.listTasks) {
+      try {
+        escalationTask = (taskManager.listTasks(projectId) || [])
+          .find(candidate => candidate?.escalation?.phase && candidate.escalation.phase !== 'resolved') || null;
+      } catch { escalationTask = null; }
+    }
     return explainWait({
-      run, manifest, project, roster, priority, agents, now,
+      run, manifest, project, roster, priority, agents, now, task: escalationTask,
       isPaused: isAgentPaused,
+      projectAdmission: stateManager.projectAdmission?.(projectId, { now, includeNext: true }),
+      getWindow: (_id, agent) => stateManager.projectAdmission?.(projectId, { now, provider: quotaKeyForAgent(agent), includeNext: true }),
+      getQuota: (_id, agent) => {
+        const key = quotaKeyForAgent(agent);
+        return key && !isLocalInference(agent) ? providerQuotas?.telemetry(key, { now }) : null;
+      },
       getPool(_id, agent) {
         if (!pool) return null;
         const key = resolveAgentPoolKey(agent);
@@ -1940,7 +2153,8 @@ export function createHandleApi(deps) {
       },
       getCooldown(id, agent) {
         const key = rateLimitBreakerKey(agent.provider, agent.model);
-        const provider = circuitBreaker?.peekProviderWait?.(key, now);
+        const provider = circuitBreaker?.peekProviderWait?.(key, now)
+          || circuitBreaker?.peekProviderWait?.(agent.provider, now);
         if (provider) return provider;
         const cooldown = agentCooldowns?.get(id);
         const until = Number.isFinite(cooldown?.until) && cooldown.until > now ? cooldown.until : cooldown?.cooldownUntil;
@@ -2059,6 +2273,253 @@ export function createHandleApi(deps) {
         json(res, { error: err.statusCode === 403 ? err.message : 'Invalid project ID', code: err.code || 'INVALID_PROJECT_ID' }, err.statusCode || 400);
         return true;
       }
+    }
+
+
+    const scope = authResult?.scopedProjectId ?? null;
+    const layoutRole = policyEngine.resolveRole(requestUserId, requestUserRole);
+    const canEditLayout = !scope && policyEngine.allowsAction(layoutRole, 'project_layout');
+    function sprintRoute(action, operation, { read = false, scopedRead = false, status = 200, projectId = null, legacy = false } = {}) {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization, Cookie');
+      if (!authResult?.authenticated) { json(res, { error: 'Unauthorized' }, 401); return true; }
+      if (!(read && scopedRead)) {
+        if (scope) { json(res, { error: 'An unscoped credential is required' }, 403); return true; }
+        if (!requireOperatorRole(action, { projectId })) return true;
+      }
+      const send = body => {
+        try {
+          const result = operation(body);
+          const actual = result?.pending ? 202 : status;
+          if (!read) {
+            try { operatorAuditStore?.append({ action, operatorId: requestUserId || 'operator', projectId,
+              status: 'success', decision: 'allow', source: 'api', resource: path,
+              details: { revision: result?.revision, operationId: result?.operation?.id } }); }
+            catch (error) { log.warn('Sprint B audit append failed', { action, error: error.message }); }
+          }
+          json(res, result, actual);
+        } catch (error) {
+          if (error.controlPlane) {
+            if (legacy && (error.chain || error.code === 'INVALID_REASON')) {
+              json(res, { error: error.message, chain: error.chain ?? [] }, 400);
+            } else {
+              json(res, { error: error.message, code: error.code, blockers: error.blockers, revision: error.revision }, error.statusCode);
+            }
+          } else if (error instanceof SyntaxError || error instanceof URIError) {
+            json(res, { error: 'Invalid JSON body or identifier', code: 'INVALID_REQUEST' }, 400);
+          } else respondApiError(res, error);
+        }
+      };
+      if (read) send();
+      else handleBody(req, res, raw => {
+        let body;
+        try { body = requireRecord(raw.trim() ? JSON.parse(raw) : {}); }
+        catch { json(res, { error: 'Expected a JSON object', code: 'INVALID_BODY' }, 400); return; }
+        send(body);
+      });
+      return true;
+    }
+    function requireSprintStore(store) {
+      if (!store) throw controlPlaneError(503, 'STORE_UNAVAILABLE', 'Settings storage is unavailable');
+      return store;
+    }
+    function editProjectLayout(mutate) {
+      const result = mutate(requireSprintStore(projectCatalog));
+      sprintNotify({ type: 'project_layout_changed', revision: result.revision }, { unscopedOnly: true });
+      return result;
+    }
+    function windowProjectId(raw) {
+      const id = assertRequestProject(decodeURIComponent(raw));
+      const project = stateManager.getProject(id);
+      if (!project) throw controlPlaneError(404, 'PROJECT_NOT_FOUND', 'Project not found');
+      return id;
+    }
+    function readProjectWindow(id) {
+      const window = requireSprintStore(executionWindows).project(id);
+      const now = Date.now();
+      let admission = stateManager.projectAdmission(id, { now, includeNext: true });
+      if (admission.allowed && ['both', 'provider_offpeak'].includes(window.mode)) {
+        const roster = stateManager.getEffectiveProjectRoster?.(id)?.roster;
+        const providers = new Set(Object.entries(agents ?? {}).filter(([agentId, agent]) =>
+          agent.role !== 'governor' && (!agent._status || ['active', 'idle'].includes(agent._status)) &&
+          rosterAllowsAgentAnyRole(roster, agentId, agent)).map(([, agent]) => quotaKeyForAgent(agent)).filter(Boolean));
+        const decisions = [...providers].map(provider => stateManager.projectAdmission(id, { provider, now, includeNext: true }));
+        if (decisions.length && decisions.every(decision => !decision.allowed)) {
+          const next = decisions.map(decision => decision.nextOffPeakAt).filter(Boolean).sort()[0] ?? null;
+          admission = { allowed: false, code: 'provider_peak_window', nextOffPeakAt: next };
+        }
+      }
+      return { ...window, admission };
+    }
+
+    if (path === '/api/project-tree' && req.method === 'GET') {
+      return sprintRoute('project_layout', () => {
+        const result = requireSprintStore(projectCatalog).read({ scope, canEdit: canEditLayout });
+        if (url.searchParams.get('include') === 'runtime') {
+          result.runtime = Object.fromEntries(stateManager.listProjects().filter(project => !scope || project.id === scope)
+            .map(project => [project.id, { lifecycle: projectLifecycle.get(project.id), window: readProjectWindow(project.id) }]));
+        }
+        return result;
+      }, { read: true, scopedRead: true });
+    }
+    if (path === '/api/project-groups' && req.method === 'POST') {
+      return sprintRoute('project_layout', body => editProjectLayout(catalog => catalog.createGroup(body)), { status: 201 });
+    }
+    const projectGroupMatch = path.match(/^\/api\/project-groups\/([^/]+)$/);
+    if (projectGroupMatch && req.method === 'PATCH') {
+      return sprintRoute('project_layout', body => editProjectLayout(catalog => catalog.renameGroup(decodeURIComponent(projectGroupMatch[1]), body)));
+    }
+    if (projectGroupMatch && req.method === 'DELETE') {
+      return sprintRoute('project_layout', body => editProjectLayout(catalog => catalog.deleteGroup(decodeURIComponent(projectGroupMatch[1]), body)));
+    }
+    if (path === '/api/project-tree/move' && req.method === 'POST') {
+      return sprintRoute('project_layout', body => editProjectLayout(catalog => catalog.move(body)));
+    }
+    if (path === '/api/project-tree/bulk-move' && req.method === 'POST') {
+      return sprintRoute('project_layout', body => editProjectLayout(catalog => catalog.bulkMove(body)));
+    }
+    const projectLifecycleMatch = path.match(/^\/api\/projects\/([^/]+)\/lifecycle$/);
+    if (projectLifecycleMatch && req.method === 'GET') {
+      return sprintRoute('project_lifecycle', () => {
+        const info = requireSprintStore(projectLifecycle).info(windowProjectId(projectLifecycleMatch[1]));
+        if (!scope || !info.operation) return info;
+        const { id, from, to, phase, startedAt } = info.operation;
+        return { ...info, operation: { id, from, to, phase, startedAt } };
+      }, { read: true, scopedRead: true });
+    }
+    const lifecyclePreviewMatch = path.match(/^\/api\/projects\/([^/]+)\/lifecycle\/preview$/);
+    if (lifecyclePreviewMatch && req.method === 'GET') {
+      return sprintRoute('project_lifecycle', () => requireSprintStore(projectLifecycle)
+        .preview(windowProjectId(lifecyclePreviewMatch[1]), url.searchParams.get('to')), { read: true });
+    }
+    const lifecycleTransitionMatch = path.match(/^\/api\/projects\/([^/]+)\/lifecycle\/transitions$/);
+    if (lifecycleTransitionMatch && req.method === 'POST') {
+      return sprintRoute('project_lifecycle', body => {
+        const id = windowProjectId(lifecycleTransitionMatch[1]);
+        const { to, reason, expectedVersion } = body;
+        const result = requireSprintStore(projectLifecycle).transition(id, { to, reason, expectedVersion,
+          idempotencyKey: req.headers['idempotency-key'] ?? null }, requestUserId || 'operator');
+        if (!result.pending && result.lifecycle.state === 'active') kickStrategist('project lifecycle reopened');
+        return { ...result, operationId: result.operation?.id ?? null };
+      }, { projectId: decodeURIComponent(lifecycleTransitionMatch[1]) });
+    }
+    const projectWindowMatch = path.match(/^\/api\/projects\/([^/]+)\/window$/);
+    if (projectWindowMatch && req.method === 'GET') {
+      return sprintRoute('execution_windows', () => readProjectWindow(windowProjectId(projectWindowMatch[1])), { read: true, scopedRead: true });
+    }
+    if (projectWindowMatch && req.method === 'PUT') {
+      return sprintRoute('execution_windows', body => {
+        const id = windowProjectId(projectWindowMatch[1]);
+        requireSprintStore(executionWindows).setProject(id, body);
+        sprintNotify({ type: 'project_window_changed', projectId: id });
+        return readProjectWindow(id);
+      });
+    }
+    const projectWindowOverrideMatch = path.match(/^\/api\/projects\/([^/]+)\/window\/override$/);
+    if (projectWindowOverrideMatch && req.method === 'POST') {
+      return sprintRoute('execution_windows', body => {
+        const id = windowProjectId(projectWindowOverrideMatch[1]);
+        requireSprintStore(executionWindows).overrideProject(id, body.action);
+        sprintNotify({ type: 'project_window_changed', projectId: id });
+        return readProjectWindow(id);
+      });
+    }
+    if (path === '/api/provider-windows' && req.method === 'GET') {
+      return sprintRoute('execution_windows', () => {
+        const store = requireSprintStore(executionWindows);
+        const providers = store.providers();
+        const ids = new Set([...Object.keys(providers), ...(providerQuotas?.known.keys() ?? [])]);
+        return { providers: Object.fromEntries([...ids].map(id => [id, { ...store.provider(id),
+          ...store.providerStatus(id, Date.now(), true) }])) };
+      }, { read: true });
+    }
+    if (path === '/api/provider-windows' && req.method === 'PUT') {
+      return sprintRoute('execution_windows', body => {
+        const providers = requireSprintStore(executionWindows).setProviders(body.providers);
+        deps.wakePacedAgents?.();
+        return { providers };
+      });
+    }
+    const providerWindowOverrideMatch = path.match(/^\/api\/provider-windows\/([^/]+)\/override$/);
+    if (providerWindowOverrideMatch && req.method === 'POST') {
+      return sprintRoute('execution_windows', body => {
+        const result = requireSprintStore(executionWindows)
+          .overrideProvider(providerId(decodeURIComponent(providerWindowOverrideMatch[1])), body.action);
+        deps.wakePacedAgents?.();
+        return result;
+      });
+    }
+    if (path === '/api/provider-quotas' && req.method === 'GET') {
+      return sprintRoute('provider_quota', () => getQuotas({ includeDemand: true }), { read: true });
+    }
+    const providerQuotaMatch = path.match(/^\/api\/provider-quotas\/([^/]+)$/);
+    if (providerQuotaMatch && req.method === 'PUT') {
+      return sprintRoute('provider_quota', body => {
+        const store = requireSprintStore(providerQuotas);
+        const id = providerId(decodeURIComponent(providerQuotaMatch[1]));
+        store.put(id, body);
+        deps.wakePacedAgents?.(id);
+        const telemetry = store.telemetry(id);
+        return { budget: structuredClone(store.read(id).budget), telemetry };
+      });
+    }
+    const quotaCalibrateMatch = path.match(/^\/api\/provider-quotas\/([^/]+)\/calibrate$/);
+    if (quotaCalibrateMatch && req.method === 'POST') {
+      return sprintRoute('provider_quota', body => {
+        const id = providerId(decodeURIComponent(quotaCalibrateMatch[1]));
+        const result = requireSprintStore(providerQuotas).calibrate(id, body);
+        deps.wakePacedAgents?.(id);
+        return result;
+      });
+    }
+    const quotaResetsMatch = path.match(/^\/api\/provider-quotas\/([^/]+)\/resets$/);
+    if (quotaResetsMatch && req.method === 'GET') {
+      return sprintRoute('provider_quota', () => {
+        const store = requireSprintStore(providerQuotas);
+        const id = providerId(decodeURIComponent(quotaResetsMatch[1]));
+        const telemetry = store.telemetry(id, { queuedWorkNeedsProvider: quotaDemand().has(id) });
+        const { bankedResets, completedResets } = store.read(id).budget;
+        return { bankedResets, completedResets, resetDecision: telemetry.resetDecision };
+      }, { read: true });
+    }
+    if (quotaResetsMatch && req.method === 'POST') {
+      return sprintRoute('provider_quota', body => requireSprintStore(providerQuotas)
+        .addReset(providerId(decodeURIComponent(quotaResetsMatch[1])), body), { status: 201 });
+    }
+    const quotaResetClaimMatch = path.match(/^\/api\/provider-quotas\/([^/]+)\/resets\/claim$/);
+    if (quotaResetClaimMatch && req.method === 'POST') {
+      return sprintRoute('provider_quota', body => requireSprintStore(providerQuotas)
+        .claim(providerId(decodeURIComponent(quotaResetClaimMatch[1])), body.resetId));
+    }
+    const quotaResetDeleteMatch = path.match(/^\/api\/provider-quotas\/([^/]+)\/resets\/([^/]+)$/);
+    if (quotaResetDeleteMatch && req.method === 'DELETE') {
+      return sprintRoute('provider_quota', () => requireSprintStore(providerQuotas)
+        .deleteReset(providerId(decodeURIComponent(quotaResetDeleteMatch[1])), decodeURIComponent(quotaResetDeleteMatch[2])));
+    }
+    const quotaAutoClaimMatch = path.match(/^\/api\/provider-quotas\/([^/]+)\/auto-claim$/);
+    if (quotaAutoClaimMatch && req.method === 'PUT') {
+      return sprintRoute('provider_quota', body => requireSprintStore(providerQuotas)
+        .setAutoClaim(providerId(decodeURIComponent(quotaAutoClaimMatch[1])), body));
+    }
+    if (path === '/api/config/chat' && req.method === 'GET') {
+      return sprintRoute('chat_config', () => readChatSettings(config), { read: true });
+    }
+    if (path === '/api/config/chat' && req.method === 'PUT') {
+      return sprintRoute('chat_config', body => {
+        const patch = validateChatSettings(body);
+        const chat = config.chat || (config.chat = {});
+        saveSettingsOverride(stateManager.synapseDir || stateManager.baseDir, 'chat', patch);
+        Object.assign(chat, patch);
+        return readChatSettings(config);
+      });
+    }
+
+    // Project-local mutations reach a single lifecycle fence before domain
+    // writers. Lifecycle and window controls above retain their own policy.
+    if (projectPath && mutationAction && !/\/(?:retire|revive)$/.test(path) &&
+        projectLifecycle?.isReadOnly(decodeURIComponent(projectPath[1]))) {
+      json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
+      return true;
     }
 
     function getIdempotencyKey(req, payload) {
@@ -2895,6 +3356,7 @@ export function createHandleApi(deps) {
 
           const reason = auditReason || `Paused by operator ${operatorId}`;
           setAgentPaused(agentId, true, reason);
+          abortChatTurns(agents[agentId]);
 
           operatorAuditStore.append({
             action: 'agent_pause',
@@ -2961,7 +3423,16 @@ export function createHandleApi(deps) {
 
           broadcast({ type: 'agent_state_changed', agentId, paused: false, reason });
 
-          json(res, { ok: true, agentId, paused: false, reason });
+          const agent = agents[agentId];
+          const cooldown = agentCooldowns?.get(agentId);
+          const providerWait = circuitBreaker?.peekProviderWait?.(rateLimitBreakerKey(agent.provider, agent.model))
+            || circuitBreaker?.peekProviderWait?.(agent.provider);
+          const activeCooldown = [cooldown, providerWait].map(entry => {
+            const until = entry?.until ?? entry?.cooldownUntil;
+            const expires = typeof until === 'string' ? Date.parse(until) : until;
+            return { until: expires, reason: entry?.reason || 'provider cooldown' };
+          }).filter(entry => entry.until > Date.now()).sort((a, b) => b.until - a.until)[0];
+          json(res, { ok: true, agentId, paused: false, reason, ...(activeCooldown && { cooldown: activeCooldown }) });
         } catch (err) {
           log.error('Agent resume failed', { agentId, error: err.message });
           respondApiError(res, err, { status: 400 });
@@ -3003,6 +3474,264 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // ─── Escalation policy, consults, and upward ownership ────────
+    if (path === '/api/escalation-policy' && req.method === 'GET') {
+      const policy = escalationStore.getPolicy();
+      json(res, { ...policy, active: escalationStore.listActive(Date.now(), scope) });
+      return true;
+    }
+    if (path === '/api/escalation-policy' && req.method === 'PUT') {
+      if (!requireOperatorRole('settings_escalation')) return true;
+      handleBody(req, res, body => {
+        try {
+          const patch = JSON.parse(body);
+          const policy = escalationStore.putPolicy(patch);
+          log.info('Escalation policy updated', { operator: requestUserId, keys: Object.keys(patch || {}) });
+          json(res, policy);
+        } catch (err) {
+          if (err instanceof EscalationPolicyError || err instanceof SyntaxError) {
+            json(res, { error: err instanceof SyntaxError ? 'Invalid JSON body' : err.message, code: err.code || 'INVALID_POLICY' }, 400);
+            return;
+          }
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+
+    const projectEscalationsMatch = path.match(/^\/api\/projects\/([^/]+)\/escalations$/);
+    if (projectEscalationsMatch && req.method === 'GET') {
+      const projectId = decodeURIComponent(projectEscalationsMatch[1]);
+      if (!stateManager?.getProject?.(projectId)) {
+        json(res, { error: `Project "${projectId}" not found`, code: 'NOT_FOUND' }, 404);
+        return true;
+      }
+      json(res, escalationStore.listRecords(projectId));
+      return true;
+    }
+
+    const taskConsultMatch = path.match(/^\/api\/tasks\/([^/]+)\/consult$/);
+    if (taskConsultMatch && req.method === 'POST') {
+      if (!requireOperatorRole('task_consult')) return true;
+      const taskId = decodeURIComponent(taskConsultMatch[1]);
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object', code: 'INVALID_PACKET' }, 400);
+            return;
+          }
+          const found = findTaskAcrossProjects(taskManager, stateManager, taskId);
+          if (!found) {
+            json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          assertRequestProject(found.projectId);
+          const task = found.task;
+          const subject = (task.subtasks || []).find(item => item.status === 'executing' || item.status === 'claimed')
+            || (task.subtasks || []).find(item => item.assignee)
+            || task;
+          const assignee = subject.assignee || null;
+          if (!assignee) {
+            json(res, { error: 'Task has no assignee to consult from', code: 'NOT_ASSIGNEE' }, 409);
+            return;
+          }
+          const policy = escalationPolicyFor(found.projectId);
+          const fromAgentRecord = agents?.[assignee] || {};
+          const fromTier = payload.fromTier || tierForAgent(fromAgentRecord, policy);
+          const toTier = payload.toTier || nextTier(fromTier);
+          const packet = validateConsultPacket({
+            taskId,
+            attemptId: payload.attemptId || subject.meta?.attemptId || `att_${taskId}`,
+            fromAgent: payload.fromAgent || assignee,
+            fromTier,
+            toTier,
+            blockerCategory: payload.blockerCategory,
+            summary: payload.summary,
+            exactErrorOrDiff: payload.exactErrorOrDiff,
+            filesChecked: payload.filesChecked,
+            triedFixes: payload.triedFixes,
+            specificQuestion: payload.specificQuestion,
+            vaultReadReceipts: payload.vaultReadReceipts,
+            truncated: payload.truncated === true,
+          }, { assignee });
+          let response = null;
+          if (payload.response != null) response = validateConsultResponse(payload.response);
+          const fromProvider = fromAgentRecord.provider || payload.fromProvider || null;
+          const picked = pickConsultant({
+            projectId: found.projectId,
+            fromAgent: assignee,
+            fromProvider,
+            toTier: packet.toTier,
+            policy,
+          });
+          if (!response && !picked.consultant && !payload.consultantId) {
+            json(res, { error: 'No pace- and window-legal consultant is available', code: 'NO_CONSULTANT' }, 409);
+            return;
+          }
+          const consultantId = payload.consultantId || picked.consultant?.id || null;
+          const recorded = typeof taskManager.recordConsult === 'function'
+            ? taskManager.recordConsult(found.projectId, taskId, {
+              packet, response, consultantId, watchOuts: picked.watchOuts || [], policy,
+            })
+            : null;
+          if (!recorded || recorded.outcome === 'missing') {
+            json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          const fresh = taskManager.getTask?.(found.projectId, taskId) || recorded.task;
+          const freshSubject = (fresh?.subtasks || []).find(item => item.id === recorded.subtaskId) || subject;
+          if (recorded.record) {
+            escalationStore.addRecord({ ...recorded.record, projectId: found.projectId, taskId });
+          }
+          json(res, {
+            consultId: recorded.consultId,
+            response: recorded.response,
+            consultantId,
+            watchOuts: recorded.watchOuts || [],
+            attemptLineage: recorded.attemptLineage,
+            assignee: freshSubject?.assignee ?? recorded.assignee ?? null,
+            claimedAt: freshSubject?.claimedAt ?? recorded.claimedAt ?? null,
+            escalation: fresh?.escalation || recorded.task?.escalation || null,
+          });
+        } catch (err) {
+          try { sendEscalationError(res, err); }
+          catch (inner) { respondApiError(res, inner, { status: 400 }); }
+        }
+      });
+      return true;
+    }
+
+    const taskEscalateMatch = path.match(/^\/api\/tasks\/([^/]+)\/escalate$/);
+    if (taskEscalateMatch && req.method === 'POST') {
+      if (!requireOperatorRole('task_escalate')) return true;
+      const taskId = decodeURIComponent(taskEscalateMatch[1]);
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object', code: 'INVALID_REQUEST' }, 400);
+            return;
+          }
+          const found = findTaskAcrossProjects(taskManager, stateManager, taskId);
+          if (!found) {
+            json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          assertRequestProject(found.projectId);
+          const task = found.task;
+          const subject = (task.subtasks || []).find(item => item.status === 'executing' || item.status === 'claimed')
+            || (task.subtasks || []).find(item => item.assignee)
+            || task;
+          const policy = escalationPolicyFor(found.projectId);
+          const fromTier = payload.fromTier || task.escalation?.currentTier || tierForAgent(agents?.[subject.assignee] || {}, policy);
+          const toTier = payload.toTier || nextTier(fromTier);
+          if (!toTier) {
+            json(res, { error: `No upward tier from ${fromTier}`, code: 'DAG_VIOLATION' }, 409);
+            return;
+          }
+          const fromProvider = payload.fromProvider || agents?.[subject.assignee]?.provider || null;
+          let preferredAgentId = payload.targetAgent || null;
+          if (toTier !== 'human' && !preferredAgentId) {
+            const picked = pickConsultant({
+              projectId: found.projectId,
+              fromAgent: subject.assignee,
+              fromProvider,
+              toTier,
+              policy,
+            });
+            preferredAgentId = picked.consultant?.id || null;
+          }
+          const transferred = typeof taskManager.transferOwnership === 'function'
+            ? taskManager.transferOwnership(found.projectId, taskId, {
+              fromTier,
+              toTier,
+              fromProvider,
+              preferredAgentId,
+              reason: payload.reason || null,
+              policy,
+              blockerCategory: payload.blockerCategory || null,
+              failedRun: payload.failedRun || null,
+              subtaskId: payload.subtaskId || null,
+            })
+            : null;
+          if (!transferred || transferred.outcome === 'missing') {
+            json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          if (transferred.outcome === 'stale') {
+            json(res, { error: 'Escalation is stale for the current claim', code: 'STALE' }, 409);
+            return;
+          }
+          if (transferred.record) {
+            escalationStore.addRecord({ ...transferred.record, projectId: found.projectId, taskId });
+          }
+          json(res, {
+            escalationId: transferred.escalationId,
+            toTier,
+            targetAgent: preferredAgentId,
+            failedProviders: transferred.failedProviders || [],
+            attemptLineage: transferred.attemptLineage,
+            escalation: transferred.task?.escalation || null,
+            assignee: transferred.assignee ?? null,
+            claimedAt: transferred.claimedAt ?? null,
+          });
+        } catch (err) {
+          try { sendEscalationError(res, err); }
+          catch (inner) { respondApiError(res, inner, { status: 400 }); }
+        }
+      });
+      return true;
+    }
+
+    const escalationResolveMatch = path.match(/^\/api\/escalations\/([^/]+)\/resolve$/);
+    if (escalationResolveMatch && req.method === 'POST') {
+      if (!requireOperatorRole('escalation_resolve')) return true;
+      const escalationId = decodeURIComponent(escalationResolveMatch[1]);
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          const record = escalationStore.getRecord(escalationId);
+          if (!record) {
+            json(res, { error: `Escalation "${escalationId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          if (record.projectId) assertRequestProject(record.projectId);
+          if (record.status === 'resolved') {
+            replayEscalationResolution(record.resolution, payload?.action, payload?.targetAgent);
+            const status = record.resolvedTaskStatus ?? taskManager?.getTask?.(record.projectId, record.taskId)?.status;
+            json(res, { ok: true, escalation: record, task: { id: record.taskId, status } });
+            return;
+          }
+          const applied = taskManager?.applyEscalationResolution?.(record.projectId, record.taskId, {
+            action: payload?.action,
+            note: payload?.note,
+            targetAgent: payload?.targetAgent || null,
+            record,
+          });
+          if (!applied || applied.outcome === 'missing') {
+            json(res, { error: `Task for escalation "${escalationId}" not found`, code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          const updated = escalationStore.updateRecord(escalationId, {
+            status: 'resolved',
+            phase: 'resolved',
+            resolution: applied.resolution,
+            resolvedTaskStatus: applied.task.status,
+          });
+          json(res, {
+            ok: true,
+            escalation: updated,
+            task: { id: applied.task.id, status: applied.task.status },
+          });
+        } catch (err) {
+          try { sendEscalationError(res, err); }
+          catch (inner) { respondApiError(res, inner, { status: 400 }); }
+        }
+      });
+      return true;
+    }
+
     // ─── POST /api/tasks/:id/cancel ──────────────────────────────
     // GET /api/tasks/:id - project-agnostic lookup
     const taskGlobalGetMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
@@ -3010,6 +3739,16 @@ export function createHandleApi(deps) {
       const wantedId = decodeURIComponent(taskGlobalGetMatch[1]);
       const found = findTaskAcrossProjects(taskManager, stateManager, wantedId);
       if (!found) { json(res, { error: `Task "${wantedId}" not found in any project` }, 404); return true; }
+      try {
+        assertRequestProject(found.projectId);
+      } catch (err) {
+        const forbidden = err?.code === 'FORBIDDEN' || err?.statusCode === 403;
+        json(res, {
+          error: forbidden ? (err.message || 'Forbidden') : 'Invalid project ID',
+          code: err?.code || (forbidden ? 'FORBIDDEN' : 'INVALID_PROJECT_ID'),
+        }, forbidden ? 403 : (err?.statusCode || 400));
+        return true;
+      }
       json(res, { projectId: found.projectId, task: found.task });
       return true;
     }
@@ -3056,6 +3795,11 @@ export function createHandleApi(deps) {
             task = found.task;
           }
 
+          assertRequestProject(projectId);
+          if (projectLifecycle?.isReadOnly(projectId)) {
+            json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
+            return;
+          }
           if (TERMINAL_TASK_STATUSES.has(task.status)) {
             json(res, { error: `Task is already in terminal state: ${task.status}` }, 400);
             return;
@@ -3364,6 +4108,7 @@ export function createHandleApi(deps) {
         dailyWindowMs: config.pace?.dailyWindowMs || 86400000,
         weeklyWindowMs: config.pace?.weeklyWindowMs || 7 * 86400000,
         localProviders: [...(config.pace?.localProviders || [])],
+        ...(canEditLayout ? { quotas: getQuotas().telemetry } : {}),
       });
       return true;
     }
@@ -3398,7 +4143,7 @@ export function createHandleApi(deps) {
           const persistedVal = Object.keys(merged).length === 0 ? null : merged;
           setPaceOverride(provider, persistedVal);
           persistSettingsSection('pace', { [provider]: persistedVal });
-          log.info('Pace override applied', { provider, overrideVal, operator: requestUserId });
+          log.info('Pace override applied', { provider, override: persistedVal, operator: requestUserId });
           json(res, { ok: true, provider, maxPerWindow, maxPerDay, maxPerWeek });
         } catch (e) { respondApiError(res, e, { status: 400 }); }
       });
@@ -3602,9 +4347,13 @@ export function createHandleApi(deps) {
             // path); previously a direct `_status = 'paused'` write here
             // erased 'failed' state so resume couldn't restore it.
             if (agent._status === 'inactive') continue;
-            if (isAgentPaused(agentId)) continue;
+            if (isAgentPaused(agentId)) {
+              abortChatTurns(agent);
+              continue;
+            }
             try {
               setAgentPaused(agentId, true, reason);
+              abortChatTurns(agent);
               results.push({ agentId, paused: true });
             } catch (e) {
               log.warn('Failed to pause agent during all-pause', { agentId, error: e.message });
@@ -4214,6 +4963,7 @@ export function createHandleApi(deps) {
             { type: 'project_created', project: stateManager.getProject(id) ? { id, ...proj } : proj },
             requestUserId ? { userId: requestUserId } : {}
           );
+          notifyNewProjectPlacement();
           if (events && typeof events.emit === 'function') {
             events.emit('project:created', { projectId: id, displayName, projectDir, mode }).catch(err => {
               log.warn('Event listener failed', { event: 'project:created', projectId: id, error: err.message });
@@ -4286,6 +5036,7 @@ export function createHandleApi(deps) {
             { type: 'project_created', project: created },
             requestUserId ? { userId: requestUserId } : {}
           );
+          notifyNewProjectPlacement();
         } catch (e) { sendLoopErr(e); }
       });
       return true;
@@ -4786,6 +5537,71 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // POST /api/loops/:loopId/effects/:sideEffectKey/resolve
+    // Operator escape hatch for a permanently wedged unresolved effect receipt.
+    const loopEffectResolveMatch = path.match(/^\/api\/loops\/([^/]+)\/effects\/([^/]+)\/resolve$/);
+    if (loopEffectResolveMatch && req.method === 'POST') {
+      const loopId = decodeURIComponent(loopEffectResolveMatch[1]);
+      const sideEffectKey = decodeURIComponent(loopEffectResolveMatch[2]);
+      if (!requireOperatorRole('loop_effect_resolve', { loopId })) return true;
+      if (!deps.loopStore) { json(res, { error: 'Loop store unavailable', code: 'LOOP_STORE_UNAVAILABLE' }, 503); return true; }
+      handleBody(req, res, body => {
+        try {
+          const parsed = JSON.parse(body || '{}');
+          const status = parsed.status;
+          const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+          if (status !== 'absent' && status !== 'committed') {
+            json(res, { error: 'status must be absent or committed', code: 'INVALID_STATUS' }, 400);
+            return;
+          }
+          if (!reason) {
+            json(res, { error: 'reason is required', code: 'REASON_REQUIRED' }, 400);
+            return;
+          }
+          const receipt = deps.loopStore.getEffectReceipt(sideEffectKey);
+          if (!receipt) {
+            json(res, { error: 'Effect receipt not found', code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          const run = deps.loopStore.getRun(receipt.runId);
+          if (!run || run.pin?.loopId !== loopId) {
+            json(res, { error: 'Effect receipt not found', code: 'NOT_FOUND' }, 404);
+            return;
+          }
+          const manifestProjectId = deps.loopStore.getLoopVersion(loopId, null)?.manifest?.scope?.projectId ?? null;
+          const projectId = run.provenance?.scope?.projectId ?? manifestProjectId ?? null;
+          if (projectId) {
+            try { assertRequestProject(projectId); }
+            catch (err) {
+              const forbidden = err?.code === 'FORBIDDEN' || err?.statusCode === 403;
+              json(res, {
+                error: forbidden ? (err.message || 'Forbidden') : 'Invalid project ID',
+                code: err?.code || 'FORBIDDEN',
+              }, forbidden ? 403 : (err?.statusCode || 400));
+              return;
+            }
+          } else if (authResult?.scopedProjectId) {
+            json(res, { error: 'Requested project does not match the authorized project', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          const prior = receipt.response && typeof receipt.response === 'object' && !Array.isArray(receipt.response)
+            ? receipt.response
+            : (receipt.response == null ? {} : { prior: receipt.response });
+          const updated = deps.loopStore.updateEffectReceipt(sideEffectKey, status, {
+            ...prior,
+            operatorResolve: {
+              status,
+              reason,
+              at: new Date().toISOString(),
+              actor: requestUserId || 'operator',
+            },
+          });
+          json(res, { receipt: updated });
+        } catch (err) { sendLoopErr(err); }
+      });
+      return true;
+    }
+
     // GET /api/loops/:id
     const loopDetailMatch = path.match(/^\/api\/loops\/([^/]+)$/);
     if (loopDetailMatch && req.method === 'GET') {
@@ -4856,9 +5672,9 @@ export function createHandleApi(deps) {
       handleBody(req, res, body => {
         try {
           const patch = JSON.parse(body);
-          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback } = patch;
-          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined) {
-            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, or reviewDeveloperFallback' }, 400);
+          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy } = patch;
+          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined && escalationPolicy === undefined) {
+            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, reviewDeveloperFallback, or escalationPolicy' }, 400);
             return;
           }
           const response = {};
@@ -5014,6 +5830,14 @@ export function createHandleApi(deps) {
               requestUserId ? { userId: requestUserId } : {}
             );
           }
+          if (escalationPolicy !== undefined) {
+            const updatedPolicy = stateManager.setProjectEscalationPolicy(projId, escalationPolicy);
+            response.escalationPolicy = updatedPolicy;
+            broadcast(
+              { type: 'project_updated', projectId: projId, escalationPolicy: updatedPolicy },
+              requestUserId ? { userId: requestUserId } : {}
+            );
+          }
           if (reviewDeveloperFallback !== undefined) {
             // Operator ruling 2026-08-15: developers never review unless the
             // project opts in; then only when no reviewer/architect is available.
@@ -5042,7 +5866,13 @@ export function createHandleApi(deps) {
             kickStrategist(`vision set: ${projId}`);
           }
           json(res, response);
-        } catch (e) { respondApiError(res, e, { status: 400 }); }
+        } catch (e) {
+          if (e instanceof EscalationPolicyError) {
+            json(res, { error: e.message, code: e.code }, e.statusCode || 400);
+            return;
+          }
+          respondApiError(res, e, { status: 400 });
+        }
       });
       return true;
     }
@@ -5699,8 +6529,10 @@ export function createHandleApi(deps) {
       }
       const projects = stateManager.listProjects();
       const result = { enabled: true, projects: {} };
+      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const p of projects) {
         const pid = p.id || p;
+        if (scopedProjectId && pid !== scopedProjectId) continue;
         result.projects[pid] = vaultWriter.getHealth(pid);
       }
       json(res, result);
@@ -5711,8 +6543,10 @@ export function createHandleApi(deps) {
     if (path === '/api/vault/impact' && req.method === 'GET') {
       const projects = stateManager.listProjects();
       const impact = { withVault: { total: 0, passed: 0, failed: 0 }, withoutVault: { total: 0, passed: 0, failed: 0 } };
+      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const p of projects) {
         const pid = p.id || p;
+        if (scopedProjectId && pid !== scopedProjectId) continue;
         const data = taskManager.load(pid);
         if (!data?.tasks) continue;
         for (const task of data.tasks) {
@@ -5793,6 +6627,8 @@ export function createHandleApi(deps) {
       if (getPaceGateStatus) {
         healthData.pace = getPaceGateStatus();
       }
+
+      if (authResult?.authenticated && canEditLayout) healthData.quotas = getQuotas().telemetry;
 
       // Add anomaly alerts if available
       if (anomalyDetector) {
@@ -6439,6 +7275,12 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    if (path === '/api/metrics/chat-latency' && req.method === 'GET') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      json(res, summarizeChatLatency(authResult?.scopedProjectId));
+      return true;
+    }
+
     // --- GET /api/metrics/agents?window={1h|24h|7d|30d} ---
     if (path === '/api/metrics/agents' && req.method === 'GET') {
       // Validate the REQUEST before checking backend availability. A malformed
@@ -6490,9 +7332,15 @@ export function createHandleApi(deps) {
       const windowEnd = now;
 
       handleBody(req, res, body => {
+        const scopedProjectId = authResult?.scopedProjectId || null;
         Promise.all([
-          computeAgentMetricsForWindow(timelineStore, windowStart.toISOString(), windowEnd.toISOString()),
-          performanceStore ? performanceStore.getAllAgentStats() : [],
+          computeAgentMetricsForWindow(
+            timelineStore,
+            windowStart.toISOString(),
+            windowEnd.toISOString(),
+            scopedProjectId ? { projectId: scopedProjectId } : {},
+          ),
+          !scopedProjectId && performanceStore ? performanceStore.getAllAgentStats() : [],
         ]).then(([metrics, allAgentStats]) => {
           const agentStatsMap = new Map();
           if (allAgentStats && Array.isArray(allAgentStats)) {
@@ -6776,7 +7624,8 @@ export function createHandleApi(deps) {
         stateManager,
         windowStart.toISOString(),
         windowEnd.toISOString(),
-        reviewerId
+        reviewerId,
+        authResult?.scopedProjectId || null,
       ).then(({ reviewers: reviewersArray, teamWideAccuracy }) => {
         json(res, {
           window: windowParam,
@@ -11468,7 +12317,11 @@ export function createHandleApi(deps) {
       } else {
         stats = performanceStore.getAllAgentStats();
       }
-      const mappedStats = (Array.isArray(stats) ? stats : [stats]).map(s => ({
+      const scopedProjectId = authResult?.scopedProjectId || null;
+      const visibleStats = scopedProjectId
+        ? (Array.isArray(stats) ? stats : (stats ? [stats] : [])).filter(s => s && (s.projectId === scopedProjectId || s.project_id === scopedProjectId))
+        : (Array.isArray(stats) ? stats : [stats]);
+      const mappedStats = visibleStats.filter(Boolean).map(s => ({
         agent_id: s.agentId,
         task_category: s.taskCategory,
         success_rate: s.successRate,
@@ -13731,7 +14584,9 @@ export function createHandleApi(deps) {
       const byProject = {};
       let total = 0;
       let returned = 0;
+      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const proj of stateManager.listProjects()) {
+        if (scopedProjectId && proj.id !== scopedProjectId) continue;
         // 'active' is a UI pseudo-status meaning "not finished" — same
         // treatment as the per-project route, kept identical on purpose.
         const tasks = statusParam === 'active'
@@ -14267,7 +15122,9 @@ export function createHandleApi(deps) {
       if (taskManager) {
         try {
           const projectIds = stateManager ? stateManager.listProjects().map(p => p.id || p) : [];
+          const scopedProjectId = authResult?.scopedProjectId || null;
           for (const projectId of projectIds) {
+            if (scopedProjectId && projectId !== scopedProjectId) continue;
             try {
               const tasks = taskManager.listTasks(projectId);
               for (const task of tasks) {
@@ -15215,7 +16072,10 @@ export function createHandleApi(deps) {
             if (openPr) {
               reconciledPrId = openPr.id;
               if (openPr.status === 'approved') {
-                prStore.markMerged(projId, openPr.id, { mergeCommit: result.mergeCommit || null, currentSourceSha: null });
+                prStore.markMerged(projId, openPr.id, {
+                  mergeCommit: result.mergeCommit || null,
+                  currentSourceSha: result.currentSourceSha || resolveExactBranchHead(projectDir, campaign.branch) || null,
+                });
               } else {
                 prStore.closePR(projId, openPr.id, { reason: 'Merged via operator campaign merge endpoint', by: requestUserId || 'operator' });
               }
@@ -15341,6 +16201,16 @@ export function createHandleApi(deps) {
 
     const projectRetireMatch = path.match(/^\/api\/projects\/([^/]+)\/retire$/);
     if (projectRetireMatch && req.method === 'POST') {
+      if (projectLifecycle) {
+        return sprintRoute('project_retire', body => {
+          const id = windowProjectId(projectRetireMatch[1]);
+          const result = projectLifecycle.transition(id, { to: 'abandoned', reason: body.reason, legacy: true,
+            reviveCampaigns: body.reviveCampaigns !== false }, requestUserId || 'operator');
+          if (result.pending) return { ok: true, pending: true, operationId: result.operation.id };
+          const legacy = result.legacyResult ?? {};
+          return { ok: true, chain: legacy.chain ?? [], retired: legacy.retired, retiredCampaigns: legacy.retiredCampaigns };
+        }, { legacy: true });
+      }
       if (!requireOperatorRole()) return true;
       const projId = decodeURIComponent(projectRetireMatch[1]);
       handleBody(req, res, body => {
@@ -15366,6 +16236,16 @@ export function createHandleApi(deps) {
 
     const projectReviveMatch = path.match(/^\/api\/projects\/([^/]+)\/revive$/);
     if (projectReviveMatch && req.method === 'POST') {
+      if (projectLifecycle) {
+        return sprintRoute('project_revive', body => {
+          const id = windowProjectId(projectReviveMatch[1]);
+          const result = projectLifecycle.transition(id, { to: 'active', reason: body.reason, legacy: true,
+            reviveCampaigns: body.reviveCampaigns !== false }, requestUserId || 'operator');
+          if (result.pending) return { ok: true, pending: true, operationId: result.operation.id };
+          const legacy = result.legacyResult ?? {};
+          return { ok: true, chain: legacy.chain ?? [], restored: legacy.restored, revivedCampaigns: legacy.revivedCampaigns };
+        }, { legacy: true });
+      }
       if (!requireOperatorRole()) return true;
       const projId = decodeURIComponent(projectReviveMatch[1]);
       handleBody(req, res, body => {
@@ -16090,6 +16970,16 @@ export function createHandleApi(deps) {
               return;
             }
 
+            try {
+              assertRequestProject(foundProjectId);
+            } catch (err) {
+              if (err?.code === 'FORBIDDEN' || err?.statusCode === 403) {
+                json(res, { error: err.message || 'Forbidden', code: err.code || 'FORBIDDEN' }, 403);
+                return;
+              }
+              throw err;
+            }
+
             const approvalReason = reason || `Approved via API by ${operatorId}`;
             campaignManager.approveMilestone(foundProjectId, foundCampaign.id, milestoneId, approvalReason, operatorId);
 
@@ -16653,6 +17543,14 @@ export function createHandleApi(deps) {
     const checkpointReplayMatch = path.match(new RegExp('^/api/campaigns/([^/]+)/([^/]+)/replay/([^/]+)$'));
     if (checkpointReplayMatch && req.method === 'POST') {
       const projId = decodeURIComponent(checkpointReplayMatch[1]);
+      try { assertRequestProject(projId); } catch (error) {
+        json(res, { error: error.message, code: error.code }, error.statusCode || 400);
+        return true;
+      }
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(projId) === false) {
+        json(res, { error: 'Project execution is on hold', code: 'PROJECT_NOT_ADMITTED' }, 409);
+        return true;
+      }
       const campId = decodeURIComponent(checkpointReplayMatch[2]);
       const checkpointId = decodeURIComponent(checkpointReplayMatch[3]);
       if (!requireOperatorRole('checkpoint_replay', { projectId: projId, campaignId: campId, resourceId: checkpointId })) return true;
@@ -18047,6 +18945,10 @@ export function createApiServer(deps) {
       const sendError = message => ws.send(JSON.stringify({ type: 'error', message }));
       const canAccessProject = projectId => !scopedProjectId || projectId === scopedProjectId;
       const authorizeMutation = (path, projectId) => {
+        if (canAccessProject(projectId) && stateManager.projectLifecycle?.isReadOnly(projectId)) {
+          sendError('This project is read-only');
+          return false;
+        }
         if (canAccessProject(projectId) && policyEngine.authorize(req, userId, {
           action: mutationActionForRoute('POST', path), roleHint: userRole, projectId,
         })) return true;
@@ -18062,7 +18964,9 @@ export function createApiServer(deps) {
       
       const projects = stateManager.listProjects().filter(project => canAccessProject(project.id));
       const configuredDefault = stateManager.config.defaultProject;
-      const defaultProject = projects.some(project => project.id === configuredDefault) ? configuredDefault : projects[0]?.id;
+      const usable = project => project.sealed || !stateManager.projectLifecycle?.isHeld(project.id);
+      const defaultProject = projects.some(project => project.id === configuredDefault && usable(project)) ? configuredDefault :
+        (projects.find(usable) ?? projects[0])?.id;
       const defaultChannel = defaultProject
         ? (stateManager.getProject(defaultProject)?.defaultChannel || 'general')
         : 'general';
@@ -18118,6 +19022,7 @@ export function createApiServer(deps) {
               ws.send(JSON.stringify({ type: 'channel_history', messages: [] }));
             }
           } else if (parsed.type === 'user_message' && parsed.content) {
+            const chatReceivedAt = Date.now();
             const sub = clientSubs.get(ws);
             const projectId = parsed.project || sub?.project;
             const channelId = parsed.channel || sub?.channel;
@@ -18126,6 +19031,8 @@ export function createApiServer(deps) {
             assertSafeProjectId(projectId);
             assertSafeId(channelId, 'channel ID');
             if (!stateManager.getChannel(projectId, channelId)) { sendError('Channel not found'); return; }
+            const admission = stateManager.projectAdmission?.(projectId, { intent: 'interactive' });
+            if (admission?.allowed === false) { sendError('This project is outside its execution window or on hold'); return; }
             if (typeof parsed.content !== 'string' || parsed.content.length > 50000) {
               ws.send(JSON.stringify({ type: 'error', message: 'Message too long (max 50KB)' }));
               return;
@@ -18138,6 +19045,7 @@ export function createApiServer(deps) {
             }
             const speaker = userId === 'default' ? (config.operator?.name || 'operator') : userId;
             const wsThreadMeta = {
+              chatReceivedAt,
               replyTo: parsed.replyTo || null,
               replyToThreadId: parsed.replyToThreadId || null,
               mode: parsed.mode || null,
@@ -18171,6 +19079,10 @@ export function createApiServer(deps) {
               { type: 'project_created', project: stateManager.listProjects().find(p => p.id === parsed.id) },
               { userId }
             );
+            try {
+              const layout = stateManager.projectCatalog?.read();
+              if (layout) broadcast({ type: 'project_layout_changed', revision: layout.revision }, { unscopedOnly: true });
+            } catch (error) { log.warn('Project layout notification failed', { error: error.message }); }
           } else if (parsed.type === 'create_channel') {
             if (!parsed.project || !parsed.id) return;
             if (!authorizeMutation(`/api/projects/${parsed.project}/channels`, parsed.project)) return;

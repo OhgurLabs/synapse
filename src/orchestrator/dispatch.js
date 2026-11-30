@@ -1,3 +1,4 @@
+import { providerRouteAllowed } from './agent-interaction.js';
 /**
  * Dispatch — main user message handler and supporting utilities.
  *
@@ -30,6 +31,7 @@ import { initWriteInterception, setAdvisoryMode, getAdvisoryMode, interceptWrite
 import { AgentMemoryStore } from './agent-memory-store.js';
 import { MemoryRetrievalService } from './memory-retrieval-service.js';
 import { createChatProtocolDispatch } from './chat-protocol-dispatch.js';
+import { rosterAllowsAgentAnyRole } from '../roster.js';
 
 function getTraceId(span) {
   const traceId = span?.spanContext?.().traceId;
@@ -140,9 +142,10 @@ export function createDispatchSystem(deps) {
     getAgentResponse, isAgentCoolingDown: deps.isAgentCoolingDown, circuitBreaker,
   });
 
+  const dispatchRoot = depsConfig?.server?.projectDir || config.server.projectDir;
   initWriteInterception({
     advisoryMode: writeInterceptionConfig?.advisoryMode || false,
-    projectRoot: config.server.projectDir || '',
+    projectRoot: dispatchRoot || '',
     protectedPatterns: writeInterceptionConfig?.protectedPatterns,
     auditLogCallback: (auditEvent) => {
       events.emit('governance:write_blocked', auditEvent).catch(() => {});
@@ -150,7 +153,7 @@ export function createDispatchSystem(deps) {
   });
   log.info('Write interception middleware initialized', {
     advisoryMode: getAdvisoryMode(),
-    projectRoot: config.server.projectDir,
+    projectRoot: dispatchRoot,
   });
 
   function interceptStateManagerWrite(operation, filePath, context = {}) {
@@ -169,34 +172,36 @@ export function createDispatchSystem(deps) {
   }
 
   const dispatchLog = dispatchLogOverride || new DispatchLog({
-    dbPath: join(config.server.projectDir, '.synapse', 'projects', '_dispatch-log.sqlite'),
-    legacyJsonlPath: join(config.server.projectDir, '.synapse', 'projects', '_dispatch-log.jsonl'),
+    dbPath: join(dispatchRoot, '.synapse', 'projects', '_dispatch-log.sqlite'),
+    legacyJsonlPath: join(dispatchRoot, '.synapse', 'projects', '_dispatch-log.jsonl'),
   });
 
   // Initialize analytics signals store for routing weight signals
-  let analyticsSignalsStore = null;
-  try {
-    const timelineDbPath = config.timeline.dbPath.startsWith('/')
-      ? config.timeline.dbPath
-      : join(config.server.projectDir, config.timeline.dbPath);
-    analyticsSignalsStore = new AnalyticsSignalsStore({ dbPath: timelineDbPath });
-    log.info('Analytics signals store initialized', { dbPath: timelineDbPath });
-  } catch (err) {
-    log.warn('Failed to initialize analytics signals store, routing will proceed without signal-based weights', { error: err.message });
+  let analyticsSignalsStore = deps.analyticsSignalsStore;
+  if (analyticsSignalsStore === undefined) {
+    try {
+      const timelineDbPath = config.timeline.dbPath.startsWith('/')
+        ? config.timeline.dbPath
+        : join(dispatchRoot, config.timeline.dbPath);
+      analyticsSignalsStore = new AnalyticsSignalsStore({ dbPath: timelineDbPath });
+      log.info('Analytics signals store initialized', { dbPath: timelineDbPath });
+    } catch (err) {
+      log.warn('Failed to initialize analytics signals store, routing will proceed without signal-based weights', { error: err.message });
+    }
   }
 
   // Initialize category cost config store for per-category cost/quality tradeoff preferences
   const categoryCostConfigStore = new CategoryCostConfigStore(
-    join(config.server.projectDir, '.synapse', 'projects')
+    join(dispatchRoot, '.synapse', 'projects')
   );
 
   // Initialize provider cost store for configurable per-provider cost model
   const providerCostStore = new ProviderCostStore(
-    join(config.server.projectDir, '.synapse', 'projects')
+    join(dispatchRoot, '.synapse', 'projects')
   );
 
   const agentMemoryStore = new AgentMemoryStore(stateManager);
-  const memoryRetrievalService = new MemoryRetrievalService({
+  const memoryRetrievalService = deps.memoryRetrievalService || new MemoryRetrievalService({
     agentMemoryStore,
     getAgents: () => agents,
   });
@@ -276,7 +281,14 @@ export function createDispatchSystem(deps) {
     return { providerWeights, hasStaleness, staleProviders, freshnessMetadata };
   }
 
+  const pendingChannelChats = new Map();
+
   async function handleUserMessage(text, projectId, channelId, wsThreadMeta = {}, speaker = config.operator.name, userId = 'default') {
+    const intent = wsThreadMeta.intent ?? 'interactive';
+    const initialAdmission = stateManager.projectAdmission?.(projectId, { intent });
+    if (initialAdmission?.allowed === false) return;
+    const receipt = { t0: wsThreadMeta.chatReceivedAt ?? Date.now() };
+    wsThreadMeta = { ...wsThreadMeta, chatReceipt: receipt, intent };
     const trimmed = text.trim().toLowerCase();
 
     // /execute forces execution mode on directed segments
@@ -313,6 +325,7 @@ export function createDispatchSystem(deps) {
 
     let threadId = resolution.threadId;
     let threadLabel = null;
+    let taskThread = false;
 
     // Create new thread if needed
     if (resolution.isNew && threadId) {
@@ -333,6 +346,7 @@ export function createDispatchSystem(deps) {
       const thread = stateManager.getThread(projectId, threadId);
       if (thread) {
         threadLabel = thread.label;
+        taskThread = !!thread.taskId;
         const { keywords, anchorKeywords } = updateThreadKeywords(thread, text);
         const participants = new Set(thread.participants || []);
         participants.add(speaker);
@@ -344,17 +358,15 @@ export function createDispatchSystem(deps) {
       }
     }
 
-    // Resolve campaignId from thread (if thread belongs to a task in a campaign)
-    let campaignId = null;
-    if (threadId && taskManager) {
-      const task = taskManager.listTasks(projectId).find(t => t.threadId === threadId);
-      if (task) campaignId = task.campaignId;
-    }
-
     // Record user message
     const userMsg = addMessage(projectId, channelId, speaker, text, 'message', {
       threadId, replyTo: wsThreadMeta.replyTo || null, userId,
+      onBroadcast: () => { receipt.t_echo = Date.now(); },
     });
+
+    // Resolve campaignId from thread (if thread belongs to a task in a campaign)
+    const linkedTask = threadId && taskManager?.listTasks(projectId).find(t => t.threadId === threadId);
+    const campaignId = linkedTask?.campaignId ?? null;
 
     // No-eligible-agents guard (Block #30). A fresh user with a failed agent
     // (e.g. ENOENT on the wrong CLI binary) types `hello` and gets silence —
@@ -402,6 +414,10 @@ export function createDispatchSystem(deps) {
 
     // Cross-reference detection
     const crossRef = parseCrossReference(text, stateManager);
+    if (crossRef && wsThreadMeta.authIdentity?.scopedProjectId && crossRef.project !== projectId) {
+      addMessage(projectId, channelId, 'System', 'This token is scoped to this project.', 'system', { threadId });
+      return;
+    }
 
     // Channel routing — if user says "respond in #audit", route output there
     const routeChannel = parseChannelRoute(text);
@@ -512,7 +528,11 @@ export function createDispatchSystem(deps) {
     // reason; commit 7d0dbfd9 (2026-04-12) reverted that move and reintroduced
     // the latent bug. Surfaced 2026-05-31 when a directed @agent execution
     // message hit the chat dispatch path.
-    const threadMeta = { threadId, threadLabel, replyTo: userMsg.id, parentSpanContext: null };
+    const interactiveChat = !forceExecute && !taskThread && !linkedTask && !wsThreadMeta.steer;
+    const threadMeta = {
+      threadId, threadLabel, replyTo: userMsg.id, parentSpanContext: null, interactiveChat, intent,
+      chatReceipt: receipt, _explicitlyAddressed: mentioned.length > 0,
+    };
 
     // --- Execution mode detection ---
     const firstDirectedText = Object.values(directed)[0] || '';
@@ -527,7 +547,7 @@ export function createDispatchSystem(deps) {
       }
 
       if (Object.keys(executionTasks).length > 0) {
-        const execStats = await dispatchExecution(executionTasks, forceExecute, projectId, targetChannel, threadId, threadLabel, userMsg, userId, threadMeta.parentSpanContext);
+        const execStats = await dispatchExecution(executionTasks, forceExecute, projectId, targetChannel, threadId, threadLabel, userMsg, userId, threadMeta.parentSpanContext, intent);
 
         // --- Outcome tracking for execution mode (moved outside performanceStore guard) ---
         if (execStats) {
@@ -611,6 +631,46 @@ export function createDispatchSystem(deps) {
     // threadMeta is declared earlier (above the execution-dispatch branch)
     // to avoid the TDZ that fires when hasDirectedSegments path reaches it.
 
+    const routing = {
+      text, projectId, targetChannel, wsThreadMeta, userId, mentioned, directed, broadcastText, hasMentions,
+      activeConstraints, campaignId, threadId, threadMeta, userMsg, crossRef, interactiveChat, receipt,
+    };
+    if (!interactiveChat || wsThreadMeta.chatReceivedAt == null) return routeChat(routing);
+
+    // Keep channel turns ordered while the WebSocket intake queue keeps echoing.
+    // Future operator lines are already on disk and must stay out of this prompt.
+    const key = JSON.stringify([projectId, targetChannel]);
+    const pending = pendingChannelChats.get(key) || { ids: new Set(), tail: Promise.resolve() };
+    pendingChannelChats.set(key, pending);
+    pending.ids.add(userMsg.id);
+    threadMeta.excludeMessage = id => pending.ids.has(id);
+    const status = status => broadcastToChannel(projectId, targetChannel, {
+      type: 'status', status, turnId: userMsg.id, threadId,
+    });
+    status('thinking');
+    receipt.t_thinking ??= Date.now();
+    pending.tail = pending.tail.then(async () => {
+      receipt.startedAt = Date.now();
+      if (stateManager.getProject(projectId)) await routeChat(routing);
+    }).catch(error => {
+      log.error('Channel chat routing failed', { projectId, channelId: targetChannel, error: error.message });
+      addMessage(projectId, targetChannel, 'System', 'The chat turn could not finish.', 'system', { threadId });
+    }).finally(() => {
+      pending.ids.delete(userMsg.id);
+      if (!pending.ids.size) pendingChannelChats.delete(key);
+      status('idle');
+      if (receipt.thinkingAgent) {
+        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: receipt.thinkingAgent, status: 'idle' });
+      }
+    }).catch(error => {
+      log.error('Could not finish queued chat turn', { projectId, channelId: targetChannel, error: error.message });
+    });
+  }
+
+  async function routeChat({
+    text, projectId, targetChannel, wsThreadMeta, userId, mentioned, directed, broadcastText, hasMentions,
+    activeConstraints, campaignId, threadId, threadMeta, userMsg, crossRef, interactiveChat, receipt,
+  }) {
     // --- Directed routing ---
     const modeOverride = wsThreadMeta.mode || null;
 
@@ -618,22 +678,38 @@ export function createDispatchSystem(deps) {
       const _rank = (text) => rankAgentsByRelevance(text, () => agents);
       const effectivePerformanceStore = config.orchestrator.dynamicRoutingEnabled ? performanceStore : null;
 
-      // Load provider weights from analytics signals and weight overrides
-      const { providerWeights, hasStaleness, staleProviders, freshnessMetadata } = await loadProviderWeights();
+      const projectRosterSpec = stateManager.getProject(projectId)?.agents ?? null;
+      const directAgent = mentioned.length === 1 ? agents[mentioned[0]] : null;
+      const directSolo = interactiveChat && (!modeOverride || modeOverride === 'solo') && directAgent &&
+        (!directAgent._status || directAgent._status === 'active') && !isAgentPaused(mentioned[0]) &&
+        rosterAllowsAgentAnyRole(projectRosterSpec, mentioned[0], directAgent) &&
+        providerRouteAllowed(stateManager, projectId, directAgent, threadMeta.intent) &&
+        (!Object.keys(directed).length || !isExecutionIntent(text)) &&
+        !/(^|\s)@(everyone|all)\b/i.test(text);
 
-      // Pre-classify message to determine task category for cost coefficient lookup
-      const preClassification = classifyMessage(text, mentioned, agents);
-      const taskCategory = preClassification?.type || null;
-      const categoryConfig = (taskCategory ? await categoryCostConfigStore.get(taskCategory) : null) ?? { costCoefficient: config.router.cost_weight };
-
-      // Load provider costs for cost-aware routing
-      const providerCosts = await providerCostStore.getCosts();
+      // Explicit Solo selects its addressed seat without cost or weight lookups.
+      let providerWeights, hasStaleness, staleProviders, freshnessMetadata, providerCosts, categoryConfig;
+      if (directSolo) {
+        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: mentioned[0], status: 'thinking' });
+        receipt.t_thinking ??= Date.now();
+        receipt.thinkingAgent = mentioned[0];
+      } else {
+        const category = classifyMessage(text, mentioned, agents)?.type;
+        const [weights, costs, categoryCosts] = await Promise.all([
+          loadProviderWeights(), providerCostStore.getCosts(), category ? categoryCostConfigStore.get(category) : null,
+        ]);
+        ({ providerWeights, hasStaleness, staleProviders, freshnessMetadata } = weights);
+        providerCosts = costs;
+        categoryConfig = categoryCosts;
+      }
 
       // Build routing config with provider weights, staleness metadata, cost coefficient, and cost map
       const routingConfig = {
+        intent: threadMeta.intent,
+        isRouteAllowed: (_id, agent, intent) => providerRouteAllowed(stateManager, projectId, agent, intent),
         floorWeight: config.router.floorWeight,
         sensitivityThreshold: config.router.sensitivityThreshold,
-        costCoefficient: categoryConfig.costCoefficient,
+        costCoefficient: categoryConfig?.costCoefficient ?? config.router.cost_weight,
         // #105: operator rank overrides performance weighting downstream in
         // weightedPerformanceSelect. Rides routingConfig exactly like
         // providerWeights - the signal it takes precedence over.
@@ -650,8 +726,7 @@ export function createDispatchSystem(deps) {
         } : null,
       };
 
-      const projectRosterSpec = stateManager.getProject(projectId)?.agents ?? null;
-      const plan = buildRoutingPlan(text, mentioned, directed, agents, deps.isAgentCoolingDown, _rank, modeOverride, effectivePerformanceStore, activeConstraints, routingConfig, circuitBreaker, projectRosterSpec);
+      const plan = buildRoutingPlan(text, mentioned, directSolo ? {} : directed, agents, deps.isAgentCoolingDown, _rank, modeOverride, effectivePerformanceStore, activeConstraints, routingConfig, circuitBreaker, projectRosterSpec);
 
       if (plan) {
         const modeSource = plan.autoClassified ? 'auto' : 'user';
@@ -676,8 +751,9 @@ export function createDispatchSystem(deps) {
         // speaks for itself in conversationLoop's rounds.
         if (plan.mode === 'council') {
           await conversationLoop(
-            plan.participants, text, projectId, targetChannel, threadMeta, crossRef,
-            plan.budget, hasMentions, directed, broadcastText, userMsg,
+            plan.participants, text, projectId, targetChannel,
+            { ...threadMeta, chatMode: 'council', invitedSeats: mentioned }, crossRef,
+            plan.budget, hasMentions, Object.keys(directed).length > 1 ? directed : {}, broadcastText, userMsg,
             userId
           );
           return;
@@ -744,13 +820,17 @@ export function createDispatchSystem(deps) {
           inputs: text,
         };
 
-        // Retrieve agent memories with relevance ranking and caching
-        const agentIdForMemory = plan.primary;
-        const retrievedMemories = await memoryRetrievalService.getRelevantMemories(agentIdForMemory, {
-          maxResults: 10,
-          recencyHours: 72,
-        });
-        log.debug('Retrieved agent memories for dispatch', { agentId: agentIdForMemory, memoryCount: retrievedMemories.length, memories: retrievedMemories.map(m => m.id) });
+        if (plan.mode === 'solo' && interactiveChat && receipt.thinkingAgent !== plan.primary) {
+          broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: plan.primary, status: 'thinking' });
+          receipt.t_thinking ??= Date.now();
+          receipt.thinkingAgent = plan.primary;
+        }
+        if (plan.mode === 'solo' && stateManager.getProjectContextConfig?.(projectId)?.memory?.enabled === true) {
+          const memories = await memoryRetrievalService.getRelevantMemories(plan.primary, {
+            maxResults: 10, recencyHours: 72,
+          });
+          log.debug('Retrieved agent memories for dispatch', { agentId: plan.primary, memoryCount: memories.length });
+        }
 
         // Wire steer metadata into audit record for timeline traceability
         if (wsThreadMeta.steer) {
@@ -834,10 +914,11 @@ export function createDispatchSystem(deps) {
         if (dispatchSpan) {
           const durationMs = Date.now() - dispatchStartTime;
           dispatchSpan.setAttribute('durationMs', durationMs);
-          dispatchSpan.setAttribute('success', true);
+          const success = stats.length > 0 && stats.every(turn => turn.success);
+          dispatchSpan.setAttribute('success', success);
           dispatchSpan.setAttribute('selectionReason', primarySelection?.reason || 'explicit_mention');
           dispatchSpan.setAttribute('weights', JSON.stringify(weights));
-          endSpan(dispatchSpan, { success: true });
+          endSpan(dispatchSpan, { success });
         }
 
         // --- Persist cost events for router-based dispatch ---

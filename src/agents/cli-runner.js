@@ -9,19 +9,31 @@
 // docs/byoh-harness-descriptors.md (to be written) for the full design
 // and the 3-agent / 3-round deliberation that converged on it.
 
+import { StringDecoder } from 'node:string_decoder';
 import { spawn } from 'child_process';
+import { existsSync } from 'fs';
+import { isAbsolute, join } from 'path';
 import { buildPrlimitSpawn } from '../sandbox.js';
 import globalConfig from '../config.js';
 import { ResponseObject } from './token-parsing.js';
 import { toProviderError } from '../utils/provider-error.js';
 import { executeWithNetworkResilience } from './network-resilience.js';
 import { resolveBinary } from './resolve-bin.js';
-import { parseResponse } from './response-parsers.js';
+import { createStdoutPreview, parseResponse } from './response-parsers.js';
+import { getOmpRpcPool, warmFingerprintFor } from './omp-rpc-pool.js';
 import { backendKeyFor } from '../provider-capabilities.js';
 import { readTokens } from './token-readers.js';
 import { loadRoutingPolicy, assertGeminiTransport } from './routing-policy.js';
 
 const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
+
+// These flags can choose another thread or override chat's tool boundary.
+const CHAT_CONFLICTING_FLAGS = {
+  claude: /^(?:--(?:continue|resume|fork-session|session-id|from-pr|teleport|remote|mcp-config|strict-mcp-config|tools|allowed-?tools|dangerously-skip-permissions|permission-mode|chrome|output-format)|-[cr])(?:=|$)/i,
+  codex: /^(?:--(?:last|all|sandbox|dangerously-bypass-approvals-and-sandbox|full-auto|remote|trust)|-s)(?:=|$)/,
+  omp: /^(?:--(?:continue|resume|restore|from-claude|from-codex|tools|mode)|-[cr])(?:=|$)/,
+  grok: /^(?:--(?:continue|resume|fork-session|session-id|tools|allowed-?tools|always-approve|permission-mode|output-format)|-[crs])(?:=|$)/i,
+};
 
 /**
  * Build the argv array from descriptor + dispatch parameters.
@@ -35,10 +47,27 @@ const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
  */
 export function buildArgs(desc, message, model, extraCliArgs, options, harnessOptions) {
   const args = [];
+  const cont = desc.continuation;
+  const chatOnly = options.chatOnly === true && options.noTools === true && !options.isVerbatim;
+  const scoped = chatOnly && cont?.chat && options.scopedChatSession;
+  const resume = scoped && options.resumeSession && options.sessionId;
 
   if (desc.subcommand) args.push(desc.subcommand);
+  if (resume && cont.resumeSubcommand) args.push(cont.resumeSubcommand);
   if (Array.isArray(desc.outputFormatArgs) && desc.outputFormatArgs.length > 0) {
-    args.push(...desc.outputFormatArgs);
+    let outputFormatArgs = desc.outputFormatArgs.filter(arg => !scoped || arg !== cont.ephemeralFlag);
+    // grok chat streaming re-declares --output-format via chatStreamingArgs;
+    // drop the descriptor's default pair so the flag is never duplicated.
+    if (chatOnly && desc.id === 'grok' && options.onDelta && Array.isArray(desc.chatStreamingArgs) && desc.chatStreamingArgs.length > 0) {
+      const kept = [];
+      for (let i = 0; i < outputFormatArgs.length; i++) {
+        if (outputFormatArgs[i] === '--output-format' && outputFormatArgs[i + 1] === 'json') { i++; continue; }
+        if (/^--output-format=json$/i.test(outputFormatArgs[i])) continue;
+        kept.push(outputFormatArgs[i]);
+      }
+      outputFormatArgs = kept;
+    }
+    args.push(...outputFormatArgs);
   }
 
   if (model && desc.modelFlag && !shouldOmitModel(desc, model)) {
@@ -51,8 +80,17 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
 
   // Optional flags from harnessOptions (descriptor declares which keys)
   const hOpts = harnessOptions || {};
+  const cliArgs = Array.isArray(extraCliArgs) ? extraCliArgs : [];
+  const explicitThinking = cliArgs.some(arg => /^--thinking(?:=|$)/.test(arg));
   for (const flagSpec of (desc.optionalFlags || [])) {
-    const v = hOpts[flagSpec.sourceKey] ?? options[flagSpec.sourceKey];
+    if (chatOnly && flagSpec.sourceKey === 'tools') continue;
+    if (chatOnly && flagSpec.sourceKey === 'thinking' && explicitThinking) continue;
+    // Precedence: in chatOnly mode the PER-DISPATCH option wins (chat sets
+    // thinking per local/cloud policy — the harness default must not
+    // override it); outside chat the persistent harness option wins.
+    const v = chatOnly
+      ? (flagSpec.sourceKey === 'noTools' ? true : (options[flagSpec.sourceKey] ?? hOpts[flagSpec.sourceKey]))
+      : (hOpts[flagSpec.sourceKey] ?? options[flagSpec.sourceKey]);
     if (v == null || v === false || v === '') continue;
     args.push(flagSpec.flag);
     if (typeof v === 'string') args.push(v);
@@ -62,34 +100,51 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
 
   // Bypass permissions flag (default true, can be turned off in options)
   const bypass = options.bypassPermissions ?? hOpts.bypassPermissions ?? desc.capabilities?.supportsBypassPermissions ?? false;
-  if (bypass && desc.bypassPermissionsFlag) {
+  if (!chatOnly && bypass && desc.bypassPermissionsFlag) {
     args.push(desc.bypassPermissionsFlag);
   }
 
   // Chrome support (claude-specific historically; descriptor-driven now)
-  if ((options.chrome || hOpts.chrome) && desc.chromeFlag) {
+  if (!chatOnly && (options.chrome || hOpts.chrome) && desc.chromeFlag) {
     args.push(desc.chromeFlag);
   }
 
-  // Session continuation. Placed before operator cliArgs so an operator can
-  // still override, and before the message because several CLIs treat the
-  // prompt as positional-last.
+  // Session continuation precedes the prompt. Chat rejects conflicting
+  // operator flags so only the thread-scoped ID can be resumed.
   //
   // 'session-id-provided' means WE generate the id: idFlag on the first call of
   // a task series, resumeFlag on every later one. options.sessionId absent means
   // "no continuation for this dispatch", which is the safe default and exactly
   // what a verbatim campaign, a model change, or a missing prior session all
   // reduce to -- the caller decides, this only renders the decision.
-  const cont = desc.continuation;
-  if (cont && cont.strategy === 'session-id-provided' && options.sessionId) {
+  if (cont && cont.strategy === 'session-id-provided' && options.sessionId && (!chatOnly || scoped)) {
     const flag = options.resumeSession ? cont.resumeFlag : cont.idFlag;
     if (flag) args.push(flag, String(options.sessionId));
+  } else if (resume && cont.resumeFlag) {
+    args.push(cont.resumeFlag, String(options.sessionId));
   }
 
-  // Operator-supplied cliArgs are last before message
-  if (Array.isArray(extraCliArgs) && extraCliArgs.length > 0) {
-    args.push(...extraCliArgs);
+  const conflictingFlags = chatOnly && Object.hasOwn(CHAT_CONFLICTING_FLAGS, desc.id) && CHAT_CONFLICTING_FLAGS[desc.id];
+  if (conflictingFlags && cliArgs.some(arg => arg === '--' || conflictingFlags.test(arg))) {
+    throw new Error('Agent CLI arguments conflict with chat session or tool settings');
   }
+  args.push(...cliArgs);
+
+  if (chatOnly && desc.id === 'claude') {
+    args.push('--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools=');
+  }
+  if (chatOnly && desc.id === 'codex') {
+    args.push('-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'mcp_servers={}');
+  }
+  if (chatOnly && desc.id === 'grok') {
+    // Chat threads must stay read-only and side-effect free: no session
+    // memory writes, no planning, no subagents, no web fetches.
+    args.push('--no-memory', '--no-plan', '--no-subagents');
+    if (!args.includes('--disable-web-search')) args.push('--disable-web-search');
+  }
+
+  if (chatOnly && options.onDelta && desc.chatStreamingArgs) args.push(...desc.chatStreamingArgs);
+  if (resume && cont.resumeSubcommand) args.push('--', String(options.sessionId));
 
   // The message itself
   if (desc.promptMode === 'flag') {
@@ -110,6 +165,25 @@ function shouldOmitModel(desc, model) {
   return false;
 }
 
+// Warm workers can only be worth their keep when the binary actually exists.
+// Bare command names are resolved against PATH (cached); anything path-like
+// is checked directly. A missing binary skips the warm path so the one-shot
+// dispatch — and its synchronous listener attachment — stays untouched.
+const _bareBinaryCache = new Map();
+function warmBinaryReady(cliPath) {
+  if (!cliPath || typeof cliPath !== 'string') return false;
+  if (isAbsolute(cliPath) || cliPath.includes('/')) {
+    try { return existsSync(cliPath); } catch { return false; }
+  }
+  if (_bareBinaryCache.has(cliPath)) return _bareBinaryCache.get(cliPath);
+  let found = false;
+  for (const dir of String(process.env.PATH || '').split(':').filter(Boolean)) {
+    try { if (existsSync(join(dir, cliPath))) { found = true; break; } } catch { /* unreadable dir */ }
+  }
+  _bareBinaryCache.set(cliPath, found);
+  return found;
+}
+
 /**
  * Build the environment passed to the spawn. Starts from process.env,
  * deletes anything in descriptor.envDelete, and injects baseUrl if the
@@ -120,6 +194,21 @@ export function buildEnv(baseEnv, desc, agentBaseUrl) {
   for (const k of (desc.envDelete || [])) delete env[k];
   if (desc.baseUrlEnv && agentBaseUrl) env[desc.baseUrlEnv] = agentBaseUrl;
   return env;
+}
+
+function observeChatOutput(child, desc, options, limit) {
+  if (!options.onChatMark && !options.onDelta) return null;
+  child.once('spawn', () => options.onChatMark?.('t_spawn'));
+  const preview = options.onDelta && createStdoutPreview(desc.responseSource, options.onDelta, limit);
+  child.stdout?.once('data', () => options.onChatMark?.('t_first_byte'));
+  if (preview) child.stdout?.on('data', chunk => {
+    if (!options.signal?.aborted) preview.write(chunk);
+  });
+  return new Promise(resolve => child.once('close', () => {
+    if (!options.signal?.aborted) preview?.end();
+    options.onChatMark?.('t_close');
+    resolve();
+  }));
 }
 
 /**
@@ -144,6 +233,7 @@ export class CliAgent {
     this.cliArgs = config.cliArgs || [];
     this.harnessOptions = config.harnessOptions || {};
     this.baseUrl = config.baseUrl || null;
+    this.backend = config.backend || null;
     this.apiKeyEnv = config.apiKeyEnv || null;
 
     this._defaultCliPath = this.cliPath;
@@ -158,6 +248,9 @@ export class CliAgent {
   async send(message, workingDir = null, options = {}) {
     assertGeminiTransport(this, loadRoutingPolicy(globalConfig.server.projectDir));
     const desc = this.descriptor;
+    const responseSource = options.chatOnly && options.noTools && options.onDelta && !options.isVerbatim
+      ? desc.chatResponseSource || desc.responseSource : desc.responseSource;
+    const responseDescriptor = responseSource === desc.responseSource ? desc : { ...desc, responseSource };
     const env = buildEnv(process.env, desc, this.baseUrl);
     const args = buildArgs(desc, message, this.model, this.cliArgs, options, this.harnessOptions);
     const cliPath = this.cliPath || this._defaultCliPath;
@@ -193,20 +286,115 @@ export class CliAgent {
       } catch (e) { /* never throw from trace */ }
     }
 
-    return executeWithNetworkResilience(
-      () => {
-        options.signal?.throwIfAborted();
-        return this.sandbox
-          ? this._sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options)
-          : this._sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options);
-      },
-      { provider: this.provider },
-    );
+    const sendOnce = () => {
+      options.signal?.throwIfAborted();
+      return this.sandbox
+        ? this._sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, responseDescriptor)
+        : this._sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options, responseDescriptor);
+    };
+    if (this._warmOmpEligible(options)) {
+      return this._sendWarmOmp(message, workingDir, options, sendOnce);
+    }
+    return options.chatOnly ? sendOnce() : executeWithNetworkResilience(sendOnce, { provider: this.provider });
   }
 
-  _sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options = {}) {
+  /**
+   * Warm omp RPC workers are eligible only for the narrow chat fast-path:
+   * omp descriptor, chatOnly + noTools, non-verbatim, unsealed thread with a
+   * chat scope, no operator CLI args to conflict with the RPC mode, and the
+   * pool not opted out via config.
+   */
+  _warmOmpEligible(options) {
+    return this.descriptor?.id === 'omp' &&
+      options.chatOnly === true &&
+      options.noTools === true &&
+      !options.isVerbatim &&
+      !options.sealed &&
+      Boolean(options.chatScope) &&
+      (!Array.isArray(this.cliArgs) || this.cliArgs.length === 0) &&
+      globalConfig.agents?.warmOmpChatWorkers !== false &&
+      warmBinaryReady(this.cliPath || this._defaultCliPath);
+  }
+
+  /**
+   * Run a chat turn on a warm omp RPC worker. Startup/RPC failures before any
+   * delta streamed fall back transparently to the one-shot CLI dispatch —
+   * UNLESS the caller collapsed its prompt for a warm session
+   * (options.warmHit): a one-shot spawn would answer that context-free prompt,
+   * so the error is rethrown with err.rebuildContext instead and the caller
+   * retries from the full context. Returns a promise with .abort(), matching
+   * the one-shot paths.
+   */
+  _sendWarmOmp(message, workingDir, options, sendOnce) {
+    const chatScope = options.chatScope;
+    const dispatchId = options.dispatchId || null;
+    const campaignId = options.campaignId || null;
     const startTime = Date.now();
-    const desc = this.descriptor;
+    const pending = getOmpRpcPool().chat({
+      agentId: chatScope.agentId ?? this.name,
+      projectId: chatScope.projectId,
+      channelId: chatScope.channelId,
+      threadId: chatScope.threadId ?? null,
+      model: this.model,
+      // Same precedence buildArgs applies in chatOnly mode (per-dispatch
+      // option, then the harness option), so the worker's --thinking matches
+      // the one-shot dispatch it stands in for — including under
+      // SYNAPSE_CLOUD_CHAT_THINKING=inherit, where options.thinking is unset.
+      thinking: options.thinking ?? this.harnessOptions?.thinking ?? null,
+      cwd: workingDir || this.projectDir,
+      fingerprint: warmFingerprintFor(this),
+      expectWarm: options.warmHit === true,
+      expectedWorkerId: options.expectedWorkerId ?? null,
+      binary: this.cliPath || this._defaultCliPath,
+      env: buildEnv(process.env, this.descriptor, this.baseUrl),
+      message,
+      onDelta: options.onDelta,
+      onChatMark: options.onChatMark,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      sandbox: this.sandbox,
+      provider: this.provider,
+      backend: backendKeyFor(this),
+      defaultBackend: backendKeyFor(this) ? 'local-gpu' : null,
+      sandboxLimits: options.sandboxLimits || this._sandboxLimits || null,
+    });
+    const result = pending.then(
+      (r) => {
+        const durationMs = Date.now() - startTime;
+        this._recordLatency(dispatchId, durationMs, true, campaignId);
+        this._logDispatchEvent(dispatchId, true, durationMs, null, campaignId).catch(() => {});
+        return new ResponseObject({
+          text: r.text,
+          inputTokens: r.usage?.input ?? null,
+          outputTokens: r.usage?.output ?? null,
+          model: this.model,
+          provider: this.provider,
+          confidence: null,
+          sessionId: null,
+        });
+      },
+      (err) => {
+        if (err && err.fallbackToCli && !options.signal?.aborted) {
+          if (options.warmHit === true) {
+            err.rebuildContext = true;
+          } else {
+            return sendOnce(); // transparent one-shot fallback (it records its own dispatch)
+          }
+        }
+        const durationMs = Date.now() - startTime;
+        this._recordLatency(dispatchId, durationMs, false, campaignId);
+        this._logDispatchEvent(dispatchId, false, durationMs, err?.message || String(err), campaignId).catch(() => {});
+        throw err;
+      }
+    );
+    result.abort = () => {
+      try { pending.abort?.(); } catch { /* already settled */ }
+    };
+    return result;
+  }
+
+  _sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options = {}, desc = this.descriptor) {
+    const startTime = Date.now();
 
     const promise = new Promise((resolve, reject) => {
       let actualCmd = cliPath;
@@ -240,6 +428,7 @@ export class CliAgent {
         detached: true,
       });
       this.activeChildren.add(child);
+      observeChatOutput(child, desc, options);
       let onAbort = null;
       let timeoutHandle = null;
       const effectiveTimeoutMs = options?.isVerbatim ? null : (
@@ -270,15 +459,19 @@ export class CliAgent {
 
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', (d) => stdout += d);
+      const stdoutDecoder = new StringDecoder('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (d) => stdout += stdoutDecoder.write(d));
       child.stderr.on('data', (d) => stderr += d);
 
       child.on('close', (code, signal) => {
+        stdout += stdoutDecoder.end();
         if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
         const durationMs = Date.now() - startTime;
 
+        if (options.signal?.aborted) return reject(options.signal.reason);
         let parsed;
         try {
           parsed = parseResponse({ stdout, stderr }, desc);
@@ -289,7 +482,7 @@ export class CliAgent {
         }
 
         // Exit-code handling per descriptor
-        const lenient = desc.exitCodeBehavior === 'lenient-if-parsed';
+        const lenient = !options.chatOnly && desc.exitCodeBehavior === 'lenient-if-parsed';
         if (code !== 0 && (!lenient || (!parsed.text && !parsed.error))) {
           const detail = parsed.error || stderr.trim();
           const errorMessage = detail ? `exit ${code}: ${detail}` : `exit ${code}`;
@@ -298,7 +491,7 @@ export class CliAgent {
           return reject(toProviderError(errorMessage, { provider: this.provider, exitCode: code, signal: signal ?? null }));
         }
 
-        if (parsed.error && !parsed.text) {
+        if (parsed.error && (!parsed.text || options.chatOnly)) {
           this._recordLatency(dispatchId, durationMs, false, campaignId);
           this._logDispatchEvent(dispatchId, false, durationMs, parsed.error, campaignId).catch(() => {});
           return reject(toProviderError(parsed.error, { provider: this.provider }));
@@ -354,7 +547,7 @@ export class CliAgent {
     return promise;
   }
 
-  async _sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options) {
+  async _sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, desc = this.descriptor) {
     // The existing sandbox.spawn API doesn't accept stdin/heredoc — for
     // sandboxed dispatch we fall back to non-heredoc spawn. opencode's
     // heredoc-via-sh path also works through the sandbox because the
@@ -370,14 +563,16 @@ export class CliAgent {
       actualArgs = ['-c', shellCmd];
     }
 
-    const { child, promise, abort } = this.sandbox.spawn(actualCmd, actualArgs, {
+    const backend = backendKeyFor(this);
+    const { child, promise, abort, stdout: stdoutBuffer } = this.sandbox.spawn(actualCmd, actualArgs, {
       cwd: workingDir || this.projectDir,
       env,
     }, {
       agent: this.name,
       agentId: options.chatAgentId,
       provider: this.provider,
-      backend: backendKeyFor(this),
+      backend,
+      defaultBackend: backend ? 'local-gpu' : null,
       taskId: options.taskId,
       kind: options.probe ? 'probe' : (options.chatAgentId ? 'chat' : null),
       maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : (options.timeoutMs || this._timeout || null)),
@@ -387,7 +582,6 @@ export class CliAgent {
     const dispatchId = options.dispatchId || null;
     const campaignId = options.campaignId || null;
     const startTime = Date.now();
-    const desc = this.descriptor;
 
     if (!child) {
       const result = promise;
@@ -395,6 +589,7 @@ export class CliAgent {
       return result;
     }
     this.activeChildren.add(child);
+    const chatClose = observeChatOutput(child, desc, options, stdoutBuffer?.maxBytes);
     let sbTimeoutHandle = null;
     const sbEffectiveTimeoutMs = options?.isVerbatim ? null : (
       (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
@@ -419,7 +614,8 @@ export class CliAgent {
       }
     }
 
-    const resultPromise = promise.then(({ code, signal = null, stdout, stderr }) => {
+    const resultPromise = promise.then(async ({ code, signal = null, stdout, stderr }) => {
+      if (chatClose) await chatClose;
       if (sbTimeoutHandle) { clearTimeout(sbTimeoutHandle); sbTimeoutHandle = null; }
       this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
@@ -445,6 +641,7 @@ export class CliAgent {
         } catch (_) {}
       }
 
+      options.signal?.throwIfAborted();
       let parsed;
       try {
         parsed = parseResponse({ stdout: outStr, stderr: errStr }, desc);
@@ -454,7 +651,7 @@ export class CliAgent {
         throw toProviderError(`parse error: ${e.message}`, { provider: this.provider });
       }
 
-      const lenient = desc.exitCodeBehavior === 'lenient-if-parsed';
+      const lenient = !options.chatOnly && desc.exitCodeBehavior === 'lenient-if-parsed';
       if (code !== 0 && (!lenient || (!parsed.text && !parsed.error))) {
         const detail = parsed.error || errStr.trim();
         const errorMessage = detail ? `exit ${code}: ${detail}` : `exit ${code}`;
@@ -462,7 +659,7 @@ export class CliAgent {
         this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
         throw toProviderError(errorMessage, { provider: this.provider, exitCode: code, signal: signal ?? null });
       }
-      if (parsed.error && !parsed.text) {
+      if (parsed.error && (!parsed.text || options.chatOnly)) {
         this._recordLatency(dispatchId, durationMs, false, campaignId);
         this._logDispatchEvent(dispatchId, false, durationMs, parsed.error, campaignId).catch(() => {});
         throw toProviderError(parsed.error, { provider: this.provider });

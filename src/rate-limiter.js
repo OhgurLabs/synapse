@@ -73,11 +73,13 @@ export function createRateLimiter(config = {}) {
   function checkRequest(req, res, options = {}) {
     if (!enabled) return true;
 
-    // Health and OpenAPI endpoints exempt
+    // Health, OpenAPI, and dashboard assets are exempt.
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/api/health') return true;
       if (url.pathname === '/api/openapi.json') return true;
+      if (['GET', 'HEAD'].includes(req.method) &&
+          (url.pathname === '/' || /^\/(?:css|js|assets)\//.test(url.pathname) || /^\/favicon[^/]*$/.test(url.pathname))) return true;
     } catch { /* ignore parse errors */ }
 
     const scope = options.scope || 'api';

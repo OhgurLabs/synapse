@@ -170,7 +170,46 @@
       agentColors[a.name] = a.color;
       agentColors[a.name.toLowerCase()] = a.color;
     }
+    updateAgentsSummaryPill(agentList);
     refreshAgentHealth();
+  }
+
+  let lastPillList = null;
+  let lastPillBreaker = null;
+
+  function updateAgentsSummaryPill(entriesOrList, circuitBreaker) {
+    lastPillList = entriesOrList;
+    lastPillBreaker = circuitBreaker;
+    const pillBtn = document.getElementById('agents-status-pill');
+    const pill = document.getElementById('agents-pill-count');
+    if (!pill) return;
+    const list = Array.isArray(entriesOrList) ? entriesOrList : Object.values(entriesOrList || {});
+    if (!list.length) {
+      pill.textContent = 'Agents';
+      if (pillBtn) {
+        pillBtn.classList.remove('has-warning', 'has-danger');
+        pillBtn.title = 'No agents registered';
+      }
+      return;
+    }
+    const paused = list.filter(a => (a._status || a.status) === 'paused' || (a._status || a.status) === 'inactive').length;
+    const failed = list.filter(a => (a._status || a.status) === 'failed').length;
+    const live = list.filter(a => a.status === 'thinking' || a.status === 'executing').length;
+    const rateLimited = list.filter(a => typeof a.status === 'string' && (a.status.startsWith('rate_limited') || a.status.startsWith('fallback'))).length;
+    const cbOpen = circuitBreaker ? Object.values(circuitBreaker).filter(cb => cb?.state === 'OPEN').length : 0;
+    const ready = Math.max(0, list.length - paused - failed);
+    const parts = [`${ready}/${list.length}`];
+    if (live) parts.push(`${live} live`);
+    else if (paused === list.length) parts.push('paused');
+    if (cbOpen) parts.push(`${cbOpen} CB open`);
+    else if (rateLimited) parts.push(`${rateLimited} RL`);
+    // Phone header only has room for the compact count. Desktop keeps the full summary.
+    pill.textContent = window.innerWidth <= 768 ? `${ready}/${list.length}` : parts.join(' · ');
+    if (pillBtn) {
+      pillBtn.classList.toggle('has-danger', failed > 0 || cbOpen > 0);
+      pillBtn.classList.toggle('has-warning', !failed && !cbOpen && (rateLimited > 0 || paused === list.length));
+      pillBtn.title = `${ready} active, ${paused} paused/inactive, ${failed} failed${rateLimited ? `, ${rateLimited} rate-limited` : ''}${cbOpen ? `, ${cbOpen} circuit breaker(s) open` : ''}`;
+    }
   }
 
   let activeMenu = null;
@@ -265,6 +304,7 @@
       if (agentEntries.length > 0 && window.SynapseSettings?.updateAllPauseButton) {
         window.SynapseSettings.updateAllPauseButton(agentEntries.every(a => a.status === 'paused'));
       }
+      updateAgentsSummaryPill(agentEntries, health.circuitBreaker);
       // Alerts panel piggybacks on the same refresh cadence — its
       // refreshAlerts() previously had zero callers and rendered empty forever.
       window.SynapseHealth?.refreshAlerts?.();
@@ -776,6 +816,11 @@
       }
     }
 
+    const tierSelect = document.getElementById('agent-field-escalation-tier');
+    if (tierSelect) tierSelect.value = config.escalationTier || '';
+    const canConsult = document.getElementById('agent-field-can-consult');
+    if (canConsult) canConsult.checked = config.canConsult !== false;
+
     // Permissions checkboxes
     const permissionsGroup = document.getElementById('agent-permissions-group');
     if (permissionsGroup) {
@@ -1047,6 +1092,8 @@
       displayModel: document.getElementById('agent-field-displaymodel')?.value.trim() || null,
       color: document.getElementById('agent-field-color')?.value,
       role: document.getElementById('agent-field-role')?.value || null,
+      escalationTier: document.getElementById('agent-field-escalation-tier')?.value || null,
+      canConsult: document.getElementById('agent-field-can-consult') ? document.getElementById('agent-field-can-consult').checked : true,
       permissions: permissions.length > 0 ? permissions : null,
       denyActions: denyActions.length > 0 ? denyActions : null,
       skills: updateSkillsFromTags(),
@@ -1382,9 +1429,122 @@
 
   // --- Initialization ---
 
+  const rosterMarkers = new Map();
+
+  function moveIntoRoster(el, slot) {
+    if (!el || !slot || el.parentElement === slot) return;
+    if (!rosterMarkers.has(el)) {
+      const marker = document.createElement('span');
+      marker.hidden = true;
+      marker.className = 'roster-origin';
+      el.parentElement.insertBefore(marker, el);
+      rosterMarkers.set(el, marker);
+    }
+    slot.appendChild(el);
+  }
+
+  function closeMobileRoster() {
+    const roster = document.getElementById('mobile-agent-roster');
+    for (const [el, marker] of rosterMarkers) {
+      if (marker.parentElement) marker.parentElement.insertBefore(el, marker);
+      marker.remove();
+    }
+    rosterMarkers.clear();
+    if (roster) roster.hidden = true;
+    document.body.classList.remove('mobile-roster-open');
+    const pill = document.getElementById('agents-status-pill');
+    if (pill) pill.setAttribute('aria-expanded', 'false');
+  }
+
+  function openMobileRoster() {
+    if (window.innerWidth > 768) return;
+    const roster = document.getElementById('mobile-agent-roster');
+    const badgesSlot = document.getElementById('mobile-roster-badges');
+    const actions = document.getElementById('mobile-roster-actions');
+    if (!roster || !badgesSlot || !actions) return;
+    moveIntoRoster(document.getElementById('agent-badges'), badgesSlot);
+    for (const id of ['btn-all-pause', 'btn-add-agent', 'theme-toggle']) {
+      moveIntoRoster(document.getElementById(id), actions);
+    }
+    roster.hidden = false;
+    document.body.classList.add('mobile-roster-open');
+    const pill = document.getElementById('agents-status-pill');
+    if (pill) pill.setAttribute('aria-expanded', 'true');
+  }
+
+  function toggleMobileRoster() {
+    const roster = document.getElementById('mobile-agent-roster');
+    if (!roster) return;
+    if (window.innerWidth > 768) {
+      closeMobileRoster();
+      return;
+    }
+    if (roster.hidden) openMobileRoster();
+    else closeMobileRoster();
+  }
+
+  function syncPillForViewport() {
+    const pill = document.getElementById('agents-status-pill');
+    if (!pill) return;
+    const phone = window.innerWidth <= 768;
+    if (phone) {
+      pill.setAttribute('role', 'button');
+      pill.tabIndex = 0;
+      pill.setAttribute('aria-controls', 'mobile-agent-roster');
+      if (!pill.hasAttribute('aria-expanded')) pill.setAttribute('aria-expanded', 'false');
+    } else {
+      closeMobileRoster();
+      pill.removeAttribute('role');
+      pill.removeAttribute('tabindex');
+      pill.removeAttribute('aria-controls');
+      pill.removeAttribute('aria-expanded');
+    }
+    if (lastPillList) updateAgentsSummaryPill(lastPillList, lastPillBreaker);
+  }
+
+  function initMobileRoster() {
+    const pill = document.getElementById('agents-status-pill');
+    const roster = document.getElementById('mobile-agent-roster');
+    syncPillForViewport();
+    if (pill) {
+      pill.addEventListener('click', () => {
+        if (window.innerWidth <= 768) toggleMobileRoster();
+      });
+      pill.addEventListener('keydown', (e) => {
+        if (window.innerWidth > 768) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleMobileRoster();
+        }
+      });
+    }
+    if (roster) {
+      roster.addEventListener('click', (e) => {
+        if (e.target === roster) {
+          closeMobileRoster();
+          return;
+        }
+        if (e.target.closest('#btn-all-pause, #btn-add-agent, #theme-toggle, .agent-badge')) {
+          closeMobileRoster();
+        }
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('dialog[open], .modal-overlay.visible, .modal-base-overlay.visible')) return;
+      const open = document.getElementById('mobile-agent-roster');
+      if (open && !open.hidden) {
+        e.preventDefault();
+        closeMobileRoster();
+      }
+    });
+    window.addEventListener('resize', syncPillForViewport);
+  }
+
   function init() {
     badgesEl = document.getElementById('agent-badges');
     contextLabel = document.getElementById('context-label');
+    initMobileRoster();
 
     // Start health polling
     setInterval(refreshAgentHealth, 15000);
@@ -1437,6 +1597,7 @@
     get agentColors() { return agentColors; },
     get agentBadges() { return agentBadges; },
     get agentModels() { return agentModels; },
+    get agentProviders() { return agentProviders; },
     initAgentBadges,
     refreshAgentHealth,
     requestAgentAction,
@@ -1454,6 +1615,7 @@
     getAgentSettingsFormData,
     saveAgentSettings,
     closeAgentSettings,
+    closeMobileRoster,
     showFieldError,
     clearFieldError,
     clearAllFieldErrors,

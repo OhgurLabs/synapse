@@ -680,15 +680,20 @@ export class PrStore {
     if (!pr) throw new Error(`markMerged: PR ${prId} not found`);
     if (pr.status !== 'approved') throw new Error(`markMerged: PR ${prId} is ${pr.status}, not approved`);
 
-    // Codex R2: verify the approved-sha invariant
-    const latestApproval = [...pr.reviews].reverse().find(r => r.status === 'approved');
-    if (latestApproval && latestApproval.approvedSourceSha && currentSourceSha) {
-      if (latestApproval.approvedSourceSha !== currentSourceSha) {
+    // Codex R2: verify the approved-sha invariant. Stale approvals do not count.
+    // A live approval with a missing SHA fails closed instead of merging anyway.
+    const latestApproval = [...(pr.reviews || [])].reverse().find(r => r && r.status === 'approved' && !r.stale);
+    if (latestApproval && (!latestApproval.approvedSourceSha || !currentSourceSha || latestApproval.approvedSourceSha !== currentSourceSha)) {
+      if (!latestApproval.approvedSourceSha || !currentSourceSha) {
         throw new Error(
-          `markMerged: source HEAD ${currentSourceSha} does not match approved SHA ` +
-          `${latestApproval.approvedSourceSha}. New commits after approval invalidate it.`
+          `markMerged: approved source SHA is required before merge ` +
+          `(approved=${latestApproval.approvedSourceSha || 'none'}, current=${currentSourceSha || 'none'})`
         );
       }
+      throw new Error(
+        `markMerged: source HEAD ${currentSourceSha} does not match approved SHA ` +
+        `${latestApproval.approvedSourceSha}. New commits after approval invalidate it.`
+      );
     }
 
     pr.status = 'merged';

@@ -194,6 +194,7 @@ export class ScheduleManager {
   }
 
   _withCAS(projectId, mutator) {
+    this.stateManager.assertProjectCommittedWritable?.(projectId);
     for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
       const data = this.load(projectId);
       const oldVersion = data.version;
@@ -366,6 +367,28 @@ export class ScheduleManager {
     });
   }
 
+  skipMissed(projectId, now = new Date()) {
+    this._withCAS(projectId, data => {
+      const missed = data.schedules.filter(schedule => schedule.status === 'active' &&
+        schedule.nextFireAt && Date.parse(schedule.nextFireAt) <= now.getTime());
+      if (!missed.length) return null;
+      for (const schedule of missed) {
+        if (schedule.type === 'once') {
+          schedule.status = 'completed';
+          schedule.nextFireAt = null;
+        } else if (schedule.type === 'interval') {
+          schedule.nextFireAt = new Date(now.getTime() + schedule.intervalMs).toISOString();
+        } else {
+          const cron = parseCron(schedule.cron);
+          schedule.nextFireAt = (cron && nextCronFire(cron, now, schedule.timezone || null)?.toISOString()) || null;
+        }
+        schedule.updatedAt = now.toISOString();
+        this._logEvent(projectId, { event: 'schedule_missed_while_held', scheduleId: schedule.id });
+      }
+      return missed.length;
+    });
+  }
+
   // Get all schedules across all projects that are due to fire
   getDueSchedules() {
     const now = Date.now();
@@ -373,6 +396,7 @@ export class ScheduleManager {
     const projects = this.stateManager.listProjects();
 
     for (const proj of projects) {
+      if (this.stateManager.isProjectAdmittedForAutonomousWork?.(proj.id, now) === false) continue;
       const data = this.load(proj.id);
       for (const schedule of data.schedules) {
         if (schedule.status !== 'active') continue;
@@ -405,10 +429,14 @@ export function createSchedulerLoop(deps) {
     running = true;
 
     try {
+      const stateManager = scheduleManager.stateManager;
+      stateManager?.projectLifecycle?.advancePending();
+      stateManager?.providerQuotas?.tickAutoClaims?.();
+      const isAdmitted = (id, now) => stateManager?.isProjectAdmittedForAutonomousWork?.(id, now) !== false;
       const due = scheduleManager.getDueSchedules();
       for (const { projectId, schedule } of due) {
         try {
-          await fireSchedule(projectId, schedule);
+          if (isAdmitted(projectId)) await fireSchedule(projectId, schedule);
         } catch (err) {
           log.error('Schedule fire error', { projectId, scheduleId: schedule.id, error: err.message });
         }
@@ -425,9 +453,27 @@ export function createSchedulerLoop(deps) {
               loopId: armed.loopId,
               nowDate: new Date(),
               awaitExecution: false,
+              isAdmitted,
             });
           } catch (loopSchedErr) {
             log.error('Loop schedule tick error', { loopId: armed.loopId, error: loopSchedErr.message });
+          }
+        }
+        if (deps.loopEngine?.isRunAdmitted) {
+          const armedIds = new Set(armedLoops.map(({ loopId }) => loopId));
+          const pending = new Map();
+          const busy = new Set();
+          for (const run of deps.loopStore.listRuns()) {
+            const loopId = run.pin?.loopId;
+            if (!loopId || armedIds.has(loopId) || run.phase === 'terminal') continue;
+            if (run.phase !== 'queued') busy.add(loopId);
+            else if (!pending.has(loopId)) pending.set(loopId, run);
+          }
+          for (const [loopId, run] of pending) {
+            if (busy.has(loopId) || deps.loopStore.findUnresolvedEffectForLoop(loopId) || !deps.loopEngine.isRunAdmitted(run)) continue;
+            deps.loopEngine.executeRun(run.runId).catch(error => {
+              log.error('Queued Loop execution error', { loopId, runId: run.runId, error: error.message });
+            });
           }
         }
       }
@@ -441,6 +487,7 @@ export function createSchedulerLoop(deps) {
   async function fireSchedule(projectId, schedule) {
     log.info('Firing schedule', { projectId, scheduleId: schedule.id, type: schedule.type, title: schedule.title });
 
+    try {
     const action = schedule.action;
     const channel = schedule.channel || 'general';
 
@@ -504,8 +551,16 @@ export function createSchedulerLoop(deps) {
       }
     }
 
-    // Update fire record
-    scheduleManager.recordFire(projectId, schedule.id);
+    } finally {
+      // Record the fire even when dispatch throws, so the same slot is not
+      // retried on the next 30s tick. A recordFire failure must not hide the
+      // original dispatch error.
+      try {
+        scheduleManager.recordFire(projectId, schedule.id);
+      } catch (err) {
+        log.error('Failed to record schedule fire', { projectId, scheduleId: schedule.id, error: err.message });
+      }
+    }
   }
 
   function start() {
@@ -706,6 +761,7 @@ export function claimLoopOccurrence({
   nowDate = new Date(),
   createRunFn = null,
   maxScanMinutes = 60 * 24 * 31,
+  isAdmitted = () => true,
 } = {}) {
   if (!loopStore || !loopId) throw new Error('claimLoopOccurrence requires loopStore and loopId');
 
@@ -724,6 +780,9 @@ export function claimLoopOccurrence({
     if (!published || !schedDef) {
       return { claimed: false, reason: 'no_schedule_in_manifest', occurrences: [] };
     }
+
+    const projectId = published.manifest.scope?.projectId ?? null;
+    if (!isAdmitted(projectId, nowFloorMs)) return { claimed: false, reason: 'project_held', occurrences: [] };
 
     const tz = schedDef.timezone || instanceTimezone() || 'UTC';
     if (!isValidTimezone(tz)) {
@@ -808,7 +867,7 @@ export function claimLoopOccurrence({
       targetSlot = onTimeSlot;
       if (missedSlots.length > 0) coalescedSkipped.push(...missedSlots);
     } else if (missedSlots.length > 0) {
-      if (missedPolicy === 'catch-up-one') {
+      if (missedPolicy === 'catch-up-one' || missedPolicy === 'run-once-if-missed') {
         targetSlot = missedSlots[missedSlots.length - 1];
         if (missedSlots.length > 1) coalescedSkipped.push(...missedSlots.slice(0, -1));
       } else {
@@ -968,11 +1027,13 @@ export async function tickArmedLoopSchedule({
   nowDate = new Date(),
   executeOptions = {},
   awaitExecution = false,
+  isAdmitted = () => true,
 } = {}) {
   const claim = claimLoopOccurrence({
     loopStore,
     loopId,
     nowDate,
+    isAdmitted,
     createRunFn: loopEngine ? (a) => loopEngine.startRun(a) : null,
   });
 
@@ -996,7 +1057,8 @@ export async function tickArmedLoopSchedule({
     const busy = active.filter(r => r.phase !== 'queued');
     if (busy.length === 0) {
       const queued = loopStore.listQueuedRuns(loopId);
-      if (queued.length > 0) {
+      if (queued.length > 0 && isAdmitted(queued[0].provenance?.scope?.projectId ?? null, nowDate.getTime()) &&
+          loopEngine.isRunAdmitted?.(queued[0]) !== false) {
         dispatchedRunId = queued[0].runId;
         executionPromise = Promise.resolve()
           .then(() => loopEngine.executeRun(dispatchedRunId, executeOptions))

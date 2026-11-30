@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Synapse</title>
   <link rel="stylesheet" href="./css/theme.css">
   <link rel="stylesheet" href="./css/layout.css">
@@ -32,23 +32,36 @@
           <line x1="3" y1="15" x2="17" y2="15"></line>
         </svg>
       </button>
-      <h1>Synapse</h1>
-      <div id="budget-widget" class="budget-widget"></div>
+      <div class="wordmark-lockup">
+        <h1 class="wordmark">Synapse</h1>
+        <div id="context-label" class="header-breadcrumb" aria-label="Current project and channel"></div>
+      </div>
+    </div>
+    <div class="header-agents">
+      <div id="agents-status-pill" class="agents-status-pill" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="agents-pill-count">Agents</span>
+      </div>
+      <div class="agent-strip" id="agent-badges" aria-label="Agent status strip"></div>
     </div>
     <div class="header-status">
       <span id="conn-status" class="disconnected"><span class="dot"></span><span class="label">Connecting...</span></span>
-      <span id="context-label"></span>
+      <div id="budget-widget" class="budget-widget"></div>
     </div>
-    <div class="agent-strip" id="agent-badges"></div>
     <div class="header-right">
-      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Toggle theme"></button>
-      <div class="header-right-bottom">
-        <button class="btn-icon-header" id="btn-add-agent" title="Add Agent" aria-label="Add Agent">+</button>
-        <button class="btn-icon-header" id="btn-all-pause" type="button" title="Pause All Agents" data-action="pause" aria-label="Pause All Agents">&#10074;&#10074;</button>
-        <button class="btn-icon-header" id="btn-settings" type="button" title="Settings" aria-label="Settings">&#9881;</button>
-      </div>
+      <button class="btn-icon-header btn-all-pause-header" id="btn-all-pause" type="button" title="Pause All Agents" data-action="pause" aria-label="Pause All Agents">Pause all</button>
+      <button class="btn-icon-header" id="btn-add-agent" type="button" title="Add Agent" aria-label="Add Agent">+ Add Agent</button>
+      <button class="btn-icon-header" id="btn-settings" type="button" title="Settings" aria-label="Settings">Settings</button>
+      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Toggle theme">Theme</button>
     </div>
   </header>
+  <div id="mobile-drawer-backdrop" hidden></div>
+  <div id="mobile-agent-roster" class="mobile-agent-roster" hidden>
+    <div class="mobile-agent-roster-panel" role="dialog" aria-label="Agent roster">
+      <div id="mobile-roster-badges"></div>
+      <div id="mobile-roster-actions" class="mobile-roster-actions"></div>
+    </div>
+  </div>
   <nav id="sidebar" aria-label="Main navigation">
     <div id="sidebar-resize-handle"></div>
     <div id="sidebar-nav-tabs" class="sidebar-nav-tabs" role="tablist" aria-label="Top-level workspace views">
@@ -56,50 +69,28 @@
       <button id="nav-tab-loops" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="loops-view">Loops</button>
       <button id="nav-tab-prs" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="prs-view">PRs</button>
     </div>
+    <div class="project-tree-toolbar">
+      <input id="project-search" type="search" placeholder="Search projects" aria-label="Search projects">
+      <select id="project-status-filter" aria-label="Filter by lifecycle">
+        <option value="">All lifecycle states</option>
+        <option value="active">Active</option>
+        <option value="tabled">Tabled</option>
+        <option value="completed">Completed</option>
+        <option value="abandoned">Abandoned</option>
+        <option value="archived">Archived</option>
+      </select>
+      <button type="button" class="power-btn" id="project-new-project" hidden>New Project</button>
+      <button type="button" class="power-btn" id="project-new-folder" hidden>New Folder</button>
+    </div>
+    <div id="project-tree-status" class="project-tree-status" aria-live="polite"></div>
     <div id="project-tree" role="tree" aria-label="Projects and channels"></div>
+    <div id="sidebar-tasks-resize" class="sidebar-h-resize" role="separator" aria-orientation="horizontal" title="Drag to resize tasks. Double-click to reset."></div>
     <div id="tasks-panel"></div>
+    <div id="sidebar-campaigns-resize" class="sidebar-h-resize" role="separator" aria-orientation="horizontal" title="Drag to resize campaigns. Double-click to reset."></div>
     <div id="campaigns-panel"></div>
     <div id="alerts-panel"></div>
     <div id="reviewer-metrics-panel"></div>
 
-    <div id="guardrails-panel">
-      <div id="guardrails-header" class="guardrails-header">
-        <span>🛡️ Guardrails</span>
-        <span id="guardrails-badge" class="guardrails-badge"></span>
-      </div>
-      <div id="guardrails-controls" class="guardrails-controls"></div>
-      <div id="guardrails-list" class="guardrails-list">
-        <div id="guardrails-empty-state" class="guardrails-empty">
-          <div class="empty-icon">🛡️</div>
-          <div class="empty-text">No violations</div>
-          <div class="empty-hint">Guardrail events will appear here in real-time</div>
-        </div>
-        <div id="guardrails-not-configured" class="guardrails-not-configured" style="display:none;">
-          <div class="config-icon">⚙️</div>
-          <div class="config-text">Guardrails not configured</div>
-          <div class="config-hint">Connection unavailable</div>
-        </div>
-      </div>
-    </div>
-    <div id="checkpoints-panel">
-      <div id="checkpoints-header" class="checkpoints-header">
-        <span>🕐 Checkpoints</span>
-        <span id="checkpoints-badge" class="checkpoints-badge"></span>
-      </div>
-      <div id="checkpoints-controls" class="checkpoints-controls"></div>
-      <div id="checkpoints-list" class="checkpoints-list">
-        <div id="checkpoints-empty-state" class="checkpoints-empty">
-          <div class="empty-icon">⏱️</div>
-          <div class="empty-text">No checkpoints yet</div>
-          <div class="empty-hint">Checkpoints will appear here as milestones complete</div>
-        </div>
-        <div id="checkpoints-not-configured" class="checkpoints-not-configured" style="display:none;">
-          <div class="config-icon">⚙️</div>
-          <div class="config-text">Checkpoint timeline not configured</div>
-          <div class="config-hint">Connection unavailable</div>
-        </div>
-      </div>
-    </div>
     <div class="sidebar-actions">
       <!-- + New Project / + New Channel removed (Block #21) — duplicated the
            inline `+ Add Project` rendered per-project section in input.js.
@@ -119,42 +110,106 @@
     </div>
   </nav>
   <main>
+  <header id="project-canvas-header" class="project-canvas-header" hidden>
+    <div class="project-canvas-title">
+      <h2 id="project-header-title"></h2>
+      <span id="project-header-lifecycle" class="lifecycle-badge" hidden></span>
+      <span id="project-header-window" class="window-badge" hidden></span>
+    </div>
+    <div id="project-header-actions" class="project-header-actions"></div>
+  </header>
   <div id="thread-filter-bar">
     <span>Thread:</span>
     <strong id="thread-filter-label"></strong>
     <span class="close-filter" id="close-thread-filter" role="button" tabindex="0" aria-label="Clear thread filter">Show all</span>
   </div>
-  <div id="messages"></div>
+  <div id="transcript-stage" class="transcript-stage">
+    <div id="messages"></div>
+    <div id="live-activity" class="live-activity" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+    <button type="button" id="jump-to-latest" class="jump-to-latest" hidden>Jump to latest</button>
+  </div>
   <section id="loops-view" class="loops-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-loops" aria-label="Loops"></section>
   <section id="prs-view" class="prs-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-prs" aria-label="Pull Requests"></section>
   </main>
   <!-- System messages column. Direct child of body so grid-area: system
        places it in row 2 / column 3 (right of messages, above input bar).
        The toggle button floats so it stays reachable when column is hidden. -->
-  <button id="system-column-toggle" type="button" aria-label="Toggle system messages panel" title="Hide system messages">›</button>
-  <aside id="system-column" aria-label="System messages for current channel">
+  <button id="system-column-toggle" type="button" aria-label="Show activity inspector" title="Show activity"><span class="toggle-chevron">‹</span><span id="system-toggle-badge" class="toggle-badge" hidden></span></button>
+  <aside id="system-column" class="activity-inspector" aria-label="Activity">
     <div id="system-column-resize" title="Drag to resize"></div>
-    <div id="system-column-header">
-      <span class="system-column-title">System</span>
+    <div id="system-column-header" class="activity-inspector-header">
+      <span class="system-column-title">Activity</span>
       <span id="system-column-count" class="system-column-count">0</span>
+      <button id="activity-escalations" type="button">Escalations</button>
       <button id="system-column-clear" type="button" title="Clear from view (does not delete on server)">Clear</button>
     </div>
-    <div id="system-column-body" role="log" aria-live="polite"></div>
+    <div class="activity-inspector-body">
+      <details class="activity-section" id="activity-logs" open>
+        <summary>Logs <span id="activity-log-count" class="activity-count">0</span></summary>
+        <div id="system-column-body" role="log" aria-live="polite"></div>
+      </details>
+      <details class="activity-section" id="activity-guardrails">
+        <summary>Guardrails <span id="guardrails-badge" class="guardrails-badge activity-count"></span></summary>
+        <div id="guardrails-panel">
+          <div id="guardrails-controls" class="guardrails-controls"></div>
+          <div id="guardrails-list" class="guardrails-list">
+            <div id="guardrails-empty-state" class="guardrails-empty">
+              <div class="empty-icon">🛡️</div>
+              <div class="empty-text">No violations</div>
+              <div class="empty-hint">Guardrail events will appear here in real-time</div>
+            </div>
+            <div id="guardrails-not-configured" class="guardrails-not-configured" style="display:none;">
+              <div class="config-icon">⚙️</div>
+              <div class="config-text">Guardrails not configured</div>
+              <div class="config-hint">Connection unavailable</div>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="activity-section" id="activity-checkpoints">
+        <summary>Checkpoints <span id="checkpoints-badge" class="checkpoints-badge activity-count"></span></summary>
+        <div id="checkpoints-panel">
+          <div id="checkpoints-controls" class="checkpoints-controls"></div>
+          <div id="checkpoints-list" class="checkpoints-list">
+            <div id="checkpoints-empty-state" class="checkpoints-empty">
+              <div class="empty-icon">⏱️</div>
+              <div class="empty-text">No checkpoints yet</div>
+              <div class="empty-hint">Checkpoints will appear here as milestones complete</div>
+            </div>
+            <div id="checkpoints-not-configured" class="checkpoints-not-configured" style="display:none;">
+              <div class="config-icon">⚙️</div>
+              <div class="config-text">Checkpoint timeline not configured</div>
+              <div class="config-hint">Connection unavailable</div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
   </aside>
-  <div id="input-area">
-    <div id="input-wrapper" style="flex:1;position:relative;">
+  <div id="input-area" class="composer">
+    <div id="composer-resize-handle" role="separator" aria-orientation="horizontal" title="Drag to resize the composer. Double-click to reset."></div>
+    <div id="project-lifecycle-banner" class="lifecycle-banner" role="status" hidden></div>
+    <div id="input-wrapper" class="composer-card">
       <div id="reply-preview">
         <span>Replying to <strong id="reply-preview-speaker"></strong>:</span>
         <span id="reply-preview-text"></span>
         <span class="close-reply" id="close-reply" role="button" tabindex="0" aria-label="Cancel reply">x</span>
       </div>
-      <div id="mode-selector">
-        <span class="mode-label">Audience</span>
-        <button class="mode-btn auto active" data-mode="" title="Auto-classify based on message content">Auto</button>
-        <button class="mode-btn" data-mode="solo" title="Route to one agent">Solo</button>
-        <button class="mode-btn" data-mode="pair" title="Primary + reviewer">Pair</button>
-        <button class="mode-btn" data-mode="council" title="Invite the eligible project roster">Council</button>
+      <div class="composer-main">
+        <textarea id="input" aria-label="Message input" placeholder="Type a message... (@agent, /session, /thread)" rows="1"></textarea>
+        <div class="composer-actions">
+          <div id="mode-selector">
+            <span class="mode-label">Audience</span>
+            <button class="mode-btn auto active" data-mode="" title="Auto-classify based on message content">Auto</button>
+            <button class="mode-btn" data-mode="solo" title="Route to one agent">Solo</button>
+            <button class="mode-btn" data-mode="pair" title="Primary + reviewer">Pair</button>
+            <button class="mode-btn" data-mode="council" title="Invite the eligible project roster">Council</button>
+          </div>
+          <button id="send">Send</button>
+        </div>
       </div>
+      <details id="composer-advanced" class="composer-advanced">
+        <summary>Advanced</summary>
       <div id="conversation-controls" hidden>
         <label>Conversation
           <select id="conversation-mode">
@@ -188,26 +243,24 @@
         </details>
         <p id="conversation-error" role="alert" hidden></p>
       </div>
+      </details>
       <!-- Removed orphan elements: #thread-indicator, #mode-suggested,
            #routing-indicator, #autocomplete — none ever had a writer or
            listener (the @-autocomplete dropdown was never implemented;
            @mentions still work by typing them). -->
-      <textarea id="input" aria-label="Message input" placeholder="Type a message... (@agent, /session, /thread)" rows="1"></textarea>
     </div>
-    <button id="send">Send</button>
   </div>
 
   <!-- New Project Modal -->
   <div class="modal-overlay" id="modal-project" role="dialog" aria-modal="true" aria-label="New Project">
-    <div class="modal">
-      <h2>New Project</h2>
+    <div class="modal synapse-dialog">
+      <div class="synapse-dialog-header"><h2>New Project</h2></div>
+      <div class="synapse-dialog-body">
       <label for="proj-id">Project ID (lowercase, no spaces)</label>
       <input id="proj-id" placeholder="e.g. my-project" autocomplete="off">
+      <p id="proj-form-error" class="field-error" role="alert" hidden></p>
       <label for="proj-display">Display Name</label>
       <input id="proj-display" placeholder="e.g. My Project" autocomplete="off">
-      <label for="proj-dir">Project Directory <span class="field-hint" style="margin-left:6px;">(optional)</span></label>
-      <input id="proj-dir" placeholder="Leave blank for a managed workspace" autocomplete="off">
-      <span class="field-hint" style="display:block;margin:-4px 0 8px">Leave blank and Synapse creates an isolated workspace for this project. Only set a path if you intend agents to work in an existing directory.</span>
       <label>Mode</label>
       <div class="proj-mode-toggle" role="radiogroup" aria-label="Project mode">
         <label class="proj-mode-option">
@@ -234,8 +287,15 @@
           <span class="proj-mode-desc">Only the agents or model classes you choose.</span>
         </label>
       </div>
-      <div id="proj-roster-picker" style="display:none;margin:6px 0 8px;padding:8px;border:1px solid var(--border,#333);border-radius:6px;font-size:13px"></div>
-      <div class="modal-actions">
+      <div id="proj-roster-picker" style="display:none;margin:6px 0 8px;padding:8px;border:1px solid var(--outline,var(--border));border-radius:6px;font-size:13px"></div>
+      <details id="proj-advanced" class="dialog-advanced">
+        <summary>Advanced</summary>
+        <label for="proj-dir">Project Directory <span class="field-hint" style="margin-left:6px;">(optional)</span></label>
+        <input id="proj-dir" placeholder="Leave blank for a managed workspace" autocomplete="off">
+        <span class="field-hint" style="display:block;margin:-4px 0 8px">Leave blank and Synapse creates an isolated workspace for this project. Only set a path if you intend agents to work in an existing directory.</span>
+      </details>
+      </div>
+      <div class="modal-actions synapse-dialog-footer">
         <button class="btn-cancel" data-close-modal="modal-project">Cancel</button>
         <button class="btn-create" id="proj-create-btn">Create</button>
       </div>
@@ -244,11 +304,13 @@
 
   <!-- New Channel Modal -->
   <div class="modal-overlay" id="modal-channel" role="dialog" aria-modal="true" aria-label="New Channel">
-    <div class="modal">
-      <h2>New Channel</h2>
+    <div class="modal synapse-dialog">
+      <div class="synapse-dialog-header"><h2>New Channel</h2></div>
+      <div class="synapse-dialog-body">
       <label for="chan-id">Channel Name (lowercase, dashes ok)</label>
       <input id="chan-id" placeholder="code-review" autocomplete="off">
-      <div class="modal-actions">
+      </div>
+      <div class="modal-actions synapse-dialog-footer">
         <button class="btn-cancel" data-close-modal="modal-channel">Cancel</button>
         <button class="btn-create" id="chan-create-btn">Create</button>
       </div>
@@ -325,8 +387,8 @@
 
   <!-- Agent settings panel -->
   <div class="modal-overlay" id="modal-agent-settings" role="dialog" aria-modal="true" aria-label="Agent Settings">
-    <div id="agent-settings-panel">
-      <div class="agent-settings-header" id="agent-settings-header">
+    <div id="agent-settings-panel" class="synapse-dialog">
+      <div class="agent-settings-header synapse-dialog-header" id="agent-settings-header">
         <div class="agent-settings-title">
           <h2 id="agent-settings-name">Agent Settings</h2>
           <div class="agent-settings-meta">
@@ -340,7 +402,7 @@
         </div>
         <button class="agent-settings-close" id="agent-settings-close-btn" title="Close" aria-label="Close agent settings">×</button>
       </div>
-      <div class="agent-settings-body" id="agent-settings-body">
+      <div class="agent-settings-body synapse-dialog-body" id="agent-settings-body">
         <!-- Validation Error Banner (shown when agent has a recent probe failure) -->
         <div class="agent-validation-banner" id="agent-validation-banner" style="display:none; background: #3a1818; border: 1px solid #a03030; border-radius: 4px; padding: 10px 14px; margin-bottom: 14px; color: #ffbaba;">
           <strong>Last validation error:</strong>
@@ -412,6 +474,20 @@
             </select>
             <span class="field-hint">Roles bundle a default permission set (e.g. contributor, reviewer, governor). Picking a role auto-fills Permissions; you can still tighten with Deny Actions below.</span>
             <div class="field-error" id="error-role"></div>
+          </div>
+          <div class="agent-settings-field">
+            <label for="agent-field-escalation-tier">Escalation tier</label>
+            <select id="agent-field-escalation-tier">
+              <option value="">Default for role</option>
+              <option value="L1">L1</option>
+              <option value="L2">L2</option>
+              <option value="L3">L3</option>
+            </select>
+            <span class="field-hint">L1 does the work. L2 and L3 answer compact consults and can take ownership when the task escalates. Blank keeps the role default.</span>
+          </div>
+          <div class="agent-settings-field">
+            <label for="agent-field-can-consult"><input type="checkbox" id="agent-field-can-consult" checked> Can consult</label>
+            <span class="field-hint">When off, this agent is never chosen as an L2 or L3 consultant.</span>
           </div>
           <div class="agent-settings-checkbox-row" id="agent-permissions-group">
             <span class="field-hint" style="grid-column: 1/-1; margin-top: 4px;">Select actions this agent can perform</span>
@@ -524,7 +600,7 @@
           </div>
         </div>
       </div>
-      <div class="agent-settings-actions">
+      <div class="agent-settings-actions synapse-dialog-footer">
         <div class="agent-settings-actions-left">
           <button class="btn-delete-agent" id="agent-settings-delete-btn">Delete Agent</button>
           <button class="btn-template-agent" id="agent-settings-template-btn">Save as Template</button>
@@ -539,27 +615,33 @@
 
   <!-- Global Settings Modal -->
   <div class="modal-overlay" id="modal-settings" role="dialog" aria-modal="true" aria-label="Synapse Settings">
-    <div id="settings-panel">
-      <div class="settings-header">
+    <div id="settings-panel" class="synapse-dialog">
+      <div class="settings-header synapse-dialog-header">
         <h2>Settings</h2>
         <button class="pace-save-btn" id="settings-logout-btn" title="Sign out" style="margin-right:8px">Sign out</button>
         <button class="settings-close" id="settings-close-btn" title="Close" aria-label="Close settings">&times;</button>
       </div>
       <div class="settings-tabs">
         <button class="settings-tab active" data-tab="projects">Projects</button>
+        <button class="settings-tab" data-tab="providers">Providers &amp; Quotas</button>
+        <button class="settings-tab" data-tab="chat">Chat &amp; Performance</button>
         <button class="settings-tab" data-tab="pacing">Pacing</button>
         <button class="settings-tab" data-tab="routing">Routing</button>
         <button class="settings-tab" data-tab="circuitbreaker">Breaker</button>
         <button class="settings-tab" data-tab="tasks">Tasks</button>
+        <button class="settings-tab" data-tab="escalation">Escalation</button>
         <button class="settings-tab" data-tab="timezone">Time</button>
         <button class="settings-tab" data-tab="apikeys">API Keys</button>
       </div>
-      <div class="settings-body" id="settings-body">
+      <div class="settings-body synapse-dialog-body" id="settings-body">
         <div id="settings-panel-projects" class="settings-tab-panel"></div>
+        <div id="settings-panel-providers" class="settings-tab-panel" style="display:none"></div>
+        <div id="settings-panel-chat" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-pacing" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-routing" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-circuitbreaker" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-tasks" class="settings-tab-panel" style="display:none"></div>
+        <div id="settings-panel-escalation" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-timezone" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-apikeys" class="settings-tab-panel" style="display:none"></div>
       </div>

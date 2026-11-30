@@ -7,8 +7,114 @@ import { startSpan, endSpan, setSpanStatus, addSpanEvent } from '../tracing.js';
 import { computeBackoffWithJitter } from '../utils/backoff.js';
 import { toProviderError } from '../utils/provider-error.js';
 import { isLocalInference } from '../provider-capabilities.js';
+import { LoopRouteDeferredError, RATE_LIMIT_SEMANTICS, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
+import { createChatTurn } from './chat-latency.js';
+import { isAgentPaused } from './agents.js';
+import { parseStructuredJson } from './structured-json.js';
+import { validateConsultResponse } from './consult-protocol.js';
+import { rosterAllowsAgentAnyRole } from '../roster.js';
+import { createChatSessions, isChatResumeFailure } from './chat-session.js';
+import { getOmpRpcPool, hasActiveOmpRpcPool, warmFingerprintFor } from '../agents/omp-rpc-pool.js';
+
+export { providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
 
 const log = createLogger('agent-interaction');
+
+const activeChatTurns = new WeakMap();
+export function abortChatTurns(agent) {
+  for (const controller of activeChatTurns.get(agent) ?? []) {
+    controller.abort(new Error('Agent paused by operator'));
+  }
+  // Pausing an agent also drops its warm omp RPC workers so a paused agent
+  // never keeps a chat session (or a sandbox virtual slot) alive. Only touch
+  // the pool when one actually holds workers — never instantiate one here.
+  if (!hasActiveOmpRpcPool()) return;
+  try {
+    const pool = getOmpRpcPool();
+    const ids = [agent?.id, agent?.name].filter(v => typeof v === 'string' && v);
+    if (ids.length > 0) {
+      for (const id of ids) pool.closeAgent(id);
+    } else {
+      pool.closeAll();
+    }
+  } catch { /* pool shutdown is best-effort during abort */ }
+}
+
+// API inference has no execution tools. These CLI harnesses have enforced
+// chat tool restrictions in the runner.
+export function canDispatchReadOnlyConsult(agent) {
+  return typeof agent?.send === 'function' &&
+    (!agent.descriptor || ['claude', 'codex', 'omp'].includes(agent.descriptor.id));
+}
+
+export async function dispatchRecordedConsult({
+  projectId, stateManager, taskManager, store, recorded, policy, pickConsultant, signal,
+}) {
+  const { record, packet } = recorded;
+  let result = { response: null, error: null, consultantId: null, watchOuts: [] };
+  const timeoutMs = (policy.consultTimeoutSec ?? 90) * 1000;
+  const controller = new AbortController();
+  const dispatchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new Error('Consult timed out')), timeoutMs);
+  try {
+    const { consultant, watchOuts } = pickConsultant();
+    const roster = stateManager.getProject?.(projectId)?.agents;
+    if (!canDispatchReadOnlyConsult(consultant) || !rosterAllowsAgentAnyRole(roster, consultant.id, consultant) ||
+        !providerRouteAllowed(stateManager, projectId, consultant, 'autonomous')) {
+      throw new Error('No eligible read-only consultant available');
+    }
+    dispatchSignal.throwIfAborted();
+    result = { ...result, consultantId: consultant.id, watchOuts };
+    const prompt = [
+      'Give read-only advice based on the consult packet. Do not use tools, modify files, or take over the task.',
+      'Return only JSON with diagnosis, recommendedSteps, watchOuts, shouldEscalate, and confidence (0 to 1).',
+      JSON.stringify(packet),
+    ].join('\n');
+    const pending = consultant.send(prompt, stateManager.getProject?.(projectId)?.projectDir, {
+      chatOnly: true, noTools: true, bypassPermissions: false, maxTurns: 1, timeoutMs, signal: dispatchSignal,
+    });
+    Promise.resolve(pending).catch(() => {});
+    let onAbort;
+    try {
+      const raw = await Promise.race([pending, new Promise((_, reject) => {
+        onAbort = () => {
+          reject(dispatchSignal.reason);
+          try { pending.abort?.(); }
+          catch (error) { log.warn('Could not abort consultant', { agent: consultant.id, error: error.message }); }
+        };
+        dispatchSignal.addEventListener('abort', onAbort, { once: true });
+        if (dispatchSignal.aborted) onAbort();
+      })]);
+      const text = raw?.text ?? raw;
+      if (text && !RATE_LIMIT_RE.test(String(text))) recordProviderTurn(stateManager, consultant, raw, record.id);
+      const parsed = parseStructuredJson(text, 'object');
+      if (!parsed?.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+        throw new Error('Consultant did not return a JSON object');
+      }
+      result.response = validateConsultResponse(parsed.value);
+    } finally {
+      if (onAbort) dispatchSignal.removeEventListener('abort', onAbort);
+    }
+  } catch (error) {
+    result.error = dispatchSignal.aborted ? String(dispatchSignal.reason?.message || 'Consult cancelled')
+      : String(error.message || error).slice(0, 300);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const applied = taskManager.finishConsult(projectId, record.taskId, record, result) ?? { outcome: 'missing' };
+  const current = store?.getRecord(record.id);
+  if (current?.status === 'active') {
+    store.updateRecord(record.id, {
+      status: applied.outcome === 'ok' ? (result.response ? 'answered' : 'failed') : 'stale',
+      phase: applied.outcome === 'ok' ? (result.response ? 'consulted' : 'consult_failed') : 'stale',
+      response: result.response, error: result.error,
+      targetAgent: result.consultantId, watchOuts: result.watchOuts,
+      ...(applied.attemptLineage && { attemptLineage: applied.attemptLineage }),
+    });
+  }
+  return { ...result, outcome: applied.outcome };
+}
 
 const RETRY_CONFIG = {
   maxRetries: 3,
@@ -46,121 +152,52 @@ const TRANSIENT_ERROR_RE = /service unavailable|overloaded|try again later|503|u
 // as rate limit errors. Only match actual error messages, not informational status.
 const HANDOFF_MAX_HOPS = 2;
 
-// Rate limit bucket semantics: cooldowns propagate per provider/model/agent depending on bucket type
-// Each provider has different bucket granularity:
-//   - Codex: provider-wide bucket (all codex agents share one ChatGPT Plus subscription pool)
-//   - Claude: per-model bucket (opus vs sonnet are separate buckets)
-//   - Gemini: per-agent bucket (each Gemini agent has independent limits)
-//   - GLM: provider-wide bucket (all GLM agents share 5h and weekly limits)
-//
-// cooldownByReason: when the CB trips, the cooldown duration is selected by the
-// dominant failure reason in the recent failure window, NOT a single fallback.
-// This prevents 10-minute cloud blips (timeout/empty_response) from triggering
-// the 5-hour quota-reset cooldown reserved for actual parsed rate-limit messages.
-// fallbackCooldownMs: kept for backward compat when reason is missing/unknown.
-const RATE_LIMIT_SEMANTICS = Object.freeze({
-  codex: {
-    propagate: 'provider',
-    fallbackCooldownMs: 60 * 60 * 1000,
-    cooldownByReason: {
-      rate_limit:     60 * 60 * 1000,   // 1h — parsed quota reset (ChatGPT Plus daily/weekly)
-      timeout:        15 * 60 * 1000,   // 15m — codex subprocess hang/SIGKILL
-      empty_response: 10 * 60 * 1000,   // 10m — codex returned no content
-      transient:       5 * 60 * 1000,   // 5m  — 503/overloaded
-      auth_error:      5 * 60 * 1000,   // 5m  — surface fast for operator
-      unknown:        30 * 60 * 1000,   // 30m — defensive default
-    },
-    description: 'Shared bucket — all Codex models on one ChatGPT Plus subscription',
-  },
-  claude: { propagate: 'model', description: 'Per-model bucket (claude-opus-4-6 vs claude-sonnet)' },
-  gemini: { propagate: 'agent', description: 'Per-agent bucket — each Gemini agent has independent limits' },
-  glm: {
-    propagate: 'provider',
-    fallbackCooldownMs: 5 * 60 * 60 * 1000,
-    cooldownByReason: {
-      rate_limit:     5 * 60 * 60 * 1000, // 5h — confirmed quota message (z.ai weekly/5h bucket)
-      timeout:        15 * 60 * 1000,     // 15m — z.ai cloud blip / opencode session never produced content
-      empty_response: 10 * 60 * 1000,     // 10m — session opened, model emitted no text
-      transient:       5 * 60 * 1000,     // 5m  — 503/overloaded
-      auth_error:      5 * 60 * 1000,     // 5m  — surface fast
-      unknown:        30 * 60 * 1000,     // 30m — defensive default
-    },
-    // Z.AI prints reset times as naive "YYYY-MM-DD HH:MM:SS" in Beijing time
-    // (UTC+8) — verified 2026-08-16: quota was back at 01:28Z while the message
-    // said "reset at 2026-08-16 03:51:58" (= 19:51Z the day before).
-    naiveTimestampUtcOffsetMin: 480,
-    description: 'Shared bucket — all GLM agents share 5h and weekly limits',
-  },
-  ollama: {
-    propagate: 'none',
-    noRateLimits: true,
-    description: 'Local inference — no provider rate limits, errors are local capacity/timeouts'
-  },
-  llama: {
-    propagate: 'none',
-    noRateLimits: true,
-    description: 'Local llama-server inference — no provider rate limits (capacity/timeouts are local)'
-  },
-  antigravity: {
-    propagate: 'bucket',
-    fallbackCooldownMs: 60 * 60 * 1000,
-    cooldownByReason: {
-      rate_limit:     60 * 60 * 1000,   // 1h when the message carries no reset (usually parses exact "Resets in XhYmZs")
-      billing:    6 * 60 * 60 * 1000,   // 6h — subscription/quota tier exhausted; operator action
-      timeout:        15 * 60 * 1000,
-      empty_response: 10 * 60 * 1000,
-      transient:       5 * 60 * 1000,
-      auth_error:      5 * 60 * 1000,
-      unknown:        30 * 60 * 1000,
-    },
-    description: 'Model-family buckets — antigravity:claude-gpt (shared Claude+GPT), antigravity:argon (7d), antigravity:gemini (5h + 7d)',
-  },
-  grok: {
-    propagate: 'provider',
-    fallbackCooldownMs: 60 * 60 * 1000,
-    cooldownByReason: {
-      rate_limit:     60 * 60 * 1000,
-      billing:    6 * 60 * 60 * 1000,   // 6h — "Grok Build usage balance exhausted" (402) needs a top-up
-      timeout:        15 * 60 * 1000,
-      empty_response: 10 * 60 * 1000,
-      transient:       5 * 60 * 1000,
-      auth_error:      5 * 60 * 1000,
-      unknown:        30 * 60 * 1000,
-    },
-    description: 'Shared bucket — one xAI Grok Build account',
-  },
-});
 // Default billing cooldown for providers whose semantics entry has none.
 const BILLING_COOLDOWN_DEFAULT_MS = 6 * 60 * 60 * 1000;
 
-/**
- * Resolve the quota-bucket identity for a (provider, model) pair.
- * Used consistently across cooldown propagation, rate-limit circuit-breaker
- * keying, and pace accounting so separate subscription pools on one provider
- * never poison each other:
- *   - grok:        'grok' (1 shared bucket)
- *   - codex:       'codex' (1 shared bucket)
- *   - antigravity: 'antigravity:claude-gpt' (Claude Opus/Sonnet + GPT-OSS)
- *                  'antigravity:argon'      (Gemini 4 Argon 7-day bucket)
- *                  'antigravity:gemini'     (Gemini 3.8 Flash 5h + 7d buckets)
- *   - local (llama/ollama): null (no provider rate limits)
- */
-export function quotaBucketKey(provider, model = null) {
-  const p = String(provider || '').trim().toLowerCase();
-  if (!p) return null;
-  const sem = RATE_LIMIT_SEMANTICS[p];
-  if (sem?.noRateLimits || sem?.propagate === 'none') return null;
-  if (p === 'antigravity') {
-    const m = String(model || '').toLowerCase();
-    if (/argon/.test(m)) return 'antigravity:argon';
-    if (/claude|opus|sonnet|haiku|gpt/.test(m)) return 'antigravity:claude-gpt';
-    if (/gemini/.test(m)) return 'antigravity:gemini';
-    return 'antigravity:other';
+export function recordProviderTurn(stateManager, agent, response, dispatchId) {
+  const quota = stateManager?.providerQuotas;
+  const bucketKey = quotaKeyForAgent(agent);
+  if (!quota || !bucketKey || response == null || response === '') return;
+  try {
+    if (isLocalInference(agent)) quota.register(bucketKey, { local: true });
+    quota.recordTurn({ bucketKey, dispatchId, inputTokens: response.inputTokens,
+      outputTokens: response.outputTokens, confidence: response.confidence });
+  } catch (error) {
+    log.warn('Provider turn telemetry was not recorded', { bucketKey, error: error.message });
   }
-  if (sem?.propagate === 'provider') return p;
-  if (sem?.propagate === 'model' && model) return `${p}:${String(model).toLowerCase()}`;
-  if (p === 'gemini' && model) return `gemini:${String(model).toLowerCase()}`;
-  return p;
+}
+
+export function createLoopVerbatimDispatch({ agents, stateManager, setAgentCooldown }) {
+  return async function dispatchVerbatim({ projectId, assignment, promptBytes, workingDir, sessionId,
+    readOnly = false, sourceSha = null, timeoutMs, signal }) {
+    const agent = agents[assignment.agentId];
+    if (!agent || typeof agent.send !== 'function') {
+      throw new Error(`Loop dispatchVerbatim: agent "${assignment.agentId}" unavailable`);
+    }
+    if (!providerRouteAllowed(stateManager, projectId, agent, 'autonomous')) {
+      throw new LoopRouteDeferredError(assignment.agentId);
+    }
+    const raw = await agent.send(promptBytes.toString('utf8'), workingDir, {
+      isVerbatim: true,
+      sessionId,
+      resumeSession: false,
+      readOnly: Boolean(readOnly),
+      bypassPermissions: !readOnly,
+      sourceSha: sourceSha || null,
+      timeoutMs,
+      signal,
+    });
+    const text = typeof raw === 'string' ? raw : String(raw?.text ?? '');
+    if (RATE_LIMIT_RE.test(text)) setAgentCooldown(assignment.agentId, text);
+    else recordProviderTurn(stateManager, agent, raw);
+    try {
+      const parsed = JSON.parse(text);
+      return { text, json: parsed, review: parsed };
+    } catch {
+      return { text };
+    }
+  };
 }
 
 export function rateLimitBreakerKey(provider, model = null) {
@@ -1114,7 +1151,7 @@ export function createAgentInteraction(deps) {
     
     // Ollama has no provider rate limits — skip rate limit cooldown entirely
     const semantics = RATE_LIMIT_SEMANTICS[agent.provider];
-    if (semantics?.noRateLimits) {
+    if (semantics?.noRateLimits || isLocalInference(agent)) {
       log.warn('Rate limit skip: Ollama has no provider limits', { agent: agentName, provider: agent.provider, sample: String(response || '').slice(0, 250) });
       return 0;
     }
@@ -1129,6 +1166,18 @@ export function createAgentInteraction(deps) {
 
     const isBilling = BILLING_RE.test(String(response || ''));
     if (resetInfo) {
+      const key = quotaKeyForAgent(agent);
+      if (key && stateManager?.providerQuotas) {
+        const text = String(response);
+        const windowId = /\b(?:weekly|7[- ]day)\b/i.test(text) ? 'weekly' :
+          /\b(?:5\s*[- ]?h(?:our)?s?)\b/i.test(text) ? '5h' : null;
+        try {
+          stateManager.providerQuotas.noteAuthoritative(key, { resetAt: new Date(resetInfo.until).toISOString(),
+            source: resetInfo.source === 'retry_delay' ? 'retry_after' : 'stderr_reset', windowId,
+            retryAfterSec: resetInfo.source === 'retry_delay' ? Math.ceil((resetInfo.until - Date.now()) / 1000) : null });
+        } catch (error) { log.warn('Provider reset telemetry was not recorded', { key, error: error.message }); }
+      }
+
       // Use the exact reset time from the provider (+30s slack so we do not
       // knock exactly at the boundary and get re-limited)
       cooldownMs = (resetInfo.until - Date.now()) + 30_000;
@@ -1222,17 +1271,19 @@ export function createAgentInteraction(deps) {
     const override = (local && threadMeta.localTurnTimeoutMs) || threadMeta.turnTimeoutMs;
     if (override) return override;
     return local
-      ? config.agents.localChatTimeoutMs ?? 900000
-      : AGENT_TIMEOUTS[agent.provider] || AGENT_TIMEOUTS[agentId] || (config.agents.chatTimeoutMs ?? 180000);
+      ? config.chat?.localChatTimeoutMs ?? config.agents.localChatTimeoutMs ?? 900000
+      : config.chat?.chatTimeoutMs ?? (AGENT_TIMEOUTS[agent.provider] || AGENT_TIMEOUTS[agentId] || (config.agents.chatTimeoutMs ?? 180000));
   }
 
-  function selectHandoffAgent(name, agent, attempted = new Set()) {
+  function selectHandoffAgent(name, agent, attempted, projectId, intent) {
     const candidates = Object.entries(agents)
       .filter(([id, a]) => id !== name
         && a
         && a.role !== 'governor'
         && (!a._status || a._status === 'active')
         && !isAgentCoolingDown(id)
+        && !isAgentPaused(id)
+        && providerRouteAllowed(stateManager, projectId, a, intent)
         && !attempted.has(id)
         && (!circuitBreaker || circuitBreaker.canRequest(id)));
 
@@ -1263,7 +1314,7 @@ export function createAgentInteraction(deps) {
 
     const attempted = new Set(threadMeta._handoffTried || []);
     attempted.add(name);
-    const handoffId = selectHandoffAgent(name, agent, attempted);
+    const handoffId = selectHandoffAgent(name, agent, attempted, projectId, threadMeta.intent ?? 'interactive');
     if (!handoffId) return null;
 
     // Track who actually responds so callers can attribute the message correctly.
@@ -1308,7 +1359,55 @@ export function createAgentInteraction(deps) {
    * Now returns structured object to enable cost tracking. Callers must access .response
    * property for the response text and can optionally access token/cost fields.
    */
+  const chatSessions = createChatSessions();
+
+  const quotaTurnsInFlight = new Map();
   async function getAgentResponse(name, agent, projectId, channelId, userMessage, crossRef = null, contextOverride = null, threadMeta = {}) {
+    const intent = threadMeta.intent ?? 'interactive';
+    if (channelId && isAgentPaused(name)) {
+      if (!threadMeta.sealed) {
+        addMessage(projectId, channelId, 'System',
+          `@${name}'s turn stopped because the agent was paused.`, 'system', { threadId: threadMeta.threadId });
+      }
+      return { response: null, provider: agent.provider, model: agent.model, cancelled: true };
+    }
+    const key = quotaKeyForAgent(agent);
+    const quota = stateManager?.providerQuotas;
+    const inFlight = quotaTurnsInFlight.get(key) ?? 0;
+    if (stateManager?.projectAdmission?.(projectId, { provider: key, intent })?.allowed === false ||
+        (key && quota && !isLocalInference(agent) && quota.telemetry?.(key, { intent, inFlight })?.allowed === false)) {
+      return { response: null, provider: agent.provider, model: agent.model, deferred: true };
+    }
+    if (key && quota) quotaTurnsInFlight.set(key, inFlight + 1);
+    const chatTurn = threadMeta.chatTurn || (threadMeta.chatOnly && channelId && createChatTurn({
+      projectId, channelId, threadId: threadMeta.threadId, agentId: name, agent,
+      mode: threadMeta.chatMode || 'solo', receipt: threadMeta.chatReceipt, broadcastToChannel,
+    }));
+    const pause = channelId ? new AbortController() : null;
+    if (pause) {
+      const turns = activeChatTurns.get(agent) ?? new Set();
+      turns.add(pause);
+      activeChatTurns.set(agent, turns);
+    }
+    try {
+      const result = await respond(name, agent, projectId, channelId, userMessage, crossRef, contextOverride, threadMeta, chatTurn, pause?.signal);
+      // Protocol turns publish through release(), including Debate's barriers.
+      if (chatTurn && !threadMeta.chatTurn) chatTurn.finish();
+      return result;
+    } catch (error) {
+      chatTurn?.finish?.();
+      throw error;
+    } finally {
+      if (pause) activeChatTurns.get(agent)?.delete(pause);
+      if (key && quota) {
+        const remaining = quotaTurnsInFlight.get(key) - 1;
+        if (remaining) quotaTurnsInFlight.set(key, remaining);
+        else quotaTurnsInFlight.delete(key);
+      }
+    }
+  }
+
+  async function respond(name, agent, projectId, channelId, userMessage, crossRef, contextOverride, threadMeta, chatTurn, pauseSignal) {
     const postFailure = content => {
       if (!threadMeta.sealed) addMessage(projectId, channelId, 'System', content, 'system', { threadId: threadMeta.threadId });
     };
@@ -1463,20 +1562,49 @@ export function createAgentInteraction(deps) {
       await runCompaction(name, agent, projectId, channelId, threadMeta.threadId);
     }
 
-    const workingDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
-    const context = contextOverride || await formatContext(projectId, channelId, agent.name, userMessage, crossRef, null, threadMeta.threadId, threadMeta.threadLabel);
+    const project = stateManager.getProject(projectId);
+    const workingDir = project?.projectDir || PROJECT_DIR;
+    const chatMode = threadMeta.chatMode || 'solo';
+    const sessionScope = threadMeta.chatOnly && !threadMeta.sealed && !crossRef &&
+      (chatMode === 'solo' || chatMode === 'discussion') ? {
+        projectId, channelId, threadId: threadMeta.threadId, agentId: name, workingDir,
+        mode: chatMode, project, contextConfig: stateManager.getProjectContextConfig?.(projectId),
+      } : null;
+    let session = sessionScope && chatSessions.open(agent, sessionScope);
+    // Warm omp RPC session hit for this exact scope (thread turn 2+): the
+    // worker already holds the thread context, so the prompt can be compact.
+    let warmHit = false;
+    let warmWorkerId = null;
+    const buildContext = () => {
+      if (contextOverride) return session?.resumed && threadMeta.resumeContext ? threadMeta.resumeContext : contextOverride;
+      const options = threadMeta.chatOnly ? {
+        resumed: session?.resumed === true || warmHit,
+        replyTo: threadMeta.replyTo,
+        excludeMessage: threadMeta.excludeMessage,
+        onRagTiming: ms => { if (chatTurn) chatTurn.attributes.ragMs += ms; },
+      } : null;
+      return Promise.resolve(formatContext(projectId, channelId, agent.name, userMessage, crossRef, null,
+        threadMeta.threadId, threadMeta.threadLabel, null, null, options))
+        .then(prompt => prompt + (threadMeta.routingSuffix || ''));
+    };
     const thinkingKey = `${projectId}#${channelId}#${name}`;
     setAgentThinking(deps.thinkingAgents, thinkingKey);
-    broadcastToChannel(projectId, channelId, { type: 'status', speaker: name, status: 'thinking' });
+    if (threadMeta.chatReceipt?.thinkingAgent !== name) {
+      broadcastToChannel(projectId, channelId, { type: 'status', speaker: name, status: 'thinking' });
+    }
+    chatTurn?.mark?.('t_thinking');
 
     const inChat = !!channelId;
     const timeout = inChat ? getChatTurnTimeout(name, agent, threadMeta) : getAgentTimeout(name);
 
     events.emit('agent:dispatch', { agent: name, projectId, channelId, threadId: threadMeta.threadId }).catch(() => {});
 
+    let context;
     for (let attempt = 0; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
       const controller = inChat ? new AbortController() : null;
+      const signal = controller ? AbortSignal.any([controller.signal, pauseSignal]) : undefined;
       try {
+        pauseSignal?.throwIfAborted();
         const perms = resolvePermissions ? resolvePermissions(name) : [];
         // Same rule as canBypassPermissions(): unscoped operator agents
         // (wizard default `permissions: []`) are trusted to execute; only an
@@ -1484,11 +1612,114 @@ export function createAgentInteraction(deps) {
         const bypass = !threadMeta.chatOnly && (!perms || perms.length === 0 || perms.includes('*') || perms.includes('code:execute'));
         const sendOptions = { bypassPermissions: bypass, maxTurns: threadMeta.maxTurns };
         if (controller) {
-          Object.assign(sendOptions, { timeoutMs: timeout, signal: controller.signal, chatAgentId: name });
+          Object.assign(sendOptions, { timeoutMs: timeout, signal, chatAgentId: name });
         }
-        if (threadMeta.chatOnly) sendOptions.noTools = true;
-        const rawResponse = await withTimeout(agent.send(context, workingDir, sendOptions), timeout, agent.name,
-          controller && (error => controller.abort(error)));
+        if (threadMeta.chatOnly) {
+          sendOptions.chatOnly = true;
+          sendOptions.noTools = true;
+          sendOptions.chatScope = { agentId: name, projectId, channelId, threadId: threadMeta.threadId || null };
+          sendOptions.sealed = !!threadMeta.sealed;
+          if ((agent.descriptor?.id || agent.provider) === 'omp') {
+            if (isLocalInference(agent)) {
+              sendOptions.thinking = config.chat?.localChatThinking ?? config.agents.localChatThinking ?? 'off';
+            } else {
+              // Cloud chat defaults to a small thinking budget for latency;
+              // 'inherit' defers to the agent's own harness configuration.
+              const cloudThinking = config.chat?.cloudChatThinking ?? config.agents?.cloudChatThinking ?? 'low';
+              if (cloudThinking && cloudThinking !== 'inherit') sendOptions.thinking = cloudThinking;
+            }
+          }
+          // A live warm worker for this exact scope means turn 2+: the worker
+          // retains the thread, so the context collapses to the user input.
+          // Thinking precedence and the agent fingerprint must match what
+          // CliAgent._sendWarmOmp folds into the pool key.
+          warmWorkerId = !threadMeta.sealed && !crossRef && hasActiveOmpRpcPool() ? getOmpRpcPool().getWarmSessionId({
+            agentId: name, projectId, channelId, threadId: threadMeta.threadId || null,
+            model: agent.model,
+            thinking: sendOptions.thinking ?? agent.harnessOptions?.thinking ?? null,
+            cwd: workingDir,
+            fingerprint: warmFingerprintFor(agent),
+          }) : null;
+          warmHit = warmWorkerId !== null;
+        }
+        // Tells the runner the prompt below is only valid on a warm worker:
+        // if the session is gone it must refuse (err.rebuildContext) rather
+        // than fall back to a one-shot spawn that sees the compact prompt alone.
+        sendOptions.warmHit = warmHit;
+        sendOptions.expectedWorkerId = warmWorkerId;
+        if (chatTurn) {
+          sendOptions.onChatMark = chatTurn.mark;
+          if ((!threadMeta.sealed || chatMode === 'roundtable') && chatMode !== 'debate') {
+            sendOptions.onDelta = text => {
+              if (!signal?.aborted) chatTurn.onDelta(text);
+            };
+          }
+        }
+        const send = async () => {
+          context ??= buildContext();
+          if (typeof context !== 'string') context = await context;
+          const resumed = session?.resumed === true;
+          if (threadMeta.chatOnly) {
+            Object.assign(sendOptions, { scopedChatSession: !!session, sessionId: session?.sessionId, resumeSession: resumed });
+          }
+          if (chatTurn) Object.assign(chatTurn.attributes, { resumed, promptChars: context.length });
+          pauseSignal?.throwIfAborted();
+          const pending = agent.send(context, workingDir, { ...sendOptions });
+          Promise.resolve(pending).catch(() => {});
+          let onPause;
+          const outcome = pauseSignal ? Promise.race([pending, new Promise((_, reject) => {
+            onPause = () => {
+              reject(pauseSignal.reason);
+              try { pending.abort?.(); }
+              catch (error) { log.warn('Could not abort paused chat turn', { agent: name, error: error.message }); }
+            };
+            pauseSignal.addEventListener('abort', onPause, { once: true });
+            if (pauseSignal.aborted) onPause();
+          })]) : pending;
+          try {
+            const result = await withTimeout(outcome, timeout, agent.name, controller && (error => {
+              controller.abort(error);
+              chatTurn?.clearPreview?.();
+              if (outcome !== pending) pending.abort?.();
+            }));
+            pauseSignal?.throwIfAborted();
+            if (resumed && !(result?.text || (typeof result === 'string' && result.trim()))) {
+              throw new Error('Resumed session returned no response');
+            }
+            return result;
+          } finally {
+            if (onPause) pauseSignal.removeEventListener('abort', onPause);
+            // A timed-out sandboxed CLI must reap its process before the next queued turn.
+            if (threadMeta.chatOnly && agent.descriptor && controller?.signal.aborted) await Promise.resolve(pending).catch(() => {});
+          }
+        };
+        let rawResponse;
+        try {
+          rawResponse = await send();
+        } catch (error) {
+          if (sendOptions.warmHit && error?.rebuildContext && !signal?.aborted) {
+            // The warm session vanished under a collapsed prompt. Retry ONCE
+            // from the full context — never with the compact prompt, which no
+            // cold process can answer.
+            log.info('Warm omp session lost — rebuilding full context', { agent: name, error: error.message });
+            chatTurn?.clearPreview?.();
+            if (chatTurn) chatTurn.attributes.contextRebuild = true;
+            sendOptions.warmHit = false;
+            sendOptions.expectedWorkerId = null;
+            warmHit = false;
+            context = null;
+            rawResponse = await send();
+          } else if (!session?.resumed || signal?.aborted || !isChatResumeFailure(error)) {
+            throw error;
+          } else {
+            session.invalidate();
+            chatTurn?.clearPreview?.();
+            if (chatTurn) chatTurn.attributes.resumeFallback = true;
+            session = chatSessions.open(agent, sessionScope);
+            context = null;
+            rawResponse = await send();
+          }
+        }
         setAgentIdle(deps.thinkingAgents, thinkingKey);
 
         let response, inputTokens, outputTokens, model, responseProvider, confidence;
@@ -1507,6 +1738,8 @@ export function createAgentInteraction(deps) {
           responseProvider = provider;
           confidence = null;
         }
+
+        if (response && !RATE_LIMIT_RE.test(String(response))) recordProviderTurn(stateManager, agent, rawResponse);
 
         // --- Memory Write-Back: Explicit Memory.save() ---
         if (!threadMeta.chatOnly && memoryWriteBackService && parseExplicitMemoryCommands) {
@@ -1561,14 +1794,17 @@ export function createAgentInteraction(deps) {
         endSpan(dispatchSpan, { success: true });
 
         if (response && !isNoiseResponse(response)) {
+          session?.save(rawResponse?.sessionId);
           if (!threadMeta.silent) {
             addMessage(projectId, channelId, agent.name, response, 'message', {
               model: agent.model,
               threadId: threadMeta.threadId,
               replyTo: threadMeta.replyTo,
+              ...chatTurn?.messageMeta,
             });
           }
         } else {
+          session?.invalidate();
           broadcastToChannel(projectId, channelId, { type: 'status', speaker: name, status: 'passed' });
         }
         return {
@@ -1580,6 +1816,14 @@ export function createAgentInteraction(deps) {
           confidence,
         };
       } catch (err) {
+        session?.invalidate();
+        chatTurn?.finish?.();
+        if (pauseSignal?.aborted) {
+          setAgentIdle(deps.thinkingAgents, thinkingKey);
+          endSpan(dispatchSpan, { success: false });
+          postFailure(`@${name}'s turn stopped because the agent was paused.`);
+          return { response: null, model: agent.model, provider: agent.provider, cancelled: true };
+        }
         const providerError = toProviderError(err, { provider });
         const errMessage = providerError.message || err.message || String(err);
         const isTimeout = controller?.signal.aborted || /timed out|timeout/i.test(errMessage);
@@ -1597,7 +1841,7 @@ export function createAgentInteraction(deps) {
         const isRateLimit = !isModelError && (providerError.isRateLimited() || RATE_LIMIT_RE.test(errMessage));
         const isSigterm = !isTimeout && /exit 143/.test(errMessage);
         const isAuthError = !isModelError && AUTH_ERROR_RE.test(errMessage);
-        const isSandboxLimit = /per-provider limit reached/.test(errMessage);
+        const isSandboxLimit = /per-(?:provider|backend) limit reached|concurrent process limit reached/.test(errMessage);
         const isSandboxDuplicate = /already has an active process/.test(errMessage);
         const isTransientError = !isModelError && !isRateLimit && (
           TRANSIENT_ERROR_RE.test(errMessage) ||
@@ -1724,7 +1968,7 @@ export function createAgentInteraction(deps) {
             provider: agent.provider || provider,
             confidence: null,
           };
-        } else if (isSandboxDuplicate) {
+        } else if (isSandboxDuplicate || (threadMeta.chatOnly && isSandboxLimit)) {
           // A turn that belongs to THIS agent must never be voiced by a peer:
           // conversation rounds and explicit @mentions set _noHandoff, and a
           // busy agent is skipped with an honest note instead (operator

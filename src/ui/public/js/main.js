@@ -94,6 +94,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const tabPrs = document.getElementById('nav-tab-prs');
     const loopsView = document.getElementById('loops-view');
     const prsView = document.getElementById('prs-view');
+    const projectHeader = document.getElementById('project-canvas-header');
+    const transcriptStage = document.getElementById('transcript-stage');
     const messagesEl = document.getElementById('messages');
     const threadBar = document.getElementById('thread-filter-bar');
     const inputArea = document.getElementById('input-area');
@@ -107,18 +109,20 @@ document.addEventListener('DOMContentLoaded', function () {
       if (tabLoops) { tabLoops.classList.remove('active'); tabLoops.setAttribute('aria-selected', 'false'); }
       if (tabPrs) { tabPrs.classList.add('active'); tabPrs.setAttribute('aria-selected', 'true'); }
       if (loopsView) loopsView.style.display = 'none';
+      if (projectHeader) projectHeader.style.display = 'none';
+      if (transcriptStage) transcriptStage.style.display = 'none';
       if (messagesEl) messagesEl.style.display = 'none';
       if (threadBar) threadBar.style.display = 'none';
       if (inputArea) inputArea.style.display = 'none';
       if (prsView) prsView.style.display = 'flex';
-      const activeProj = window.SynapseState?.currentProject || null;
+      const activeProj = window.SynapseInput?.activeProject || null;
       window.SynapsePrs.open(activeProj);
     };
     window.SynapsePrs.init({
       view: prsView,
       navTab: tabPrs,
       authFetch: prsAuthFetch,
-      projectId: window.SynapseState?.currentProject || null,
+      projectId: window.SynapseInput?.activeProject || null,
       activateTab: openPrsView,
     });
     const tabs = [tabProjects, tabLoops, tabPrs].filter(Boolean);

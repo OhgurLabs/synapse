@@ -200,7 +200,10 @@
       
       if (count > 0) {
         const hasFailed = checkpoints.some(cp => cp.status === 'failed');
-        badge.className = 'checkpoints-badge ' + (hasFailed ? 'failed' : 'success');
+        badge.classList.remove('failed', 'success');
+        badge.classList.add('checkpoints-badge', hasFailed ? 'failed' : 'success');
+      } else {
+        badge.classList.remove('failed', 'success');
       }
     }
 

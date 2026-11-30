@@ -1,23 +1,10 @@
+import { projectState, refreshProjectTree, LIFECYCLE_LABELS, projectRuntime, openControlDialog, element } from './project-tree.js';
+import { renderChatSettings, renderLayoutManagement, renderProjectManagement, renderProviders } from './sprint-b-settings.js';
 import { escapeHtml as esc } from './markdown-sanitize.js';
+import { bindProjectEscalation, projectEscalationMarkup } from './projects.js';
 
 export function initSettings() {
   const authFetch = () => window.SynapseWebSocket?.authFetch;
-
-  // ── Retirement ────────────────────────────────────────────────────────
-  // A retired project is deliberately abandoned, not failed: muted styling,
-  // never error colours, never hidden from the list, and always reversible.
-  const RETIRED_MUTED = 'var(--text-faint,#8b8f98)';
-  const RETIRED_PANEL_STYLE = 'background:var(--surface-2,#22252b);border:1px solid var(--border,#3a3f46);border-radius:6px';
-  const RETIRED_BADGE_HTML = '<span class="settings-retired-badge" title="Retired \u2014 deliberately abandoned, reversible"' +
-    ' style="margin-left:6px;padding:1px 6px;border-radius:3px;font-size:10px;text-transform:uppercase;' +
-    'letter-spacing:.05em;background:var(--surface-2,#22252b);color:' + RETIRED_MUTED +
-    ';border:1px solid var(--border,#3a3f46)">retired</span>';
-
-  const formatWhen = (value) => {
-    if (!value) return '';
-    const d = new Date(value);
-    return isNaN(d.getTime()) ? String(value) : d.toLocaleString();
-  };
 
   function toast(msg, type = 'info') {
     const tc = document.getElementById('toast-container');
@@ -100,7 +87,10 @@ export function initSettings() {
   function switchTab(tab) {
     document.querySelectorAll('.settings-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
     document.querySelectorAll('.settings-tab-panel').forEach(p => p.style.display = p.id === `settings-panel-${tab}` ? '' : 'none');
-    const loaders = { projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, timezone: loadTimezone, apikeys: loadApiKeys };
+    const loaders = {
+      providers: () => renderProviders(document.getElementById('settings-panel-providers')),
+      chat: () => renderChatSettings(document.getElementById('settings-panel-chat')),
+      projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, escalation: loadEscalation, timezone: loadTimezone, apikeys: loadApiKeys };
     if (loaders[tab]) loaders[tab]();
   }
 
@@ -111,14 +101,14 @@ export function initSettings() {
     if (!container) return;
     container.innerHTML = '<div class="settings-loading">Loading...</div>';
     try {
-      const res = await af('/api/projects');
+      const [res] = await Promise.all([af('/api/projects'), refreshProjectTree()]);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       // Retired projects stay in the list — they still own history and can be
       // revived — but they drop below the live ones.
       const projects = (await res.json())
         .filter(p => p.sealed !== true)
-        .sort((a, b) => (a.retired ? 1 : 0) - (b.retired ? 1 : 0));
-      let html = '<div class="settings-section-title">Projects</div>';
+        .sort((a, b) => Number(projectState(a) !== 'active') - Number(projectState(b) !== 'active'));
+      let html = '<div id="project-layout-management"></div>';
       html += '<div class="settings-hint">Continuous projects auto-generate new campaigns from the vision when all milestones complete. Static projects pause when campaigns finish.</div>';
       html += '<table class="settings-pace-table"><thead><tr><th>Project</th><th>Mode</th><th>Allocation</th><th></th></tr></thead><tbody>';
       // Sealed projects (the `default` chat surface) are excluded — the
@@ -131,8 +121,16 @@ export function initSettings() {
         const rcBranch = esc(rc.branch || 'main');
         const rcRemote = esc(rc.remote || '');
         const rcAutoInit = rc.autoInit !== false;
-        html += `<tr${p.retired ? ' style="opacity:.72"' : ''}><td>${esc(p.id || p.name)}${p.retired ? RETIRED_BADGE_HTML : ''}</td>`;
-        html += `<td><select class="settings-select" data-project="${esc(p.id)}" data-field="mode"><option value="static"${mode==='static'?' selected':''}>Static</option><option value="continuous"${mode==='continuous'?' selected':''}>Continuous</option></select></td>`;
+        const status = projectState(p);
+        html += `<tr><td>${esc(p.displayName || p.id)} · ${LIFECYCLE_LABELS[status]}</td>`;
+        if (status !== 'active' || projectRuntime(p.id)?.lifecycle?.operationId) {
+          html += `<td colspan="3">Allocation off</td></tr><tr><td colspan="4"><div class="sprint-project-management" data-project="${esc(p.id)}"></div></td></tr>`;
+          continue;
+        }
+        const knownModes = new Set(['static', 'continuous', 'oneshot']);
+        const modeOption = (value, label) => `<option value="${value}"${mode === value ? ' selected' : ''}>${label}</option>`;
+        const unknownMode = knownModes.has(mode) ? '' : `<option value="${esc(mode)}" selected>${esc(mode)}</option>`;
+        html += `<td><select class="settings-select" data-project="${esc(p.id)}" data-field="mode">${modeOption('static', 'Static')}${modeOption('continuous', 'Continuous')}${modeOption('oneshot', 'One-shot')}${unknownMode}</select></td>`;
         html += `<td><input type="number" class="pace-input" data-project="${esc(p.id)}" data-field="allocation" value="${p.allocation ?? 0}" min="0" max="100" step="5" style="width:60px"></td>`;
         html += `<td><button class="pace-save-btn proj-save-btn" data-project="${esc(p.id)}">Save</button></td></tr>`;
         // Repository sub-row — repoConfig editor. Lives directly under each
@@ -169,28 +167,18 @@ export function initSettings() {
         html += `<div class="repo-config-title" style="margin-top:8px">Review Policy</div>`;
         html += `<label class="repo-field-label"><input type="checkbox" class="review-dev-fallback" data-project="${esc(p.id)}"${p.reviewDeveloperFallback?' checked':''}> Allow developers to review when no reviewer/architect is available</label>`;
         html += `<div class="settings-hint">Off (default): reviews go to reviewers, then architects; if none is free the audit is skipped rather than handed to a worker.</div>`;
-        // Retirement — deliberate abandonment of the whole project. The blast
-        // radius is shown BEFORE confirming (openProjectRetireFlow), and the
-        // whole thing is reversible.
-        html += `<div class="repo-config-title" style="margin-top:8px">Retirement</div>`;
-        if (p.retired) {
-          const retiredWhen = formatWhen(p.retired.at);
-          html += `<div class="project-retired-banner" style="${RETIRED_PANEL_STYLE};padding:8px 10px">`;
-          html += `<div style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:${RETIRED_MUTED}">Retired &mdash; deliberately abandoned, not failed</div>`;
-          html += `<div style="margin-top:4px;font-size:12px;line-height:1.5">${esc(p.retired.reason || 'No reason recorded')}</div>`;
-          html += `<div style="margin-top:2px;font-size:11px;color:${RETIRED_MUTED}">${esc(retiredWhen || 'time unknown')}${p.retired.by ? ` &middot; by ${esc(p.retired.by)}` : ''}</div>`;
-          html += `<button class="pace-save-btn revive-project-btn" data-project="${esc(p.id)}" style="margin-top:8px">Revive project</button>`;
-          html += `<div class="settings-hint">Revive restores the allocation and mode saved at retirement, and returns the retired campaigns to paused — it does not resume work.</div>`;
-          html += `</div>`;
-        } else {
-          html += `<div class="settings-hint">Retiring a project retires its campaigns, cancels their non-terminal tasks and archives their branches. Deliberate, not a failure — and reversible.</div>`;
-          html += `<button class="pace-save-btn retire-project-btn" data-project="${esc(p.id)}" style="margin-top:4px">Retire project…</button>`;
-        }
-        html += `</div>`;
+        html += projectEscalationMarkup(p);
+        html += `</div><div class="sprint-project-management" data-project="${esc(p.id)}"></div>`;
         html += `</td></tr>`;
       }
       html += '</tbody></table>';
       container.innerHTML = html;
+      bindProjectEscalation(container, af, toast);
+      renderLayoutManagement(container.querySelector('#project-layout-management'), projects, loadProjects);
+      for (const project of projects) {
+        const mount = container.querySelector(`.sprint-project-management[data-project="${CSS.escape(project.id)}"]`);
+        if (mount) renderProjectManagement(mount, project, loadProjects);
+      }
 
       // #105 per-project priority editors. Offer all agents; the API enforces
       // roster membership (400 with the offending ids) — server-side
@@ -238,15 +226,6 @@ export function initSettings() {
         });
       });
 
-      // Retirement controls. The preview fetch, blast-radius panel and reason
-      // gate all live in the flow functions below.
-      container.querySelectorAll('.retire-project-btn').forEach(btn => {
-        btn.addEventListener('click', () => openProjectRetireFlow(btn.dataset.project));
-      });
-      container.querySelectorAll('.revive-project-btn').forEach(btn => {
-        btn.addEventListener('click', () => openProjectReviveFlow(btn.dataset.project));
-      });
-
       // .proj-save-btn, not .pace-save-btn: that class is shared for styling
       // by the vision, priority and retirement buttons in this panel, and a
       // click on any of them used to ALSO re-PATCH mode + allocation.
@@ -255,17 +234,23 @@ export function initSettings() {
           const proj = btn.dataset.project;
           const modeSelect = container.querySelector(`select[data-project="${proj}"][data-field="mode"]`);
           const allocInput = container.querySelector(`input[data-project="${proj}"][data-field="allocation"]`);
-          const mode = modeSelect?.value || 'static';
+          const mode = modeSelect ? modeSelect.value : '';
           const allocation = parseInt(allocInput?.value || '0', 10);
           if (!Number.isFinite(allocation) || allocation < 0 || allocation > 100) {
             toast('Allocation must be a number 0–100', 'error');
             return;
           }
+          if (modeSelect && !mode) {
+            toast('Project mode is missing', 'error');
+            return;
+          }
           btn.disabled = true;
           btn.textContent = '...';
           try {
-            const modeRes = await af(`/api/projects/${proj}/mode`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
-            if (!modeRes.ok) throw new Error('mode: ' + modeRes.status);
+            if (modeSelect) {
+              const modeRes = await af(`/api/projects/${proj}/mode`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
+              if (!modeRes.ok) throw new Error('mode: ' + modeRes.status);
+            }
             const allocRes = await af(`/api/projects/${proj}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allocation }) });
             if (!allocRes.ok) throw new Error('alloc: ' + allocRes.status);
             toast(`${proj} updated`, 'success');
@@ -355,157 +340,6 @@ export function initSettings() {
         });
       });
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
-  }
-
-  // ── Project retirement ────────────────────────────────────────────────
-  // Project retirement is a chain: campaigns retired, their non-terminal
-  // tasks cancelled, their branches archived, allocation and mode saved for
-  // restore. The operator sees that radius from /retirement-preview BEFORE
-  // the confirm button is reachable — a reason under 10 characters keeps it
-  // disabled, which is the same rule the server enforces with 400 { error }.
-  const plural = (n, singular, plural_) => `${n} ${n === 1 ? singular : (plural_ || singular + 's')}`;
-
-  // Built with textContent, never innerHTML: every value here is server data.
-  function renderRetirementBlastRadius(mount, preview) {
-    const campaigns = Array.isArray(preview.campaigns) ? preview.campaigns : [];
-    const branches = Array.isArray(preview.branches) ? preview.branches : [];
-    const tasks = Number.isFinite(preview.nonTerminalTasks) ? preview.nonTerminalTasks : 0;
-    mount.style.cssText = `margin-top:12px;padding:10px;${RETIRED_PANEL_STYLE}`;
-
-    const line = (text, cssText) => {
-      const el = document.createElement('div');
-      el.textContent = text;
-      el.style.cssText = cssText;
-      mount.appendChild(el);
-      return el;
-    };
-
-    line('Blast radius', `font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:${RETIRED_MUTED}`);
-    line(
-      `${plural(campaigns.length, 'campaign')} will be retired, ` +
-      `${plural(tasks, 'non-terminal task')} will be cancelled, ` +
-      `${plural(branches.length, 'branch', 'branches')} will be archived.`,
-      'margin-top:6px;font-size:12px;line-height:1.5'
-    );
-
-    if (campaigns.length) {
-      const list = document.createElement('ul');
-      list.style.cssText = 'margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.6';
-      for (const c of campaigns) {
-        const li = document.createElement('li');
-        li.textContent = `${c.title || c.id || 'Untitled'} — ${c.status || 'unknown'}`;
-        list.appendChild(li);
-      }
-      mount.appendChild(list);
-    }
-
-    if (branches.length) {
-      const box = document.createElement('div');
-      box.style.cssText = `margin-top:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:${RETIRED_MUTED}`;
-      for (const b of branches) {
-        const row = document.createElement('div');
-        row.textContent = String(b);
-        row.title = String(b);  // full ref on hover; the line itself truncates
-        row.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-        box.appendChild(row);
-      }
-      mount.appendChild(box);
-    }
-
-    line(
-      `Saved for restore: allocation ${preview.allocation ?? 0}, mode ${preview.mode || 'static'}.`,
-      `margin-top:8px;font-size:11px;color:${RETIRED_MUTED}`
-    );
-  }
-
-  function retirementDialog(opts) {
-    const open = window.SynapseModals?.openCommentModal;
-    if (typeof open !== 'function') {
-      toast('Retirement dialog unavailable — reload the dashboard', 'error');
-      return false;
-    }
-    open({ minLength: 10, ...opts });
-    return true;
-  }
-
-  async function postWithReason(path, reason) {
-    const af = authFetch();
-    if (!af) throw new Error('Not connected');
-    const res = await af(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason }),
-    });
-    const body = await res.json().catch(() => ({}));
-    // The server's own message (including its 400 on a short reason) is what
-    // the dialog shows inline.
-    if (!res.ok || body.error) throw new Error(body.error || 'HTTP ' + res.status);
-    return body;
-  }
-
-  async function openProjectRetireFlow(projectId) {
-    const af = authFetch();
-    if (!af || !projectId) return;
-    let preview;
-    try {
-      const res = await af(`/api/projects/${encodeURIComponent(projectId)}/retirement-preview`);
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok || body.error) throw new Error(body.error || 'HTTP ' + res.status);
-      preview = body;
-    } catch (e) {
-      // No preview, no confirm dialog: the whole point is seeing the radius
-      // before agreeing to it.
-      toast('Could not load retirement preview: ' + e.message, 'error');
-      return;
-    }
-    retirementDialog({
-      title: `Retire project ${projectId}`,
-      intro: [
-        'Retiring a project is deliberate abandonment, not a failure: nothing is marked failed and no error counters move.',
-        'It cascades. Review what it touches below before confirming — then Revive project can bring it all back.',
-      ],
-      buildDetail: (mount) => renderRetirementBlastRadius(mount, preview),
-      placeholder: 'Why is this project being retired?',
-      confirmLabel: 'Retire project',
-      onConfirm: async (reason) => {
-        try {
-          const body = await postWithReason(`/api/projects/${encodeURIComponent(projectId)}/retire`, reason);
-          const steps = Array.isArray(body.chain) ? body.chain.length : 0;
-          toast(`${projectId} retired${steps ? ` — ${plural(steps, 'step')} completed` : ''}`, 'success');
-          loadProjects();
-        } catch (e) {
-          toast('Retire failed: ' + e.message, 'error');
-          throw e;  // dialog stays open, reason intact, message shown inline
-        }
-      },
-    });
-  }
-
-  function openProjectReviveFlow(projectId) {
-    if (!projectId) return;
-    retirementDialog({
-      title: `Revive project ${projectId}`,
-      intro: [
-        `Reviving ${projectId} restores the allocation and mode that were saved when it was retired, and returns its retired campaigns to a paused state.`,
-        'It does not resume work: nothing is dispatched until the campaigns are resumed explicitly.',
-      ],
-      placeholder: 'Why is this project coming back?',
-      confirmLabel: 'Revive project',
-      onConfirm: async (reason) => {
-        try {
-          const body = await postWithReason(`/api/projects/${encodeURIComponent(projectId)}/revive`, reason);
-          const restored = body.restored || {};
-          const detail = (restored.allocation != null || restored.mode)
-            ? ` — allocation ${restored.allocation ?? 0}, mode ${restored.mode || 'static'}`
-            : '';
-          toast(`${projectId} revived${detail}`, 'success');
-          loadProjects();
-        } catch (e) {
-          toast('Revive failed: ' + e.message, 'error');
-          throw e;
-        }
-      },
-    });
   }
 
   async function loadPacing() {
@@ -719,6 +553,128 @@ export function initSettings() {
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
   }
 
+  function escalationAge(ageMs) {
+    if (!Number.isFinite(ageMs)) return '';
+    const seconds = Math.max(0, Math.round(ageMs / 1000));
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}m ${seconds % 60}s`;
+  }
+
+  async function loadEscalation() {
+    const af = authFetch();
+    if (!af) return;
+    const container = document.getElementById('settings-panel-escalation');
+    if (!container) return;
+    container.innerHTML = '<div class="settings-loading">Loading...</div>';
+    try {
+      const res = await af('/api/escalation-policy');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const enabled = data.enabled !== false;
+      const maxRetries = data.maxRetriesBeforeConsult ?? 2;
+      const maxConsults = data.maxConsultsPerTask ?? 2;
+      const maxHops = data.maxEscalationHops ?? 2;
+      const cross = data.preferCrossProvider !== false;
+      const human = data.escalateToHumanOnL3Block !== false;
+      const timeout = data.consultTimeoutSec ?? 90;
+      const active = Array.isArray(data.active) ? data.active : [];
+      let queue = '';
+      if (active.length === 0) {
+        queue = '<div class="settings-hint">No active escalations.</div>';
+      } else {
+        queue = `<table class="settings-pace-table"><thead><tr><th>Project</th><th>Task</th><th>Phase</th><th>Tier</th><th>Target</th><th>Age</th><th>Note</th><th></th></tr></thead><tbody>`;
+        for (const row of active) {
+          const id = esc(row.id || '');
+          queue += `<tr><td>${esc(row.projectId || '')}</td><td>${esc(row.taskId || '')}</td><td>${esc(row.phase || '')}</td><td>${esc(row.toTier || row.targetTier || '')}</td><td>${esc(row.targetAgent || '')}</td><td>${esc(escalationAge(row.ageMs))}</td>`;
+          queue += `<td><input type="text" class="pace-input esc-note" data-id="${id}" placeholder="Operator note" style="width:140px"></td>`;
+          queue += `<td><button class="pace-save-btn esc-resolve" data-id="${id}" type="button">Resolve</button></td></tr>`;
+        }
+        queue += '</tbody></table>';
+      }
+      container.innerHTML = `
+        <div class="settings-section-title">Escalation</div>
+        <div class="settings-hint">L1 keeps the task while it consults L2. Ownership moves only on an upward escalation, and only as far as L3 before a human.</div>
+        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <tr><td>Enabled</td><td><input type="checkbox" id="esc-enabled"${enabled ? ' checked' : ''}></td><td rowspan="7"><button class="pace-save-btn" id="esc-save" type="button">Save</button></td></tr>
+        <tr><td>Max retries before consult</td><td><input type="number" class="pace-input" id="esc-retries" value="${Number(maxRetries)}" min="1" max="20" step="1" style="width:70px"></td></tr>
+        <tr><td>Max consults per task</td><td><input type="number" class="pace-input" id="esc-consults" value="${Number(maxConsults)}" min="1" max="20" step="1" style="width:70px"></td></tr>
+        <tr><td>Max escalation hops</td><td><input type="number" class="pace-input" id="esc-hops" value="${Number(maxHops)}" min="1" max="10" step="1" style="width:70px"></td></tr>
+        <tr><td>Prefer cross-provider</td><td><input type="checkbox" id="esc-cross"${cross ? ' checked' : ''}></td></tr>
+        <tr><td>Escalate to human on L3 block</td><td><input type="checkbox" id="esc-human"${human ? ' checked' : ''}></td></tr>
+        <tr><td>Consult timeout (seconds)</td><td><input type="number" class="pace-input" id="esc-timeout" value="${Number(timeout)}" min="5" max="600" step="5" style="width:70px"></td></tr>
+        </tbody></table>
+        <div class="settings-section-title" style="margin-top:14px">Active escalations</div>
+        ${queue}`;
+      document.getElementById('esc-save')?.addEventListener('click', async () => {
+        const btn = document.getElementById('esc-save');
+        btn.disabled = true;
+        btn.textContent = '...';
+        try {
+          const payload = {
+            enabled: document.getElementById('esc-enabled')?.checked === true,
+            maxRetriesBeforeConsult: parseInt(document.getElementById('esc-retries')?.value || '2', 10),
+            maxConsultsPerTask: parseInt(document.getElementById('esc-consults')?.value || '2', 10),
+            maxEscalationHops: parseInt(document.getElementById('esc-hops')?.value || '2', 10),
+            preferCrossProvider: document.getElementById('esc-cross')?.checked === true,
+            escalateToHumanOnL3Block: document.getElementById('esc-human')?.checked === true,
+            consultTimeoutSec: parseInt(document.getElementById('esc-timeout')?.value || '90', 10),
+          };
+          const saved = await af('/api/escalation-policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          const body = await saved.json().catch(() => ({}));
+          if (!saved.ok) throw new Error(body.error || ('HTTP ' + saved.status));
+          toast('Escalation policy saved', 'success');
+        } catch (e) { toast('Failed: ' + e.message, 'error'); }
+        btn.disabled = false;
+        btn.textContent = 'Save';
+      });
+      container.querySelectorAll('.esc-resolve').forEach(resolveBtn => {
+        resolveBtn.addEventListener('click', () => {
+          const id = resolveBtn.dataset.id;
+          const seeded = container.querySelector(`.esc-note[data-id="${CSS.escape(id)}"]`)?.value || '';
+          const note = element('input', { type: 'text', class: 'pace-input', value: seeded, placeholder: 'Operator note' });
+          const error = element('p', { class: 'field-error', role: 'alert', hidden: true, text: 'An operator note is required.' });
+          let close = () => {};
+          const submit = async (action) => {
+            const value = note.value.trim();
+            if (!value) {
+              error.hidden = false;
+              note.classList.add('is-invalid');
+              note.setAttribute('aria-invalid', 'true');
+              note.focus();
+              return;
+            }
+            note.classList.remove('is-invalid');
+            try {
+              const resolved = await af(`/api/escalations/${encodeURIComponent(id)}/resolve`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action, note: value }),
+              });
+              const body = await resolved.json().catch(() => ({}));
+              if (!resolved.ok) throw new Error(body.error || ('HTTP ' + resolved.status));
+              close();
+              toast(action === 'fail' ? 'Escalation failed' : 'Escalation resumed', 'success');
+              loadEscalation();
+            } catch (e) {
+              error.hidden = false;
+              error.textContent = e.message;
+            }
+          };
+          close = openControlDialog('Resolve escalation', element('div', {},
+            element('p', { class: 'settings-hint', text: 'Resume returns the task to its owner. Fail stops it. A note is required.' }),
+            element('label', { class: 'v7-field' }, 'Operator note', note),
+            error,
+            element('div', { class: 'v7-control-row' },
+              element('button', { type: 'button', class: 'pace-save-btn', text: 'Resume', on: { click: () => submit('resume') } }),
+              element('button', { type: 'button', class: 'pace-save-btn', text: 'Fail', on: { click: () => submit('fail') } }),
+            ),
+          ));
+        });
+      });
+    } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
+  }
+
 
   // ── Timezone — the zone schedules are evaluated and displayed in ───────
   // The server's own zone is not necessarily the operator's: a host on
@@ -926,13 +882,18 @@ export function initSettings() {
   function updateAllPauseButton(allPaused) {
     const btn = document.getElementById('btn-all-pause');
     if (!btn) return;
-    btn.textContent = allPaused ? '\u25B6' : '\u275A\u275A';
+    btn.textContent = allPaused ? 'Resume all' : 'Pause all';
     btn.title = allPaused ? 'Resume All Agents' : 'Pause All Agents';
+    btn.setAttribute('aria-label', btn.title);
     btn.dataset.action = allPaused ? 'resume' : 'pause';
     btn.classList.toggle('all-resume', allPaused);
   }
 
   document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
+  document.getElementById('activity-escalations')?.addEventListener('click', () => {
+    openSettingsModal();
+    switchTab('escalation');
+  });
   document.getElementById('settings-close-btn')?.addEventListener('click', closeSettingsModal);
   // Sign out — POST /api/auth/logout existed with zero UI callers; there was
   // no way to end a session short of clearing the cookie by hand.
@@ -950,14 +911,19 @@ export function initSettings() {
   });
   document.querySelectorAll('.settings-tab').forEach(tab => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
 
+  setInterval(() => {
+    if (!document.getElementById('modal-settings')?.classList.contains('visible')) return;
+    const tab = document.querySelector('.settings-tab.active')?.dataset.tab;
+    if (tab === 'chat' || tab === 'providers') {
+      document.getElementById('settings-panel-' + tab)?.refreshGauges?.().catch(() => {});
+    }
+  }, 15_000);
+
   return {
     openSettingsModal,
     toggleAllPause,
     updateAllPauseButton,
     toast,
-    // Exposed so a project-level control outside this modal (sidebar, header)
-    // can open the same flows instead of re-deriving them.
-    openProjectRetireFlow,
-    openProjectReviveFlow,
+
   };
 }

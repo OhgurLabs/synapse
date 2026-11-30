@@ -6,6 +6,7 @@
  * a non-executing agent audits and another summarizes.
  */
 
+import { providerRouteAllowed, recordProviderTurn, RATE_LIMIT_RE } from './agent-interaction.js';
 import { existsSync } from 'fs';
 import { createLogger } from '../logger.js';
 import { setAgentThinking, setAgentIdle } from './health-aggregator.js';
@@ -734,9 +735,15 @@ export function createExecutionSystem(deps) {
     return lines.join('\n');
   }
 
-  async function dispatchExecution(executionTasks, forceExecute, projectId, targetChannel, threadId, threadLabel, userMsg, userId = null, parentSpanContext = null) {
+  async function dispatchExecution(executionTasks, forceExecute, projectId, targetChannel, threadId, threadLabel, userMsg, userId = null, parentSpanContext = null, intent = 'interactive') {
     const agents = getAgents();
-    const executors = Object.keys(executionTasks);
+    const executors = Object.keys(executionTasks).filter(agentId => providerRouteAllowed(stateManager, projectId, agents[agentId], intent));
+    if (!executors.length) {
+      if (stateManager.projectAdmission?.(projectId, { intent }).allowed !== false) {
+        addMessage(projectId, targetChannel, 'System', 'The requested providers are unavailable for execution.', 'system', { threadId });
+      }
+      return [];
+    }
     log.info('Execution mode dispatching', { agents: executors, force: forceExecute });
     addMessage(projectId, targetChannel, 'System',
       `Execution mode activated for: ${executors.join(', ')}`, 'system', { threadId });
@@ -815,7 +822,7 @@ export function createExecutionSystem(deps) {
 
     for (const agentName of executors) {
       const agent = agents[agentName];
-      if (!agent) continue;
+      if (!providerRouteAllowed(stateManager, projectId, agent, intent)) continue;
 
       let executionContext = userMsg?.taskId || userMsg?.subtaskId
         ? {
@@ -1031,6 +1038,9 @@ export function createExecutionSystem(deps) {
           agent.send(execPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { maxTurns: EXECUTION_MAX_TURNS, bypassPermissions: canBypass }),
           execTimeout, `${agent.name} execution`
         );
+        if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) {
+          recordProviderTurn(stateManager, agent, rawResponse, dispatchRecord?.id ?? undefined);
+        }
         // Normalize: descriptor-backed agents (and historical bespoke classes)
         // return a ResponseObject ({ text, inputTokens, outputTokens, model,
         // provider, confidence }) — NOT a plain string. Without this extraction
@@ -1258,7 +1268,7 @@ export function createExecutionSystem(deps) {
         || auditors[0];
       const auditAgent = agents[auditor];
 
-      if (auditAgent) {
+      if (auditAgent && providerRouteAllowed(stateManager, projectId, auditAgent, 'autonomous')) {
         // Create audit phase span
         const auditSpan = startSpan('dispatch.audit', {
           agentId: auditor,
@@ -1280,6 +1290,7 @@ export function createExecutionSystem(deps) {
             auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR),
             getAgentTimeout(auditor), `${auditAgent.name} audit`
           );
+          if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, auditAgent, rawResponse);
           // Same normalization as the execute-phase site above — agent.send()
           // returns a ResponseObject for descriptor-backed agents.
           const response = typeof rawResponse === 'string' ? rawResponse
@@ -1350,7 +1361,7 @@ export function createExecutionSystem(deps) {
       || auditors[auditors.length - 1];
     if (summarizer) {
       const summaryAgent = agents[summarizer];
-      if (summaryAgent) {
+      if (summaryAgent && providerRouteAllowed(stateManager, projectId, summaryAgent, 'autonomous')) {
         // Create summary phase span
         const summarySpan = startSpan('dispatch.summary', {
           agentId: summarizer,
@@ -1372,6 +1383,7 @@ export function createExecutionSystem(deps) {
             summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR),
             getAgentTimeout(summarizer), `${summaryAgent.name} summary`
           );
+          if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, summaryAgent, rawResponse);
           // Same normalization as the execute/audit sites — agent.send()
           // returns a ResponseObject for descriptor-backed agents.
           const response = typeof rawResponse === 'string' ? rawResponse

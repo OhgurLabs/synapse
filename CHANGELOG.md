@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.23] — 2026-11-30
+
+### Added
+
+- **Live chat streaming and warm resident RPC chat pool** — token-by-token
+  streaming deltas, non-blocking echo, Solo chat fast-path, per-turn chat
+  latency telemetry (`GET /api/metrics/chat-latency`), resident `omp --mode rpc`
+  chat worker pool with virtual sandbox slots and generation-token session
+  binding, real-time `grok` streaming-json output, and 64 KB channel tail-read
+  with cached thread metadata.
+- **Per-provider and per-project execution windows & quota pacing** — schedule
+  quiet/active windows (with `peakMultiplier` deferral), project tree
+  hierarchy and lifecycle state machine, burn-rate quota pacing, and opt-in
+  banked reset tracking.
+- **Tiered L1/L2/L3 escalation and consult protocol** — bounded cross-provider
+  consultation without forfeiting task ownership, atomic compare-and-swap on
+  packet hash, ownership epoch, and pending recipient, plus REST API and
+  Settings UI controls.
+- **Fluid desktop and mobile workspace UI** — full-width responsive workspace,
+  persistent drag-resizable panels, fenced Markdown rendering with one-click
+  copy, PRs tab, and dedicated mobile navigation sheets.
+
+### Fixed
+
+- Preserved public Recovery Guards CI verification and `docs/openapi.json`
+  packaging (`GET /api/openapi.json`), fixed `cli-runner` thinking-level
+  precedence in chat mode, bounded campaign checkpoint backfill to avoid
+  rate-limit bursts on project switch, and resolved cross-provider audit
+  findings across escalation replay CAS, scoped-key isolation, Loops worktree
+  handling, and graceful Pause All abort.
+
 ## [0.1.0-beta.22] — 2026-11-25
 
 ### Added
@@ -209,6 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audited build: full codebase audit pass across all three release tiers,
   with fixes applied prior to the version bump.
 
+[0.1.0-beta.23]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.23
 [0.1.0-beta.22]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.22
 [0.1.0-beta.20]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.20
 [0.1.0-beta.19]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.19

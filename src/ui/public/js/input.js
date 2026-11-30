@@ -21,6 +21,8 @@
  *          window.SynapseMessages.clearMessages
  * @init init() — call after DOMContentLoaded
  */
+import { button, element, getLayout, LIFECYCLE_LABELS, newActionKey, locateTreeProject, projectRuntime, projectState,
+  refreshProjectTree, renderProjectTree, setProjectTreePrincipal, settingsRequest, openControlDialog } from './project-tree.js';
 import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
 (function () {
@@ -36,53 +38,36 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
   // --- Sidebar rendering ---
   function renderSidebar() {
-    const tree = document.getElementById('project-tree');
-    if (!tree) return;
-    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
-    tree.innerHTML = '';
+    renderProjectTree({ projects, activeProject, activeChannel, renderProject: renderProjectNode, renderContext: updateContextLabel });
+  }
 
-    for (const proj of projects) {
-      const section = document.createElement('div');
-      section.className = 'sidebar-section';
-
-      const header = document.createElement('div');
-      header.className = 'sidebar-project';
-      header.dataset.project = proj.id;
-      header.setAttribute('role', 'treeitem');
-      header.setAttribute('aria-level', '1');
-      header.setAttribute('aria-expanded', 'true'); // Default expanded
-      const alloc = proj.allocation != null ? proj.allocation : 100;
-      // A sealed project (the `default` init chat surface) has no allocation
-      // and cannot run work — it is NOT "paused", it is a chat-only landing.
-      // Show neither a PAUSED badge nor the allocation row for it.
-      const isSealed = proj.sealed === true;
-      const pausedBadge = (!isSealed && alloc === 0) ? ' <span class="proj-paused-badge">PAUSED</span>' : '';
-      const sealedTag = isSealed ? ' <span class="proj-chat-tag">chat</span>' : '';
-      const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
-      const subBadge = proj.parentProjectId ? ` <span class="proj-sub-badge" title="Sub-project of ${esc(proj.parentProjectId)}">↳ ${esc(proj.workspaceMode || 'sub')}</span>` : '';
-      if (proj.parentProjectId) header.classList.add('sidebar-project-sub');
-      const loopsBtnHtml = !isSealed ? ` <button type="button" class="proj-loops-link" data-open-loops="${esc(proj.id)}" title="Open Loops scoped to ${esc(proj.displayName || proj.id)}">Loops</button>` : '';
-      header.innerHTML = `<span class="arrow">&#9662;</span> ${esc(proj.displayName || proj.id)}${subBadge}${pausedBadge}${sealedTag}${loopsBtnHtml}`;
-      const loopsLinkBtn = header.querySelector('[data-open-loops]');
-      if (loopsLinkBtn) {
-        loopsLinkBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          window.dispatchEvent(new CustomEvent('synapse:open-loops', { detail: { projectId: proj.id } }));
-        });
-      }
-      header.addEventListener('click', () => {
-        const chans = section.querySelector('.sidebar-channels');
-        const arrow = header.querySelector('.arrow');
-        if (chans) {
-          const isHidden = chans.classList.toggle('hidden');
-          header.setAttribute('aria-expanded', !isHidden);
-        }
-        if (arrow) arrow.classList.toggle('collapsed', chans ? chans.classList.contains('hidden') : false);
-      });
-      section.appendChild(header);
-
+  function renderProjectNode({ project: proj, row, body, status, runtime, expanded, level, matchedPath, canEdit }) {
+    const authFetch = window.SynapseWebSocket?.authFetch;
+    const isSealed = proj.sealed === true;
+    const alloc = runtime?.lifecycle?.operationId ? 0 : proj.allocation ?? 100;
+    const windowHeld = status === 'active' && ['outside_execution_window', 'provider_peak_window'].includes(runtime?.window?.admission?.code);
+    const badge = status !== 'active' ? LIFECYCLE_LABELS[status] :
+      runtime?.lifecycle?.operationId ? 'Draining' :
+      windowHeld ? 'Dormant' :
+      (!isSealed && alloc === 0) ? 'Off' :
+      isSealed ? 'chat' : null;
+    if (badge) {
+      const cls = badge === 'chat' ? 'proj-chat-tag'
+        : (badge === 'Off' ? 'proj-paused-badge alloc-pill is-off' : 'proj-paused-badge');
+      const attrs = { class: cls, text: badge };
+      if (windowHeld) attrs.title = dormantLabel(runtime.window);
+      else if (badge === 'Off') attrs.title = 'Allocation off (0%)';
+      row.append(element('span', attrs));
+    }
+    row.classList.toggle('is-selected', proj.id === activeProject);
+    if (matchedPath) row.append(element('span', { class: 'project-search-path', text: matchedPath }));
+    if (status === 'tabled' && canEdit) {
+      row.append(button('Revive', event => { event.stopPropagation(); reviveProject(proj.id); }));
+    }
+    if (!expanded) return;
+    const channels = body;
       // Power allocation row — never for a sealed chat-only project.
-      if (authFetch && !isSealed) {
+      if (authFetch && !isSealed && status === 'active' && proj.id === activeProject) {
         const powerRow = document.createElement('div');
         powerRow.className = 'sidebar-power-row';
         powerRow.innerHTML = `<span class="power-icon">&#9889;</span><span class="power-label">${alloc}%</span>`;
@@ -90,7 +75,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           const btn = document.createElement('button');
           btn.className = 'power-btn' + (alloc === pct ? ' active' : '');
           btn.textContent = pct === 0 ? 'Off' : pct + '%';
-          btn.title = pct === 0 ? 'Pause project (queue only)' : `Set allocation to ${pct}%`;
+          btn.title = pct === 0 ? 'Turn allocation off' : `Set allocation to ${pct}%`;
           btn.addEventListener('click', (e) => {
             e.stopPropagation();
             // Optimistic UI: flip active class immediately so the user
@@ -136,7 +121,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           : 'All agents may work this project — click to pin agents or model classes';
         rosterBtn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const existing = section.querySelector('.agent-roster-pop');
+          const existing = body.querySelector('.agent-roster-pop');
           if (existing) { existing.remove(); return; }
           const [all, classes] = await Promise.all([
             authFetch('/api/agents').then(r => r.json()).catch(() => []),
@@ -187,12 +172,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           powerRow.after(pop);
         });
         powerRow.appendChild(rosterBtn);
-        section.appendChild(powerRow);
+        body.appendChild(powerRow);
       }
 
-      const channels = document.createElement('div');
-      channels.className = 'sidebar-channels'; // No 'hidden' — all expanded by default
-      channels.setAttribute('role', 'group');
       const chList = Array.isArray(proj.channels) ? proj.channels : [];
       for (const ch of chList) {
         const chId = typeof ch === 'string' ? ch : ch.id;
@@ -204,13 +186,15 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         chEl.dataset.project = proj.id;
         chEl.dataset.channel = chId;
         chEl.setAttribute('role', 'treeitem');
-        chEl.setAttribute('aria-level', '2');
+        chEl.setAttribute('aria-level', String(level + 1));
+        chEl.dataset.treeKey = 'channel:' + proj.id + ':' + chId;
+        chEl.tabIndex = -1;
         if (isActiveCh) {
           chEl.setAttribute('aria-current', 'page');
         }
         const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
         chEl.innerHTML = `<span class="hash">#</span> ${esc(chId)}<span class="unread-badge ${count > 0 ? 'visible' : ''}" data-key="${key}">${count > 0 ? count : ''}</span>`;
-        if (chId !== 'general') {
+        if (chId !== 'general' && status === 'active') {
           const delBtn = document.createElement('span');
           delBtn.className = 'chan-delete';
           delBtn.textContent = '\u00d7';
@@ -230,11 +214,13 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       // "+ channel" opener — the New Channel modal lost its only opener when
       // the header buttons were deduplicated (Block #21), leaving channel
       // creation unreachable in the UI.
-      if (!isSealed) {
+      if (!isSealed && status === 'active') {
         const addCh = document.createElement('div');
         addCh.className = 'sidebar-channel sidebar-add-channel';
-        addCh.setAttribute('role', 'button');
-        addCh.setAttribute('tabindex', '0');
+        addCh.setAttribute('role', 'treeitem');
+        addCh.setAttribute('aria-level', String(level + 1));
+        addCh.setAttribute('tabindex', '-1');
+        addCh.dataset.treeKey = 'add-channel:' + proj.id;
         addCh.innerHTML = '<span class="hash">+</span> channel';
         const openChannelModal = () => {
           // Anchor the modal to this project: chan-create-btn reads
@@ -248,36 +234,29 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         });
         channels.appendChild(addCh);
       }
-      section.appendChild(channels);
-      tree.appendChild(section);
-    }
 
-    var addBtn = document.createElement('div');
-    addBtn.className = 'sidebar-add-project';
-    var esc2 = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
-    addBtn.innerHTML = '<span class="add-icon">+</span> <span class="add-label">Add Project</span>';
-    addBtn.setAttribute('role', 'button');
-    addBtn.setAttribute('tabindex', '0');
-    addBtn.setAttribute('aria-label', 'Add new project');
-    // Open the canonical New Project modal directly. The bottom-of-sidebar
-    // "+ New Project" button was removed in Block #21 (duplicate path), so
-    // this inline button is now the single entry point for project create.
-    addBtn.addEventListener('click', function () {
-      if (window.openModal) window.openModal('modal-project');
-    });
-    // role=button demands keyboard operability — Tab could focus this but
-    // Enter/Space did nothing.
-    addBtn.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        if (window.openModal) window.openModal('modal-project');
-      }
-    });
-    tree.appendChild(addBtn);
   }
+
+  function dormantLabel(windowConfig) {
+    const next = windowConfig.admission.nextWakeAt ?? windowConfig.admission.nextOffPeakAt;
+    if (!next) return 'Dormant';
+    return 'Dormant · wakes ' + new Date(next).toLocaleTimeString([], {
+      hour: '2-digit', minute: '2-digit', timeZone: windowConfig.timezone,
+    });
+  }
+
+  async function reviveProject(id) {
+    try {
+      const state = await settingsRequest('/api/projects/' + encodeURIComponent(id) + '/lifecycle');
+      await settingsRequest('/api/projects/' + encodeURIComponent(id) + '/lifecycle/transitions', 'POST',
+        { to: 'active', expectedVersion: state.version }, { 'Idempotency-Key': newActionKey() });
+      await refreshProjectTree();
+    } catch (error) { window.SynapseMessages?.showToast?.(error.message, 'error'); }
+  }
+
   function updateUnreadBadge(projectId, channelId) {
     const key = `${projectId}/${channelId}`;
-    const badge = document.querySelector(`.unread-badge[data-key="${key}"]`);
+    const badge = document.querySelector(`.unread-badge[data-key="${CSS.escape(key)}"]`);
     if (!badge) return;
     const count = unreadCounts[key] || 0;
     badge.textContent = count || '';
@@ -287,15 +266,23 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   function switchChannel(projectId, channelId) {
     activeProject = projectId;
     activeChannel = channelId;
+    locateTreeProject(projectId);
     // Persist for next page load — restored from websocket.js init handler.
     try {
       localStorage.setItem('synapse_last_channel', JSON.stringify({ project: projectId, channel: channelId }));
     } catch { /* localStorage may be disabled — non-fatal */ }
     renderSidebar();
     updateContextLabel();
+    window.dispatchEvent(new CustomEvent('synapse:project-changed', { detail: { projectId, channelId } }));
     if (window.SynapseMessages) window.SynapseMessages.clearMessages();
     if (window.SynapseWebSocket) {
       window.SynapseWebSocket.wsSend({ type: 'subscribe', project: projectId, channel: channelId });
+    }
+    if (window.innerWidth <= 1024) {
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar && !sidebar.classList.contains('sidebar-collapsed')) {
+        window.SynapseSidebar?.collapseSidebar?.(false);
+      }
     }
   }
 
@@ -310,7 +297,16 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       // catch it on long sidebars.
       const projEl = document.createElement('span');
       projEl.className = 'project-name context-clickable';
-      projEl.textContent = activeProject;
+      const project = projects.find(entry => entry.id === activeProject);
+      const ancestry = [];
+      let parent = project?.parentProjectId;
+      while (parent && !ancestry.includes(parent)) {
+        const visible = projects.find(entry => entry.id === parent);
+        if (!visible) break;
+        ancestry.unshift(parent);
+        parent = visible.parentProjectId;
+      }
+      projEl.textContent = [...ancestry, project?.displayName || activeProject].join(' / ');
       projEl.title = 'Locate in sidebar';
       projEl.addEventListener('click', () => scrollSidebarTo(activeProject, activeChannel));
       const sep = document.createTextNode(' / #');
@@ -320,13 +316,87 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       chanEl.title = 'Locate in sidebar';
       chanEl.addEventListener('click', () => scrollSidebarTo(activeProject, activeChannel));
       label.replaceChildren(projEl, sep, chanEl);
+      updateProjectHeader(project);
     } else {
       label.textContent = '';
+      updateProjectHeader(null);
     }
+    updateComposer();
+  }
+
+  function updateProjectHeader(project) {
+    const header = document.getElementById('project-canvas-header');
+    const title = document.getElementById('project-header-title');
+    const life = document.getElementById('project-header-lifecycle');
+    const win = document.getElementById('project-header-window');
+    const actions = document.getElementById('project-header-actions');
+    if (!header || !title || !life || !win || !actions) return;
+    if (!project) {
+      header.hidden = true;
+      return;
+    }
+    header.hidden = false;
+    title.textContent = project.displayName || project.id;
+    const status = projectState(project);
+    const runtime = projectRuntime(project.id);
+    life.hidden = false;
+    life.textContent = LIFECYCLE_LABELS[status] || status;
+    life.dataset.state = status;
+    const dormant = runtime?.window && ['outside_execution_window', 'provider_peak_window'].includes(runtime.window.admission?.code);
+    if (dormant) {
+      win.hidden = false;
+      win.textContent = dormantLabel(runtime.window);
+    } else {
+      win.hidden = true;
+      win.textContent = '';
+    }
+    actions.replaceChildren();
+    if (project.sealed) return;
+    if (status === 'tabled' && getLayout().capabilities.canEdit) {
+      actions.append(button('Revive', () => reviveProject(project.id), { class: 'primary-action' }));
+    } else {
+      actions.append(button('Loops', () => window.dispatchEvent(new CustomEvent('synapse:open-loops',
+        { detail: { projectId: project.id } })), { class: 'primary-action proj-loops-link' }));
+      if (getLayout().capabilities.canEdit) actions.append(button('Subprojects', () => showSubprojects(project), { class: 'proj-loops-link' }));
+    }
+  }
+
+  async function showSubprojects(project) {
+    try {
+      const items = await settingsRequest('/api/projects/' + encodeURIComponent(project.id) + '/subprojects');
+      const children = Array.isArray(items) ? items : items.subprojects ?? [];
+      const list = element('ul', {}, ...children.map(child => element('li', {}, child.displayName || child.id)));
+      openControlDialog('Subprojects of ' + (project.displayName || project.id),
+        children.length ? list : element('p', { text: 'No subprojects' }));
+    } catch (error) { window.SynapseMessages?.showToast?.(error.message, 'error'); }
+  }
+
+  function updateComposer() {
+    const wrapper = document.getElementById('input-wrapper');
+    const send = document.getElementById('send');
+    const banner = document.getElementById('project-lifecycle-banner');
+    if (!wrapper || !send || !banner) return;
+    const project = projects.find(entry => entry.id === activeProject);
+    const runtime = projectRuntime(activeProject);
+    const status = project ? projectState(project) : 'active';
+    const dormant = runtime?.window?.applyToChat && ['outside_execution_window', 'provider_peak_window'].includes(runtime.window.admission?.code);
+    const held = status !== 'active' || runtime?.lifecycle?.operationId || dormant;
+    wrapper.hidden = send.hidden = Boolean(held);
+    banner.hidden = !held;
+    if (!held) return;
+    const text = dormant ? dormantLabel(runtime.window) : runtime?.lifecycle?.operationId ? 'Lifecycle transition in progress' :
+      status === 'tabled' ? 'This project is tabled.' : LIFECYCLE_LABELS[status] + ' · Read-only history';
+    banner.replaceChildren(element('span', { text }));
+    if (status === 'tabled' && getLayout().capabilities.canEdit) banner.append(button('Revive', () => reviveProject(activeProject)));
+    const snapshotId = runtime?.lifecycle?.finalSnapshotId;
+    if (snapshotId) banner.append(element('a', { href: '/api/projects/' + encodeURIComponent(activeProject) +
+      '/snapshots/' + encodeURIComponent(snapshotId), target: '_blank', rel: 'noopener', text: 'Verified evidence' }));
   }
 
   function scrollSidebarTo(projectId, channelId) {
     if (!projectId) return;
+    locateTreeProject(projectId);
+    renderSidebar();
     const selector = channelId
       ? `[data-project="${CSS.escape(projectId)}"][data-channel="${CSS.escape(channelId)}"]`
       : `[data-project="${CSS.escape(projectId)}"]`;
@@ -441,6 +511,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   }
 
   function send() {
+    if (document.getElementById('input-wrapper')?.hidden) return;
     if (!inputEl) return;
     const content = inputEl.value.trim();
     if (!content || !activeProject || !activeChannel) return;
@@ -475,12 +546,76 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     }
     if (replyRef && window.SynapseMessages?.clearReplyTo) window.SynapseMessages.clearReplyTo();
     inputEl.value = '';
-    inputEl.style.height = 'auto';
+    inputEl.style.height = '';
+  }
+
+  const COMPOSER_HEIGHT_KEY = 'synapse:ui:composer-height';
+  const COMPOSER_MIN_PX = 44;
+  const COMPOSER_MAX_PX = 360;
+  const COMPOSER_DEFAULT_PX = 56;
+
+  function applyComposerHeight(px) {
+    const clamped = Math.max(COMPOSER_MIN_PX, Math.min(COMPOSER_MAX_PX, px));
+    document.documentElement.style.setProperty('--composer-input-height', clamped + 'px');
+    if (inputEl) inputEl.style.height = '';
+    return clamped;
+  }
+
+  function resetComposerHeight() {
+    try { localStorage.removeItem(COMPOSER_HEIGHT_KEY); } catch {}
+    document.documentElement.style.removeProperty('--composer-input-height');
+    if (inputEl) inputEl.style.height = '';
+  }
+
+  function initComposerResize() {
+    try {
+      const saved = parseInt(localStorage.getItem(COMPOSER_HEIGHT_KEY), 10);
+      if (!isNaN(saved)) applyComposerHeight(saved);
+    } catch {}
+    const handle = document.getElementById('composer-resize-handle');
+    if (!handle) return;
+    let lastTouchAt = 0;
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const now = Date.now();
+      const doubleTap = e.detail >= 2 || (e.pointerType !== 'mouse' && now - lastTouchAt < 400);
+      if (e.pointerType !== 'mouse') lastTouchAt = now;
+      if (doubleTap) {
+        e.preventDefault();
+        resetComposerHeight();
+        return;
+      }
+      e.preventDefault();
+      try { handle.setPointerCapture(e.pointerId); } catch {}
+      handle.classList.add('dragging');
+      const startY = e.clientY;
+      const startHeight = inputEl ? inputEl.offsetHeight : COMPOSER_DEFAULT_PX;
+      let live = startHeight;
+      const onMove = (ev) => {
+        // The handle sits on the top edge, so dragging up grows the field.
+        live = applyComposerHeight(startHeight + (startY - ev.clientY));
+      };
+      const onUp = () => {
+        handle.classList.remove('dragging');
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
+        try { localStorage.setItem(COMPOSER_HEIGHT_KEY, String(live)); } catch {}
+      };
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
+    });
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      resetComposerHeight();
+    });
   }
 
   function init() {
     inputEl = document.getElementById('input');
     initConversationControls();
+    initComposerResize();
 
     // Send button
     const sendBtn = document.getElementById('send');
@@ -558,8 +693,10 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       });
 
       inputEl.addEventListener('input', () => {
+        const floor = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--composer-input-height'), 10) || COMPOSER_DEFAULT_PX;
         inputEl.style.height = 'auto';
-        inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + 'px';
+        const grown = Math.min(COMPOSER_MAX_PX, Math.max(inputEl.scrollHeight, floor));
+        inputEl.style.height = grown + 'px';
         updateSlashMenu();
       });
       inputEl.addEventListener('blur', () => { setTimeout(() => { slashMenu.hidden = true; }, 120); });
@@ -593,6 +730,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     send,
     setConversationProtocols,
     renderSidebar,
+    refreshProjectTree,
+    setProjectTreePrincipal,
     switchChannel,
     updateContextLabel,
     updateUnreadBadge,

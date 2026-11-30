@@ -1315,7 +1315,7 @@ export function selectAgent(spec, available, agentMap, text, isAgentCoolingDown,
 
   // Helper to check if an agent is eligible (not cooling down and circuit breaker closed)
   const isAgentAvailable = (id) => {
-    if (isAgentCoolingDown(id)) return false;
+    if (routingConfig?.isRouteAllowed?.(id, agentMap[id], routingConfig.intent ?? 'autonomous') === false || isAgentCoolingDown(id)) return false;
     if (circuitBreaker) {
       const agent = agentMap[id];
       // Check provider-level CB (primary gate)
@@ -1713,11 +1713,13 @@ export function buildRoutingPlan(text, mentioned, directed, agentMap, isAgentCoo
       sensitivityThreshold: config.router.sensitivityThreshold,
     };
   }
-  const hasDirectedSegments = Object.keys(directed).length > 0;
-
-  // Explicit 1-2 @mentions with directed segments → existing execution path
-  if (hasDirectedSegments) return null;
-
+  if (routingConfig.isRouteAllowed) {
+    const allowed = (id, agent) => routingConfig.isRouteAllowed(id, agent, routingConfig.intent ?? 'autonomous');
+    if (mentioned.length && mentioned.every(id => !allowed(id, agentMap[id]))) return null;
+    if (modeOverride !== 'council' && mentioned.length === 2 && mentioned.some(id => !allowed(id, agentMap[id]))) return null;
+    mentioned = mentioned.filter(id => allowed(id, agentMap[id]));
+    agentMap = Object.fromEntries(Object.entries(agentMap).filter(([id, agent]) => allowed(id, agent)));
+  }
   // Classify the message (always — needed for agent selection even when mode is overridden)
   const classification = classifyMessage(text, mentioned, agentMap);
 
@@ -1753,6 +1755,9 @@ export function buildRoutingPlan(text, mentioned, directed, agentMap, isAgentCoo
       },
     };
   }
+
+  // Distinct per-seat instructions in Auto use the conversation loop.
+  if (!effectiveMode && Object.keys(directed).length > 1) return null;
 
   // Explicit 2 @mentions → pair (unless user forced a different mode)
   if (mentioned.length === 2 && (!effectiveMode || effectiveMode === 'pair')) {
@@ -1798,7 +1803,7 @@ export function buildRoutingPlan(text, mentioned, directed, agentMap, isAgentCoo
       return null;
     }
     councilAvailable = councilConstraints.filtered;
-    if (councilAvailable.length >= 2) {
+    if (councilAvailable.length > 0) {
       return {
         mode: 'council',
         type: wantsEveryone ? 'everyone_broadcast' : 'council',
@@ -1825,8 +1830,7 @@ export function buildRoutingPlan(text, mentioned, directed, agentMap, isAgentCoo
         },
       };
     }
-    // Fewer than 2 eligible agents: a council is meaningless — fall
-    // through to normal routing so the message still gets answered.
+    return null;
   }
 
   const route = ROUTING_MATRIX[classification.type];

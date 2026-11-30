@@ -8,7 +8,7 @@
 .sidebar-nav-tab {
   flex: 1;
   background: transparent;
-  color: var(--text-secondary, #9aa4b2);
+  color: var(--text-muted, #9aa4b2);
   border: 1px solid var(--border, #2a2f3a);
   border-radius: 6px;
   padding: 5px 8px;
@@ -18,7 +18,7 @@
 }
 .sidebar-nav-tab.active {
   background: var(--accent-bg, rgba(88, 166, 255, 0.16));
-  color: var(--text-primary, #e6edf3);
+  color: var(--text-strong, #e6edf3);
   border-color: var(--accent, #58a6ff);
 }
 .sidebar-project-sub {
@@ -84,7 +84,26 @@
   align-items: start;
 }
 @media (max-width: 960px) {
-  .loops-layout { grid-template-columns: 1fr; }
+  .loops-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 768px) {
+  #loops-view, .loops-view {
+    overflow-x: hidden;
+    overflow-y: auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .loops-layout {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    width: 100%;
+  }
+  .loops-card, .loops-table {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+  }
 }
 .loops-card {
   background: var(--bg-secondary, #161b22);

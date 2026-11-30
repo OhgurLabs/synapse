@@ -189,9 +189,13 @@
       if (visibleCount > 0) {
         const hasCritical = filtered.some(v => getSeverityClass(v.severity) === 'critical');
         const hasWarning = filtered.some(v => getSeverityClass(v.severity) === 'warning');
-        badge.className = 'guardrails-badge ' + (hasCritical ? 'critical' : hasWarning ? 'warning' : 'info');
+        badge.classList.remove('critical', 'warning', 'info');
+        badge.classList.add('guardrails-badge', hasCritical ? 'critical' : hasWarning ? 'warning' : 'info');
+      } else {
+        badge.classList.remove('critical', 'warning', 'info');
       }
     }
+    window.SynapseMessages?.updateSystemToggleBadge?.();
 
     // Update controls. Severity / rule filters are only meaningful once at
     // least one violation has fired. On a fresh sandbox they sit above an
@@ -434,6 +438,7 @@
     resetFilters,
     configure,
     togglePanel,
+    getViolationCount: () => violations.length,
   };
 
   // Header collapse — the CSS ships cursor:pointer + .collapsed rules and

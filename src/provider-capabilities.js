@@ -19,27 +19,11 @@
 import config from './config.js';
 import { getDescriptor } from './harnesses/registry.js';
 import { PROVIDER_COST_TIER } from './tasks.js';
+import { legacyStaticFor } from './provider-inference.js';
+
+export { backendKeyFor, isLocalInference } from './provider-inference.js';
 
 export const COMPLEXITY_LEVELS = Object.freeze(['low', 'medium', 'high']);
-
-// Static legacy facts the 'ollama' name-checks encode today. Everything not
-// listed here falls back to CLOUD_DEFAULTS — the same treatment core logic
-// gives an unknown provider name today.
-const LEGACY_STATIC = Object.freeze({
-  ollama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  // llama/llamacpp/local ride the same local treatment via
-  // config.pace.localProviders — the one place this was already
-  // capability-shaped (the plan calls it "the good pattern").
-  llama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  llamacpp: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  local: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  claude: Object.freeze({ locality: 'cloud', cost: 2, rateLimited: true, opaqueModelId: false }),
-  codex: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
-  gemini: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
-  glm: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
-});
-
-const CLOUD_DEFAULTS = Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false });
 
 // The new descriptor capability fields Phase 1 introduces. Only these are
 // lifted from descriptor.capabilities — the pre-existing harness-mechanics
@@ -47,14 +31,6 @@ const CLOUD_DEFAULTS = Object.freeze({ locality: 'cloud', cost: 1, rateLimited: 
 const DESCRIPTOR_CAPABILITY_FIELDS = Object.freeze([
   'locality', 'cost', 'rateLimited', 'concurrency', 'maxComplexity', 'defaultTimeoutMs', 'opaqueModelId',
 ]);
-
-function legacyStaticFor(provider) {
-  if (Object.prototype.hasOwnProperty.call(LEGACY_STATIC, provider)) return LEGACY_STATIC[provider];
-  // config.pace.localProviders is operator-extendable — honor it the way
-  // pace accounting already does.
-  if (config.pace?.localProviders?.has?.(provider)) return LEGACY_STATIC.ollama;
-  return CLOUD_DEFAULTS;
-}
 
 /**
  * Resolve the capability bundle for an agent (or bare provider id).
@@ -110,41 +86,6 @@ export function isLocal(agentOrProvider) {
 /** rateLimited === false ⇒ fallback-eligible, "always available". */
 export function isRateLimited(agentOrProvider) {
   return capabilitiesFor(agentOrProvider).rateLimited === true;
-}
-
-/**
- * Backend concurrency-pool key (de-ollama Phase 2.3, #103). Providers are
- * names; the GPU is a backend. All local-capability agents share the
- * 'local-gpu' pool by DEFAULT — deliberately as tight as the legacy ollama
- * cap, never looser (two llama.cpp ports on one box must not double the
- * effective cap). Operators with genuinely separate backends opt in by
- * setting agent.backend (paired with a config.sandbox.maxPerBackend entry).
- * Cloud agents return null: no backend pooling, provider caps still apply.
- *
- * @param {Object|string} agentOrProvider
- * @returns {string|null}
- */
-export function backendKeyFor(agentOrProvider) {
-  const agent = typeof agentOrProvider === 'string' ? { provider: agentOrProvider } : (agentOrProvider || {});
-  if (typeof agent.backend === 'string' && agent.backend.trim()) return agent.backend.trim();
-  // GGUF model id ⇒ local inference regardless of provider name. This is the
-  // signal that catches BYOH harnesses (pi/omp/opencode) pointed at a local
-  // llama.cpp server — their PROVIDER id defaults to cloud treatment, but 4
-  // of them stacking on one GPU was the original incident (2026-08-01).
-  // Heuristic errs toward CAPPING (safe); billing stays provider-keyed.
-  if (typeof agent.model === 'string' && /\.gguf/i.test(agent.model)) return 'local-gpu';
-  return isLocal(agent) ? 'local-gpu' : null;
-}
-
-/**
- * "Runs local inference" — the unified signal for GPU capping AND local-first
- * routing (de-ollama Phase 2.4, #103). True when the agent maps to a backend
- * pool (explicit agent.backend, GGUF model id, or local-capability provider).
- * Using ONE signal for both keeps the invariants aligned: whatever is capped
- * as local is preferred as local, and vice versa.
- */
-export function isLocalInference(agentOrProvider) {
-  return backendKeyFor(agentOrProvider) !== null;
 }
 
 /**

@@ -11,7 +11,7 @@ Bring your own agent. Any harness, any provider. Subscription or API. Local or c
 ## Quick Start
 
 ```bash
-npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.22/synapse-0.1.0-beta.22.tgz   # provides the `synapse` command
+npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.23/synapse-0.1.0-beta.23.tgz   # provides the `synapse` command
 synapse init          # interactive setup: detect CLIs, configure providers
 synapse start
 ```

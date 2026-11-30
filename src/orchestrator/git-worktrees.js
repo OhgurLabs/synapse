@@ -944,3 +944,36 @@ export function verifyNativeWorktreeOutput({
     touchedPaths: [...touchedPaths].sort(),
   };
 }
+
+export function isRepoIntegrationBusy(projectDir) {
+  return Boolean(projectDir && repoIntegrationLocks.has(normalizeRepoKey(projectDir)));
+}
+
+export function previewDisposableWorktrees(projectDir, { shared = false } = {}) {
+  if (!projectDir || !isGitRepo(projectDir)) return [];
+  let registered;
+  try { registered = listRegisteredWorktrees(projectDir); }
+  catch { return [{ eligible: false, blockers: ['WORKTREE_LIST_UNAVAILABLE'] }]; }
+  const base = join(realpathOrResolve(projectDir), '.synapse-worktrees') + sep;
+  return registered.filter(entry => entry.path.startsWith(base)).map(entry => {
+    const blockers = [];
+    let reclaimableBytes = 0;
+    if (shared) blockers.push('SHARED_WORKSPACE');
+    if (entry.locked || isRepoIntegrationBusy(projectDir)) blockers.push('WORKTREE_LOCKED');
+    if (!isEphemeralSubtaskBranch(entry.branch)) blockers.push('UNMANAGED_BRANCH');
+    try {
+      assertConfinedWorktreePath(projectDir, entry.path);
+      if (runGit(entry.path, ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored'])) blockers.push('DIRTY_OR_UNTRACKED');
+      const refs = runGit(entry.path, ['for-each-ref', '--contains=HEAD', '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/archive']);
+      if (!refs.split('\n').some(ref => ref && ref !== 'refs/heads/' + entry.branch && !isEphemeralSubtaskBranch(ref.replace(/^refs\/heads\//, '')))) {
+        blockers.push('UNIQUE_COMMITS');
+      }
+      if (!blockers.length) {
+        const size = path => lstatSync(path).isDirectory()
+          ? readdirSync(path).reduce((total, name) => total + size(join(path, name)), 0) : lstatSync(path).size;
+        reclaimableBytes = size(entry.path);
+      }
+    } catch { blockers.push('WORKTREE_UNVERIFIED'); }
+    return { path: entry.path, branch: entry.branch, eligible: blockers.length === 0, reclaimableBytes, blockers };
+  });
+}

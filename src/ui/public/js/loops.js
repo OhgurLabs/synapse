@@ -73,6 +73,8 @@
     const tabPrs = document.getElementById('nav-tab-prs');
     const loopsView = document.getElementById('loops-view');
     const prsView = document.getElementById('prs-view');
+    const projectHeader = document.getElementById('project-canvas-header');
+    const transcriptStage = document.getElementById('transcript-stage');
     const messagesEl = document.getElementById('messages');
     const threadBar = document.getElementById('thread-filter-bar');
     const inputArea = document.getElementById('input-area');
@@ -92,8 +94,10 @@
     if (prsView) prsView.style.display = 'none';
     if (window.SynapsePrs && typeof window.SynapsePrs.close === 'function') window.SynapsePrs.close();
     if (loopsView) loopsView.style.display = activeView === 'loops' ? 'flex' : 'none';
+    if (projectHeader) projectHeader.style.display = activeView === 'loops' ? 'none' : '';
+    if (transcriptStage) transcriptStage.style.display = activeView === 'loops' ? 'none' : '';
     if (messagesEl) messagesEl.style.display = activeView === 'loops' ? 'none' : '';
-    if (threadBar && activeView === 'loops') threadBar.style.display = 'none';
+    if (threadBar) threadBar.style.display = activeView === 'loops' ? 'none' : '';
     if (inputArea) inputArea.style.display = activeView === 'loops' ? 'none' : '';
 
     if (activeView === 'loops') {

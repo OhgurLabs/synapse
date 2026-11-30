@@ -202,9 +202,9 @@
   }
 
   function open(nextProjectId) {
-    if (arguments.length > 0) {
-      const normalized = typeof nextProjectId === 'string' && nextProjectId ? nextProjectId : null;
-      if (normalized !== projectId) {
+    if (arguments.length > 0 && nextProjectId != null && nextProjectId !== '') {
+      const normalized = typeof nextProjectId === 'string' ? nextProjectId : null;
+      if (normalized && normalized !== projectId) {
         openView = true;
         syncTab();
         return setProject(normalized);

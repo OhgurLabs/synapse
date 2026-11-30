@@ -1,9 +1,11 @@
 // Project-local snapshot envelopes for campaign, task, and channel state.
-import { readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { assertSafeProjectId } from './safe-id.js';
-import { assertRegularProjectFile } from './persistence/project-local-db.js';
+import { assertRegularProjectFile, withProjectLocalDb } from './persistence/project-local-db.js';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 
 const STATE_FILES = [
   'config.json', 'campaigns.json', 'campaign-events.jsonl', 'tasks.json', 'task-events.jsonl',
@@ -83,6 +85,10 @@ export function assertRecoveryIdle(blockingLiveAttempts) {
   }
 }
 
+function evidenceHash(data, absentFiles, evidence) {
+  return createHash('sha256').update(JSON.stringify({ data, absentFiles, evidence })).digest('hex');
+}
+
 function readText(path) {
   return assertRecoveryFile(path) ? readFileSync(path, 'utf8') : null;
 }
@@ -160,17 +166,18 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     return { data, absentFiles };
   }
 
-  function writeSnapshot(projectId, { data, absentFiles, reason, verify = false }) {
+  function writeSnapshot(projectId, { data, absentFiles, reason, verify = false, evidence = null, fixedId = null }) {
     const projDir = projectDir(projectId);
     const snapDir = snapshotsDir(projectId);
     if (!directoryExists(projDir) && verify) throw unsafeSnapshot();
     if (!directoryExists(snapDir)) mkdirSync(snapDir, { recursive: true, mode: 0o700 });
     if (!directoryExists(snapDir)) throw unsafeSnapshot();
-    const snapshotId = `snap_${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const snapshotId = fixedId ?? `snap_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const metadata = {
       snapshotId, projectId, createdAt: new Date().toISOString(), reason: reason || null, files: data.map(f => f.path),
     };
-    const envelope = { ...metadata, data, ...(absentFiles?.length ? { absentFiles } : {}) };
+    if (evidence) metadata.pinned = true;
+    const envelope = { ...metadata, data, ...(absentFiles?.length ? { absentFiles } : {}), ...(evidence ? { evidence } : {}) };
     const path = join(snapDir, `${snapshotId}.json`);
     const serialized = JSON.stringify(envelope, null, 2) + '\n';
     atomicWrite(path, serialized);
@@ -188,6 +195,96 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     return metadata;
   }
 
+  function createProjectEvidence(projectId, { operationId, reason, kind, loopRuns = [], prs = [] }) {
+    const fixedId = 'snap_0_' + createHash('sha256').update(operationId).digest('hex').slice(0, 8);
+    const previous = getSnapshot(projectId, fixedId);
+    if (previous && previous.evidence?.operationId === operationId && verifyProjectEvidence(projectId, fixedId)) {
+      return { snapshotId: fixedId, pinned: true };
+    }
+    const projDir = projectDir(projectId);
+    const { data, absentFiles } = captureFiles(projectId, [...STATE_FILES, ...discoverTranscripts(projDir)]);
+    const attachments = [];
+    const capture = (name, path) => {
+      if (!assertRegularProjectFile(path)) return;
+      const bytes = readFileSync(path);
+      attachments.push({ name, content: bytes.toString('base64'), sha256: createHash('sha256').update(bytes).digest('hex') });
+    };
+    const walk = (directory, name) => {
+      let info;
+      try { info = lstatSync(directory); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+      if (info.isDirectory() && realpathSync(directory) === directory) {
+        for (const child of readdirSync(directory)) walk(join(directory, child), name + '/' + child);
+      } else if (info.isFile()) {
+        capture(name, directory);
+      } else {
+        throw recoveryError('EVIDENCE_UNSAFE_FILE', 'Evidence contains an unsupported file: ' + name);
+      }
+    };
+    const temp = mkdtempSync(join(tmpdir(), 'synapse-evidence-'));
+    const git = (cwd, args) => execFileSync('git', ['--no-replace-objects', ...args], {
+      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+    }).trim();
+    let gitRefs = {};
+    let gitHead = null;
+    try {
+      // VACUUM INTO captures a consistent image including committed WAL pages.
+      for (const file of readdirSync(projDir).filter(name => /^[a-z0-9][a-z0-9.-]{0,63}\.sqlite$/.test(name))) {
+        if (assertRegularProjectFile(join(projDir, file)) && lstatSync(join(projDir, file)).size > 0) {
+          const exportPath = join(temp, file);
+          withProjectLocalDb(dirname(dirname(projDir)), projectId, file, {}, db => {
+            db.prepare('VACUUM INTO ?').run(exportPath);
+          });
+          capture('state/' + file, exportPath);
+        }
+      }
+      const workspace = stateManager.getProject(projectId)?.projectDir;
+      if (workspace) {
+        const canonical = realpathSync(workspace);
+        walk(join(canonical, 'vault'), 'workspace/vault');
+        const configuredRoot = stateManager.getProject(projectId)?.gitRepoRoot;
+        let hasGit = false;
+        try { hasGit = Boolean(lstatSync(join(configuredRoot || canonical, '.git'))); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        if (hasGit) {
+          const root = git(canonical, ['rev-parse', '--show-toplevel']);
+          const sharedRepo = root !== canonical || (stateManager.listProjects?.() ?? []).some(project =>
+            project.id !== projectId && project.projectDir && (project.gitRepoRoot === root ||
+              project.projectDir === root || project.projectDir.startsWith(root + '/')));
+          try { gitHead = git(canonical, ['rev-parse', '--verify', 'HEAD']); } catch { /* Unborn repository. */ }
+          const refs = sharedRepo ? '' : git(canonical, ['for-each-ref', '--format=%(refname) %(objectname)']);
+          gitRefs = Object.fromEntries(refs.split('\n').filter(Boolean).map(line => line.split(' ')));
+          // Bundles from a shared repository would export unrelated projects.
+          if (kind === 'archived' && !sharedRepo && (gitHead || refs)) {
+            const bundle = join(temp, 'workspace.bundle');
+            git(canonical, ['bundle', 'create', bundle, '--all', ...(gitHead ? ['HEAD'] : [])]);
+            git(canonical, ['bundle', 'verify', bundle]);
+            capture('workspace/workspace.bundle', bundle);
+          }
+        }
+      }
+      walk(join(projDir, 'prs'), 'state/prs');
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+    const evidence = { operationId, kind, attachments, gitRefs, gitHead,
+      loopRuns: loopRuns.map(({ runId, phase, pin }) => ({ runId, phase, pin })), prs };
+    evidence.sha256 = evidenceHash(data, absentFiles, evidence);
+    const metadata = writeSnapshot(projectId, { data, absentFiles, reason, verify: true, evidence, fixedId });
+    if (!verifyProjectEvidence(projectId, metadata.snapshotId)) throw recoveryError('EVIDENCE_VERIFICATION_FAILED', 'Project evidence could not be verified');
+    return metadata;
+  }
+
+  function verifyProjectEvidence(projectId, snapshotId) {
+    try { return hasVerifiedEvidence(readEnvelope(projectId, snapshotId)); }
+    catch { return false; }
+  }
+
+  function hasVerifiedEvidence(snapshot) {
+    if (!snapshot?.pinned || !snapshot.evidence) return false;
+    const { sha256, ...evidence } = snapshot.evidence;
+    return sha256 === evidenceHash(snapshot.data, snapshot.absentFiles ?? [], evidence);
+  }
+
   function readEnvelope(projectId, snapshotId) {
     if (typeof snapshotId !== 'string' || !SNAPSHOT_ID.test(snapshotId)) throw unsafeSnapshot();
     const raw = readText(join(snapshotsDir(projectId), `${snapshotId}.json`));
@@ -199,7 +296,11 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
   }
 
   function getSnapshot(projectId, snapshotId) {
-    try { return readEnvelope(projectId, snapshotId); } catch { return null; }
+    try {
+      const snapshot = readEnvelope(projectId, snapshotId);
+      if (snapshot?.pinned && !hasVerifiedEvidence(snapshot)) return null;
+      return snapshot;
+    } catch { return null; }
   }
 
   function listSnapshots(projectId) {
@@ -209,7 +310,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
       .filter(filename => filename.endsWith('.json'))
       .map(filename => getSnapshot(projectId, filename.slice(0, -5)))
       .filter(Boolean)
-      .map(({ snapshotId, projectId, createdAt, reason, files }) => ({ snapshotId, projectId, createdAt, reason, files }))
+      .map(({ snapshotId, projectId, createdAt, reason, files, pinned }) => ({ snapshotId, projectId, createdAt, reason, files, ...(pinned ? { pinned } : {}) }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
@@ -327,21 +428,22 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
   }
 
   function deleteSnapshot(projectId, snapshotId) {
-    if (!getSnapshot(projectId, snapshotId)) return false;
+    const snapshot = getSnapshot(projectId, snapshotId);
+    if (!snapshot || snapshot.pinned) return false;
     try { unlinkSync(join(snapshotsDir(projectId), `${snapshotId}.json`)); return true; }
     catch { return false; }
   }
 
   function pruneSnapshots(projectId, maxCount = 10) {
     let deleted = 0;
-    for (const { snapshotId } of listSnapshots(projectId).slice(maxCount)) {
+    for (const { snapshotId } of listSnapshots(projectId).filter(snapshot => !snapshot.pinned).slice(maxCount)) {
       if (deleteSnapshot(projectId, snapshotId)) deleted++;
     }
     return deleted;
   }
 
   return {
-    createSnapshot, listSnapshots, getSnapshot, listLiveAttempts, previewProjectRestore,
+    createSnapshot, createProjectEvidence, verifyProjectEvidence, listSnapshots, getSnapshot, listLiveAttempts, previewProjectRestore,
     createPreRestoreSnapshot, restoreSnapshot, deleteSnapshot, pruneSnapshots,
   };
 }

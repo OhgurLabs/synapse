@@ -44,6 +44,8 @@ export const RESPONSE_SOURCES = Object.freeze([
   'stdout-text-regex',     // plain text plus line-substring filtering (gemini)
   'stdout-text-marker',    // extract text BETWEEN start/end markers (aider's ► **ANSWER** ... Tokens:)
   'stdout-omp-json',       // omp -p --mode json NDJSON (turn_end / agent_end)
+  'stdout-claude-events',  // Claude chat stream-json (partial events / result)
+  'stdout-grok-stream',    // grok chat --output-format streaming-json NDJSON (text / end / error)
 ]);
 
 export const TOKEN_SOURCES = Object.freeze([
@@ -177,6 +179,12 @@ export function validateDescriptor(input) {
   // ── Extraction ──
   if (!RESPONSE_SOURCES.includes(d.responseSource)) {
     push(`responseSource: must be one of ${RESPONSE_SOURCES.join(', ')}`);
+  }
+  if (d.chatResponseSource != null && !RESPONSE_SOURCES.includes(d.chatResponseSource)) {
+    push(`chatResponseSource: must be one of ${RESPONSE_SOURCES.join(', ')}`);
+  }
+  if (d.chatStreamingArgs != null && !isStrArr(d.chatStreamingArgs)) {
+    push('chatStreamingArgs: must be string array');
   }
   if (d.responseTextField != null && !isStr(d.responseTextField)) {
     push('responseTextField: must be string or null');

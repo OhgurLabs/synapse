@@ -200,6 +200,8 @@ export const DESCRIPTORS = [
     optionalFlags: [],
     envDelete: ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'],
     responseSource: 'stdout-text',
+    chatStreamingArgs: ['--output-format', 'stream-json', '--verbose', '--include-partial-messages'],
+    chatResponseSource: 'stdout-claude-events',
     responseTextField: null,
     responseCleanLines: [],
     tokenSource: { type: 'estimate' },        // bespoke claude.js also estimates
@@ -212,12 +214,13 @@ export const DESCRIPTORS = [
     // text and the parse path is untouched.
     continuation: {
       strategy: 'session-id-provided',
+      chat: true,
       sessionIdSource: null,
       idFlag: '--session-id',
       resumeFlag: '--resume',
     },
     capabilities: {
-      execution: true, streaming: false, tokenReporting: 'estimated',
+      execution: true, streaming: true, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: true,
       baseUrlOverride: 'ANTHROPIC_BASE_URL',
     },
@@ -251,7 +254,12 @@ export const DESCRIPTORS = [
     responseCleanLines: [],
     tokenSource: { type: 'estimate' },        // bespoke codex.js uses estimates too
     exitCodeBehavior: 'lenient-if-parsed',
-    continuation: { strategy: 'none', sessionIdSource: null, resumeFlag: null },
+    continuation: {
+      strategy: 'none',
+      chat: true,
+      sessionIdSource: { type: 'stdout-ndjson', field: 'thread_id' },
+      resumeSubcommand: 'resume',
+    },
     capabilities: {
       execution: true, streaming: false, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: true,
@@ -590,14 +598,16 @@ export const DESCRIPTORS = [
     // ── Continuation ──
     continuation: {
       strategy: 'none',
-      sessionIdSource: null,
-      resumeFlag: null,
+      chat: true,
+      sessionIdSource: { type: 'stdout-omp-json', field: 'id' },
+      resumeFlag: '--resume',
+      ephemeralFlag: '--no-session',
     },
 
     // ── Capabilities ──
     capabilities: {
       execution: true,
-      streaming: false,
+      streaming: true,
       tokenReporting: 'exact',
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
@@ -654,6 +664,10 @@ export const DESCRIPTORS = [
     // ── Extraction ──
     responseSource: 'stdout-json',
     responseTextField: 'text',
+    // Chat mode streams NDJSON events (type:text data / type:end sessionId)
+    // instead of the single trailing JSON object.
+    chatStreamingArgs: ['--output-format', 'streaming-json'],
+    chatResponseSource: 'stdout-grok-stream',
 
     // Grok writes a session-state directory after each dispatch with token info.
     // signals.json contains `contextTokensUsed` (combined). Path template uses
@@ -671,6 +685,7 @@ export const DESCRIPTORS = [
     // ── Continuation ──
     continuation: {
       strategy: 'session-id-flag',
+      chat: true,
       sessionIdSource: { type: 'stdout-json', field: 'sessionId' },
       resumeFlag: '-r',
     },
@@ -678,7 +693,7 @@ export const DESCRIPTORS = [
     // ── Capabilities ──
     capabilities: {
       execution: true,
-      streaming: false,
+      streaming: true,
       tokenReporting: 'exact', // signals.json gives exact counts
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,

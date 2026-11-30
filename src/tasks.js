@@ -17,6 +17,13 @@ import {
   rowToSubtask,
   persistTasks,
 } from './orchestrator/state-db.js';
+import {
+  applyConsultCas,
+  applyConsultResult,
+  applyOwnershipTransfer,
+  applyEscalationResolution,
+} from './orchestrator/consult-protocol.js';
+import { policyWithDefaults, tierForAgent } from './orchestrator/escalation-policy.js';
 
 const log = createLogger('tasks');
 
@@ -246,11 +253,16 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     // If all filtered out, fall through with original set (last resort)
   }
 
-  // Apply complexity gate (filter out agents that can't handle this complexity)
-  if (taskConfig?.complexityGate) {
-    const gated = applyComplexityGate(availableAgentIds, agentMap, complexity, taskConfig.complexityGate);
-    if (gated.length > 0) availableAgentIds = gated;
-    // If all agents gated out, fall through with original set (graceful degradation)
+  // Tier ladder: a human hold is not dispatchable. A required L1/L2/L3 tier
+  // narrows the pool before cost ranking. Absent requiredTier keeps today's route.
+  if (subtaskMeta?.humanHold === true || subtaskMeta?.requiredTier === 'human') return null;
+  if (typeof subtaskMeta?.requiredTier === 'string' && ['L1', 'L2', 'L3'].includes(subtaskMeta.requiredTier)) {
+    // Role defaults (reviewer → L2, architect → L3) apply when escalationTier
+    // is unset. An explicit tier still wins inside tierForAgent.
+    const effectivePolicy = policyWithDefaults(subtaskMeta.escalationPolicy);
+    const tiered = availableAgentIds.filter(id => tierForAgent(agentMap[id], effectivePolicy) === subtaskMeta.requiredTier);
+    if (tiered.length === 0) return null;
+    availableAgentIds = tiered;
   }
 
   // Apply complexity gate (filter out agents that can't handle this complexity)
@@ -918,6 +930,7 @@ export class TaskManager {
   }
 
   _saveWithRetry(projectId, mutator) {
+    this.stateManager.assertProjectCommittedWritable?.(projectId);
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
       const data = this.load(projectId);
       if (data._loadFailed) {
@@ -1015,6 +1028,7 @@ export class TaskManager {
   // --- Task CRUD ---
 
   createTask(projectId, channelIdOrTask, taskInput = null) {
+    this.stateManager?.assertProjectWritable?.(projectId);
     const hasLegacySignature = typeof channelIdOrTask === 'string';
     const taskArgs = hasLegacySignature ? (taskInput || {}) : (channelIdOrTask || {});
     const channelId = hasLegacySignature
@@ -1457,6 +1471,9 @@ export class TaskManager {
   }
 
   claimSubtask(projectId, taskId, subtaskId, agentId, timeoutMs = 300000) {
+    if (this.stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) {
+      throw new Error('The project is outside its execution window or on hold');
+    }
     const data = this._saveWithRetry(projectId, (d) => {
       const task = d.tasks.find(t => t.id === taskId);
       if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -1486,6 +1503,7 @@ export class TaskManager {
       // claimedAt persists via the subtask meta spillover (subtaskToRow) — stuck-cookie
       // detection and router duration metrics read it and previously always found nothing.
       st.claimedAt = new Date().toISOString();
+      st.claimToken = randomUUID();
       st.claimedBy = agentId;
       st.startedAt = new Date().toISOString();
       st.updatedAt = st.startedAt;
@@ -1750,6 +1768,97 @@ export class TaskManager {
       this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId, reason: 'escalateSubtask' });
     }
     return outcome;
+  }
+
+  /**
+   * Side consult. The current assignee and claimedAt stay put; the write is
+   * the same CAS generation as every other task mutation.
+   */
+  recordConsult(projectId, taskId, spec = {}) {
+    let result = null;
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        result = { outcome: 'missing' };
+        return d;
+      }
+      task.project = task.project || projectId;
+      result = applyConsultCas(task, spec);
+      return d;
+    });
+    if (result?.outcome === 'ok') {
+      this._appendEvent(projectId, {
+        action: 'consult_recorded',
+        taskId,
+        subtaskId: result.subtaskId,
+        agent: result.assignee || 'system',
+        reason: `Consult ${result.consultId}`,
+      });
+    }
+    return result;
+  }
+
+  finishConsult(projectId, taskId, record, result) {
+    let applied = null;
+    this._saveWithRetry(projectId, (data) => {
+      const task = data.tasks.find(item => item.id === taskId);
+      applied = task ? applyConsultResult(task, record, result) : { outcome: 'missing' };
+      return data;
+    });
+    return applied;
+  }
+
+  /**
+   * Upward ownership move. Appends failedProviders and an attempt-lineage node.
+   * A superseded claim returns 'stale' and leaves the successor untouched.
+   */
+  transferOwnership(projectId, taskId, spec = {}) {
+    let result = null;
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        result = { outcome: 'missing' };
+        return d;
+      }
+      task.project = task.project || projectId;
+      result = applyOwnershipTransfer(task, spec);
+      return d;
+    });
+    if (result?.outcome === 'ok') {
+      this._appendEvent(projectId, {
+        action: 'ownership_escalated',
+        taskId,
+        subtaskId: result.subtaskId,
+        agent: 'system',
+        reason: spec.reason || `Escalated ${spec.fromTier} → ${spec.toTier}`,
+      });
+      this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId: result.subtaskId, reason: 'transferOwnership' });
+    }
+    return result;
+  }
+
+  /** Operator resume / reassign / fail of a parked escalation. */
+  applyEscalationResolution(projectId, taskId, spec = {}) {
+    let result = null;
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        result = { outcome: 'missing' };
+        return d;
+      }
+      result = applyEscalationResolution(task, spec);
+      return d;
+    });
+    if (result?.outcome === 'ok') {
+      this._appendEvent(projectId, {
+        action: 'escalation_resolved',
+        taskId,
+        subtaskId: result.subtaskId,
+        agent: 'system',
+        reason: `${spec.action}: ${spec.note || ''}`,
+      });
+    }
+    return result;
   }
 
   /**

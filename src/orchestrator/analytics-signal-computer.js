@@ -221,12 +221,13 @@ export async function computeSignalsForWindow(timelineStore, windowStart, window
  * @param {string} windowEnd - ISO timestamp (inclusive)
  * @returns {Promise<Object>} Map of agent_id -> metrics object with success_rate, dispatch_count, p50/p95/p99 latencies
  */
-export async function computeAgentMetricsForWindow(timelineStore, windowStart, windowEnd) {
+export async function computeAgentMetricsForWindow(timelineStore, windowStart, windowEnd, options = {}) {
   if (!timelineStore || !timelineStore.db) {
     throw new Error('Valid timelineStore with database connection required');
   }
 
-  log.info('Computing agent metrics for window', { windowStart, windowEnd });
+  const projectId = options?.projectId || null;
+  log.info('Computing agent metrics for window', { windowStart, windowEnd, projectId });
 
   try {
     const routingHasIsOverturned = tableHasColumn(timelineStore.db, 'routing_events', 'is_overturned');
@@ -261,6 +262,15 @@ export async function computeAgentMetricsForWindow(timelineStore, windowStart, w
       `
       : '';
 
+    const projectFilter = projectId
+      ? `AND (
+          json_extract(r.event_data, '$.projectId') = ?
+          OR json_extract(r.event_data, '$.project_id') = ?
+        )`
+      : '';
+    const agentParams = projectId
+      ? [windowStart, windowEnd, projectId, projectId]
+      : [windowStart, windowEnd];
     const agentRows = timelineStore.db.prepare(`
       SELECT
         r.agent_id,
@@ -271,7 +281,8 @@ export async function computeAgentMetricsForWindow(timelineStore, windowStart, w
         AND r.agent_id IS NOT NULL
         ${routingReviewFilter}
         ${rejectionOverturnFilter}
-    `).all(windowStart, windowEnd);
+        ${projectFilter}
+    `).all(...agentParams);
 
     const agentStats = {};
 

@@ -28,7 +28,7 @@
 import { execFileSync } from 'child_process';
 import { createLogger } from '../logger.js';
 import { rosterAllowsAgent } from '../roster.js';
-import { rateLimitBreakerKey } from './agent-interaction.js';
+import { quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import { PrStore } from '../pr-store.js';
 
 const log = createLogger('pr-review-dispatcher');
@@ -200,6 +200,7 @@ export function selectReviewer(deps, projectId, authorId, outMeta = null) {
     if (id === authorId) return false;
     if (!agent || agent._status === 'inactive' || agent.status === 'inactive' || agent.status === 'failed' || agent.status === 'paused' || agent.paused === true) return false;
     if (agent.role === 'governor') return false;
+    if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agent)) === false) return false;
     if (projRoster && !rosterAllowsAgent(projRoster, id, agent, 'reviewer')) return false;
     if (busyAgents && busyAgents.has && busyAgents.has(id)) return false;
     if (isAgentCoolingDown && isAgentCoolingDown(id, projectId)) return false;
@@ -209,7 +210,7 @@ export function selectReviewer(deps, projectId, authorId, outMeta = null) {
       if (bKey && bKey !== agent.provider && circuitBreaker.getStateProvider(bKey) === 'open') return false;
     }
     if (typeof isPaceAllowed === 'function') {
-      const p = isPaceAllowed(agent.provider, agent.model);
+      const p = isPaceAllowed(agent.provider, agent.model, { agent });
       if (!p.allowed) {
         if (Number.isFinite(p.nextFreeSec) && p.nextFreeSec < paceDeferredMinSec) paceDeferredMinSec = p.nextFreeSec;
         return false;
@@ -285,6 +286,7 @@ export function createPrReviewDispatcher(deps) {
       return { ok: false, reason: 'invalid_pr' };
     }
     const projectId = pr.projectId;
+    if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) return { ok: false, reason: 'project_held' };
     log.info('Dispatching review', { prId: pr.id, projectId, author: pr.author });
 
     const selectMeta = { paceDeferred: false, nextFreeSec: 0 };
@@ -338,23 +340,55 @@ export function createPrReviewDispatcher(deps) {
     const prompt = buildReviewPrompt(reviewer, pr, diff, projectId);
     log.info('Reviewer selected', { prId: pr.id, reviewerId: reviewer.id, reviewerName: reviewer.name ?? null, diffLen: diff.length });
 
+    if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(reviewer)) === false) {
+      return { ok: false, reason: 'project_held' };
+    }
     const race = withTimeout || withTimeoutFallback;
     if (typeof recordPaceDispatch === 'function') {
-      recordPaceDispatch(reviewer.provider, reviewer.model);
+      recordPaceDispatch(reviewer.provider, reviewer.model, reviewer);
     }
 
+    const markReviewerBusy = (agentId) => {
+      if (!busyAgents || !agentId) return;
+      if (typeof busyAgents.add === 'function') busyAgents.add(agentId);
+      else if (typeof busyAgents.checkout === 'function') busyAgents.checkout(agentId, { type: 'reviewing' });
+    };
+    const unmarkReviewerBusy = (agentId) => {
+      if (!busyAgents || !agentId) return;
+      if (typeof busyAgents.delete === 'function') busyAgents.delete(agentId);
+      else if (typeof busyAgents.checkin === 'function') busyAgents.checkin(agentId);
+    };
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, reviewTimeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
     let rawResponse;
+    markReviewerBusy(reviewer.id);
     try {
       rawResponse = await race(
-        reviewer.send(prompt, projectDir, { maxTurns: reviewMaxTurns }),
+        reviewer.send(prompt, projectDir, { maxTurns: reviewMaxTurns, signal: controller.signal }),
         reviewTimeoutMs,
         reviewer.id,
       );
     } catch (err) {
-      log.error('Reviewer dispatch failed', { prId: pr.id, reviewer: reviewer.id, error: err.message });
-      return { ok: false, reason: 'send_failed', error: err.message };
+      const isTimeout = timedOut || controller.signal.aborted || /timeout/i.test(err?.message || '');
+      if (isTimeout) controller.abort();
+      log.error('Reviewer dispatch failed', { prId: pr.id, reviewer: reviewer.id, error: err.message, timedOut: isTimeout });
+      return { ok: false, reason: isTimeout ? 'timeout' : 'send_failed', error: err.message };
+    } finally {
+      clearTimeout(timer);
+      unmarkReviewerBusy(reviewer.id);
+    }
+    if (timedOut && typeof rawResponse === 'undefined') {
+      return { ok: false, reason: 'timeout' };
     }
 
+    recordProviderTurn(stateManager, reviewer, rawResponse);
     // Normalize response → string (matches commit 0df374f8 + d950e914 pattern)
     const text = typeof rawResponse === 'string' ? rawResponse
       : (rawResponse?.text != null ? String(rawResponse.text)

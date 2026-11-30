@@ -107,6 +107,7 @@ export class WorkflowManager {
   }
 
   _withCAS(projectId, fn) {
+    this._stateManager.assertProjectCommittedWritable?.(projectId);
     const data = this._load(projectId);
     const result = fn(data);
     if (result !== false) {
@@ -194,6 +195,9 @@ export class WorkflowManager {
   // --- Workflow Runs ---
 
   startRun(projectId, workflowId, trigger = { type: 'manual' }) {
+    if (this._stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) {
+      throw new Error('The project is outside its execution window or on hold');
+    }
     const data = this._load(projectId);
     const wf = data.workflows.find(w => w.id === workflowId);
     if (!wf) throw new Error(`Workflow not found: ${workflowId}`);
@@ -855,7 +859,7 @@ export function createWorkflowLoop(deps) {
       case 'prompt': {
         const content = resolveAll(projectId, node.config.content || '', runContext);
         queueTurn(projectId, channel, () =>
-          handleUserMessage(content, projectId, channel, {}, node.config.speaker || 'Workflow')
+          handleUserMessage(content, projectId, channel, { intent: 'autonomous' }, node.config.speaker || 'Workflow')
         );
         workflowManager.updateNodeStatus(projectId, runId, node.id, 'completed', content);
         break;
@@ -1473,10 +1477,12 @@ export function createWorkflowLoop(deps) {
     lastTickAt = Date.now();
     const projects = stateManager.listProjects();
     for (const proj of projects) {
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(proj.id) === false) continue;
       const runs = workflowManager.listRuns(proj.id, null, 'running');
       for (const run of runs) {
         const readyNodes = workflowManager.getReadyNodes(proj.id, run.id);
         for (const node of readyNodes) {
+          if (stateManager.isProjectAdmittedForAutonomousWork?.(proj.id) === false) break;
           await executeNode(proj.id, run, node);
         }
       }

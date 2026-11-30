@@ -82,6 +82,8 @@ export function createAgentConfigStore(deps) {
       baseUrl: inst.baseUrl !== undefined ? inst.baseUrl : (inst.endpoint || null),
       apiKeyEnv: inst.apiKeyEnv || null,
       bypassCodeExecutionCheck: !!inst.bypassCodeExecutionCheck,
+      escalationTier: inst.escalationTier || null,
+      canConsult: inst.canConsult !== false,
       capabilities: getHarnessCapabilities(inst.harness, inst.provider, {
         sandboxSupported: detectSandboxCapabilities().supported,
       }),
@@ -142,6 +144,13 @@ export function createAgentConfigStore(deps) {
     }
     if ('apiKeyEnv' in patch)   inst.apiKeyEnv      = patch.apiKeyEnv ?? null;
     if ('bypassCodeExecutionCheck' in patch) inst.bypassCodeExecutionCheck = !!patch.bypassCodeExecutionCheck;
+    if ('escalationTier' in patch) {
+      inst.escalationTier = patch.escalationTier || null;
+    }
+    if ('canConsult' in patch) {
+      if (patch.canConsult === false) inst.canConsult = false;
+      else delete inst.canConsult;
+    }
     if ('harness' in patch) {
       inst.harness = patch.harness ? patch.harness.trim() : null;
       const rawDesc = getDescriptor(inst.harness || inst.provider);

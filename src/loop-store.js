@@ -541,7 +541,7 @@ export class LoopStore {
 
   // ─── Pinned LoopRun CRUD & Transactional Admission ─────────────────
 
-  admitRun(run, { requestId = null, occurrenceKey = null } = {}) {
+  admitRun(run, { requestId = null, occurrenceKey = null, allowQueuedOverlap } = {}) {
     const tx = this.db.transaction(() => {
       if (requestId) {
         const dup = this.db.prepare(
@@ -557,6 +557,26 @@ export class LoopStore {
         ).get(occurrenceKey);
         if (dupOcc) {
           return { deduplicated: true, run: JSON.parse(dupOcc.run_json) };
+        }
+      }
+      // Re-check inside an IMMEDIATE transaction. The startRun pre-check can
+      // lose the race; this fence is the one that refuses the insert.
+      // Only an explicit allowQueuedOverlap:false engages it, so older direct
+      // admitRun callers and schedule overlap stay unchanged.
+      if (allowQueuedOverlap === false && run?.provenance?.trigger?.kind === 'manual') {
+        const active = this.db.prepare(
+          `SELECT run_id FROM loop_runs WHERE loop_id = ? AND phase != 'terminal' LIMIT 1`
+        ).get(run.pin.loopId);
+        if (active) {
+          return {
+            ok: false,
+            admitted: false,
+            deduplicated: false,
+            code: 'LOOP_ALREADY_ACTIVE',
+            statusCode: 409,
+            error: `Loop "${run.pin.loopId}" already has an active run (${active.run_id})`,
+            activeRunId: active.run_id,
+          };
         }
       }
       const now = new Date().toISOString();
@@ -582,7 +602,7 @@ export class LoopStore {
       );
       return { deduplicated: false, run };
     });
-    return tx();
+    return tx.immediate();
   }
 
   getRun(runId) {
@@ -768,11 +788,28 @@ export class LoopStore {
     return tx();
   }
 
+  getEffectReceipt(sideEffectKey) {
+    const existing = this.db.prepare('SELECT * FROM effect_receipts WHERE side_effect_key = ?').get(sideEffectKey);
+    if (!existing) return null;
+    return {
+      sideEffectKey: existing.side_effect_key,
+      runId: existing.run_id,
+      nodeId: existing.node_id,
+      operationId: existing.operation_id,
+      requestDigest: existing.request_digest,
+      status: existing.status,
+      response: existing.response_json ? JSON.parse(existing.response_json) : null,
+      updatedAt: existing.updated_at,
+    };
+  }
+
   updateEffectReceipt(sideEffectKey, status, response = null) {
     const now = new Date().toISOString();
-    this.db.prepare(`
+    const res = this.db.prepare(`
       UPDATE effect_receipts SET status = ?, response_json = ?, updated_at = ? WHERE side_effect_key = ?
     `).run(status, response != null ? JSON.stringify(response) : null, now, sideEffectKey);
+    if (res.changes !== 1) return null;
+    return this.getEffectReceipt(sideEffectKey);
   }
 
   hasUnresolvedEffects(runId) {

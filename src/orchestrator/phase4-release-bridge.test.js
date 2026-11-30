@@ -2141,7 +2141,9 @@ test('R2-8 (P2 #4 + P3): PR UI open(projectId) sets project, honors requiresProo
   await ui.api.open('proj-from-open');
   assert.equal(requestedUrl, '/api/projects/proj-from-open/prs');
   await ui.api.open(null);
-  assert.ok(ui.nodes().map((n) => n.ownText).join('\n').includes('Select a project.'));
+  const keptText = ui.nodes().map((n) => n.ownText).join('\n');
+  assert.equal(keptText.includes('Select a project.'), false);
+  assert.ok(keptText.includes('T'));
   await ui.api.open('proj-from-open');
 
   await ui.api.selectPr(PR);

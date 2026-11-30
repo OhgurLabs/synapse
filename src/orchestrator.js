@@ -51,7 +51,7 @@ import { ExecutionContract, SharedPoolArbiter } from './orchestrator/execution-c
 import { providerMetricsStore } from './orchestrator/provider-metrics-store.js';
 import { createStrategistSystem } from './orchestrator/strategist.js';
 import { createCommandHandlers } from './orchestrator/commands.js';
-import { createAgentInteraction, RATE_LIMIT_SEMANTICS, getCooldownDurationForReason, quotaBucketKey, rateLimitBreakerKey } from './orchestrator/agent-interaction.js';
+import { createAgentInteraction, createLoopVerbatimDispatch, RATE_LIMIT_SEMANTICS, getCooldownDurationForReason, providerRouteAllowed, quotaBucketKey, rateLimitBreakerKey } from './orchestrator/agent-interaction.js';
 import { createRolePauseTracker } from './orchestrator/role-pause-tracker.js';
 import { createApprovalAuditTrail } from './audit-trail.js';
 import { createExecutionSystem } from './orchestrator/execution.js';
@@ -834,7 +834,7 @@ const { startSession, resumeSession, sessionStatus, endSession } = createSession
 const { dispatchSolo, dispatchPair, conversationLoop } = createConversationSystem({
   config, getAgents: () => agents, execCapable: EXECUTION_CAPABLE, stateManager,
   addMessage, broadcastToChannel, formatContext, formatFollowUp, agentSystemPrompt,
-  getAgentResponse, isAgentCoolingDown, taskManager,
+  getAgentResponse, isAgentCoolingDown, agentCooldowns, taskManager,
   auditDispatch, filterByPermission, PROJECT_DIR, errorRegistry, CATEGORIES,
   // Backs ConversationResolver terminal-state/history persistence. Optional:
   // conversation.js degrades to no persistence when absent.
@@ -965,6 +965,7 @@ const lifecycle = createLifecycleSystem({
   eventBus: events, scoreboard, circuitBreaker, learningsManager, checkpointManager, dispatchLog: sharedDispatchLog, providerMetricsStore, operatorAuditStore,
   vaultWriter, vaultQuery, performanceStore, sandbox, agentMemoryStore, timelineStore, scheduledReportStore,
   prStore,                                            // BYOH PR workflow Phase 1.3 — auto-open PR on subtask claim
+  loopStore,                                          // Wave 2: heartbeat must not prune active Loop worktrees
   poolArbiter: sharedPoolArbiter,
   executionContract: sharedExecutionContract,
   councilService,
@@ -1188,29 +1189,8 @@ const loopEngine = createLoopEngine({
   anchorRunners: loopAnchorRunners,
   effectRegistry: defaultTemplateRegistries.operations,
   reducers: defaultTemplateRegistries.reducers,
-  dispatchVerbatim: async ({ assignment, promptBytes, workingDir, sessionId, readOnly = false, sourceSha = null, timeoutMs, signal }) => {
-    const ag = agents[assignment.agentId];
-    if (!ag || typeof ag.send !== 'function') {
-      throw new Error(`Loop dispatchVerbatim: agent "${assignment.agentId}" unavailable`);
-    }
-    const raw = await ag.send(promptBytes.toString('utf8'), workingDir, {
-      isVerbatim: true,
-      sessionId,
-      resumeSession: false,
-      readOnly: Boolean(readOnly),
-      bypassPermissions: !readOnly,
-      sourceSha: sourceSha || null,
-      timeoutMs,
-      signal,
-    });
-    const text = typeof raw === 'string' ? raw : String(raw?.text ?? '');
-    try {
-      const parsed = JSON.parse(text);
-      return { text, json: parsed, review: parsed };
-    } catch {
-      return { text };
-    }
-  },
+  providerRouteAllowed,
+  dispatchVerbatim: createLoopVerbatimDispatch({ agents, stateManager, setAgentCooldown }),
   resolveRunContext: (run) => {
     const scopeProjId = run?.provenance?.scope?.projectId || null;
     const projDir = (scopeProjId && stateManager.resolveGitRepoRoot(scopeProjId)) || PROJECT_DIR;
@@ -1369,6 +1349,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
   addMessage, SERVER_START_TIME, getCloudBudgetStatus, getVectorStore,
   getPaceGateStatus: lifecycle.getPaceGateStatus,
+  wakePacedAgents: lifecycle.wakePacedAgents,
   setPaceOverride: lifecycle.setPaceOverride,
   sandbox, rateLimiter, credentialVault, events, telemetryStore, WS_EVENT_MAP,
   circuitBreaker, circuitBreakerHistoryStore: cbTransitionStore, snapshotManager, checkpointManager, alertMonitor, anomalyDetector, performanceStore, dispatchLog, operatorAuditStore,

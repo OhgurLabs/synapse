@@ -50,10 +50,10 @@ function step(chain, name, status, detail) {
 }
 
 function listCampaignsFor(campaignManager, projectId) {
-  if (typeof campaignManager.listCampaigns === 'function') {
+  if (typeof campaignManager?.listCampaigns === 'function') {
     return campaignManager.listCampaigns(projectId) || [];
   }
-  const data = campaignManager.load?.(projectId);
+  const data = campaignManager?.load?.(projectId);
   return (data && data.campaigns) || [];
 }
 
@@ -184,7 +184,8 @@ export function previewProjectRetirement({ campaignManager, taskManager, stateMa
 }
 
 export function retireProject({ campaignManager, taskManager, stateManager },
-                              { projectId, reason, operatorId = 'operator' }) {
+                              { projectId, reason, operatorId = 'operator', savedSnapshot = null,
+                                campaignIds = null, completedCampaigns = {}, onCampaign = () => {} }) {
   const chain = [];
   const valid = validateReason(reason);
   if (!valid.ok) return { ok: false, error: valid.error, chain };
@@ -198,7 +199,7 @@ export function retireProject({ campaignManager, taskManager, stateManager },
   }
 
   // STEP 1 — snapshot before anything moves, so revive restores instead of guessing.
-  const snapshot = { allocation: project.allocation ?? 100, mode: project.mode || 'static' };
+  const snapshot = savedSnapshot ?? { allocation: project.allocation ?? 100, mode: project.mode || 'static' };
   step(chain, 'precheck', 'ok', { snapshot });
 
   // STEP 2 — quiesce FIRST. Pin allocation to 0 and mode to static so the strategist
@@ -217,13 +218,19 @@ export function retireProject({ campaignManager, taskManager, stateManager },
   const retiredCampaigns = [];
   const failures = [];
   for (const c of listCampaignsFor(campaignManager, projectId)) {
-    if (TERMINAL_CAMPAIGN_STATUSES.has(c.status)) continue;
+    if (campaignIds ? !campaignIds.includes(c.id) : TERMINAL_CAMPAIGN_STATUSES.has(c.status)) continue;
+    if (Object.hasOwn(completedCampaigns, c.id)) {
+      retiredCampaigns.push(completedCampaigns[c.id]);
+      continue;
+    }
     const res = retireCampaign(
       { campaignManager, taskManager, stateManager },
       { projectId, campaignId: c.id, reason: `Project retired: ${reason}`, operatorId },
     );
     if (res.ok) {
-      retiredCampaigns.push({ id: c.id, title: c.title, previousStatus: c.status });
+      const details = { id: c.id, title: c.title, previousStatus: c.status };
+      onCampaign(details);
+      retiredCampaigns.push(details);
     } else {
       failures.push({ id: c.id, error: res.error });
     }
@@ -289,6 +296,11 @@ export function retireProject({ campaignManager, taskManager, stateManager },
 
 export function reviveProject({ campaignManager, stateManager },
                               { projectId, reason, operatorId = 'operator', reviveCampaigns = true }) {
+  const revive = () => restoreRetiredProject({ campaignManager, stateManager }, { projectId, reason, operatorId, reviveCampaigns });
+  return stateManager.projectLifecycle?.restoreRetiredProject(projectId, revive) ?? revive();
+}
+
+function restoreRetiredProject({ campaignManager, stateManager }, { projectId, reason, operatorId, reviveCampaigns }) {
   const chain = [];
   const valid = validateReason(reason);
   if (!valid.ok) return { ok: false, error: valid.error, chain };
@@ -310,6 +322,8 @@ export function reviveProject({ campaignManager, stateManager },
   const failures = [];
   if (reviveCampaigns) {
     for (const id of campaignIds) {
+      const existing = campaignManager.getCampaign(projectId, id);
+      if (existing?.status === 'paused') { revived.push(id); continue; }
       const res = reviveCampaign({ campaignManager, stateManager },
         { projectId, campaignId: id, reason: `Project revived: ${reason}`, operatorId });
       if (res.ok) revived.push(id); else failures.push({ id, error: res.error });
@@ -324,7 +338,7 @@ export function reviveProject({ campaignManager, stateManager },
   }
 
   try {
-    if (typeof snapshot.allocation === 'number') stateManager.setProjectAllocation(projectId, snapshot.allocation);
+    if (typeof snapshot.allocation === 'number') (stateManager.restoreProjectAllocation ?? stateManager.setProjectAllocation).call(stateManager, projectId, snapshot.allocation);
     if (snapshot.mode) stateManager.setProjectMode(projectId, snapshot.mode);
     step(chain, 'restore', 'ok', { allocation: snapshot.allocation ?? null, mode: snapshot.mode || null });
   } catch (err) {

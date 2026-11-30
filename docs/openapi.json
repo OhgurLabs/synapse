@@ -17,6 +17,7 @@
     }
   ],
   "tags": [
+    {"name": "Provider Quotas", "description": "Provider off-peak schedules, metering, pacing, and banked resets."},
     {
       "name": "Agents",
       "description": "Agent management, configuration, and status operations"
@@ -136,6 +137,10 @@
     {
       "name": "Conversations",
       "description": "Agent conversation management, messages, and mentions"
+    },
+    {
+      "name": "Escalation",
+      "description": "L1 to L2 consults and upward L1 → L2 → L3 → human escalation"
     }
   ],
   "paths": {
@@ -5300,7 +5305,7 @@
                 "$ref": "#/components/schemas/TimelineSteerRequest"
               },
               "example": {
-                "targetAgent": "agent-5"
+                "targetAgent": "agent-4"
               }
             }
           }
@@ -5318,7 +5323,7 @@
                   "sourceDispatchId": "dispatch_abc123",
                   "newDispatchId": "dispatch_def456",
                   "steerTimestamp": "2026-03-11T14:35:00.000Z",
-                  "selectedAgent": "agent-5",
+                  "selectedAgent": "agent-4",
                   "selectionReason": "operator override",
                   "events": [],
                   "eventCount": 0
@@ -5737,7 +5742,7 @@
                   "type": "string",
                   "description": "Server-Sent Events stream. Each event has the format:\n\nid: <ISO timestamp>\nevent: steering:action\ndata: <JSON payload>\n\nKeepalive comments (`: keepalive`) are sent every 15 seconds."
                 },
-                "example": "id: 2026-03-11T10:30:00.000Z\nevent: steering:action\ndata: {\"id\":\"act_abc123\",\"actionType\":\"replay\",\"operatorId\":\"operator@example.com\",\"status\":\"completed\",\"correlationId\":\"dispatch_xyz789\",\"campaignId\":\"camp_456\",\"dispatchId\":\"dispatch_xyz789\",\"traceId\":\"trace_001\",\"agentId\":\"agent-4\",\"provider\":\"claude\",\"sourceDispatchId\":\"dispatch_xyz789\",\"targetDispatchId\":\"dispatch_new001\",\"targetParams\":{\"targetAgent\":\"agent-4\",\"targetProvider\":null},\"data\":{\"action\":\"replay\",\"correlationId\":\"dispatch_xyz789\",\"originalDispatchId\":\"dispatch_xyz789\",\"replayDispatchId\":\"dispatch_new001\"},\"timestamp\":\"2026-03-11T10:30:00.000Z\"}\n\n"
+                "example": "id: 2026-03-11T10:30:00.000Z\nevent: steering:action\ndata: {\"id\":\"act_abc123\",\"actionType\":\"replay\",\"operatorId\":\"operator@example.com\",\"status\":\"completed\",\"correlationId\":\"dispatch_xyz789\",\"campaignId\":\"camp_456\",\"dispatchId\":\"dispatch_xyz789\",\"traceId\":\"trace_001\",\"agentId\":\"agent-5\",\"provider\":\"claude\",\"sourceDispatchId\":\"dispatch_xyz789\",\"targetDispatchId\":\"dispatch_new001\",\"targetParams\":{\"targetAgent\":\"agent-5\",\"targetProvider\":null},\"data\":{\"action\":\"replay\",\"correlationId\":\"dispatch_xyz789\",\"originalDispatchId\":\"dispatch_xyz789\",\"replayDispatchId\":\"dispatch_new001\"},\"timestamp\":\"2026-03-11T10:30:00.000Z\"}\n\n"
               }
             }
           },
@@ -5829,7 +5834,7 @@
               },
               "example": {
                 "correlationId": "dispatch_xyz789",
-                "targetAgent": "agent-4",
+                "targetAgent": "agent-5",
                 "actionId": "replay_20260311_001"
               }
             }
@@ -6197,13 +6202,13 @@
                       "payload": {
                         "sourceDispatchId": "dispatch_1773220445626",
                         "replayDispatchId": "dispatch_1773225555555",
-                        "targetAgent": "agent-4",
+                        "targetAgent": "agent-5",
                         "targetProvider": null,
                         "beforeState": {
                           "selectedAgent": "agent-6"
                         },
                         "afterState": {
-                          "selectedAgent": "agent-4"
+                          "selectedAgent": "agent-5"
                         },
                         "error": null
                       },
@@ -6429,7 +6434,7 @@
                           "payload": {
                             "sourceDispatchId": "dispatch_1773220445626",
                             "replayDispatchId": "dispatch_1773225555555",
-                            "targetAgent": "agent-4"
+                            "targetAgent": "agent-5"
                           },
                           "timestamp": "2026-03-11T12:30:00.000Z"
                         },
@@ -6469,7 +6474,7 @@
                           "status": "completed",
                           "decision": "allow",
                           "payload": {
-                            "targetAgent": "agent-4"
+                            "targetAgent": "agent-5"
                           },
                           "timestamp": "2026-03-11T12:30:00.000Z"
                         }
@@ -7132,6 +7137,70 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/loops/{loopId}/effects/{sideEffectKey}/resolve": {
+      "post": {
+        "summary": "Resolve a wedged Loop effect receipt",
+        "description": "Operator escape hatch that marks a permanently unresolved Loop side-effect receipt absent or committed. Requires an operator credential and a non-empty reason. Project-scoped credentials can resolve only receipts in their project.",
+        "operationId": "resolveLoopEffectReceipt",
+        "tags": ["Loops"],
+        "parameters": [
+          {
+            "name": "loopId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "sideEffectKey",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["status", "reason"],
+                "properties": {
+                  "status": { "type": "string", "enum": ["absent", "committed"] },
+                  "reason": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated effect receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "receipt": { "type": "object" }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid status or missing reason",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "403": {
+            "description": "Operator role or project scope rejected the request",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "404": {
+            "description": "Effect receipt not found for this loop",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           }
         }
       }
@@ -9171,6 +9240,4244 @@
           "Conversations"
         ]
       }
+    },
+    "/api/project-tree": {
+      "get": {
+        "summary": "Read the project navigation layout",
+        "description": "A scoped caller receives a virtual root with its exact project placement, no groups, and a null revision.",
+        "operationId": "getProjectTree",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "include",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "runtime"
+              ]
+            },
+            "description": "Include per-project lifecycle and execution window status."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayout"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/project-groups": {
+      "post": {
+        "summary": "Create a project folder",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "createProjectGroup",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "parentGroupId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "expectedRevision",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Record created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayoutRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/project-groups/{groupId}": {
+      "patch": {
+        "summary": "Rename a project folder",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "renameProjectGroup",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "required": [
+                  "expectedRevision",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayoutRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete an empty project folder",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "deleteProjectGroup",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "expectedRevision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayoutRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/project-tree/move": {
+      "post": {
+        "summary": "Move or sort one layout node",
+        "description": "Requires an authenticated unscoped operator or administrator. Anchors are typed siblings in the destination. Operational project ancestry is preserved.",
+        "operationId": "moveProjectTreeNode",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "nodeType": {
+                    "enum": [
+                      "group",
+                      "project"
+                    ]
+                  },
+                  "nodeId": {
+                    "type": "string"
+                  },
+                  "parentGroupId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "before": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectTreeAnchor"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "after": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectTreeAnchor"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "nodeType",
+                  "nodeId",
+                  "expectedRevision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayoutRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/project-tree/bulk-move": {
+      "post": {
+        "summary": "Move projects into one folder",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "bulkMoveProjectTreeNodes",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedRevision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "parentGroupId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "projectIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 500,
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "projectIds",
+                  "expectedRevision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLayoutRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/lifecycle": {
+      "get": {
+        "summary": "Read project lifecycle and operation status",
+        "description": "A project-scoped credential may access its exact project ID.",
+        "operationId": "getProjectLifecycle",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLifecycle"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/lifecycle/preview": {
+      "get": {
+        "summary": "Preview a project lifecycle transition",
+        "description": "Requires an authenticated unscoped operator or administrator. Includes queue, Loop, campaign, and disposable worktree information.",
+        "operationId": "previewProjectLifecycle",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "active",
+                "tabled",
+                "completed",
+                "abandoned",
+                "archived"
+              ]
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLifecyclePreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/lifecycle/transitions": {
+      "post": {
+        "summary": "Transition the project lifecycle",
+        "description": "Requires an authenticated unscoped operator or administrator. A transition in progress holds new dispatch. Retry the same request with the same idempotency key.",
+        "operationId": "transitionProjectLifecycle",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "to": {
+                    "enum": [
+                      "active",
+                      "tabled",
+                      "completed",
+                      "abandoned",
+                      "archived"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "to",
+                  "expectedVersion"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransitionResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Transition persisted and waiting for in-flight work to drain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransitionResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/retire": {
+      "post": {
+        "summary": "Retire a project",
+        "description": "Requires an authenticated unscoped operator or administrator. Compatibility route backed by the project lifecycle service.",
+        "operationId": "retireProject",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 4000
+                  }
+                },
+                "required": [
+                  "reason"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "chain": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "retired": {
+                      "type": "object"
+                    },
+                    "retiredCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "restored": {
+                      "type": "object"
+                    },
+                    "revivedCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "pending": {
+                      "type": "boolean"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Transition persisted and waiting for in-flight work to drain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "chain": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "retired": {
+                      "type": "object"
+                    },
+                    "retiredCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "restored": {
+                      "type": "object"
+                    },
+                    "revivedCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "pending": {
+                      "type": "boolean"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/revive": {
+      "post": {
+        "summary": "Revive a project",
+        "description": "Requires an authenticated unscoped operator or administrator. Compatibility route backed by the project lifecycle service.",
+        "operationId": "reviveProject",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 4000
+                  },
+                  "reviveCampaigns": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "reason"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "chain": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "retired": {
+                      "type": "object"
+                    },
+                    "retiredCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "restored": {
+                      "type": "object"
+                    },
+                    "revivedCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "pending": {
+                      "type": "boolean"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Transition persisted and waiting for in-flight work to drain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "chain": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "retired": {
+                      "type": "object"
+                    },
+                    "retiredCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "restored": {
+                      "type": "object"
+                    },
+                    "revivedCampaigns": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "pending": {
+                      "type": "boolean"
+                    },
+                    "operationId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/window": {
+      "get": {
+        "summary": "Read a project execution window",
+        "description": "A project-scoped credential may access its exact project ID.",
+        "operationId": "getProjectWindow",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectExecutionWindow"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Set a project execution window",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "putProjectWindow",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectExecutionWindowEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectExecutionWindow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/window/override": {
+      "post": {
+        "summary": "Override a project execution window",
+        "description": "Requires an authenticated unscoped operator or administrator. Wake opens a two-hour window. A lifecycle hold takes precedence.",
+        "operationId": "overrideProjectWindow",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "wake",
+                      "sleep",
+                      "clear"
+                    ]
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectExecutionWindow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-windows": {
+      "get": {
+        "summary": "Read provider off-peak schedules",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "getProviderWindows",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "providers": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/ProviderExecutionWindow"
+                      }
+                    }
+                  },
+                  "required": [
+                    "providers"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Set provider off-peak schedules",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "putProviderWindows",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "providers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/ProviderExecutionWindowEdit"
+                    }
+                  }
+                },
+                "required": [
+                  "providers"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "providers": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/ProviderExecutionWindow"
+                      }
+                    }
+                  },
+                  "required": [
+                    "providers"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-windows/{provider}/override": {
+      "post": {
+        "summary": "Override a provider off-peak schedule",
+        "description": "Requires an authenticated unscoped operator or administrator. The allow_peak action lasts two hours.",
+        "operationId": "overrideProviderWindow",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "allow_peak",
+                      "clear"
+                    ]
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderExecutionWindow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas": {
+      "get": {
+        "summary": "Read provider budgets and quota telemetry",
+        "description": "Requires an authenticated unscoped operator or administrator. Unknown provider quota remains null. Telemetry and settings are distinct.",
+        "operationId": "getProviderQuotas",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "budgets": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/ProviderQuotaBudget"
+                      }
+                    },
+                    "telemetry": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/ProviderQuotaTelemetry"
+                      }
+                    }
+                  },
+                  "required": [
+                    "budgets",
+                    "telemetry"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}": {
+      "put": {
+        "summary": "Update operator quota settings",
+        "description": "Requires an authenticated unscoped operator or administrator. Each supplied window updates the matching ID. Provider measurements are read-only.",
+        "operationId": "putProviderQuota",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "pacingEnabled": {
+                    "type": "boolean"
+                  },
+                  "metering": {
+                    "enum": [
+                      "metered",
+                      "electricity"
+                    ]
+                  },
+                  "reserveFloorPct": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 50
+                  },
+                  "peakMultiplier": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "windows": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "windowMs": {
+                          "type": "integer",
+                          "minimum": 60000,
+                          "maximum": 1209600000
+                        },
+                        "resetMode": {
+                          "enum": [
+                            "fixed",
+                            "rolling"
+                          ]
+                        },
+                        "unit": {
+                          "enum": [
+                            "tokens",
+                            "turns"
+                          ]
+                        },
+                        "ceiling": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "resetAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "source": {
+                          "enum": [
+                            "operator"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "window5h": {
+                    "$ref": "#/components/schemas/QuotaWindowEdit"
+                  },
+                  "windowWeekly": {
+                    "$ref": "#/components/schemas/QuotaWindowEdit"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "budget": {
+                      "$ref": "#/components/schemas/ProviderQuotaBudget"
+                    },
+                    "telemetry": {
+                      "$ref": "#/components/schemas/ProviderQuotaTelemetry"
+                    }
+                  },
+                  "required": [
+                    "budget",
+                    "telemetry"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}/calibrate": {
+      "post": {
+        "summary": "Calibrate a quota window ceiling",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "calibrateProviderQuota",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "windowId": {
+                    "type": "string"
+                  },
+                  "ceiling": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unit": {
+                    "enum": [
+                      "tokens",
+                      "turns"
+                    ]
+                  }
+                },
+                "required": [
+                  "windowId",
+                  "ceiling",
+                  "unit"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderQuotaTelemetry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}/resets": {
+      "get": {
+        "summary": "List banked and completed provider resets",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "getProviderResets",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "bankedResets": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BankedProviderReset"
+                      }
+                    },
+                    "completedResets": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CompletedProviderReset"
+                      }
+                    },
+                    "resetDecision": {
+                      "$ref": "#/components/schemas/ProviderResetDecision"
+                    }
+                  },
+                  "required": [
+                    "bankedResets",
+                    "completedResets",
+                    "resetDecision"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a banked provider reset",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "addProviderReset",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "enum": [
+                      "5h",
+                      "weekly",
+                      "both"
+                    ]
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "expiresAt"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Record created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BankedProviderReset"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}/resets/{resetId}": {
+      "delete": {
+        "summary": "Remove an unclaimed provider reset",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "deleteProviderReset",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "resetId",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deleted": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}/resets/claim": {
+      "post": {
+        "summary": "Apply a banked provider reset to the quota ledger",
+        "description": "Requires an authenticated unscoped operator or administrator. This records and applies the claim in the Synapse ledger.",
+        "operationId": "claimProviderReset",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "resetId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "resetId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompletedProviderReset"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/provider-quotas/{provider}/auto-claim": {
+      "put": {
+        "summary": "Configure banked reset auto-claim",
+        "description": "Requires an authenticated unscoped operator or administrator. Auto-claim is disabled by default.",
+        "operationId": "putProviderAutoClaim",
+        "tags": [
+          "Provider Quotas"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "minRemainingWeeklyHoursToClaim": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "expireRescueHours": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "minUsedPctToRescueExpiry": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAutoClaim"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version, invalid state, or conflicting mutation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/config/chat": {
+      "get": {
+        "summary": "Read chat performance settings",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "getChatConfig",
+        "tags": [
+          "Settings"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatConfiguration"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Save chat performance settings",
+        "description": "Requires an authenticated unscoped operator or administrator.",
+        "operationId": "putChatConfig",
+        "tags": [
+          "Settings"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "chatTimeoutMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 1800000
+                  },
+                  "localChatTimeoutMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 1800000
+                  },
+                  "localChatThinking": {
+                    "enum": [
+                      "off",
+                      "low",
+                      "medium",
+                      "high",
+                      "on"
+                    ]
+                  },
+                  "ragBudget": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100000
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatConfiguration"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/metrics/chat-latency": {
+      "get": {
+        "summary": "Read local and cloud chat latency percentiles",
+        "description": "A scoped credential sees samples from its exact authorized project.",
+        "operationId": "getChatLatencyMetrics",
+        "tags": [
+          "Metrics"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatLatencySummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/pace": {
+      "get": {
+        "summary": "Read dispatch caps and quota telemetry",
+        "description": "Quota telemetry is included for authenticated unscoped operators and administrators.",
+        "operationId": "getDispatchPaceSettings",
+        "tags": [
+          "Settings"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "pace": {
+                      "type": "object"
+                    },
+                    "defaults": {
+                      "type": "object"
+                    },
+                    "dailyDefaults": {
+                      "type": "object"
+                    },
+                    "weeklyDefaults": {
+                      "type": "object"
+                    },
+                    "windowMs": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "dailyWindowMs": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "weeklyWindowMs": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "localProviders": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "quotas": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/ProviderQuotaTelemetry"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/wait-reasons": {
+      "get": {
+        "summary": "Explain a project or Loop wait",
+        "description": "Includes project lifecycle, execution window, provider off-peak, reserve and pacing reasons.",
+        "operationId": "getWaitReason",
+        "tags": [
+          "Loops"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "runId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current or committed result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "projectId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "runId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "waitReason": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "code": {
+                              "type": "string"
+                            },
+                            "message": {
+                              "type": "string"
+                            },
+                            "resetAt": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "nextWakeAt": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "nextOffPeakAt": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings store or project evidence unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/escalation-policy": {
+      "get": {
+        "summary": "Read the global escalation policy and active escalations",
+        "description": "Returns the resolved global L1 → L2 → L3 policy and the active consult and escalation records.",
+        "operationId": "getEscalationPolicy",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Global policy plus active records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/EscalationPolicy"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "active": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/EscalationRecord"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Update the global escalation policy",
+        "description": "Operator write. Partial body merges onto the stored policy, then the full result is schema-validated. Unknown keys and out-of-range values are rejected.",
+        "operationId": "putEscalationPolicy",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EscalationPolicyPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscalationPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/escalations": {
+      "get": {
+        "summary": "List consult and escalation records for a project",
+        "operationId": "listProjectEscalations",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active, recent, and consult records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "projectId": {
+                      "type": "string"
+                    },
+                    "active": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/EscalationRecord"
+                      }
+                    },
+                    "recent": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/EscalationRecord"
+                      }
+                    },
+                    "consults": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/EscalationRecord"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Credential scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/{taskId}/consult": {
+      "post": {
+        "summary": "Record a compact L1 → L2 consult without moving ownership",
+        "description": "Validates a ConsultPacket, enforces the upward tier DAG and maxConsultsPerTask, and leaves assignee and claimedAt on the current owner.",
+        "operationId": "consultTask",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsultRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Consult recorded. Ownership is unchanged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "consultId": {
+                      "type": "string"
+                    },
+                    "response": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/ConsultResponse"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "consultantId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "watchOuts": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attemptLineage": {
+                      "type": "object"
+                    },
+                    "assignee": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "claimedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalation": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ConsultPacket or ConsultResponse, including PACKET_TOO_LARGE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role or project scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "DAG violation, consult budget, or no legal consultant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/{taskId}/escalate": {
+      "post": {
+        "summary": "Escalate a task one tier upward",
+        "description": "Moves L1 → L2 → L3 → human. Enforces maxEscalationHops. An agent hop calls transferOwnership, which appends failedProviders and an attempt-lineage node. L3 → human records a human escalation.",
+        "operationId": "escalateTask",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EscalateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ownership moved or a human escalation recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "escalationId": {
+                      "type": "string"
+                    },
+                    "toTier": {
+                      "type": "string"
+                    },
+                    "targetAgent": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "failedProviders": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attemptLineage": {
+                      "type": "object"
+                    },
+                    "escalation": {
+                      "type": "object"
+                    },
+                    "assignee": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "claimedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid escalation request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role or project scope denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "DAG violation, hop budget, or stale claim",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/escalations/{escalationId}/resolve": {
+      "post": {
+        "summary": "Resolve an active escalation",
+        "description": "Operator action. resume returns the task to executing, reassign sets a preferred agent, and fail closes the task.",
+        "operationId": "resolveEscalation",
+        "tags": [
+          "Escalation"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "escalationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Escalation or consult record id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EscalationResolveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Escalation resolved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "escalation": {
+                      "$ref": "#/components/schemas/EscalationRecord"
+                    },
+                    "task": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid resolution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Escalation or task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SprintError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9486,6 +13793,15 @@
           "role": {
             "type": "string"
           },
+          "escalationTier": {
+            "type": ["string", "null"],
+            "enum": ["L1", "L2", "L3", null],
+            "description": "L1, L2, or L3. Null inherits defaultTierByRole."
+          },
+          "canConsult": {
+            "type": ["boolean", "null"],
+            "description": "When false, the agent is never selected as a consultant."
+          },
           "provider": {
             "type": "string"
           },
@@ -9533,6 +13849,15 @@
           "role": {
             "type": "string"
           },
+          "escalationTier": {
+            "type": ["string", "null"],
+            "enum": ["L1", "L2", "L3", null],
+            "description": "L1, L2, or L3. Null inherits defaultTierByRole."
+          },
+          "canConsult": {
+            "type": ["boolean", "null"],
+            "description": "When false, the agent is never selected as a consultant."
+          },
           "permissions": {
             "type": "array",
             "items": {
@@ -9556,6 +13881,466 @@
           },
           "sandboxLimits": {
             "type": "object"
+          }
+        }
+      },
+      "EscalationPolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "enabled",
+          "maxRetriesBeforeConsult",
+          "maxConsultsPerTask",
+          "maxEscalationHops",
+          "preferCrossProvider",
+          "escalateToHumanOnL3Block",
+          "consultTimeoutSec",
+          "defaultTierByRole"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "maxRetriesBeforeConsult": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "maxConsultsPerTask": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "maxEscalationHops": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "preferCrossProvider": {
+            "type": "boolean"
+          },
+          "escalateToHumanOnL3Block": {
+            "type": "boolean"
+          },
+          "consultTimeoutSec": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 600
+          },
+          "defaultTierByRole": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ]
+            }
+          }
+        }
+      },
+      "EscalationPolicyPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Partial update. Unknown keys are rejected. The merged policy must still satisfy EscalationPolicy.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "maxRetriesBeforeConsult": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "maxConsultsPerTask": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "maxEscalationHops": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "preferCrossProvider": {
+            "type": "boolean"
+          },
+          "escalateToHumanOnL3Block": {
+            "type": "boolean"
+          },
+          "consultTimeoutSec": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 600
+          },
+          "defaultTierByRole": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ]
+            }
+          }
+        }
+      },
+      "ConsultPacket": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "taskId",
+          "attemptId",
+          "fromAgent",
+          "fromTier",
+          "toTier",
+          "blockerCategory",
+          "summary",
+          "exactErrorOrDiff",
+          "filesChecked",
+          "triedFixes",
+          "specificQuestion"
+        ],
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "attemptId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "fromAgent": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "fromTier": {
+            "type": "string",
+            "enum": [
+              "L1",
+              "L2",
+              "L3"
+            ]
+          },
+          "toTier": {
+            "type": "string",
+            "enum": [
+              "L1",
+              "L2",
+              "L3"
+            ]
+          },
+          "blockerCategory": {
+            "type": "string",
+            "enum": [
+              "explicit_help",
+              "repeated_error",
+              "repeated_verification",
+              "stalled_timeout",
+              "context_wall",
+              "budget_wall"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "exactErrorOrDiff": {
+            "type": "string",
+            "maxLength": 1200
+          },
+          "filesChecked": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "maxLength": 300
+            }
+          },
+          "triedFixes": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "maxLength": 160
+            }
+          },
+          "specificQuestion": {
+            "type": "string",
+            "maxLength": 400
+          },
+          "vaultReadReceipts": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "slug": {
+                  "type": "string",
+                  "maxLength": 120
+                },
+                "score": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConsultResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "diagnosis",
+          "recommendedSteps",
+          "watchOuts",
+          "shouldEscalate",
+          "confidence"
+        ],
+        "properties": {
+          "diagnosis": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "recommendedSteps": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          "watchOuts": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "maxLength": 160
+            }
+          },
+          "shouldEscalate": {
+            "type": "boolean"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      },
+      "ConsultRequest": {
+        "type": "object",
+        "description": "ConsultPacket fields plus an optional recorded ConsultResponse and an optional consultant id.",
+        "properties": {
+          "attemptId": {
+            "type": "string"
+          },
+          "fromAgent": {
+            "type": "string"
+          },
+          "fromTier": {
+            "type": "string",
+            "enum": [
+              "L1",
+              "L2",
+              "L3"
+            ]
+          },
+          "toTier": {
+            "type": "string",
+            "enum": [
+              "L1",
+              "L2",
+              "L3"
+            ]
+          },
+          "blockerCategory": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "exactErrorOrDiff": {
+            "type": "string"
+          },
+          "filesChecked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "triedFixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "specificQuestion": {
+            "type": "string"
+          },
+          "vaultReadReceipts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "consultantId": {
+            "type": "string"
+          },
+          "response": {
+            "$ref": "#/components/schemas/ConsultResponse"
+          }
+        }
+      },
+      "EscalateRequest": {
+        "type": "object",
+        "properties": {
+          "fromTier": {
+            "type": "string",
+            "enum": [
+              "L1",
+              "L2",
+              "L3"
+            ]
+          },
+          "toTier": {
+            "type": "string",
+            "enum": [
+              "L2",
+              "L3",
+              "human"
+            ]
+          },
+          "targetAgent": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "blockerCategory": {
+            "type": "string"
+          },
+          "subtaskId": {
+            "type": "string"
+          },
+          "failedRun": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string"
+              },
+              "claimedAt": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "EscalationResolveRequest": {
+        "type": "object",
+        "required": [
+          "action",
+          "note"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "resume",
+              "reassign",
+              "fail"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          },
+          "targetAgent": {
+            "type": "string"
+          }
+        }
+      },
+      "EscalationRecord": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "projectId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "consult",
+              "escalation"
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "fromTier": {
+            "type": "string"
+          },
+          "toTier": {
+            "type": "string"
+          },
+          "targetAgent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ageMs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failedProviders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -9868,6 +14653,12 @@
       "HealthStatus": {
         "type": "object",
         "properties": {
+          "quotas": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderQuotaTelemetry"
+            }
+          },
           "status": {
             "type": "string"
           },
@@ -10346,7 +15137,7 @@
           }
         ],
         "example": {
-          "targetAgent": "agent-5"
+          "targetAgent": "agent-4"
         }
       },
       "TimelineSteerResponse": {
@@ -10387,7 +15178,7 @@
           "sourceDispatchId": "dispatch_abc123",
           "newDispatchId": "dispatch_def456",
           "steerTimestamp": "2026-03-11T14:35:00.000Z",
-          "selectedAgent": "agent-5",
+          "selectedAgent": "agent-4",
           "selectionReason": "operator_steer",
           "events": [],
           "eventCount": 0
@@ -12542,6 +17333,1802 @@
             "description": "Provider that failed before fallback"
           }
         }
+      },
+      "SprintError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ]
+            }
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "ProjectPlacement": {
+        "type": "object",
+        "properties": {
+          "groupId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sortOrder": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "groupId",
+          "sortOrder"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectGroup": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parentGroupId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sortOrder": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "parentGroupId",
+          "sortOrder"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectLayout": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectGroup"
+            }
+          },
+          "placements": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProjectPlacement"
+            }
+          },
+          "capabilities": {
+            "type": "object",
+            "properties": {
+              "canEdit": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "canEdit"
+            ],
+            "additionalProperties": false
+          },
+          "runtime": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "lifecycle": {
+                  "$ref": "#/components/schemas/ProjectLifecycle"
+                },
+                "window": {
+                  "$ref": "#/components/schemas/ProjectExecutionWindow"
+                }
+              },
+              "required": [
+                "lifecycle",
+                "window"
+              ]
+            }
+          }
+        },
+        "required": [
+          "revision",
+          "groups",
+          "placements",
+          "capabilities"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectLayoutRevision": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "group": {
+            "$ref": "#/components/schemas/ProjectGroup"
+          },
+          "deleted": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectTreeAnchor": {
+        "type": "object",
+        "properties": {
+          "nodeType": {
+            "enum": [
+              "project",
+              "group"
+            ]
+          },
+          "nodeId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "nodeType",
+          "nodeId"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectLifecycleOperation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "from": {
+            "enum": [
+              "active",
+              "tabled",
+              "completed",
+              "abandoned",
+              "archived"
+            ]
+          },
+          "to": {
+            "enum": [
+              "active",
+              "tabled",
+              "completed",
+              "abandoned",
+              "archived"
+            ]
+          },
+          "phase": {
+            "enum": [
+              "draining",
+              "applying",
+              "committed",
+              "failed"
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SprintError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "idempotencyKey": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "from",
+          "to",
+          "phase",
+          "startedAt"
+        ]
+      },
+      "ProjectLifecycle": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "enum": [
+              "active",
+              "tabled",
+              "completed",
+              "abandoned",
+              "archived"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changedBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "savedAllocation": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "archivedFrom": {
+            "anyOf": [
+              {
+                "enum": [
+                  "completed",
+                  "abandoned"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finalSnapshotId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operationId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resumedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effectiveAllocation": {
+            "type": "number",
+            "minimum": 0
+          },
+          "allowedTransitions": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "active",
+                "tabled",
+                "completed",
+                "abandoned",
+                "archived"
+              ]
+            }
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectLifecycleOperation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "version"
+        ]
+      },
+      "ProjectLifecyclePreview": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string"
+          },
+          "to": {
+            "enum": [
+              "active",
+              "tabled",
+              "completed",
+              "abandoned",
+              "archived"
+            ]
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/ProjectLifecycle"
+          },
+          "nonTerminalTasks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "campaigns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "status": {
+                  "type": "string"
+                },
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "liveAttempts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "runId": {
+                  "type": "string"
+                },
+                "phase": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "cleanup": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "eligible": {
+                  "type": "boolean"
+                },
+                "reclaimableBytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "blockers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "projectId",
+          "to",
+          "lifecycle",
+          "blockers"
+        ]
+      },
+      "ProjectTransitionResult": {
+        "type": "object",
+        "properties": {
+          "lifecycle": {
+            "$ref": "#/components/schemas/ProjectLifecycle"
+          },
+          "operationId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectLifecycleOperation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "legacyResult": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "lifecycle",
+          "operationId",
+          "operation"
+        ]
+      },
+      "ExecutionWindowSlot": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "start": {
+            "type": "string",
+            "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+          },
+          "end": {
+            "type": "string",
+            "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+          }
+        },
+        "required": [
+          "days",
+          "start",
+          "end"
+        ],
+        "additionalProperties": false
+      },
+      "ExecutionWindowAdmission": {
+        "type": "object",
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "code": {
+            "enum": [
+              "project_lifecycle_hold",
+              "outside_execution_window",
+              "provider_peak_window"
+            ]
+          },
+          "nextWakeAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nextOffPeakAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectExecutionWindowEdit": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "enum": [
+              "always",
+              "custom",
+              "provider_offpeak",
+              "both"
+            ]
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionWindowSlot"
+            },
+            "maxItems": 50
+          },
+          "applyToChat": {
+            "type": "boolean"
+          },
+          "overrideUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sleepUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProjectExecutionWindow": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "enum": [
+              "always",
+              "custom",
+              "provider_offpeak",
+              "both"
+            ]
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionWindowSlot"
+            },
+            "maxItems": 50
+          },
+          "applyToChat": {
+            "type": "boolean"
+          },
+          "overrideUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sleepUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "admission": {
+            "$ref": "#/components/schemas/ExecutionWindowAdmission"
+          }
+        },
+        "required": [
+          "mode",
+          "timezone",
+          "windows",
+          "applyToChat",
+          "overrideUntil",
+          "sleepUntil",
+          "admission"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderExecutionWindowEdit": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionWindowSlot"
+            },
+            "maxItems": 50
+          },
+          "peakMultiplier": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "overrideUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProviderExecutionWindow": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionWindowSlot"
+            },
+            "maxItems": 50
+          },
+          "peakMultiplier": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "overrideUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offPeak": {
+            "type": "boolean"
+          },
+          "multiplier": {
+            "type": "number",
+            "minimum": 0
+          },
+          "nextOffPeakAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "timezone",
+          "windows",
+          "peakMultiplier",
+          "overrideUntil"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaWindowEdit": {
+        "type": "object",
+        "properties": {
+          "windowMs": {
+            "type": "integer",
+            "minimum": 60000,
+            "maximum": 1209600000
+          },
+          "resetMode": {
+            "enum": [
+              "fixed",
+              "rolling"
+            ]
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "turns"
+            ]
+          },
+          "ceiling": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resetAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "operator"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "QuotaWindow": {
+        "type": "object",
+        "properties": {
+          "windowMs": {
+            "type": "integer",
+            "minimum": 60000,
+            "maximum": 1209600000
+          },
+          "resetMode": {
+            "enum": [
+              "fixed",
+              "rolling"
+            ]
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "turns"
+            ]
+          },
+          "ceiling": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resetAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "operator",
+              "configured_dispatch_cap"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "windowMs",
+          "resetMode",
+          "unit",
+          "ceiling",
+          "resetAt",
+          "source",
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "QuotaWindowTelemetry": {
+        "type": "object",
+        "properties": {
+          "windowMs": {
+            "type": "integer",
+            "minimum": 60000,
+            "maximum": 1209600000
+          },
+          "resetMode": {
+            "enum": [
+              "fixed",
+              "rolling"
+            ]
+          },
+          "unit": {
+            "enum": [
+              "tokens",
+              "turns"
+            ]
+          },
+          "ceiling": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resetAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "operator",
+              "configured_dispatch_cap"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "used": {
+            "type": "number",
+            "minimum": 0
+          },
+          "usedPct": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "remainingPct": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ledgerRemaining": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "burnRatePerHour": {
+            "type": "number",
+            "minimum": 0
+          },
+          "averageTurnCost": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hoursUntilReset": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hoursUntilExhaustion": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projection": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "remaining": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "method": {
+                    "enum": [
+                      "authoritative_remaining",
+                      "ledger_vs_ceiling"
+                    ]
+                  }
+                },
+                "required": [
+                  "remaining",
+                  "method"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "windowMs",
+          "resetMode",
+          "unit",
+          "ceiling",
+          "resetAt",
+          "source",
+          "id",
+          "used",
+          "remaining",
+          "projection",
+          "burnRatePerHour"
+        ]
+      },
+      "BankedProviderReset": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "enum": [
+              "5h",
+              "weekly",
+              "both"
+            ]
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "source": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "addedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "scope",
+          "expiresAt",
+          "source",
+          "id",
+          "addedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CompletedProviderReset": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "provider_rollover",
+              "manual_claim",
+              "auto_claim"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "resetAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "recoveredFromPct": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bankedResetId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "scope",
+          "resetAt",
+          "reason",
+          "recoveredFromPct"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderAutoClaim": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "minRemainingWeeklyHoursToClaim": {
+            "type": "number",
+            "minimum": 0
+          },
+          "expireRescueHours": {
+            "type": "number",
+            "minimum": 0
+          },
+          "minUsedPctToRescueExpiry": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "enabled",
+          "minRemainingWeeklyHoursToClaim",
+          "expireRescueHours",
+          "minUsedPctToRescueExpiry"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderResetDecision": {
+        "type": "object",
+        "properties": {
+          "recommendation": {
+            "enum": [
+              "hold",
+              "claim_now",
+              "rescue_expiring",
+              "not_needed"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "bestResetId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hoursUntilWeeklyReset": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hoursUntilResetExpiry": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "recommendation",
+          "reason",
+          "bestResetId",
+          "hoursUntilWeeklyReset",
+          "hoursUntilResetExpiry"
+        ],
+        "additionalProperties": false
+      },
+      "ProviderQuotaBudget": {
+        "type": "object",
+        "properties": {
+          "pacingEnabled": {
+            "type": "boolean"
+          },
+          "metering": {
+            "enum": [
+              "metered",
+              "electricity"
+            ]
+          },
+          "reserveFloorPct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 50
+          },
+          "peakMultiplier": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bucketKey": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaWindow"
+            }
+          },
+          "bankedResets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BankedProviderReset"
+            }
+          },
+          "completedResets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompletedProviderReset"
+            }
+          },
+          "autoClaim": {
+            "$ref": "#/components/schemas/ProviderAutoClaim"
+          }
+        },
+        "required": [
+          "pacingEnabled",
+          "metering",
+          "reserveFloorPct",
+          "peakMultiplier",
+          "bucketKey",
+          "provider",
+          "accountId",
+          "windows",
+          "autoClaim"
+        ]
+      },
+      "ProviderQuotaTelemetry": {
+        "type": "object",
+        "properties": {
+          "bucketKey": {
+            "type": "string"
+          },
+          "metering": {
+            "enum": [
+              "metered",
+              "electricity"
+            ]
+          },
+          "authoritative": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "enum": [
+                      "header",
+                      "cli_status",
+                      "stderr_reset",
+                      "retry_after"
+                    ]
+                  },
+                  "remaining": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "limit": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unit": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "tokens",
+                          "turns"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "observedAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "resetAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "windowId": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "exhausted": {
+                    "type": "boolean"
+                  },
+                  "retryAfterSec": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaWindowTelemetry"
+            }
+          },
+          "window5h": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaWindowTelemetry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windowWeekly": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaWindowTelemetry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projection": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "paceState": {
+            "enum": [
+              "nominal",
+              "throttled",
+              "reserve_only",
+              "exhausted"
+            ]
+          },
+          "allowed": {
+            "type": "boolean"
+          },
+          "waitMs": {
+            "type": "number",
+            "minimum": 0
+          },
+          "concurrencyCap": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "safePacePerHour": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resetAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windowId": {
+            "type": "string"
+          },
+          "resetDecision": {
+            "$ref": "#/components/schemas/ProviderResetDecision"
+          }
+        },
+        "required": [
+          "bucketKey",
+          "metering",
+          "windows",
+          "paceState",
+          "allowed",
+          "waitMs",
+          "resetDecision"
+        ]
+      },
+      "ChatConfiguration": {
+        "type": "object",
+        "properties": {
+          "chatTimeoutMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 1800000
+          },
+          "localChatTimeoutMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 1800000
+          },
+          "localChatThinking": {
+            "enum": [
+              "off",
+              "low",
+              "medium",
+              "high",
+              "on"
+            ]
+          },
+          "ragBudget": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        },
+        "required": [
+          "chatTimeoutMs",
+          "localChatTimeoutMs",
+          "localChatThinking",
+          "ragBudget"
+        ],
+        "additionalProperties": false
+      },
+      "ChatLatencySummary": {
+        "type": "object",
+        "properties": {
+          "windowMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "local": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ttftMs": {
+                "type": "object",
+                "properties": {
+                  "p50": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "p95": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "p50",
+                  "p95"
+                ]
+              },
+              "totalMs": {
+                "type": "object",
+                "properties": {
+                  "p50": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "p95": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "p50",
+                  "p95"
+                ]
+              }
+            },
+            "required": [
+              "count",
+              "ttftMs",
+              "totalMs"
+            ]
+          },
+          "cloud": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ttftMs": {
+                "type": "object",
+                "properties": {
+                  "p50": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "p95": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "p50",
+                  "p95"
+                ]
+              },
+              "totalMs": {
+                "type": "object",
+                "properties": {
+                  "p50": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "p95": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "p50",
+                  "p95"
+                ]
+              }
+            },
+            "required": [
+              "count",
+              "ttftMs",
+              "totalMs"
+            ]
+          }
+        },
+        "required": [
+          "windowMs",
+          "local",
+          "cloud"
+        ]
       }
     }
   }

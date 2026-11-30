@@ -45,6 +45,12 @@
   let wsReconnectTimer = null;
   let connStatus = null;
 
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && window.SynapseInput?.activeProject) {
+      window.SynapseInput.refreshProjectTree?.().catch(() => {});
+    }
+  }, 60_000);
+
   // --- authFetch ---
   function authFetch(url, opts) {
     opts = opts || {};
@@ -89,7 +95,20 @@
 
     const type = msg.type || '';
 
-    if (type === 'init') {
+    if (type === 'project_layout_changed') {
+      if (window.SynapseInput) {
+        authFetch('/api/projects').then(response => response.ok ? response.json() : null).then(projects => {
+          if (projects) window.SynapseInput.projects = projects;
+          return window.SynapseInput.refreshProjectTree();
+        }).catch(() => {});
+      }
+    } else if (type === 'project_window_changed') {
+      window.SynapseInput?.refreshProjectTree?.().catch(() => {});
+    } else if (type === 'provider_quota_reset') {
+      window.SynapseBudget?.renderBudgetPanel?.();
+      document.getElementById('settings-panel-providers')?.refreshGauges?.().catch(() => {});
+      if (msg.reset?.kind === 'auto_claim') window.SynapseMessages?.showToast?.('Banked reset applied to ' + msg.bucketKey, 'info');
+    } else if (type === 'init') {
       window.SynapseOperatorName = msg.operatorName || 'operator';
       if (window.SynapseAuth) {
         window.SynapseAuth.init({
@@ -104,6 +123,7 @@
       // "No agents yet" even when agents exist.
       if (window.SynapseAgents && msg.agents) window.SynapseAgents.initAgentBadges(msg.agents);
       if (window.SynapseInput) {
+        window.SynapseInput.setProjectTreePrincipal?.(msg.userId || 'default');
         window.SynapseInput.setConversationProtocols?.(msg.conversationProtocols);
         const projects = msg.projects || [];
         window.SynapseInput.projects = projects;
@@ -143,6 +163,7 @@
           window.SynapseInput.renderSidebar();
           window.SynapseInput.updateContextLabel();
         }
+        window.SynapseInput.refreshProjectTree?.().catch(() => {});
       }
       if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
       if (window.SynapseTasks) window.SynapseTasks.refreshTasks();
@@ -151,6 +172,12 @@
       if (window.SynapseMessages) {
         window.SynapseMessages.clearMessages();
         if (Array.isArray(msg.messages)) msg.messages.forEach(m => window.SynapseMessages.appendMessage(m));
+      }
+    } else if (type === 'message_delta' || type === 'message_delta_end') {
+      const input = window.SynapseInput;
+      if (!input || (msg.projectId === input.activeProject && msg.channelId === input.activeChannel)) {
+        if (type === 'message_delta') window.SynapseMessages?.appendDelta(msg);
+        else window.SynapseMessages?.endDelta(msg.turnId);
       }
     } else if (type === 'message') {
       if (window.SynapseMessages) window.SynapseMessages.appendMessage(msg);
@@ -200,6 +227,7 @@
         if (!list.some(p => p.id === msg.project.id)) list.push(msg.project);
         window.SynapseInput.projects = list;
         if (window.SynapseInput.renderSidebar) window.SynapseInput.renderSidebar();
+        window.SynapseInput.refreshProjectTree?.().catch(() => {});
       }
       const name = msg.project?.displayName || msg.project?.id || 'project';
       if (window.SynapseMessages?.showToast) window.SynapseMessages.showToast(`Project "${name}" created`, 'success');
@@ -232,7 +260,7 @@
       if (msg.projectId && window.SynapseInput) {
         window.SynapseInput.projects = (window.SynapseInput.projects || []).map(p => {
           if (p.id !== msg.projectId) return p;
-          const next = { ...p };
+          const next = { ...p, ...msg.changes };
           if (msg.allocation !== undefined) next.allocation = msg.allocation;
           if (msg.vision !== undefined) next.vision = msg.vision;
           if (msg.repoConfig !== undefined) next.repoConfig = msg.repoConfig;
@@ -241,9 +269,21 @@
           return next;
         });
         if (window.SynapseInput.renderSidebar) window.SynapseInput.renderSidebar();
+        if (msg.lifecycle) window.SynapseInput.refreshProjectTree?.().catch(() => {});
       }
     } else if (type === 'status') {
-      if (window.SynapseAgents) window.SynapseAgents.updateAgentStatus(msg.speaker, msg.status);
+      if (msg.speaker) {
+        window.SynapseAgents?.updateAgentStatus(msg.speaker, msg.status);
+      } else if (msg.turnId) {
+        const transientKey = 'chat-status:' + msg.turnId;
+        if (msg.status === 'thinking') {
+          window.SynapseMessages?.appendSystem('Processing your message…', msg.threadId, { transientKey });
+          window.SynapseMessages?.setActivity?.('thinking', 'Thinking');
+        } else {
+          window.SynapseMessages?.dismissSystem(transientKey);
+          window.SynapseMessages?.setActivity?.('thinking', '');
+        }
+      }
     } else if (type === 'routing') {
       if (window.SynapseAgents) window.SynapseAgents.updateBadgeModel(msg.agent, msg.model);
     } else if (type === 'dispatch_decision') {
@@ -333,6 +373,7 @@
 
     ws.onclose = function () {
       updateConnectionStatus('disconnected');
+      window.SynapseMessages?.clearDeltas();
       if (wsRetries >= WS_MAX_RETRIES) return;
       wsRetries++;
       wsBackoff = Math.min(wsBackoff * 2, WS_MAX_BACKOFF);

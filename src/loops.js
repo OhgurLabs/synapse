@@ -36,12 +36,7 @@ import {
 } from './loop-store.js';
 import { modelClass, rosterAllowsAgentAnyRole } from './roster.js';
 import { classifyExitSignal } from './orchestrator/execution-exit.js';
-import {
-  createSubtaskWorktree,
-  discardSubtaskWorktree,
-  integrateSubtaskWorktree,
-  withRepoIntegrationLock,
-} from './orchestrator/git-worktrees.js';
+import { LoopRouteDeferredError, providerRouteAllowed as defaultProviderRouteAllowed } from './orchestrator/provider-route.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('loops');
@@ -935,6 +930,7 @@ export function createLoopEngine({
   resolveVerifiedRuntime = null,
   spawnNativeProcess = null,
   dispatchVerbatim = null,
+  providerRouteAllowed = defaultProviderRouteAllowed,
   executeEffect = null,
   effectRegistry = {},
   anchorRunners = {},
@@ -1040,6 +1036,9 @@ export function createLoopEngine({
       if (!boundProj) {
         throw new LoopError('PROJECT_NOT_FOUND', `Project "${effectiveProjectId}" not found for Loop admission`, { statusCode: 404 });
       }
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(effectiveProjectId) === false) {
+        throw new LoopError('PROJECT_NOT_ADMITTED', 'The project is outside its execution window or on hold', { statusCode: 409 });
+      }
       const dynamicSubtree = (boundProj.workspaceMode === 'subdir' && typeof stateManager.resolveEffectiveGitWriteSubtree === 'function')
         ? stateManager.resolveEffectiveGitWriteSubtree(effectiveProjectId)
         : (boundProj.gitWriteSubtree || null);
@@ -1120,7 +1119,14 @@ export function createLoopEngine({
       const prProjId = (scope !== undefined ? scope?.projectId : manifest.scope?.projectId) || 'default';
       prStore.markLoopManaged(prProjId, source.prId, { loopId: published.loopId });
     }
-    const admitted = loopStore.admitRun(run, { requestId, occurrenceKey });
+    const admitted = loopStore.admitRun(run, { requestId, occurrenceKey, allowQueuedOverlap });
+    if (admitted?.code === 'LOOP_ALREADY_ACTIVE') {
+      throw new LoopError(
+        'LOOP_ALREADY_ACTIVE',
+        admitted.error || `Loop "${loopId}" already has an active run (${admitted.activeRunId || 'active'})`,
+        { statusCode: admitted.statusCode || 409 },
+      );
+    }
     return admitted;
   }
 
@@ -1153,6 +1159,8 @@ export function createLoopEngine({
     const stagingRef = `refs/heads/${stagingBranch}`;
     const fullSourceRef = source.sourceRef.startsWith('refs/') ? source.sourceRef : `refs/heads/${source.sourceRef}`;
 
+    const { discardSubtaskWorktree, integrateSubtaskWorktree, withRepoIntegrationLock } =
+      await import('./orchestrator/git-worktrees.js');
     return withRepoIntegrationLock(projectDir, async () => {
       // P1 #9 & New P1: Only treat fullSourceRef as already-promoted if liveSourceSha EQUALS
       // the EXACT journaled stagingTipSha recorded before CAS (NEVER loose ancestry that could adopt an unrelated commit!).
@@ -1289,9 +1297,56 @@ export function createLoopEngine({
     });
   }
 
+  function resolveRunChecker(run, node, { nodeMap, predecessors }, priorSessionIds) {
+    const workers = [];
+    for (const id of predecessors.get(node.nodeId)) {
+      if (nodeMap.get(id).kind !== 'agent') continue;
+      const selectedId = run.selectedAttempts?.[id];
+      const selected = run.nodeAttempts?.[id]?.find(attempt => attempt.attemptId === selectedId);
+      const assignment = selected?.assignment || run.pin.modelQuantRecord[id];
+      if (assignment) workers.push(assignment);
+    }
+    return resolveChecker(node, run.provenance?.rosterSnapshot, workers, { agentsMap, priorSessionIds });
+  }
+
+  function isRunAdmitted(run) {
+    const projectId = run.provenance?.scope?.projectId ?? null;
+    if (projectId && stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) return false;
+    const manifest = loopStore.getLoopVersion(run.pin?.loopId, run.pin?.loopVersion)?.manifest;
+    const checkers = manifest?.nodes.filter(node => node.kind === 'check' || node.kind === 'verify') ?? [];
+    const checkerIds = new Set(checkers.map(node => node.nodeId));
+    const allowed = assignment => providerRouteAllowed(stateManager, projectId,
+      agentsMap[assignment.agentId] || assignment, 'autonomous');
+
+    for (const [id, assignment] of Object.entries(run.pin?.modelQuantRecord ?? {})) {
+      if (!run.selectedAttempts?.[id] && !checkerIds.has(id) && !allowed(assignment)) return false;
+    }
+    if (checkers.length === 0) return true;
+
+    const graph = validateGraphDAG(manifest.nodes, { idField: 'nodeId' });
+    if (!graph.valid) return true; // Execution reports invalid manifests.
+    const nodeMap = new Map(manifest.nodes.map(node => [node.nodeId, node]));
+    for (const node of checkers) {
+      if (run.selectedAttempts?.[node.nodeId]) continue;
+      try {
+        const checker = resolveRunChecker(run, node, { nodeMap, predecessors: graph.predecessors });
+        if (!allowed(checker)) return false;
+      } catch (err) {
+        // Execution reports missing independent checkers as a configuration error.
+        if (err.code !== 'INDEPENDENCE_UNAVAILABLE') throw err;
+      }
+    }
+    return true;
+  }
+
   async function executeRun(runId, opts = {}) {
     if (activeRunPromises.has(runId)) {
       throw new LoopError('RUN_ALREADY_EXECUTING', `Run "${runId}" is already executing`, { statusCode: 409 });
+    }
+
+    const queuedRun = loopStore.getRun(runId);
+    if (queuedRun?.phase === 'queued' && !isRunAdmitted(queuedRun)) {
+      throw new LoopError('PROJECT_NOT_ADMITTED', 'The queued run remains on hold', { statusCode: 409 });
     }
 
     const executionOwnerToken = `${process.pid}:${randomUUID().slice(0, 12)}`;
@@ -1303,7 +1358,8 @@ export function createLoopEngine({
     }
     const initialRun = claimRes.run;
 
-    let projectDir, runsBaseDir, anchorArgsBuilder, simulateCrashAfterMerge, manifest, compiled;
+    let projectDir, runsBaseDir, anchorArgsBuilder, simulateCrashAfterMerge, manifest, compiled, startState;
+    let createSubtaskWorktree, discardSubtaskWorktree;
     try {
       const resolvedCtx = typeof resolveRunContext === 'function' ? (resolveRunContext(initialRun) || {}) : {};
       projectDir = opts.projectDir ?? resolvedCtx.projectDir ?? null;
@@ -1317,37 +1373,36 @@ export function createLoopEngine({
       }
       manifest = published.manifest;
       compiled = validateLoopDAG(manifest, { anchors: anchorRunners, effects: effectRegistry });
+      if (manifest.nodes.some(node => node.workspace === 'worktree')) {
+        ({ createSubtaskWorktree, discardSubtaskWorktree } = await import('./orchestrator/git-worktrees.js'));
+      }
+      startState = loopStore.updateRunAtomic(runId, (r) => {
+        if (r.phase === 'cancelling' || r.phase === 'terminal') return r;
+        if (r.phase === 'queued') {
+          r.phase = 'running';
+          r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
+        }
+        if (r.reasonCode === 'LOOP_ROUTE_DEFERRED') r.reasonCode = null;
+        return r;
+      });
     } catch (setupErr) {
       loopStore.releaseRunExecution(runId, executionOwnerToken);
       throw setupErr;
+    }
+    if (startState.phase === 'terminal' || startState.phase === 'cancelling') {
+      loopStore.releaseRunExecution(runId, executionOwnerToken);
+      return startState.phase === 'terminal' ? startState : cancelRun(runId);
     }
 
     const abortController = new AbortController();
     activeAbortControllers.set(runId, abortController);
 
     const runPromise = (async () => {
-      const startState = loopStore.updateRunAtomic(runId, (r) => {
-        if (r.phase === 'cancelling' || r.phase === 'terminal') return r;
-        if (r.phase === 'queued') {
-          r.phase = 'running';
-          r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
-        }
-        return r;
-      });
-      if (startState.phase === 'cancelling') {
-        return loopStore.updateRunAtomic(runId, (r) => {
-          r.phase = 'terminal'; r.verdict = 'cancelled'; r.reasonCode = 'CANCELLED';
-          r.provenance.endedAt = new Date().toISOString();
-          return r;
-        });
-      }
-
       const baseRunsDir = runsBaseDir || join(loopStore.synapseDir, 'runs');
       const scopeDirName = manifest.scope?.projectId || 'global';
       const completedNodes = new Set();
       const pendingGitWorktrees = new Map();
       const priorSessionIds = new Set();
-      const completedWorkerAssignmentsByNode = new Map();
 
       const currentSnapshot = loopStore.getRun(runId);
       const allIntents = loopStore.listIntegrationIntents(runId);
@@ -1374,13 +1429,6 @@ export function createLoopEngine({
           const att = (currentSnapshot.nodeAttempts?.[nId] || []).find(a => a.attemptId === selId);
           if (att?.terminalStatus === 'succeeded') {
             completedNodes.add(nId);
-            // P1 #3: Reconstruct contributing worker assignment directly from the persisted selected attempt!
-            if (nodeDef.kind === 'agent') {
-              const persistedAssignment = att.assignment || currentSnapshot.pin?.modelQuantRecord?.[nId] || null;
-              if (persistedAssignment) {
-                completedWorkerAssignmentsByNode.set(nId, persistedAssignment);
-              }
-            }
             if (nodeDef.workspace === 'worktree') {
               const intent = intentsByAttempt.get(`${nId}:${selId}`);
               if (!intent || intent.status !== 'promoted') {
@@ -1560,14 +1608,7 @@ export function createLoopEngine({
                     sessionId = randomUUID();
                     priorSessionIds.add(sessionId);
                   } else {
-                    const predSet = compiled.predecessors.get(nodeId) || new Set();
-                    const contributingWorkers = [...completedWorkerAssignmentsByNode.entries()]
-                      .filter(([wNodeId]) => predSet.has(wNodeId))
-                      .map(([, wa]) => wa);
-                    const checker = resolveChecker(node, runSnap.provenance?.rosterSnapshot, contributingWorkers, {
-                      agentsMap,
-                      priorSessionIds,
-                    });
+                    const checker = resolveRunChecker(runSnap, node, compiled, priorSessionIds);
                     assignment = checker;
                     sessionId = checker.sessionId;
                     priorSessionIds.add(sessionId);
@@ -1586,6 +1627,10 @@ export function createLoopEngine({
                   }
 
                   const agent = agentsMap[assignment.agentId];
+                  const projectId = runSnap.provenance?.scope?.projectId ?? null;
+                  if (!providerRouteAllowed(stateManager, projectId, agent || assignment, 'autonomous')) {
+                    throw new LoopRouteDeferredError(assignment.agentId);
+                  }
                   updateAttempt({
                     assignment: {
                       agentId: assignment.agentId,
@@ -1696,6 +1741,7 @@ export function createLoopEngine({
                     }
                     if (!nativeHandled) {
                       dispatchRes = await dispatchVerbatim({
+                        projectId,
                         runId,
                         nodeId,
                         attemptId,
@@ -1712,6 +1758,11 @@ export function createLoopEngine({
                         sourceSha: currentSourceSha,
                       });
                     }
+                  } catch (err) {
+                    if (err instanceof LoopRouteDeferredError && worktreeObj) {
+                      discardSubtaskWorktree({ projectDir, worktreePath: workingDir, subtaskBranch: worktreeObj.subtaskBranch });
+                    }
+                    throw err;
                   } finally {
                     if (cleanupIsolatedChecker) {
                       try { runGit(projectDir, ['worktree', 'remove', '--force', workingDir]); } catch {}
@@ -1878,9 +1929,6 @@ export function createLoopEngine({
                     ...(worktreeObj ? { _worktreePath: worktreeObj.worktreePath, _subtaskBranch: worktreeObj.subtaskBranch } : {}),
                   });
                   selectAttemptFenced(runId, nodeId, attemptId, claimGen);
-                  if (node.kind === 'agent') {
-                    completedWorkerAssignmentsByNode.set(nodeId, assignment);
-                  }
                   return;
                 }
 
@@ -2080,6 +2128,10 @@ export function createLoopEngine({
                   }
                 }
               } catch (attemptErr) {
+                if (attemptErr instanceof LoopRouteDeferredError) {
+                  finishAttempt('deferred', { errorCode: attemptErr.code });
+                  throw attemptErr;
+                }
                 lastErr = attemptErr;
                 const postSnap = loopStore.getRun(runId);
                 const att = (postSnap.nodeAttempts?.[nodeId] || []).find(a => a.attemptId === attemptId);
@@ -2123,7 +2175,7 @@ export function createLoopEngine({
               await executeSingleNode(id);
               completedNodes.add(id);
             } catch (e) {
-              if (!batchFirstErr) {
+              if (!(e instanceof LoopRouteDeferredError) && !batchFirstErr) {
                 batchFirstErr = e;
                 abortController.abort();
               }
@@ -2182,6 +2234,16 @@ export function createLoopEngine({
         if (err.code === 'SIMULATED_CRASH_POST_MERGE') {
           throw err;
         }
+        const routeDeferred = err instanceof LoopRouteDeferredError;
+        if (routeDeferred && loopStore.getRun(runId).phase === 'running') {
+          return loopStore.updateRunAtomic(runId, (r) => {
+            if (r.phase === 'running') {
+              r.phase = 'queued';
+              r.reasonCode = err.code;
+            }
+            return r;
+          });
+        }
         for (const wt of pendingGitWorktrees.values()) {
           if (projectDir && wt.worktreePath && existsSync(wt.worktreePath)) {
             try { discardSubtaskWorktree({ projectDir, worktreePath: wt.worktreePath, subtaskBranch: wt.subtaskBranch }); } catch {}
@@ -2195,7 +2257,7 @@ export function createLoopEngine({
           'SYMLINK_ESCAPE',
           'PATH_ESCAPE',
         ]);
-        if (err.code === 'CANCELLED') {
+        if (err.code === 'CANCELLED' || routeDeferred) {
           return failOrFlagRun('cancelled', 'CANCELLED');
         }
         if (definitiveFailCodes.has(err.code)) {
@@ -2246,6 +2308,7 @@ export function createLoopEngine({
     publish,
     startRun,
     executeRun,
+    isRunAdmitted,
     cancelRun,
     selectAttemptFenced,
     integrateGitGroup,

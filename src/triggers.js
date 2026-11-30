@@ -78,6 +78,7 @@ export class TriggerManager {
   }
 
   _withCAS(projectId, fn) {
+    this._stateManager.assertProjectCommittedWritable?.(projectId);
     const data = this._load(projectId);
     const result = fn(data);
     if (result !== false) {
@@ -213,6 +214,7 @@ export function createTriggerLoop(deps) {
   }
 
   async function fireTrigger(trigger, projectId, eventData) {
+    if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) return;
     lastTickAt = Date.now();
     const { action, config: cfg, channel } = trigger;
 
@@ -247,7 +249,7 @@ export function createTriggerLoop(deps) {
           // Queue a turn as if a user sent a message — triggers the full agent loop
           const content = resolveAll(projectId, cfg.content, eventData);
           queueTurn(projectId, channel, () =>
-            handleUserMessage(content, projectId, channel, {}, cfg.speaker || 'Trigger')
+            handleUserMessage(content, projectId, channel, { intent: 'autonomous' }, cfg.speaker || 'Trigger')
           );
           break;
         }

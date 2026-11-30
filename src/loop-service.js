@@ -313,6 +313,12 @@ export function createLoopService({
     return isProjectScopeAuthorized(identity, runScopeProjId);
   }
 
+  function assertWritable(projectId) {
+    if (projectId && stateManager?.projectLifecycle?.isReadOnly(projectId)) {
+      throw new LoopError('PROJECT_READ_ONLY', 'This project is read-only', { statusCode: 409 });
+    }
+  }
+
   function assertProjectAccess(identity, projectId, { allowNull = true } = {}) {
     if (!projectId) {
       if (!allowNull) {
@@ -529,6 +535,7 @@ export function createLoopService({
 
     const scopeProjectId = nextManifest.scope?.projectId || null;
     const boundProj = assertProjectAccess(identity, scopeProjectId, { allowNull: true });
+    assertWritable(scopeProjectId);
     if (boundProj) {
       const dynSubtree = (boundProj.workspaceMode === 'subdir' && stateManager && typeof stateManager.resolveEffectiveGitWriteSubtree === 'function')
         ? stateManager.resolveEffectiveGitWriteSubtree(scopeProjectId)
@@ -536,8 +543,17 @@ export function createLoopService({
       assertSubdirGitConfinement(nextManifest, { ...boundProj, gitWriteSubtree: dynSubtree });
     }
 
-    // Validate schedule cadence & timezone upfront if present
+    // Validate schedule policy, cadence, and timezone upfront if present.
+    // Invalid overlap/missedRun fails before cadence so a bad policy is not masked.
     if (nextManifest.schedule) {
+      const overlap = nextManifest.schedule.overlap;
+      const missedRun = nextManifest.schedule.missedRun;
+      if (overlap != null && !['skip', 'queue', 'cancel-prior'].includes(overlap)) {
+        throw new LoopError('INVALID_SCHEDULE', `Invalid overlap policy "${overlap}"`, { statusCode: 400 });
+      }
+      if (missedRun != null && !['skip', 'run-once-if-missed'].includes(missedRun)) {
+        throw new LoopError('INVALID_SCHEDULE', `Invalid missedRun policy "${missedRun}"`, { statusCode: 400 });
+      }
       computeNextSlotsForManifest(nextManifest, new Date(), 1);
     }
 
@@ -647,6 +663,7 @@ export function createLoopService({
       throw new LoopError('LOOP_NOT_FOUND', `Loop "${loopId}" not found`, { statusCode: 404 });
     }
     assertProjectAccess(identity, latest.manifest?.scope?.projectId || null, { allowNull: true });
+    assertWritable(latest.manifest?.scope?.projectId);
 
     // P1 #3: Also authorize any currently-armed pinned version before altering schedule state
     const currentArmed = loopStore.getLoopSchedule(loopId);
@@ -764,6 +781,7 @@ export function createLoopService({
     }
     assertProjectAccess(identity, latestRec.manifest.scope?.projectId || null, { allowNull: true });
     assertProjectAccess(identity, pinnedRec.manifest.scope?.projectId || null, { allowNull: true });
+    assertWritable(pinnedRec.manifest.scope?.projectId);
 
     const disarmed = loopStore.setLoopScheduleArming(existing.loopId, {
       enabled: false,
@@ -809,6 +827,10 @@ export function createLoopService({
     }
 
     const boundProj = assertProjectAccess(identity, requestedTargetId, { allowNull: true });
+    if (requestedTargetId && [manifestScopeProjId, requestedTargetId].filter(Boolean)
+      .some(id => stateManager?.isProjectAdmittedForAutonomousWork?.(id) === false)) {
+      throw new LoopError('PROJECT_NOT_ADMITTED', 'The project is outside its execution window or on hold', { statusCode: 409 });
+    }
     const dynRunSubtree = (boundProj && boundProj.workspaceMode === 'subdir' && stateManager && typeof stateManager.resolveEffectiveGitWriteSubtree === 'function')
       ? stateManager.resolveEffectiveGitWriteSubtree(requestedTargetId)
       : (boundProj?.gitWriteSubtree || null);
@@ -856,7 +878,7 @@ export function createLoopService({
     const runId = admitted.run.runId;
     const runProjectDir = resolveGitRepoDirForProject(requestedTargetId);
     let executionPromise = null;
-    if (!admitted.deduplicated && admitted.run.phase === 'queued') {
+    if (!admitted.deduplicated && admitted.run.phase === 'queued' && loopEngine.isRunAdmitted?.(admitted.run) !== false) {
       executionPromise = Promise.resolve()
         .then(() => loopEngine.executeRun(runId, { projectDir: runProjectDir }))
         .catch(err => {
@@ -926,6 +948,7 @@ export function createLoopService({
     const identity = normalizeIdentity(rawIdentity);
     assertOperator(identity, 'loop_cancel');
     const run = getRun(identity, runId, { expectedLoopId });
+    if (run.phase === 'queued' || run.phase === 'awaiting_approval') assertWritable(run.provenance?.scope?.projectId);
     return loopEngine.cancelRun(run.runId);
   }
 
@@ -944,6 +967,7 @@ export function createLoopService({
       throw new LoopError('INVALID_APPROVAL_PAYLOAD', 'approvedSourceSha, reviewSha256, and anchorSetSha256 are required', { statusCode: 400 });
     }
     const scopeProjId = run.provenance?.scope?.projectId || null;
+    assertWritable(scopeProjId);
     const runProjectDir = resolveGitRepoDirForProject(scopeProjId);
     return approveLoopRun({
       loopStore,

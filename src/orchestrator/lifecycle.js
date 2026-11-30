@@ -26,7 +26,21 @@ import { extractDomainTags } from './domain-tags.js';
 import { loadAllProjects, detectPatterns } from './pattern-detection.js';
 import { generateScheduledReport } from './report-generator.js';
 import { createAgentCookies } from './agent-cookies.js';
-import { classifyCbFailureReason, quotaBucketKey, rateLimitBreakerKey } from './agent-interaction.js';
+import { canDispatchReadOnlyConsult, dispatchRecordedConsult, classifyCbFailureReason, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
+import {
+  AGENT_TIERS,
+  extractConsultMarker,
+  extractEscalateMarker,
+  nextTier,
+  selectConsultant,
+  stripSynapseMarkers,
+} from './consult-protocol.js';
+import {
+  createEscalationStore,
+  policyWithDefaults,
+  resolvePolicy,
+  tierForAgent,
+} from './escalation-policy.js';
 import { providerMetricsStore } from './provider-metrics-store.js';
 import { getAgentCostTier } from '../tasks.js';
 import { rosterAllowsAgent, rosterAllowsAgentAnyRole, resolveRosterAgentIds } from '../roster.js';
@@ -46,7 +60,7 @@ import {
   discardSubtaskWorktree,
   pruneOrphanedWorktrees,
 } from './git-worktrees.js';
-import { serializeAgentsConfig, saveAgentsConfig } from './agents.js';
+import { isAgentPaused, serializeAgentsConfig, saveAgentsConfig } from './agents.js';
 import { runRuntimeGuardrails } from './runtime-guardrails.js';
 import { hasHadCrossProviderReview, getFirstReviewProvider, selectCrossProviderReviewer, createCrossProviderReviewSubtask } from './cross-provider-review.js';
 import { runValidationPipeline } from './code-validation.js';
@@ -766,6 +780,259 @@ export function orderPlannerCandidates(plannerPool, priority = null) {
   return out;
 }
 
+/**
+ * Global policy from `.synapse/escalation-policy.json`, with the project
+ * override winning per field. Missing files and unreadable stores fall
+ * back to the role defaults (reviewer → L2, architect → L3).
+ */
+export function loadEscalationPolicy(stateManager, projectId = null) {
+  let globalPolicy = {};
+  const dir = stateManager?.baseDir || stateManager?.synapseDir || null;
+  if (dir) {
+    try { globalPolicy = createEscalationStore(dir).getPolicy(); } catch { globalPolicy = {}; }
+  }
+  let override = null;
+  try {
+    override = projectId ? stateManager?.getProjectEscalationPolicy?.(projectId) ?? null : null;
+  } catch {
+    override = null;
+  }
+  try {
+    return resolvePolicy(globalPolicy, override);
+  } catch {
+    return policyWithDefaults(globalPolicy);
+  }
+}
+
+function rememberEscalationRecord(stateManager, projectId, taskId, record) {
+  if (!record) return;
+  const dir = stateManager?.baseDir || stateManager?.synapseDir;
+  if (!dir) return;
+  try {
+    createEscalationStore(dir).addRecord({
+      ...record,
+      projectId: record.projectId || projectId,
+      taskId: record.taskId || taskId,
+    });
+  } catch (err) {
+    log.warn('Escalation record was not stored', { projectId, taskId, error: err.message });
+  }
+}
+
+function pickMarkerConsultant(ctx, toTier) {
+  if (!toTier || toTier === 'human') return { consultant: null, watchOuts: [] };
+  return selectConsultant({
+    agents: ctx.agents,
+    fromAgent: ctx.agentId,
+    fromProvider: ctx.agent?.provider || null,
+    toTier,
+    preferCrossProvider: ctx.policy?.preferCrossProvider !== false,
+    tierOf: candidate => tierForAgent(candidate, ctx.policy),
+    providerRouteAllowed: ctx.providerRouteAllowed,
+    isPaceAllowed: ctx.isPaceAllowed,
+    isPaused: ctx.isPaused,
+    isCoolingDown: ctx.isCoolingDown,
+    isCircuitOpen: ctx.isCircuitOpen,
+  });
+}
+
+/**
+ * If agent output contains a consult or escalate marker, run the same
+ * recordConsult / transferOwnership path the REST handlers use. Text with
+ * no marker is returned untouched. A marker that fails validation is left
+ * in place and does not change the task.
+ */
+export function applyAgentOutputMarkers(ctx = {}) {
+  const text = String(ctx.text ?? '');
+  const untouched = { text, handled: false, consulted: false, escalated: false, toTier: null, summary: null };
+  if (!text.includes('SYNAPSE_CONSULT') && !text.includes('SYNAPSE_ESCALATE')) return untouched;
+  const policy = ctx.policy || loadEscalationPolicy(ctx.stateManager, ctx.projectId);
+  if (policy?.enabled === false) return untouched;
+  const scope = { ...ctx, policy };
+  const consult = extractConsultMarker(text);
+  const escalate = extractEscalateMarker(text);
+  let nextText = text;
+  let consulted = false;
+  let recordedConsult = null;
+  let escalated = false;
+  let toTier = null;
+  let summary = null;
+  const fresh = typeof ctx.taskManager?.getTask === 'function'
+    ? ctx.taskManager.getTask(ctx.projectId, ctx.taskId)
+    : null;
+  const freshSub = fresh?.subtasks?.find(item => item.id === ctx.subtask?.id) || ctx.subtask || null;
+
+  if (consult?.fields && typeof ctx.taskManager?.recordConsult === 'function') {
+    try {
+      const fromTier = tierForAgent(ctx.agent || {}, policy);
+      const targetTier = AGENT_TIERS.includes(consult.fields.toTier) ? consult.fields.toTier : nextTier(fromTier);
+      const packet = {
+        taskId: ctx.taskId,
+        attemptId: freshSub?.meta?.attemptId || `att_${ctx.taskId}`,
+        fromAgent: ctx.agentId,
+        fromTier,
+        toTier: targetTier,
+        blockerCategory: consult.fields.blockerCategory || 'explicit_help',
+        summary: consult.fields.summary,
+        exactErrorOrDiff: consult.fields.exactErrorOrDiff ?? '',
+        filesChecked: Array.isArray(consult.fields.filesChecked) ? consult.fields.filesChecked : [],
+        triedFixes: Array.isArray(consult.fields.triedFixes) ? consult.fields.triedFixes : [],
+        specificQuestion: consult.fields.specificQuestion || consult.fields.summary,
+      };
+      if (consult.fields.vaultReadReceipts !== undefined) packet.vaultReadReceipts = consult.fields.vaultReadReceipts;
+      if (consult.fields.truncated === true) packet.truncated = true;
+      const picked = pickMarkerConsultant(scope, packet.toTier);
+      const recorded = ctx.taskManager.recordConsult(ctx.projectId, ctx.taskId, {
+        packet,
+        consultantId: picked.consultant?.id || null,
+        watchOuts: picked.watchOuts || [],
+        policy,
+        subtaskId: freshSub?.id || ctx.subtask?.id || null,
+        failedRun: ctx.failedRun,
+        park: ctx.park,
+        continuationLeaseMs: ctx.continuationLeaseMs,
+      });
+      if (recorded?.outcome === 'ok') {
+        consulted = true;
+        recordedConsult = recorded;
+        summary = packet.summary;
+        rememberEscalationRecord(ctx.stateManager, ctx.projectId, ctx.taskId, recorded.record);
+        nextText = nextText.replace(consult.raw, '');
+      }
+    } catch (err) {
+      log.warn('Consult marker was not applied', { projectId: ctx.projectId, taskId: ctx.taskId, error: err.message });
+    }
+  }
+
+  if (escalate?.fields && typeof ctx.taskManager?.transferOwnership === 'function') {
+    try {
+      const fromTier = AGENT_TIERS.includes(escalate.fields.fromTier)
+        ? escalate.fields.fromTier
+        : tierForAgent(ctx.agent || {}, policy);
+      const targetTier = escalate.fields.toTier || nextTier(fromTier);
+      const picked = pickMarkerConsultant(scope, targetTier);
+      const transferred = ctx.taskManager.transferOwnership(ctx.projectId, ctx.taskId, {
+        fromTier,
+        toTier: targetTier,
+        fromProvider: ctx.agent?.provider || escalate.fields.fromProvider || null,
+        preferredAgentId: escalate.fields.targetAgent || picked.consultant?.id || null,
+        reason: escalate.fields.reason || escalate.fields.summary || null,
+        policy,
+        blockerCategory: escalate.fields.blockerCategory || 'explicit_help',
+        subtaskId: freshSub?.id || ctx.subtask?.id || null,
+        failedRun: ctx.failedRun || (freshSub?.claimedAt ? { agentId: ctx.agentId, claimedAt: freshSub.claimedAt } : null),
+      });
+      if (transferred?.outcome === 'ok') {
+        escalated = true;
+        toTier = targetTier;
+        summary = escalate.fields.reason || escalate.fields.summary || summary;
+        rememberEscalationRecord(ctx.stateManager, ctx.projectId, ctx.taskId, transferred.record);
+        nextText = nextText.replace(escalate.raw, '');
+      }
+    } catch (err) {
+      log.warn('Escalate marker was not applied', { projectId: ctx.projectId, taskId: ctx.taskId, error: err.message });
+    }
+  }
+
+  if (!consulted && !escalated) return untouched;
+  return { text: nextText.trim(), handled: true, consulted, escalated, toTier, summary, recordedConsult };
+}
+
+/**
+ * A standalone consult marker is a blocked attempt. Keep its claim during the
+ * consult, then continue the attempt with advice or move ownership upward.
+ */
+export async function handleConsultOnlyOutput(ctx) {
+  if (extractEscalateMarker(ctx.text)) return null;
+  const markerOnly = String(ctx.text || '').includes('SYNAPSE_CONSULT') && !stripSynapseMarkers(ctx.text);
+  if (!markerOnly) return null;
+  if (!extractConsultMarker(ctx.text)) return { action: 'retry', reason: 'Consult marker was not valid' };
+  const { projectId, taskId, taskManager, stateManager, failedRun } = ctx;
+  const policy = ctx.policy || loadEscalationPolicy(stateManager, projectId);
+  const canRoute = ctx.providerRouteAllowed;
+  const consultScope = {
+    ...ctx, policy, park: true,
+    providerRouteAllowed: agent => canDispatchReadOnlyConsult(agent) && canRoute?.(agent) !== false,
+  };
+  const marked = applyAgentOutputMarkers(consultScope);
+  const recorded = marked.recordedConsult;
+  if (marked.escalated) return { action: 'escalated', toTier: marked.toTier };
+  const toTier = recorded?.packet.toTier ?? nextTier(tierForAgent(ctx.agent, policy));
+  const fromTier = recorded?.packet.fromTier ?? tierForAgent(ctx.agent, policy);
+  let reason = 'Consult request could not be recorded';
+  if (recorded) {
+    const dir = stateManager?.baseDir || stateManager?.synapseDir;
+    const result = await dispatchRecordedConsult({
+      projectId, stateManager, taskManager, store: dir ? createEscalationStore(dir) : null,
+      recorded, policy, signal: ctx.signal,
+      pickConsultant: () => pickMarkerConsultant(consultScope, toTier),
+    });
+    if (result.outcome !== 'ok') return { action: 'stale' };
+    if (result.response && !result.response.shouldEscalate) return { action: 'resume', response: result.response };
+    reason = result.error || 'Consultant requested escalation';
+  }
+
+  if (ctx.signal?.aborted) return { action: 'stale' };
+  try {
+    const transferred = taskManager.transferOwnership(projectId, taskId, {
+      subtaskId: ctx.subtask.id, failedRun, policy, fromTier, toTier,
+      fromProvider: ctx.agent.provider, reason, blockerCategory: 'explicit_help',
+      preferredAgentId: pickMarkerConsultant({ ...ctx, policy }, toTier).consultant?.id || null,
+    });
+    if (transferred?.outcome === 'ok') {
+      rememberEscalationRecord(stateManager, projectId, taskId, transferred.record);
+      return { action: 'escalated', toTier, reason };
+    }
+    if (transferred?.outcome === 'stale') return { action: 'stale' };
+  } catch (error) {
+    log.warn('Blocked consult could not move ownership', { projectId, taskId, error: error.message });
+  }
+  return { action: 'retry', reason };
+}
+
+/**
+ * Attempt ids whose worktrees the heartbeat must keep. Active Loop attempts
+ * stay protected even before `_worktreePath` is persisted.
+ */
+export function collectActiveLoopWorktreeAttemptIds(loopStore) {
+  const ids = new Set();
+  if (!loopStore || typeof loopStore.listLoops !== 'function' || typeof loopStore.listActiveRuns !== 'function') {
+    return ids;
+  }
+  let loops = [];
+  try { loops = loopStore.listLoops() || []; } catch { return ids; }
+  for (const loop of loops) {
+    const loopId = loop?.loopId || loop?.id;
+    if (!loopId) continue;
+    let runs = [];
+    try { runs = loopStore.listActiveRuns(loopId) || []; } catch { continue; }
+    for (const run of runs) {
+      const attempts = run?.nodeAttempts;
+      if (!attempts || typeof attempts !== 'object') continue;
+      for (const list of Object.values(attempts)) {
+        for (const attempt of (Array.isArray(list) ? list : [])) {
+          if (!attempt || attempt.terminalStatus != null || !attempt.attemptId) continue;
+          ids.add(attempt.attemptId);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+/** Union of live execution-contract attempts and non-terminal Loop attempts. */
+export function activeWorktreeAttemptIds(executionContract, loopStore) {
+  const ids = new Set();
+  try {
+    const active = executionContract?.getActiveAttemptIds?.();
+    if (active && typeof active[Symbol.iterator] === 'function') {
+      for (const id of active) if (id) ids.add(id);
+    }
+  } catch { /* Loop attempts still protect their worktrees. */ }
+  for (const id of collectActiveLoopWorktreeAttemptIds(loopStore)) ids.add(id);
+  return ids;
+}
+
 export function createLifecycleSystem(deps) {
   const {
     taskManager,
@@ -805,6 +1072,7 @@ export function createLifecycleSystem(deps) {
   // project enforces the universal PR gate. Optional dep: when prStore is
   // not injected (older orchestrator wiring), the hook silently no-ops.
   const prStore = deps.prStore || null;
+  const loopStore = deps.loopStore || null;
   const councilService = deps.councilService || null;
   const harnessRegistry = deps.harnessRegistry || { getHarness };
   const resolveVerifiedRuntime = deps.resolveVerifiedRuntime || null;
@@ -969,10 +1237,26 @@ export function createLifecycleSystem(deps) {
    * Returns { allowed, used, max, nextFreeSec, blockedWindow, daily, weekly }
    * Does NOT consume a slot — call recordPaceDispatch() after a successful claim/dispatch.
    */
-  function isPaceAllowed(provider, model = null) {
+  function isPaceAllowed(provider, model = null, options = {}) {
+    const agent = options.agent ?? { provider, model };
+    const quota = stateManager.providerQuotas;
+    const key = quotaKeyForAgent(agent);
+    if (key && quota && !isLocalInference(agent)) {
+      const current = quota.telemetry(key, {
+        intent: options.intent ?? 'autonomous',
+        inFlight: options.inFlight ?? agentCookies.countByProvider(provider),
+        concurrencyCap: options.concurrencyCap ?? config.tasks?.maxConcurrentPerProvider?.[provider] ?? Infinity,
+      });
+      if (!current.allowed || current.metering === 'electricity' || !quota.read(key).budget.pacingEnabled ||
+          current.windows.some(window => window.remaining !== null)) {
+        const window = current.windows.find(window => window.id === current.windowId);
+        return { ...current, used: window?.used ?? 0, max: window?.ceiling ?? Infinity,
+          nextFreeSec: Math.ceil(current.waitMs / 1000), blockedWindow: current.windowId ?? null };
+      }
+    }
     if (!config.pace?.enabled) return { allowed: true, used: 0, max: Infinity, nextFreeSec: 0 };
     // Local providers run on-premise hardware — no cloud quotas, never pace-gated.
-    if (config.pace.localProviders?.has(provider) || isLocalInference({ provider, model })) {
+    if (config.pace.localProviders?.has(provider) || isLocalInference(agent)) {
       return { allowed: true, used: 0, max: Infinity, nextFreeSec: 0 };
     }
 
@@ -1084,7 +1368,14 @@ export function createLifecycleSystem(deps) {
   }
 
   /** Record a successful dispatch — called AFTER CAS claim or dispatch starts (not on check). */
-  function recordPaceDispatch(provider, model = null) {
+  function recordPaceDispatch(provider, model = null, agent = { provider, model }) {
+    if (isLocalInference(agent)) return;
+    const quotaKey = quotaKeyForAgent(agent);
+    const quota = stateManager.providerQuotas;
+    if (quotaKey && quota) {
+      if (quota.read(quotaKey).budget.metering === 'electricity') return;
+      quota.recordDispatch(quotaKey);
+    }
     if (!config.pace?.enabled) return;
     if (config.pace.localProviders?.has(provider) || isLocalInference({ provider, model })) return;
     const paceKey = quotaBucketKey(provider, model) || provider;
@@ -1380,13 +1671,15 @@ export function createLifecycleSystem(deps) {
   const IDLE_STRATEGIST_KICK_THROTTLE_MS = Math.max(30_000, HEARTBEAT_INTERVAL_MS * 2);
 
   /** Pick the best available non-governor agent for a reflection call (architects first). */
-  function selectArchitectForReflection() {
+  function selectArchitectForReflection(projectId) {
     const candidates = Object.entries(agents).filter(([id, a]) => {
       if (a.status === 'inactive') return false;
       if (busyAgents.has(id)) return false;
       if (isAgentCoolingDown(id)) return false;
       if (circuitBreaker && !circuitBreaker.canRequest(id)) return false;
       if (a.role === 'governor') return false;
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(a)) === false) return false;
+      if (!isPaceAllowed(a.provider, a.model, { agent: a }).allowed) return false;
       return true;
     });
     candidates.sort(([idA, aA], [idB, aB]) => {
@@ -1408,7 +1701,7 @@ export function createLifecycleSystem(deps) {
     taskManager.updateSubtask(projectId, taskId, subtask.id,
       { meta: { reflectionAttempted: true } }, 'system');
 
-    const candidate = selectArchitectForReflection();
+    const candidate = selectArchitectForReflection(projectId);
     if (!candidate) return null;
     const [architectId, architectAgent] = candidate;
 
@@ -1434,7 +1727,7 @@ export function createLifecycleSystem(deps) {
     try {
       const result = await Promise.race([
         getAgentResponse(architectId, architectAgent, projectId, null, prompt, null, null,
-          { silent: true, maxTurns: 1 }),
+          { silent: true, maxTurns: 1, intent: 'autonomous' }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('reflection_timeout')), 30_000)),
       ]);
 
@@ -1459,6 +1752,7 @@ export function createLifecycleSystem(deps) {
   /** Plan a task: use architect agent to decompose into subtasks. */
   async function planTask(task, taskSpan = null) {
     const { project: projectId, channel: channelId, id: taskId } = task;
+    if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) return false;
     if (planningTasksInFlight.has(taskId)) {
       log.info('Task planning already in flight, skipping duplicate plan attempt', { taskId, projectId });
       return false;
@@ -1638,7 +1932,9 @@ export function createLifecycleSystem(deps) {
       }
       const canBypass = canBypassPermissions ? canBypassPermissions(plannerId) : true;
       const plannerProvider = planner.provider || plannerId;
-      const plannerPace = isPaceAllowed(plannerProvider, planner.model);
+      if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(planner)) === false) continue;
+      const plannerPace = isPaceAllowed(plannerProvider, planner.model, { agent: planner,
+        inFlight: plannerProviderInFlight.get(plannerProvider) ?? 0, concurrencyCap: plannerProviderConcurrencyCap(plannerProvider) });
       if (!plannerPace.allowed) {
         log.info('Planner pace cap reached; trying fallback', {
           taskId, plannerId, provider: plannerProvider, model: planner.model,
@@ -1655,7 +1951,7 @@ export function createLifecycleSystem(deps) {
         continue;
       }
       acquiredPlannerSlot = true;
-      recordPaceDispatch(plannerProvider, planner.model);
+      recordPaceDispatch(plannerProvider, planner.model, planner);
       agentCookies.checkout(plannerId, { type: 'planning', projectId, taskId });
       const thinkingKey = `${projectId}#${channelId}#${plannerId}`;
       setAgentThinking(thinkingAgents, thinkingKey);
@@ -1683,6 +1979,7 @@ export function createLifecycleSystem(deps) {
           continue;
         }
 
+        recordProviderTurn(stateManager, planner, response);
         const parsed = parseStructuredJson(response, 'array');
         if (!parsed.ok && parsed.reason === 'not_found') {
           lastPlannerFailure = { kind: 'no_structured_output', plannerId, response };
@@ -1708,6 +2005,11 @@ export function createLifecycleSystem(deps) {
           if (typeof s === 'string') return { text: s, role: null, complexity: 'medium' };
           return { text: s.text || String(s), role: s.role || null, complexity: s.complexity || 'medium' };
         });
+
+        if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(planner)) === false) {
+          if (!stateManager.projectLifecycle?.isReadOnly(projectId)) taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', 'Project execution hold');
+          return false;
+        }
 
         const planText = subtasks.map((s, idx) => {
           const tag = s.role ? ` [${s.role}/${s.complexity}]` : '';
@@ -1945,6 +2247,10 @@ export function createLifecycleSystem(deps) {
         complexity: subtask.complexity || 'medium',
         suggestedRole: subtask.suggestedRole || null,
         failedProviders: [...excludedProviders],
+        requiredTier: subtask.meta?.requiredTier || null,
+        humanHold: subtask.meta?.humanHold === true,
+        preferredAgentId: subtask.meta?.preferredAgentId || null,
+        escalationPolicy: loadEscalationPolicy(stateManager, projectId),
       },
       filterByPermission,
       config.tasks,
@@ -1988,7 +2294,9 @@ export function createLifecycleSystem(deps) {
    * Ollama is hard-capped at 1 concurrent process (single GPU slot).
    * All other providers are uncapped — the agent's own busy state is the throttle.
    */
+  const paceWakeAt = new Map();
   async function seekAndExecute(agentId) {
+    paceWakeAt.delete(agentId);
     const agent = agents[agentId];
     if (!agent) {
       log.debug('seekAndExecute: agent not found', { agentId });
@@ -2048,7 +2356,7 @@ export function createLifecycleSystem(deps) {
     // leaving "Requeued: sandbox capacity" on the subtask (observed 2026-08-20).
     // isLocalInference covers ollama, llama, llamacpp and any BYOH harness
     // pointed at a GGUF model, so a future rename cannot reopen this.
-    if (isLocalInference({ provider: agentProvider, model: agent?.model })) {
+    if (isLocalInference(agent)) {
       const ollamaBusy = agentCookies.countByProvider(agentProvider);
       // Guard the sandbox level too: a config without a sandbox section made
       // this line THROW inside seekAndExecute's catch-all — every local
@@ -2066,9 +2374,11 @@ export function createLifecycleSystem(deps) {
 
     // Pace gate: dispatch rate limiter per provider/model (separate from concurrency gate)
     const agentModel = agent.model || null;
-    const paceCheck = isPaceAllowed(agentProvider, agentModel);
+    const paceCheck = isPaceAllowed(agentProvider, agentModel, { agent });
     if (!paceCheck.allowed) {
-      log.warn('seekAndExecute: pace gate blocking — all agents will retry on next poll', {
+      const waitMs = paceCheck.waitMs ?? paceCheck.nextFreeSec * 1000;
+      if (waitMs > 0) paceWakeAt.set(agentId, Date.now() + waitMs);
+      log.debug('seekAndExecute: pace gate blocking', {
         agentId, agentProvider, agentModel,
         used: paceCheck.used, max: paceCheck.max, nextFreeSec: paceCheck.nextFreeSec,
       });
@@ -2082,6 +2392,7 @@ export function createLifecycleSystem(deps) {
     // the per-subtask role check below does the precise gating.
     const allProjects = stateManager.listProjects()
       .filter(p => (p.allocation ?? 100) > 0)
+      .filter(p => stateManager.isProjectAdmittedForAutonomousWork?.(p.id, Date.now(), quotaKeyForAgent(agent)) !== false)
       .filter(p => rosterAllowsAgentAnyRole(p.agents, agentId, agents[agentId]));
     if (allProjects.length === 0) return earlyExit();
     const totalAlloc = allProjects.reduce((s, p) => s + (p.allocation ?? 100), 0);
@@ -2094,6 +2405,7 @@ export function createLifecycleSystem(deps) {
     const projects = [primaryProj, ...allProjects.filter(p => p.id !== primaryProj.id)];
 
     for (const proj of projects) {
+      const escalationPolicy = loadEscalationPolicy(stateManager, proj.id);
       const allTasks = taskManager.listTasks(proj.id);
       // Paused campaigns must actually PAUSE: agents kept claiming subtasks
       // of paused campaigns (pause only stopped milestone promotion), which
@@ -2204,6 +2516,16 @@ export function createLifecycleSystem(deps) {
         const nowMsForEligible = Date.now();
         let subtask = taskManager.getNextSubtask(projectId, taskId, agentProvider, (st) => {
           if (st.cooldownUntil && new Date(st.cooldownUntil).getTime() > nowMsForEligible) return false;
+          if (st.meta?.humanHold === true || st.meta?.requiredTier === 'human') return false;
+          if (typeof st.meta?.requiredTier === 'string' && ['L1', 'L2', 'L3'].includes(st.meta.requiredTier)) {
+            const tier = tierForAgent(agents[agentId], escalationPolicy);
+            if (tier !== st.meta.requiredTier) return false;
+            const preferred = st.meta.preferredAgentId;
+            if (preferred && preferred !== agentId && isAgentEligibleNow(agents, preferred, { isAgentCoolingDown, circuitBreaker, busyAgents })) {
+              return false;
+            }
+            return true;
+          }
           if (_canAgentHandleRoleForProject(agentId, st.suggestedRole || null, projectId)) return true;
           return Boolean(resolveFallbackExecution(agentId, st, projectId));
         });
@@ -2391,6 +2713,8 @@ export function createLifecycleSystem(deps) {
           : (agentConfiguredTimeout ?? Math.round((config.tasks.executionTimeouts[agentProvider] || 600000) * complexityScale));
         const leaseTimeoutMs = timeout + 120_000;
         try {
+          if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agent)) === false ||
+              !isPaceAllowed(agentProvider, agentModel, { agent }).allowed) return earlyExit();
           taskManager.claimSubtask(projectId, taskId, subtask.id, agentId, leaseTimeoutMs);
         } catch {
           continue; // race lost — try next task
@@ -2453,7 +2777,7 @@ export function createLifecycleSystem(deps) {
         }
 
         // Claimed. Record pace dispatch + mark executing + add to busy set.
-        recordPaceDispatch(agentProvider, agentModel);
+        recordPaceDispatch(agentProvider, agentModel, agent);
         if (eventBus) {
           emitTelemetry(eventBus, 'subtask_claimed', {
             agentId, taskId, projectId, phase: 'subtask_lifecycle',
@@ -2878,52 +3202,97 @@ export function createLifecycleSystem(deps) {
         });
         const sessionId = canResumeSession ? priorDispatch.sessionId : randomUUID();
 
+        const checkOwnedFence = () => executionContract.verifyPersistedOwnership({
+          taskManager, projectId, taskId, subtaskId: subtask.id,
+          attemptId: attempt.attemptId, fenceToken: attempt.fenceToken, agentId,
+        });
+        const currentClaim = taskManager.getTask(projectId, taskId)?.subtasks?.find(item => item.id === subtask.id);
+        const failedRun = { agentId, claimedAt: currentClaim?.claimedAt, claimToken: currentClaim?.claimToken };
+        const markerContext = {
+          taskManager, stateManager, projectId, taskId, subtask, agentId, agent, agents,
+          failedRun, signal: attempt.signal, continuationLeaseMs: timeout,
+          policy: loadEscalationPolicy(stateManager, projectId),
+          providerRouteAllowed: candidate =>
+            rosterAllowsAgentAnyRole(stateManager.getProject(projectId)?.agents, candidate.id, candidate) &&
+            providerRouteAllowed(stateManager, projectId, candidate, 'autonomous'),
+          isPaused: isAgentPaused,
+          isPaceAllowed: candidate => {
+            if (isLocalInference(candidate)) return true;
+            const pace = isPaceAllowed(candidate.provider, candidate.model, { agent: candidate, intent: 'autonomous' });
+            return typeof pace === 'boolean' ? pace : pace?.allowed !== false;
+          },
+          isCoolingDown: candidate => Boolean(isAgentCoolingDown?.(candidate.id)),
+          isCircuitOpen: candidate => Boolean(circuitBreaker?.peekProviderWait?.(rateLimitBreakerKey(candidate.provider, candidate.model))
+            || circuitBreaker?.peekProviderWait?.(candidate.provider)
+            || circuitBreaker?.canAgentRequest?.(candidate.id) === false),
+        };
+        const resumeAdvice = advice => `\n\n=== Read-only consultant advice ===\n${JSON.stringify(advice)}\nEvaluate this advice and continue your assigned subtask.`;
+        let executionPrompt = taskContext;
+        if (!isVerbatim && subtask.meta?.pendingConsult?.response) {
+          executionPrompt += resumeAdvice(subtask.meta.pendingConsult.response);
+        }
+        let resumedAfterConsult = false;
+        let rawResponse;
+        let response;
         try {
-          // Final preparing touch before spawn grace shrinks to 5s.
-          agentCookies.touchPreparing?.(agentId);
-          agentCookies.markDispatchStarted(agentId);
-          executionContract.markProcessRunning(attempt.attemptId);
-          const rawSendPromise = Promise.resolve().then(() => agent.send(taskContext, execWorkingDir, {
-            maxTurns,
-            bypassPermissions: canBypass,
-            maxLifetimeMs: isVerbatim ? timeout : null,
-            sessionId,
-            resumeSession: canResumeSession,
-            signal: attempt.signal,
-            attemptId: attempt.attemptId,
-            timeoutMs: isVerbatim ? null : (agentConfiguredTimeout || null),
-            isVerbatim,
-            sandboxLimits: agent._sandboxLimits || null,
-          })).finally(() => {
-            executionContract.markProcessExited(attempt.attemptId);
-          });
-          // Suppress unhandled rejection if withTimeout rejects before rawSendPromise settles
-          rawSendPromise.catch(() => {});
-          const rawResponse = await withTimeout(
-            rawSendPromise,
-            timeout, agent.name
-          );
-          setAgentIdle(thinkingAgents, thinkingKey);
+          for (let turn = 0; ; turn++) {
+            // Keep the attempt and its worktree alive across a read-only consult.
+            agentCookies.touchPreparing?.(agentId);
+            agentCookies.markDispatchStarted(agentId);
+            executionContract.markProcessRunning(attempt.attemptId);
+            const rawSendPromise = Promise.resolve().then(() => agent.send(executionPrompt, execWorkingDir, {
+              maxTurns,
+              bypassPermissions: canBypass,
+              maxLifetimeMs: isVerbatim ? timeout : null,
+              sessionId: resumedAfterConsult ? null : sessionId,
+              resumeSession: !resumedAfterConsult && canResumeSession,
+              signal: attempt.signal,
+              attemptId: attempt.attemptId,
+              timeoutMs: isVerbatim ? null : (agentConfiguredTimeout || null),
+              isVerbatim,
+              sandboxLimits: agent._sandboxLimits || null,
+            })).finally(() => executionContract.markProcessExited(attempt.attemptId));
+            rawResponse = await withTimeout(rawSendPromise, timeout, agent.name);
+            setAgentIdle(thinkingAgents, thinkingKey);
 
-          if (!executionContract.verifyPersistedOwnership({ taskManager, projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, fenceToken: attempt.fenceToken, agentId })) {
-            log.warn('Fenced stale attempt after agent.send — discarding worktree and outcome', {
-              projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
-            });
-            if (worktreeInfo.enabled) {
-              try {
-                discardSubtaskWorktree({
-                  projectDir: workingDir,
-                  worktreePath: worktreeInfo.worktreePath,
-                  subtaskBranch: worktreeInfo.subtaskBranch,
-                });
-              } catch { /* best-effort */ }
+            if (!checkOwnedFence()) {
+              log.warn('Fenced stale attempt after agent.send — discarding worktree and outcome', {
+                projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
+              });
+              return true;
             }
+            response = typeof rawResponse === 'string' ? rawResponse
+              : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
+            if (response.trim() && !RATE_LIMIT_RE.test(response)) {
+              recordProviderTurn(stateManager, agent, rawResponse, turn ? `${attempt.attemptId}:consult:${turn}` : attempt.attemptId);
+            }
+
+            const consult = await handleConsultOnlyOutput({ ...markerContext, text: response });
+            if (!consult) break;
+            if (consult.action === 'stale') return true;
+            if (consult.action === 'escalated') {
+              addMessage(projectId, channelId, 'System',
+                `Subtask escalated after consult to ${consult.toTier}.`, 'system');
+              if (dispatchSpan) endSpan(dispatchSpan, { success: false });
+              return true;
+            }
+            if (!checkOwnedFence()) return true;
+            if (consult.action === 'resume' && !isAgentPaused(agentId) &&
+                markerContext.providerRouteAllowed({ ...agent, id: agentId }) && !isAgentCoolingDown?.(agentId)) {
+              executionPrompt = taskContext + resumeAdvice(consult.response);
+              resumedAfterConsult = true;
+              continue;
+            }
+
+            const reason = consult.reason || 'Owner unavailable after consult';
+            const retried = taskManager.retrySubtask(projectId, taskId, subtask.id, failedRun);
+            if (retried === false && checkOwnedFence()) {
+              taskManager.updateSubtask(projectId, taskId, subtask.id, { status: 'failed', error: reason }, 'system');
+            }
+            addMessage(projectId, channelId, 'System', `Consult blocked: ${reason}.`, 'system');
+            if (dispatchSpan) endSpan(dispatchSpan, { success: false });
             return true;
           }
-
-          // Normalize response: some agents (codex) return {text, inputTokens, ...} objects
-          const response = typeof rawResponse === 'string' ? rawResponse
-            : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
 
           // Persist a dispatch preview on the subtask so an operator can see
           // WHAT the agent was asked and answered when a subtask later fails
@@ -2935,7 +3304,7 @@ export function createLifecycleSystem(deps) {
                 lastDispatch: {
                   agentId,
                   at: new Date().toISOString(),
-                  promptPreview: String(taskContext || '').slice(0, 4000),
+                  promptPreview: String(executionPrompt || '').slice(0, 4000),
                   responsePreview: String(response || '').slice(0, 4000),
                   // Harness session identifier and the model that produced it.
                   //
@@ -2964,7 +3333,7 @@ export function createLifecycleSystem(deps) {
                   // like a first dispatch -- resume would never fire.
                   sessionId: (typeof rawResponse === 'object' && rawResponse && rawResponse.sessionId)
                     ? rawResponse.sessionId
-                    : (sessionId ?? null),
+                    : (resumedAfterConsult ? null : sessionId),
                   model: (typeof rawResponse === 'object' && rawResponse) ? (rawResponse.model ?? null) : (agent?.model ?? null),
                   projectId,
                   workspace: execWorkingDir,
@@ -2976,11 +3345,11 @@ export function createLifecycleSystem(deps) {
             const returnedSid = (typeof rawResponse === 'object' && rawResponse && rawResponse.sessionId)
               ? rawResponse.sessionId
               : null;
-            const recordedSid = returnedSid || (sessionId ?? null);
+            const recordedSid = returnedSid || (resumedAfterConsult ? null : sessionId);
             // Phase 1B.2: Emit ONE post-dispatch context_channel_used event reflecting confirmed outcome:
             // 'resume' only when resume was requested AND the harness did not mint a different sessionId;
             // otherwise 'memory' if agent memory was injected into taskContext, else 'cold'.
-            const actuallyResumed = Boolean(canResumeSession && priorDispatch?.sessionId && (!returnedSid || returnedSid === priorDispatch.sessionId));
+            const actuallyResumed = Boolean(!resumedAfterConsult && canResumeSession && priorDispatch?.sessionId && (!returnedSid || returnedSid === priorDispatch.sessionId));
             const memoryWasInjected = Boolean(taskContextMeta.memoryInjected);
             const confirmedChannel = actuallyResumed ? 'resume' : (memoryWasInjected ? 'memory' : 'cold');
             if (timelineStore?.ingest) {
@@ -3101,6 +3470,16 @@ export function createLifecycleSystem(deps) {
               return true;
             }
 
+            if (response.includes('SYNAPSE_CONSULT') || response.includes('SYNAPSE_ESCALATE')) {
+              const marked = applyAgentOutputMarkers({ ...markerContext, text: response });
+              if (marked.handled) response = marked.text;
+              if (marked.escalated) {
+                addMessage(projectId, channelId, 'System',
+                  `Subtask escalated by @${agentId} to ${marked.toTier || 'the next tier'}`, 'system');
+                return true;
+              }
+            }
+
             // Record the agent's response (coerce to string — ResponseObject causes [object Object] in UI)
             addMessage(projectId, channelId, agent.name, String(response), 'message', { model: agent.model });
 
@@ -3128,10 +3507,6 @@ export function createLifecycleSystem(deps) {
             }
 
             // Phase 1A (Finding #1): Verify BOTH in-memory fence AND persisted ownership before integrating or completing
-            const checkOwnedFence = () => executionContract.verifyPersistedOwnership({
-              taskManager, projectId, taskId, subtaskId: subtask.id,
-              attemptId: attempt.attemptId, fenceToken: attempt.fenceToken, agentId,
-            });
             if (!checkOwnedFence()) {
               if (worktreeInfo.enabled) {
                 try {
@@ -3181,6 +3556,14 @@ export function createLifecycleSystem(deps) {
               log.warn('Fenced stale attempt after worktree integration — skipping done transition', {
                 projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
               });
+              return true;
+            }
+
+            // A consult marker with no remaining work is a blocked attempt, not a finish.
+            if (String(response ?? '').includes('SYNAPSE_CONSULT') && !stripSynapseMarkers(response)) {
+              addMessage(projectId, channelId, 'System',
+                `Consult-only output from @${agentId} did not finish the subtask.`, 'system');
+              if (dispatchSpan) endSpan(dispatchSpan, { success: false });
               return true;
             }
 
@@ -4744,7 +5127,9 @@ export function createLifecycleSystem(deps) {
         const reviewerCandidates = (projAgentRoster
           ? resolveRosterAgentIds(projAgentRoster, agents, 'reviewer')
           : Object.keys(agents)
-        ).filter(id => isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents }));
+        ).filter(id => isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents }) &&
+          stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agents[id])) !== false &&
+          isPaceAllowed(agents[id]?.provider, agents[id]?.model, { agent: agents[id] }).allowed);
         const reviewerId = routeSubtask(
           `Review task: ${task.title}`, // subtaskText
           reviewerCandidates,            // availableAgentIds (project roster or all)
@@ -4976,6 +5361,7 @@ export function createLifecycleSystem(deps) {
       const projects = stateManager.listProjects();
 
       for (const proj of projects) {
+        if (stateManager.isProjectAdmittedForAutonomousWork?.(proj.id) === false) continue;
         taskManager.resumeDueDeferredTasks(proj.id, Date.now(), 'system', 'Deferred retry window reached');
         const tasks = taskManager.listTasks(proj.id);
         log.info('Heartbeat: checking project', { projectId: proj.id, taskCount: tasks.length });
@@ -5086,7 +5472,7 @@ export function createLifecycleSystem(deps) {
           const projDirForPrune = proj.projectDir || null;
           const projRepoMode = proj.repoConfig?.mode || 'local';
           if (projDirForPrune && projRepoMode !== 'none') {
-            pruneOrphanedWorktrees(projDirForPrune, executionContract.getActiveAttemptIds());
+            pruneOrphanedWorktrees(projDirForPrune, activeWorktreeAttemptIds(executionContract, loopStore));
           }
         } catch { /* non-fatal (e.g. runtime tree or non-git project) */ }
 
@@ -5688,6 +6074,7 @@ export function createLifecycleSystem(deps) {
     const planningStaleMs = (config.tasks.planningTimeoutMs || 300_000) + HEARTBEAT_STALL_MS;
 
     for (const proj of projects) {
+      if (['completed', 'abandoned', 'archived'].includes(stateManager.projectLifecycle?.get(proj.id)?.state)) continue;
       const data = taskManager.load(proj.id);
       let modified = false;
 
@@ -5855,10 +6242,23 @@ export function createLifecycleSystem(deps) {
           log.warn('Agent idle poll failed — will retry', { agentId, error: pollErr.message });
         })
         .finally(() => {
-        if (idleLoopsActive) idleLoopTimers.set(agentId, setTimeout(poll, IDLE_POLL_MS));
+          const delay = Math.max(IDLE_POLL_MS, (paceWakeAt.get(agentId) ?? 0) - Date.now());
+          if (idleLoopsActive) idleLoopTimers.set(agentId, setTimeout(poll, Math.min(delay, 2_147_483_647)));
         });
     };
     idleLoopTimers.set(agentId, setTimeout(poll, initialDelayMs));
+  }
+
+  function wakePacedAgents(bucket = null) {
+    for (const [id, until] of paceWakeAt) {
+      if (until <= Date.now() || (bucket && quotaKeyForAgent(agents[id]) !== bucket)) continue;
+      const timer = idleLoopTimers.get(id);
+      if (!timer) continue;
+      clearTimeout(timer);
+      idleLoopTimers.delete(id);
+      paceWakeAt.delete(id);
+      ensureAgentIdleLoop(id, 25);
+    }
   }
 
   function startAgentIdleLoops() {
@@ -6000,6 +6400,7 @@ export function createLifecycleSystem(deps) {
     setStrategistEvaluate,
     getHealthState,
     getPaceGateStatus,
+    wakePacedAgents,
     setPaceOverride,
     isPaceAllowed,
     recordPaceDispatch,
