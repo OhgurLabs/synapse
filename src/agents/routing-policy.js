@@ -22,10 +22,11 @@ export function assertGeminiTransport(agent, policy) {
   if (policy.geminiTransport !== 'antigravity-only') return;
   const harness = agent.descriptor?.id;
   const model = String(agent.model || '').trim();
-  const modelIsGemini = value => /^google(?:-gemini-cli|-generative-ai)?\//.test(value)
+  const modelIsGoogleOrAntigravity = value =>
+    /^google(?:-antigravity|-gemini-cli|-generative-ai)?\//.test(value)
     || /^gemini(?:[-_. :\d]|$)/i.test(value.split('/').at(-1));
   const extraArgs = agent.cliArgs || [];
-  let overrideSelectsGemini = false;
+  let overrideSelectsGoogle = false;
   let incompleteOverride = false;
   for (let i = 0; i < extraArgs.length; i++) {
     const arg = extraArgs[i];
@@ -35,25 +36,28 @@ export function assertGeminiTransport(agent, policy) {
     const value = flag ? extraArgs[++i] : attached[2];
     if (!value || value.startsWith('-')) { incompleteOverride = true; continue; }
     if ((flag?.[1] === '--provider' || attached?.[1] === '--provider=')
-        ? ['google', 'google-gemini-cli', 'gemini'].includes(value)
-        : modelIsGemini(value)) overrideSelectsGemini = true;
+        ? ['google', 'google-gemini-cli', 'google-antigravity', 'antigravity', 'gemini'].includes(value)
+        : modelIsGoogleOrAntigravity(value)) overrideSelectsGoogle = true;
   }
   const binary = basename(agent.cliPath || agent._defaultCliPath || '').toLowerCase();
-  const gemini = ['gemini', 'google', 'google-gemini-cli'].includes(agent.provider)
-    || ['gemini', 'gemini-cli'].includes(harness)
+  const googleOrAntigravity = [
+    'gemini', 'google', 'google-gemini-cli', 'antigravity', 'google-antigravity',
+  ].includes(agent.provider)
+    || ['gemini', 'gemini-cli', 'antigravity'].includes(harness)
     || ['gemini', 'gemini.exe'].includes(binary)
-    || modelIsGemini(model) || overrideSelectsGemini || incompleteOverride;
-  if (!gemini) return;
+    || modelIsGoogleOrAntigravity(model) || overrideSelectsGoogle || incompleteOverride;
+  if (!googleOrAntigravity) return;
 
-  const ompAntigravity = harness === 'omp'
-    && model.startsWith('google-antigravity/') && ['omp', 'omp.exe'].includes(binary);
+  // Google Antigravity ToS Clause 6: only the native unmodified Antigravity CLI (agy)
+  // is permitted for Google/Antigravity routes; third-party OAuth wrappers (e.g. omp
+  // with google-antigravity/*) are strictly prohibited.
   const nativeAntigravity = harness === 'antigravity'
+    && !model.startsWith('google-antigravity/')
     && ['agy', 'agy.exe', 'antigravity', 'antigravity.exe'].includes(binary);
-  // Extra config/provider/model flags can replace the descriptor's route.
   const routeOverride = extraArgs.some(arg =>
     /^(?:--(?:model|provider|config|extension|plugin-dir|api-key)(?:=|$)|-m|-e)/.test(arg));
-  if ((!ompAntigravity && !nativeAntigravity) || routeOverride) {
-    const error = new Error('Gemini dispatch blocked: this instance requires Antigravity. Use omp with google-antigravity/<model> or the Antigravity CLI, without transport overrides.');
+  if (!nativeAntigravity || routeOverride) {
+    const error = new Error('Google/Antigravity dispatch blocked: this instance requires the native Antigravity CLI (agy) without transport overrides. Third-party wrappers such as omp with google-antigravity/* are prohibited.');
     error.code = 'GEMINI_TRANSPORT_BLOCKED';
     throw error;
   }

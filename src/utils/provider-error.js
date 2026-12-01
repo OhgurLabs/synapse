@@ -101,18 +101,34 @@ export function toProviderError(error, options = {}) {
   
   const message = error instanceof Error ? error.message : String(error);
   
-  // Try to infer HTTP status from error message
+  // Try to infer HTTP status from error message (HTTP NNN, AGY_ERROR code NNN / error_code)
   let inferredStatus = httpStatus;
   if (!inferredStatus) {
-    const statusMatch = message.match(/HTTP\s*(\d{3})/i);
+    const statusMatch = message.match(/HTTP\s*(\d{3})/i)
+      || message.match(/"error_code"\s*:\s*(\d{3})/i)
+      || message.match(/\(code\s+(\d{3})\)/i);
     if (statusMatch) {
       inferredStatus = parseInt(statusMatch[1], 10);
+    }
+  }
+
+  // Parse explicit reset duration (e.g. Antigravity "Resets in 42h44m22s") into retryAfter seconds
+  let inferredRetryAfter = retryAfter;
+  if (inferredRetryAfter == null) {
+    const resetMatch = message.match(/Resets in\s+(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i);
+    if (resetMatch && (resetMatch[1] || resetMatch[2] || resetMatch[3] || resetMatch[4])) {
+      const days = parseInt(resetMatch[1] || '0', 10);
+      const hours = parseInt(resetMatch[2] || '0', 10);
+      const mins = parseInt(resetMatch[3] || '0', 10);
+      const secs = parseInt(resetMatch[4] || '0', 10);
+      const total = days * 86400 + hours * 3600 + mins * 60 + secs;
+      if (total > 0) inferredRetryAfter = total;
     }
   }
   
   // Try to infer error type from message
   let errorType = explicitErrorType || null;
-  if (!errorType && /rate.?limit|too many requests|resource_exhausted|quota exceeded/i.test(message)) {
+  if (!errorType && /rate.?limit|too many requests|resource_exhausted|quota exceeded|quota reached/i.test(message)) {
     errorType = 'RATE_LIMIT';
   } else if (!errorType && (
     /network|connection|timeout|timed out|socket hang up|econnreset|econnrefused|ehostunreach|enetdown|enotfound|dns|packet loss|temporary failure in name resolution|non-existent domain/i.test(message)
@@ -136,7 +152,7 @@ export function toProviderError(error, options = {}) {
   return new ProviderError(finalMessage, {
     httpStatus: inferredStatus,
     errorType,
-    retryAfter,
+    retryAfter: inferredRetryAfter,
     provider,
     ...(Object.prototype.hasOwnProperty.call(options, 'exitCode') ? { exitCode: options.exitCode } : {}),
     ...(Object.prototype.hasOwnProperty.call(options, 'signal') ? { signal: options.signal } : {}),
@@ -162,7 +178,9 @@ function isModelNotFoundMessage(message) {
     // opencode "Model not found: <id>"
     /^[\s>]*Error:?\s*Model not found:/i.test(m) ||
     // Ollama-style "model '<id>' not found"
-    /model ['"][^'"]+['"]\s+not\s+found/i.test(m)
+    /model ['"][^'"]+['"]\s+not\s+found/i.test(m) ||
+    // Antigravity CLI (agy): "invalid model selection (--model ...): model X is not recognized as a known model"
+    /invalid model selection|is not recognized as a known model/i.test(m)
   );
 }
 
@@ -182,6 +200,8 @@ function rewriteModelNotFound(message, provider) {
     /model ['"]([^'"]+)['"]\s+not\s+found/i,
     /Model not found:\s*(\S+)/i,
     /unknown model[: ]+(\S+)/i,
+    /model\s+([^\s"']+)\s+is not recognized as a known model/i,
+    /--model\s+["']([^"']+)["']/i,
   ];
   let modelId = null;
   for (const p of patterns) {

@@ -33,6 +33,7 @@ const CHAT_CONFLICTING_FLAGS = {
   codex: /^(?:--(?:last|all|sandbox|dangerously-bypass-approvals-and-sandbox|full-auto|remote|trust)|-s)(?:=|$)/,
   omp: /^(?:--(?:continue|resume|restore|from-claude|from-codex|tools|mode)|-[cr])(?:=|$)/,
   grok: /^(?:--(?:continue|resume|fork-session|session-id|tools|allowed-?tools|always-approve|permission-mode|output-format)|-[crs])(?:=|$)/i,
+  antigravity: /^(?:--(?:continue|resume|conversation|dangerously-skip-permissions|mode|sandbox|remote-agent|remote-control|settings|output-format)|-[cr])(?:=|$)/i,
 };
 
 /**
@@ -98,8 +99,11 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
     // booleans contribute the flag alone
   }
 
-  // Bypass permissions flag (default true, can be turned off in options)
-  const bypass = options.bypassPermissions ?? hOpts.bypassPermissions ?? desc.capabilities?.supportsBypassPermissions ?? false;
+  // Bypass permissions flag: explicit false in harnessOptions acts as a hard opt-out
+  // that callers cannot silently override, and explicit false in options also vetoes.
+  const bypass = hOpts.bypassPermissions === false
+    ? false
+    : (options.bypassPermissions ?? hOpts.bypassPermissions ?? desc.capabilities?.supportsBypassPermissions ?? false);
   if (!chatOnly && bypass && desc.bypassPermissionsFlag) {
     args.push(desc.bypassPermissionsFlag);
   }
@@ -446,9 +450,15 @@ export class CliAgent {
         }, effectiveTimeoutMs);
         timeoutHandle.unref?.();
       }
+      let abortKillHandle = null;
       if (options?.signal) {
         onAbort = () => {
-          try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
+          const pid = child.pid;
+          try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
+          abortKillHandle = setTimeout(() => {
+            try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+          }, 1500);
+          abortKillHandle.unref?.();
         };
         if (options.signal.aborted) {
           onAbort();
@@ -467,6 +477,7 @@ export class CliAgent {
       child.on('close', (code, signal) => {
         stdout += stdoutDecoder.end();
         if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
+        if (abortKillHandle) { clearTimeout(abortKillHandle); abortKillHandle = null; }
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
         const durationMs = Date.now() - startTime;

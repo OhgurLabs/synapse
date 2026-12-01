@@ -1,12 +1,14 @@
 /**
- * Execution mode ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ prompt builders and dispatch logic.
+ * Execution mode — prompt builders and dispatch logic.
  *
  * When directed segments contain execution keywords, agents get an
  * execution-focused prompt with higher tool budgets. After execution,
  * a non-executing agent audits and another summarizes.
  */
 
-import { providerRouteAllowed, recordProviderTurn, RATE_LIMIT_RE } from './agent-interaction.js';
+import { providerRouteAllowed, recordProviderTurn, RATE_LIMIT_RE, registerActiveTurn } from './agent-interaction.js';
+import { isAgentPaused } from './agents.js';
+import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { existsSync } from 'fs';
 import { createLogger } from '../logger.js';
 import { setAgentThinking, setAgentIdle } from './health-aggregator.js';
@@ -654,7 +656,7 @@ export function createExecutionSystem(deps) {
       const threadMsgs = stateManager.getThreadMessages(projectId, channelId, threadId, 10);
       const historyMsgs = threadMsgs.filter(m => m.type === 'message' && m.content);
       if (historyMsgs.length > 0) {
-        lines.push('\n--- Recent discussion context (for reference only ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ focus on EXECUTING) ---');
+        lines.push('\n--- Recent discussion context (for reference only — focus on EXECUTING) ---');
         for (const m of historyMsgs.slice(-8)) {
           const content = m.content?.length > 200 ? m.content.slice(0, 200) + '...' : m.content;
           lines.push(`[${m.speaker}]: ${content}`);
@@ -1026,6 +1028,16 @@ export function createExecutionSystem(deps) {
       // Track executeRunSpan in outer scope so it can be ended in catch block if needed
       let executeRunSpan = null;
 
+      if (isAgentPaused(agentName)) {
+        setAgentIdle(thinkingAgents, thinkingKey);
+        addMessage(projectId, targetChannel, 'System', `@${agentName}'s turn stopped because the agent was paused.`, 'system', { threadId });
+        stats.push({ agentId: agentName, dispatchId: dispatchRecord?.id || null, success: false, durationMs: Date.now() - start, category: 'execution', status: 'cancelled' });
+        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: agentName, status: 'idle' });
+        continue;
+      }
+
+      const pauseController = new AbortController();
+      const releaseActiveTurn = registerActiveTurn(agent, pauseController);
       try {
         // Create child span for actual execution
         executeRunSpan = startSpan('dispatch.execute.run', {
@@ -1034,8 +1046,23 @@ export function createExecutionSystem(deps) {
           timeout: execTimeout,
         }, parentSpanContext ? dispatchSpan.spanContext() : null);
 
+        const pendingSend = agent.send(execPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, {
+          maxTurns: EXECUTION_MAX_TURNS,
+          bypassPermissions: canBypass,
+          signal: pauseController.signal,
+        });
         const rawResponse = await withTimeout(
-          agent.send(execPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { maxTurns: EXECUTION_MAX_TURNS, bypassPermissions: canBypass }),
+          Promise.race([
+            pendingSend,
+            new Promise((_, reject) => {
+              const onAbort = () => {
+                try { pendingSend?.abort?.(); } catch {}
+                reject(pauseController.signal.reason || new Error('Agent paused by operator'));
+              };
+              if (pauseController.signal.aborted) onAbort();
+              else pauseController.signal.addEventListener('abort', onAbort, { once: true });
+            }),
+          ]),
           execTimeout, `${agent.name} execution`
         );
         if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) {
@@ -1186,6 +1213,22 @@ export function createExecutionSystem(deps) {
       } catch (err) {
         const duration = Date.now() - start;
         setAgentIdle(thinkingAgents, thinkingKey);
+        if (pauseController.signal.aborted) {
+          if (executeRunSpan) {
+            executeRunSpan.setAttribute('durationMs', duration);
+            executeRunSpan.setAttribute('success', false);
+            executeRunSpan.setAttribute('cancelled', true);
+            endSpan(executeRunSpan, { error: err });
+          }
+          dispatchSpan.setAttribute('durationMs', duration);
+          dispatchSpan.setAttribute('success', false);
+          dispatchSpan.setAttribute('cancelled', true);
+          endSpan(dispatchSpan, { error: err });
+          addMessage(projectId, targetChannel, 'System', `@${agentName}'s turn stopped because the agent was paused.`, 'system', { threadId });
+          stats.push({ agentId: agentName, dispatchId: dispatchRecord?.id || null, success: false, durationMs: duration, category: 'execution', status: 'cancelled' });
+          broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: agentName, status: 'idle' });
+          continue;
+        }
         const toolInvocations = capture.getInvocations();
         executionResults[agent.name] = {
           error: err.message,
@@ -1247,17 +1290,30 @@ export function createExecutionSystem(deps) {
           failureType,
           toolInvocations,
         });
+      } finally {
+        releaseActiveTurn();
       }
       broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: agentName, status: 'idle' });
     }
 
-    // Audit phase
-    const auditors = Object.keys(agents).filter(a => !executors.includes(a) && !(isAgentCoolingDown && isAgentCoolingDown(a)));
-    if (auditors.length > 0 && Object.values(executionResults).some(r => {
+    // Audit & Summary phases: skip completely if no executor succeeded (e.g. all paused/failed),
+    // and only consider unpaused, active, on-roster agents.
+    const anyExecutionSucceeded = Object.values(executionResults).some(r => {
       if (typeof r === 'string') return !r.startsWith('ERROR:');
       if (typeof r === 'object' && r !== null) return !r.error;
       return false;
-    })) {
+    });
+    const projectRoster = stateManager.getProject(projectId)?.agents ?? null;
+    const auditors = anyExecutionSucceeded
+      ? Object.keys(agents).filter(a =>
+          !executors.includes(a)
+          && !isAgentPaused(a)
+          && agents[a]?._status !== 'inactive'
+          && rosterAllowsAgentAnyRole(projectRoster, a, agents[a])
+          && !(isAgentCoolingDown && isAgentCoolingDown(a))
+        )
+      : [];
+    if (auditors.length > 0) {
       // Auditor order: Codex -> Claude -> local (then generic fallbacks).
       const auditor = auditors.find(a => agents[a]?.role === 'reviewer' && agents[a]?.provider === 'codex')
         || auditors.find(a => agents[a]?.role === 'reviewer' && agents[a]?.provider === 'claude')
@@ -1285,9 +1341,11 @@ export function createExecutionSystem(deps) {
         setAgentThinking(thinkingAgents, thinkingKey);
         broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'thinking' });
         const start = Date.now();
+        const auditAbort = new AbortController();
+        const releaseAudit = registerActiveTurn(auditAgent, auditAbort);
         try {
           const rawResponse = await withTimeout(
-            auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR),
+            auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: auditAbort.signal }),
             getAgentTimeout(auditor), `${auditAgent.name} audit`
           );
           if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, auditAgent, rawResponse);
@@ -1350,16 +1408,19 @@ export function createExecutionSystem(deps) {
             }
           }
           stats.push({ agentId: auditor, success: false, durationMs: duration, category: 'audit' });
+        } finally {
+          releaseAudit();
         }
         broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'idle' });
       }
     }
 
-    // Summary phase
-    const summarizer = auditors.find(a => agents[a]?.role === 'researcher')
-      || auditors.find(a => agents[a]?.provider === 'gemini')
-      || auditors[auditors.length - 1];
-    if (summarizer) {
+    // Summary phase (only when at least one execution succeeded and an unpaused on-roster summarizer exists)
+    const activeAuditors = auditors.filter(a => !isAgentPaused(a));
+    const summarizer = activeAuditors.find(a => agents[a]?.role === 'researcher')
+      || activeAuditors.find(a => agents[a]?.provider === 'gemini')
+      || activeAuditors[activeAuditors.length - 1];
+    if (anyExecutionSucceeded && summarizer && !isAgentPaused(summarizer)) {
       const summaryAgent = agents[summarizer];
       if (summaryAgent && providerRouteAllowed(stateManager, projectId, summaryAgent, 'autonomous')) {
         // Create summary phase span
@@ -1378,9 +1439,11 @@ export function createExecutionSystem(deps) {
         setAgentThinking(thinkingAgents, thinkingKey);
         broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'thinking' });
         const start = Date.now();
+        const sumAbort = new AbortController();
+        const releaseSummary = registerActiveTurn(summaryAgent, sumAbort);
         try {
           const rawResponse = await withTimeout(
-            summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR),
+            summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: sumAbort.signal }),
             getAgentTimeout(summarizer), `${summaryAgent.name} summary`
           );
           if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, summaryAgent, rawResponse);
@@ -1443,6 +1506,8 @@ export function createExecutionSystem(deps) {
             }
           }
           stats.push({ agentId: summarizer, success: false, durationMs: duration, category: 'summary' });
+        } finally {
+          releaseSummary();
         }
         broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'idle' });
       }

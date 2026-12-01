@@ -21,6 +21,13 @@ export { providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provid
 const log = createLogger('agent-interaction');
 
 const activeChatTurns = new WeakMap();
+export function registerActiveTurn(agent, controller) {
+  if (!agent || !controller) return () => {};
+  const turns = activeChatTurns.get(agent) ?? new Set();
+  turns.add(controller);
+  activeChatTurns.set(agent, turns);
+  return () => activeChatTurns.get(agent)?.delete(controller);
+}
 export function abortChatTurns(agent) {
   for (const controller of activeChatTurns.get(agent) ?? []) {
     controller.abort(new Error('Agent paused by operator'));

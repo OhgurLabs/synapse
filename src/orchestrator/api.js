@@ -17976,6 +17976,10 @@ export function createHandleApi(deps) {
       }
       if (snapListMatch && req.method === 'POST') {
         const projId = decodeURIComponent(snapListMatch[1]);
+        if (!stateManager.getProject(projId)) {
+          json(res, { error: 'Project not found' }, 404);
+          return true;
+        }
         handleBody(req, res, body => {
           try {
             const { reason } = JSON.parse(body);

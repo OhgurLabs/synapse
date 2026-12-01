@@ -95,10 +95,6 @@ export const HARNESSES = [
     defaultModels: [
       'xai-oauth/grok-4.7',
       'xai-oauth/grok-composer-2.5-fast',
-      'google-antigravity/gemini-4-argon',
-      'google-antigravity/claude-opus-5-5',
-      'google-antigravity/claude-sonnet-5-5',
-      'google-antigravity/gemini-3.8-flash',
       'openai-codex/gpt-6.1-sol',
       'openai-codex/gpt-6.1-terra',
       'openai-codex/gpt-6-luna',

@@ -17,7 +17,10 @@
     }
   ],
   "tags": [
-    {"name": "Provider Quotas", "description": "Provider off-peak schedules, metering, pacing, and banked resets."},
+    {
+      "name": "Provider Quotas",
+      "description": "Provider off-peak schedules, metering, pacing, and banked resets."
+    },
     {
       "name": "Agents",
       "description": "Agent management, configuration, and status operations"
@@ -140,7 +143,7 @@
     },
     {
       "name": "Escalation",
-      "description": "L1 to L2 consults and upward L1 → L2 → L3 → human escalation"
+      "description": "L1 to L2 consults and upward L1 \u2192 L2 \u2192 L3 \u2192 human escalation"
     }
   ],
   "paths": {
@@ -4813,7 +4816,7 @@
                 "guardrail-outcome"
               ]
             },
-            "description": "Filter by event type. Accepts canonical type names (dispatch, circuit_breaker, anomaly_alert, guardrail_outcome, operator_action) or convenience aliases (routing → dispatch, circuit-breaker/cb → circuit_breaker, anomaly/anomaly-alert → anomaly_alert, guardrail/guardrail-outcome → guardrail_outcome). Aliases are normalized server-side to their canonical form. Matching is case-insensitive. When unset and campaignId is set, only dispatch events are returned (CB and anomaly excluded as they have no campaign concept)."
+            "description": "Filter by event type. Accepts canonical type names (dispatch, circuit_breaker, anomaly_alert, guardrail_outcome, operator_action) or convenience aliases (routing \u2192 dispatch, circuit-breaker/cb \u2192 circuit_breaker, anomaly/anomaly-alert \u2192 anomaly_alert, guardrail/guardrail-outcome \u2192 guardrail_outcome). Aliases are normalized server-side to their canonical form. Matching is case-insensitive. When unset and campaignId is set, only dispatch events are returned (CB and anomaly excluded as they have no campaign concept)."
           },
           {
             "name": "campaignId",
@@ -4901,7 +4904,7 @@
                 "guardrail-outcome"
               ]
             },
-            "description": "Alias for the type parameter. Accepts the same canonical types and aliases as type. Values are normalized server-side: routing → dispatch, circuit-breaker/cb → circuit_breaker, anomaly/anomaly-alert → anomaly_alert, guardrail/guardrail-outcome → guardrail_outcome. Matching is case-insensitive."
+            "description": "Alias for the type parameter. Accepts the same canonical types and aliases as type. Values are normalized server-side: routing \u2192 dispatch, circuit-breaker/cb \u2192 circuit_breaker, anomaly/anomaly-alert \u2192 anomaly_alert, guardrail/guardrail-outcome \u2192 guardrail_outcome. Matching is case-insensitive."
           },
           {
             "name": "start_time",
@@ -5027,7 +5030,7 @@
                     }
                   },
                   "filteredByCampaign": {
-                    "summary": "Filtered by campaignId — only dispatch events for that campaign",
+                    "summary": "Filtered by campaignId \u2014 only dispatch events for that campaign",
                     "value": {
                       "events": [
                         {
@@ -5106,7 +5109,7 @@
                     }
                   },
                   "cursorPagination": {
-                    "summary": "Cursor-based pagination — second page with next_cursor",
+                    "summary": "Cursor-based pagination \u2014 second page with next_cursor",
                     "value": {
                       "events": [
                         {
@@ -5148,7 +5151,7 @@
                             "operatorId": "ops_admin_01",
                             "status": "accepted",
                             "targetDispatchId": "dispatch_failed99",
-                            "reason": "Provider timeout — retrying with different agent"
+                            "reason": "Provider timeout \u2014 retrying with different agent"
                           }
                         }
                       ],
@@ -5164,7 +5167,7 @@
             }
           },
           "400": {
-            "description": "Invalid request parameters — limit/offset must be integers, cursor must be a valid base64-encoded pagination cursor, campaignId/dispatchId must be non-empty strings, type must be a recognized event type, since/until must be valid ISO timestamps",
+            "description": "Invalid request parameters \u2014 limit/offset must be integers, cursor must be a valid base64-encoded pagination cursor, campaignId/dispatchId must be non-empty strings, type must be a recognized event type, since/until must be valid ISO timestamps",
             "content": {
               "application/json": {
                 "schema": {
@@ -5194,7 +5197,7 @@
             }
           },
           "500": {
-            "description": "Failed to load timeline — an internal error occurred while querying the timeline store",
+            "description": "Failed to load timeline \u2014 an internal error occurred while querying the timeline store",
             "content": {
               "application/json": {
                 "schema": {
@@ -5906,7 +5909,7 @@
             }
           },
           "400": {
-            "description": "Invalid request — missing idempotency key, invalid JSON, missing correlationId, or invalid targetAgent/targetProvider",
+            "description": "Invalid request \u2014 missing idempotency key, invalid JSON, missing correlationId, or invalid targetAgent/targetProvider",
             "content": {
               "application/json": {
                 "schema": {
@@ -5964,7 +5967,7 @@
             }
           },
           "403": {
-            "description": "Forbidden — operator role with dispatch_replay permission required",
+            "description": "Forbidden \u2014 operator role with dispatch_replay permission required",
             "content": {
               "application/json": {
                 "schema": {
@@ -6021,7 +6024,7 @@
             }
           },
           "500": {
-            "description": "Server error — dispatch log or operator action store not available, or replay dispatch creation failed",
+            "description": "Server error \u2014 dispatch log or operator action store not available, or replay dispatch creation failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -6226,7 +6229,7 @@
             }
           },
           "400": {
-            "description": "Bad Request — correlationId query parameter is required",
+            "description": "Bad Request \u2014 correlationId query parameter is required",
             "content": {
               "application/json": {
                 "schema": {
@@ -6244,7 +6247,7 @@
             }
           },
           "500": {
-            "description": "Server error — operator audit store not available or query failed",
+            "description": "Server error \u2014 operator audit store not available or query failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -6499,7 +6502,7 @@
             }
           },
           "400": {
-            "description": "Bad Request — invalid parameters",
+            "description": "Bad Request \u2014 invalid parameters",
             "content": {
               "application/json": {
                 "schema": {
@@ -6534,7 +6537,7 @@
             }
           },
           "500": {
-            "description": "Server error — operator audit store not available",
+            "description": "Server error \u2014 operator audit store not available",
             "content": {
               "application/json": {
                 "schema": {
@@ -7146,19 +7149,25 @@
         "summary": "Resolve a wedged Loop effect receipt",
         "description": "Operator escape hatch that marks a permanently unresolved Loop side-effect receipt absent or committed. Requires an operator credential and a non-empty reason. Project-scoped credentials can resolve only receipts in their project.",
         "operationId": "resolveLoopEffectReceipt",
-        "tags": ["Loops"],
+        "tags": [
+          "Loops"
+        ],
         "parameters": [
           {
             "name": "loopId",
             "in": "path",
             "required": true,
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "sideEffectKey",
             "in": "path",
             "required": true,
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -7167,10 +7176,22 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["status", "reason"],
+                "required": [
+                  "status",
+                  "reason"
+                ],
                 "properties": {
-                  "status": { "type": "string", "enum": ["absent", "committed"] },
-                  "reason": { "type": "string", "minLength": 1 }
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "absent",
+                      "committed"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
                 }
               }
             }
@@ -7184,7 +7205,9 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "receipt": { "type": "object" }
+                    "receipt": {
+                      "type": "object"
+                    }
                   }
                 }
               }
@@ -7192,15 +7215,33 @@
           },
           "400": {
             "description": "Invalid status or missing reason",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "403": {
             "description": "Operator role or project scope rejected the request",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "404": {
             "description": "Effect receipt not found for this loop",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -12865,7 +12906,7 @@
     "/api/escalation-policy": {
       "get": {
         "summary": "Read the global escalation policy and active escalations",
-        "description": "Returns the resolved global L1 → L2 → L3 policy and the active consult and escalation records.",
+        "description": "Returns the resolved global L1 \u2192 L2 \u2192 L3 policy and the active consult and escalation records.",
         "operationId": "getEscalationPolicy",
         "tags": [
           "Escalation"
@@ -13074,7 +13115,7 @@
     },
     "/api/tasks/{taskId}/consult": {
       "post": {
-        "summary": "Record a compact L1 → L2 consult without moving ownership",
+        "summary": "Record a compact L1 \u2192 L2 consult without moving ownership",
         "description": "Validates a ConsultPacket, enforces the upward tier DAG and maxConsultsPerTask, and leaves assignee and claimedAt on the current owner.",
         "operationId": "consultTask",
         "tags": [
@@ -13227,7 +13268,7 @@
     "/api/tasks/{taskId}/escalate": {
       "post": {
         "summary": "Escalate a task one tier upward",
-        "description": "Moves L1 → L2 → L3 → human. Enforces maxEscalationHops. An agent hop calls transferOwnership, which appends failedProviders and an attempt-lineage node. L3 → human records a human escalation.",
+        "description": "Moves L1 \u2192 L2 \u2192 L3 \u2192 human. Enforces maxEscalationHops. An agent hop calls transferOwnership, which appends failedProviders and an attempt-lineage node. L3 \u2192 human records a human escalation.",
         "operationId": "escalateTask",
         "tags": [
           "Escalation"
@@ -13685,7 +13726,7 @@
         }
       },
       "ServiceUnavailable503": {
-        "description": "Service unavailable — the required backing store is not available or misconfigured",
+        "description": "Service unavailable \u2014 the required backing store is not available or misconfigured",
         "content": {
           "application/json": {
             "schema": {
@@ -13794,12 +13835,23 @@
             "type": "string"
           },
           "escalationTier": {
-            "type": ["string", "null"],
-            "enum": ["L1", "L2", "L3", null],
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "L1",
+              "L2",
+              "L3",
+              null
+            ],
             "description": "L1, L2, or L3. Null inherits defaultTierByRole."
           },
           "canConsult": {
-            "type": ["boolean", "null"],
+            "type": [
+              "boolean",
+              "null"
+            ],
             "description": "When false, the agent is never selected as a consultant."
           },
           "provider": {
@@ -13850,12 +13902,23 @@
             "type": "string"
           },
           "escalationTier": {
-            "type": ["string", "null"],
-            "enum": ["L1", "L2", "L3", null],
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "L1",
+              "L2",
+              "L3",
+              null
+            ],
             "description": "L1, L2, or L3. Null inherits defaultTierByRole."
           },
           "canConsult": {
-            "type": ["boolean", "null"],
+            "type": [
+              "boolean",
+              "null"
+            ],
             "description": "When false, the agent is never selected as a consultant."
           },
           "permissions": {
@@ -14477,10 +14540,28 @@
             "items": {
               "type": "string"
             }
+          },
+          "agents": {
+            "description": "Agent roster: array of agent IDs, {agents,classes,roles} spec, or null for all agents.",
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "id"
+          "id",
+          "agents"
         ]
       },
       "Milestone": {

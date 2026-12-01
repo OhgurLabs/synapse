@@ -1537,13 +1537,14 @@ test('curated-template-packs', async (t) => {
 
 test('gemini-antigravity-only', () => {
   const policy = { geminiTransport: 'antigravity-only' };
-  // Permitted: native Antigravity and omp google-antigravity/*
+  // Permitted: native Antigravity CLI (agy) ONLY
   assert.doesNotThrow(() => assertGeminiTransport({
-    provider: 'antigravity', model: 'gemini-3-pro', descriptor: { id: 'antigravity' }, cliPath: '/usr/bin/agy',
+    provider: 'antigravity', model: 'gemini-4-hydrogen-high', descriptor: { id: 'antigravity' }, cliPath: '/usr/bin/agy',
   }, policy));
-  assert.doesNotThrow(() => assertGeminiTransport({
+  // Blocked: third-party wrapper omp with google-antigravity/* (Google ToS Clause 6)
+  assert.throws(() => assertGeminiTransport({
     provider: 'google-antigravity', model: 'google-antigravity/gemini-3-pro', descriptor: { id: 'omp' }, cliPath: '/usr/bin/omp',
-  }, policy));
+  }, policy), (err) => err?.code === 'GEMINI_TRANSPORT_BLOCKED');
   // Control: non-Gemini codex allowed
   assert.doesNotThrow(() => assertGeminiTransport({
     provider: 'codex', model: 'gpt-5', descriptor: { id: 'codex' }, cliPath: '/usr/bin/codex',

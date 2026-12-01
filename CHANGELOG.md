@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.24] — 2026-12-01
+
+### Security & Policy
+
+- **Opt-in `antigravity-only` routing policy hardening (`src/agents/routing-policy.js`)** —
+  when an instance opts into `.synapse/routing-policy.json` (`"geminiTransport": "antigravity-only"`),
+  Google/Antigravity routes are strictly locked to the native unmodified Antigravity CLI (`agy`)
+  without transport overrides, explicitly blocking third-party OAuth wrappers such as `omp` with
+  `google-antigravity/*`. Default public Synapse behavior remains BYOH unless opted in.
+
+### Fixed
+
+- **Pause All aborts in-flight execution, audit, and summary dispatches** — wired
+  `registerActiveTurn` + `AbortController` into `src/orchestrator/execution.js` with `SIGTERM` →
+  `1500ms` → `SIGKILL` process-group escalation in `src/agents/cli-runner.js`; Audit and Summary
+  phases now skip when no executor succeeded and enforce `!isAgentPaused` + project roster checks.
+- **Explicit `harnessOptions.bypassPermissions: false` veto & `antigravity` chat flags** —
+  prevented caller `bypassPermissions: true` from silently overriding an agent's explicit `false`
+  setting, and added `antigravity` to `CHAT_CONFLICTING_FLAGS` for read-only `chatOnly` turns.
+- **Antigravity `429` cooldown & model-not-found classification (`src/utils/provider-error.js`)** —
+  parses `AGY_ERROR` `"error_code": 429` / `quota reached` / `Resets in XhYmZs` into exact
+  `retryAfter` seconds to prevent retry storms on depleted quota buckets, and classifies `agy`
+  `invalid model selection` as non-transient `MODEL_NOT_FOUND`.
+- **API & prompt hygiene** — guarded `POST /api/projects/:id/snapshots` with `404` on unknown
+  project IDs, documented required `agents` on `ProjectCreate` in `docs/openapi.json`, and
+  removed double-UTF8 mojibake in `src/orchestrator/execution.js`.
+
 ## [0.1.0-beta.23] — 2026-11-30
 
 ### Added
@@ -240,6 +267,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audited build: full codebase audit pass across all three release tiers,
   with fixes applied prior to the version bump.
 
+[0.1.0-beta.24]: https://github.com/OhgurLabs/synapse/compare/v0.1.0-beta.23...v0.1.0-beta.24
 [0.1.0-beta.23]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.23
 [0.1.0-beta.22]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.22
 [0.1.0-beta.20]: https://github.com/ohgurlabs/synapse/releases/tag/v0.1.0-beta.20
