@@ -444,6 +444,11 @@ export function createSchedulerLoop(deps) {
 
       // Phase 2A (Sol P1 #12): Drain cancel-prior targets, claim occurrences, and dispatch FIFO queued runs
       if (deps.loopStore) {
+        try {
+          sweepStrandedRunningRuns({ loopStore: deps.loopStore, loopEngine: deps.loopEngine || null, isAdmitted });
+        } catch (sweepErr) {
+          log.error('Stranded Loop run sweep error', { error: sweepErr.message });
+        }
         const armedLoops = deps.loopStore.listArmedLoopSchedules();
         for (const armed of armedLoops) {
           try {
@@ -591,6 +596,27 @@ export function createSchedulerLoop(deps) {
 
 
 // ─── Phase 2A: Hardened Loop Schedule Occurrence Admission & Strict IANA DST ───
+
+export const LOOP_MISSED_RUN_POLICIES = Object.freeze(['skip', 'run-once-if-missed', 'catch-up-one']);
+export const LOOP_MISSED_RUN_ALIASES = Object.freeze({ 'catch-up-one': 'run-once-if-missed' });
+export const LOOP_OVERLAP_POLICIES = Object.freeze(['skip', 'queue', 'cancel-prior']);
+
+export function normalizeMissedRunPolicy(raw, fallback = 'skip') {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const str = String(raw);
+  if (!LOOP_MISSED_RUN_POLICIES.includes(str)) return null;
+  return LOOP_MISSED_RUN_ALIASES[str] || str;
+}
+
+export function normalizeOverlapPolicy(raw, fallback = 'skip') {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const str = String(raw);
+  return LOOP_OVERLAP_POLICIES.includes(str) ? str : null;
+}
+
+export function isCatchUpMissedRunPolicy(raw) {
+  return normalizeMissedRunPolicy(raw) === 'run-once-if-missed';
+}
 
 /**
  * Convert a Loop schedule cadence object into a standard 5-field cron expression.
@@ -857,8 +883,8 @@ export function claimLoopOccurrence({
 
     const onTimeSlot = matchingSlots[matchingSlots.length - 1] === nowIso ? nowIso : null;
     const missedSlots = onTimeSlot ? matchingSlots.slice(0, -1) : matchingSlots;
-    const missedPolicy = schedDef.missedRun || 'skip';
-    const overlapPolicy = schedDef.overlap || 'skip';
+    const missedPolicy = normalizeMissedRunPolicy(schedDef.missedRun);
+    const overlapPolicy = normalizeOverlapPolicy(schedDef.overlap);
 
     let targetSlot = null;
     const coalescedSkipped = [];
@@ -867,7 +893,7 @@ export function claimLoopOccurrence({
       targetSlot = onTimeSlot;
       if (missedSlots.length > 0) coalescedSkipped.push(...missedSlots);
     } else if (missedSlots.length > 0) {
-      if (missedPolicy === 'catch-up-one' || missedPolicy === 'run-once-if-missed') {
+      if (isCatchUpMissedRunPolicy(missedPolicy)) {
         targetSlot = missedSlots[missedSlots.length - 1];
         if (missedSlots.length > 1) coalescedSkipped.push(...missedSlots.slice(0, -1));
       } else {
@@ -1073,4 +1099,82 @@ export async function tickArmedLoopSchedule({
   }
 
   return { claim, cancelledIds, dispatchedRunId, executionPromise };
+}
+
+const TRANSIENT_RECLAIM_CODES = new Set([
+  'RUN_ALREADY_EXECUTING', 'RUN_NOT_FOUND', 'PROJECT_NOT_ADMITTED', 'LOOP_ALREADY_ACTIVE',
+]);
+
+export function sweepStrandedRunningRuns({
+  loopStore,
+  loopEngine = null,
+  isAdmitted = () => true,
+  isProcessAlive = null,
+  nowDate = new Date(),
+} = {}) {
+  const result = { reclaimed: [], failed: [], skipped: 0 };
+  if (typeof loopStore?.listRunningRunOwners !== 'function') return result;
+
+  const nowMs = nowDate.getTime();
+  const executionOwnerOf = (runId) => {
+    if (loopStore.db?.prepare) {
+      return loopStore.db.prepare('SELECT execution_owner FROM loop_runs WHERE run_id = ?').get(runId)?.execution_owner ?? null;
+    }
+    return loopStore.listRunningRunOwners().find(entry => entry.runId === runId)?.executionOwner ?? null;
+  };
+  for (const row of loopStore.listRunningRunOwners()) {
+    const owner = row.executionOwner;
+    if (owner && loopStore.isExecutionOwnerAlive(owner, isProcessAlive)) {
+      result.skipped++;
+      continue;
+    }
+    const projectId = row.run?.provenance?.scope?.projectId ?? null;
+    if (!isAdmitted(projectId, nowMs)) {
+      result.skipped++;
+      continue;
+    }
+
+    const fail = (reasonCode, error) => {
+      let terminalized = false;
+      loopStore.updateRunAtomic(row.runId, (r) => {
+        if (r.phase !== 'running') return r;
+        const holder = executionOwnerOf(row.runId);
+        if (holder && holder !== owner && loopStore.isExecutionOwnerAlive(holder, isProcessAlive)) return r;
+        terminalized = true;
+        r.phase = 'terminal';
+        r.verdict = 'failed';
+        r.reasonCode = reasonCode;
+        r.provenance.endedAt = new Date().toISOString();
+        r._recovery = {
+          reason: 'stranded_running_owner_lost',
+          previousOwner: owner,
+          error: error?.message || null,
+          at: new Date().toISOString(),
+        };
+        return r;
+      });
+      if (terminalized) result.failed.push({ runId: row.runId, reasonCode, previousOwner: owner });
+    };
+
+    if (typeof loopEngine?.executeRun !== 'function') {
+      result.skipped++;
+      continue;
+    }
+
+    const onReclaimError = (err) => {
+      if (TRANSIENT_RECLAIM_CODES.has(err?.code)) return;
+      log.error('Stranded Loop run reclaim failed', { runId: row.runId, error: err.message });
+      try { fail(err?.code || 'STRANDED_RUN_RECLAIM_FAILED', err); } catch {}
+    };
+
+    let settled;
+    try {
+      settled = Promise.resolve(loopEngine.executeRun(row.runId)).then(() => {}, onReclaimError);
+    } catch (err) {
+      onReclaimError(err);
+      settled = Promise.resolve();
+    }
+    result.reclaimed.push({ runId: row.runId, previousOwner: owner, settled });
+  }
+  return result;
 }

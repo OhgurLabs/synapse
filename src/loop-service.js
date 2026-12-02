@@ -18,12 +18,15 @@ import { join, resolve, sep } from 'path';
 import { randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
 import { LoopError, assertSubdirGitConfinement, normalizeSafeRelativePath } from './loops.js';
-import { canonicalJson, GIT_SHA_RE, LOOP_ID_RE, SHA256_RE, sha256Buffer, sha256Hex } from './loop-store.js';
+import { canonicalJson, GIT_SHA_RE, LOOP_ID_RE, SHA256_RE, resolveLoopParams, sha256Buffer, sha256Hex } from './loop-store.js';
 import {
   approveLoopRun, buildEvidenceArchive, captureArtifactPacketSnapshot, captureEvidencePacketSnapshot,
-  verifyEvidencePacketSnapshot, computeAnchorSetSha256, resolveEvidencePrivatePaths, formatEvidenceVerifyCommand,
+  verifyEvidencePacketSnapshot, computeRunAnchorSetSha256, resolveEvidencePrivatePaths, formatEvidenceVerifyCommand,
 } from './loop-evidence.js';
-import { cadenceToCron, parseCron, isValidTimezone, nextLoopFires, instanceTimezone } from './scheduler.js';
+import {
+  cadenceToCron, instanceTimezone, isValidTimezone, nextLoopFires,
+  normalizeMissedRunPolicy, normalizeOverlapPolicy, parseCron,
+} from './scheduler.js';
 import {
   collectRosterAgentIds,
   resolveDescendantVisibility,
@@ -87,7 +90,8 @@ function attachApprovalSummary(run) {
     approvalSummary: {
       approvedSourceSha: run.provenance?.source?.postIntegrationHeadSha || null,
       reviewSha256: run._checkerReview?.report?.sha256 || null,
-      anchorSetSha256: computeAnchorSetSha256(run.anchors || []),
+      // PR2: hashed over the SAME selected-anchor set approveLoopRun verifies (never "all anchors" here).
+      anchorSetSha256: computeRunAnchorSetSha256(run),
     },
   };
 }
@@ -359,12 +363,35 @@ export function createLoopService({
     return proj?.projectDir || projectDir;
   }
 
+  function assertScheduleParamsResolve(manifest, projectId) {
+    let ancestorDefaults;
+    let projectDefaults;
+    if (projectId && stateManager && typeof stateManager.getProjectParamChain === 'function') {
+      const chain = stateManager.getProjectParamChain(projectId);
+      ancestorDefaults = chain?.ancestorDefaults;
+      projectDefaults = chain?.projectDefaults;
+    }
+    try {
+      resolveLoopParams(manifest, {
+        ...(ancestorDefaults !== undefined ? { ancestorDefaults } : {}),
+        ...(projectDefaults !== undefined ? { projectDefaults } : {}),
+        overrides: manifest.schedule?.params || {},
+      });
+    } catch (err) {
+      throw new LoopError(
+        'INVALID_SCHEDULE_PARAMS',
+        `Schedule params for "${manifest.loopId}" violate paramsSchema: ${err.message}`,
+        { statusCode: 400 }
+      );
+    }
+  }
+
   function enrichLoopPointer(ptr, identity, nowDate = new Date()) {
     const latest = loopStore.getLoopVersion(ptr.loopId, ptr.currentVersion);
     const schedule = loopStore.getLoopSchedule(ptr.loopId);
     // P1 #1: Filter runs by EACH run's persisted execution scope BEFORE building summary/lastRun/runCount!
     const visibleRuns = loopStore.listRuns(ptr.loopId).filter(r => isRunAuthorized(identity, r));
-    const lastRun = visibleRuns.length > 0 ? visibleRuns[0] : null;
+    const lastRun = visibleRuns.length > 0 ? visibleRuns.at(-1) : null;
 
     // P1 #3 & P2 #2: Compute preview from the ARMED PINNED VERSION ONLY if caller is authorized for that version's scope!
     const pinnedSchedManifest = schedule
@@ -546,14 +573,16 @@ export function createLoopService({
     // Validate schedule policy, cadence, and timezone upfront if present.
     // Invalid overlap/missedRun fails before cadence so a bad policy is not masked.
     if (nextManifest.schedule) {
-      const overlap = nextManifest.schedule.overlap;
-      const missedRun = nextManifest.schedule.missedRun;
-      if (overlap != null && !['skip', 'queue', 'cancel-prior'].includes(overlap)) {
-        throw new LoopError('INVALID_SCHEDULE', `Invalid overlap policy "${overlap}"`, { statusCode: 400 });
+      const overlap = normalizeOverlapPolicy(nextManifest.schedule.overlap);
+      if (!overlap) {
+        throw new LoopError('INVALID_SCHEDULE', `Invalid overlap policy "${nextManifest.schedule.overlap}"`, { statusCode: 400 });
       }
-      if (missedRun != null && !['skip', 'run-once-if-missed'].includes(missedRun)) {
-        throw new LoopError('INVALID_SCHEDULE', `Invalid missedRun policy "${missedRun}"`, { statusCode: 400 });
+      const missedRun = normalizeMissedRunPolicy(nextManifest.schedule.missedRun);
+      if (!missedRun) {
+        throw new LoopError('INVALID_SCHEDULE', `Invalid missedRun policy "${nextManifest.schedule.missedRun}"`, { statusCode: 400 });
       }
+      nextManifest.schedule.overlap = overlap;
+      nextManifest.schedule.missedRun = missedRun;
       computeNextSlotsForManifest(nextManifest, new Date(), 1);
     }
 
@@ -627,8 +656,8 @@ export function createLoopService({
         timezone: preview.timezone,
         nextFires: armed.enabled ? preview.nextFires : [],
         cadence: activeVersion?.manifest?.schedule?.cadence || null,
-        overlap: activeVersion?.manifest?.schedule?.overlap || 'skip',
-        missedRun: activeVersion?.manifest?.schedule?.missedRun || 'skip',
+        overlap: normalizeOverlapPolicy(activeVersion?.manifest?.schedule?.overlap),
+        missedRun: normalizeMissedRunPolicy(activeVersion?.manifest?.schedule?.missedRun),
       } : null,
       preview,
       occurrences,
@@ -713,14 +742,19 @@ export function createLoopService({
       if (!isValidTimezone(nextSchedule.timezone)) {
         throw new LoopError('INVALID_TIMEZONE', `Invalid IANA timezone "${nextSchedule.timezone}"`, { statusCode: 400 });
       }
-      if (!['skip', 'queue', 'cancel-prior'].includes(nextSchedule.overlap)) {
+      const overlap = normalizeOverlapPolicy(nextSchedule.overlap);
+      if (!overlap) {
         throw new LoopError('INVALID_SCHEDULE', `Invalid overlap policy "${nextSchedule.overlap}"`, { statusCode: 400 });
       }
-      if (!['skip', 'run-once-if-missed'].includes(nextSchedule.missedRun)) {
+      const missedRun = normalizeMissedRunPolicy(nextSchedule.missedRun);
+      if (!missedRun) {
         throw new LoopError('INVALID_SCHEDULE', `Invalid missedRun policy "${nextSchedule.missedRun}"`, { statusCode: 400 });
       }
+      nextSchedule.overlap = overlap;
+      nextSchedule.missedRun = missedRun;
       const nextManifest = JSON.parse(JSON.stringify(latest.manifest));
       nextManifest.schedule = nextSchedule;
+      assertScheduleParamsResolve(nextManifest, latest.manifest.scope?.projectId || null);
       const published = publishLoopVersion(identity, {
         loopId,
         baseVersion: latest.loopVersion,
@@ -742,6 +776,7 @@ export function createLoopService({
     if (!targetManifest.schedule?.cadence) {
       throw new LoopError('SCHEDULE_MISSING', `Loop "${loopId}" v${targetVersion} has no schedule defined; publish a version with schedule or pass cadence`, { statusCode: 400 });
     }
+    assertScheduleParamsResolve(targetManifest, targetManifest.scope?.projectId || null);
 
     const preview = computeNextSlotsForManifest(targetManifest, validNowDate, 3);
     const armed = loopStore.setLoopScheduleArming(loopId, {
@@ -753,8 +788,8 @@ export function createLoopService({
       ...armed,
       cron: preview.cron,
       timezone: preview.timezone,
-      overlap: targetManifest.schedule.overlap || 'skip',
-      missedRun: targetManifest.schedule.missedRun || 'skip',
+      overlap: normalizeOverlapPolicy(targetManifest.schedule.overlap),
+      missedRun: normalizeMissedRunPolicy(targetManifest.schedule.missedRun),
       nextFires: preview.nextFires,
     };
   }

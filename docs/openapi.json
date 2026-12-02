@@ -13519,6 +13519,178 @@
           }
         }
       }
+    },
+    "/api/config/swarm": {
+      "get": {
+        "summary": "Get global cross-ecosystem swarm configuration",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Swarm config"
+          }
+        }
+      },
+      "put": {
+        "summary": "Update global cross-ecosystem swarm configuration (unscoped operator)",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated swarm config"
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/swarm-config": {
+      "get": {
+        "summary": "Get per-project swarm config and effective defaults",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Project swarm config"
+          }
+        }
+      },
+      "put": {
+        "summary": "Update per-project swarm config overrides",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated project swarm config"
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/swarms": {
+      "get": {
+        "summary": "List coordinated swarms for a project",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Swarm list"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a coordinated cross-ecosystem swarm",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "201": {
+            "description": "Created swarm"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}": {
+      "get": {
+        "summary": "Get swarm status, roster, slices, and latest board seq",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Swarm status"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Update swarm status, goal, or refill hop budget (operator)",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated swarm"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}/close": {
+      "post": {
+        "summary": "Close a swarm as completed or cancelled (operator)",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Closed swarm"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}/board": {
+      "get": {
+        "summary": "Delta-read swarm board messages since seq",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Board messages"
+          }
+        }
+      },
+      "post": {
+        "summary": "Post a message to the swarm board with optional @mention wakeups",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "201": {
+            "description": "Posted message"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}/slices/{sliceId}/claim": {
+      "post": {
+        "summary": "Atomically claim or renew a swarm slice with CAS fencing generation",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Claimed slice"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}/slices/{sliceId}/handoff": {
+      "post": {
+        "summary": "Atomically hand off an owned swarm slice to another peer",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Handed off slice"
+          }
+        }
+      }
+    },
+    "/api/swarms/{swarmId}/slices/{sliceId}/complete": {
+      "post": {
+        "summary": "Atomically mark an owned swarm slice completed (terminal)",
+        "tags": [
+          "Swarms"
+        ],
+        "responses": {
+          "200": {
+            "description": "Completed slice"
+          }
+        }
+      }
     }
   },
   "components": {

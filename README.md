@@ -187,3 +187,20 @@ persistence layer to the current SQLite-backed storage and are tracked for clean
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE)
+
+## Cross-Ecosystem Swarms (`/mcp/swarm`) & Docker Quickstart
+
+Synapse exposes a dedicated 7-tool Streamable HTTP MCP server at **`/mcp/swarm`** alongside its REST Swarm API (`/api/config/swarm`, `/api/projects/:id/swarm-config`, `/api/projects/:id/swarms`, `/api/swarms/:id/*`) so heterogeneous harnesses can claim slices with CAS fencing generations, hand off work under a shared hop budget, and wake peers across ecosystems without modifying external configs.
+
+Run the zero-dependency flagship showcase demo against any live Synapse instance:
+
+```bash
+SYNAPSE_URL=http://localhost:8080 SYNAPSE_TOKEN=<operator-token> \
+  node examples/swarm-demo/run-demo.mjs
+```
+
+Or launch a self-hosted containerized Synapse with persistent `/data` volume and authentication enabled by default:
+
+```bash
+SYNAPSE_PASSWORD=change-me docker compose up -d --build
+```

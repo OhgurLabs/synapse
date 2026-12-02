@@ -1,6 +1,6 @@
 {
   "name": "synapse",
-  "version": "0.1.0-beta.24",
+  "version": "0.1.0-beta.25",
   "description": "The nervous system between AI agent ecosystems \u2014 any harness, any provider, subscription or API, local or cloud. Agent-agnostic multi-agent orchestrator.",
   "homepage": "https://github.com/ohgurlabs/synapse#readme",
   "repository": {
@@ -77,9 +77,12 @@
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
     "Dockerfile",
+    ".dockerignore",
+    "docker-compose.yml",
     "scripts/kill-orphans.sh",
     "scripts/release-gate.mjs",
-    "scripts/verify-loop-evidence.mjs"
+    "scripts/verify-loop-evidence.mjs",
+    "examples/swarm-demo"
   ],
   "type": "module",
   "license": "Apache-2.0",

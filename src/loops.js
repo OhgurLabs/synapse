@@ -14,6 +14,17 @@
  *  - createLoopEngine: single-owner run claim, Promise.allSettled quiescence, fenced terminal transitions,
  *    crash-safe single-send reservation guard, full-diff + symlink-mode worktree write audit,
  *    leaf Git worktree flush + multi-batch dynamic base SHA + crash ancestry recovery.
+ *
+ *  Graph & Loops PR 2:
+ *   - Durable & clean cancellation: phase !== 'running' fences (cross-process cancels are never missed),
+ *     user-cancel vs sibling-batch-failure abort hubs (a cancel is always recorded as cancelled),
+ *     engine-level timeoutMs enforcement, process-group teardown for Anchor runners, and remote-owner
+ *     aware cancelRun.
+ *   - Canonical selected-evidence: selectRunAnchors() is the ONE selected-anchor set every digest and
+ *     gate hashes/validates, and validateFinalProofBinding() rejects proofs bound to an earlier SHA.
+ *   - Run-private Git ref promotion fence: worktree commits are staged on refs/heads/synapse/loop-stage/<runId>
+ *     and the live destination ref is advanced only after verification passes AND the final cancellation
+ *     fence holds; hoisted per-attempt worktree cleanup so failed/errored/timed-out attempts never leak.
  */
 
 import Ajv from 'ajv';
@@ -291,6 +302,19 @@ export function validateLoopDAG(manifest, registries = {}) {
     if (!VALID_WORKSPACES.has(node.workspace)) {
       throw new LoopError('INVALID_WORKSPACE', `Invalid workspace "${node.workspace}" on "${node.nodeId}"`);
     }
+    const isCheckerNode = node.kind === 'check' || node.kind === 'verify';
+    if (isCheckerNode && node.workspace !== 'read-only') {
+      throw new LoopError(
+        'INVALID_CHECKER_WORKSPACE',
+        `Checker node "${node.nodeId}" MUST use workspace="read-only" (got "${node.workspace}")`
+      );
+    }
+    if (node.kind !== 'agent' && node.workspace === 'worktree') {
+      throw new LoopError(
+        'INVALID_WORKSPACE',
+        `workspace="worktree" is only supported on agent nodes ("${node.nodeId}" is kind="${node.kind}")`
+      );
+    }
     if (!Number.isFinite(Number(node.timeoutMs)) || Number(node.timeoutMs) <= 0) {
       throw new LoopError('INVALID_TIMEOUT', `Node "${node.nodeId}" requires positive timeoutMs`);
     }
@@ -301,8 +325,11 @@ export function validateLoopDAG(manifest, registries = {}) {
       if (out.storage !== 'artifact' && out.storage !== 'git') {
         throw new LoopError('INVALID_OUTPUT_STORAGE', `Invalid output storage "${out.storage}" on "${node.nodeId}"`);
       }
-      if (out.storage === 'git' && node.workspace !== 'worktree') {
-        throw new LoopError('INVALID_GIT_WORKSPACE', `Git-writing node "${node.nodeId}" MUST use workspace="worktree"`);
+      if (out.storage === 'git' && (node.workspace !== 'worktree' || node.kind !== 'agent')) {
+        throw new LoopError(
+          'INVALID_GIT_WORKSPACE',
+          `Git-writing node "${node.nodeId}" MUST be an agent node with workspace="worktree"`
+        );
       }
       normOuts.push({ path: normPath, storage: out.storage });
     }
@@ -333,6 +360,9 @@ export function validateLoopDAG(manifest, registries = {}) {
     } else if (node.kind === 'anchor') {
       if (!anchorMap.has(node.anchorId)) {
         throw new LoopError('UNKNOWN_ANCHOR', `Anchor node "${node.nodeId}" references undeclared anchorId "${node.anchorId}"`);
+      }
+      if (referencedAnchors.has(node.anchorId)) {
+        throw new LoopError('DUPLICATE_ANCHOR_ID', `Anchor "${node.anchorId}" is wired to multiple anchor nodes (duplicate on "${node.nodeId}")`);
       }
       referencedAnchors.add(node.anchorId);
     } else if (node.kind === 'http' || node.kind === 'webhook' || node.kind === 'shell') {
@@ -551,6 +581,71 @@ export function validateFanIn(run, node, expectedNodeIds, { loopStore = null, ma
   return selected;
 }
 
+// ─── Canonical Selected Evidence & Final-SHA Proof Binding (PR 2) ──────
+
+/**
+ * The ONE selected-anchor set of a run: AnchorResults whose attempt is the node's selected attempt.
+ * Every anchorSetSha256 digest (UI summary, approval, evidence packet) and every proof gate hashes or
+ * validates exactly this set — never "all anchors" in one place and "selected anchors" in another.
+ */
+export function selectRunAnchors(run) {
+  const selected = run?.selectedAttempts || {};
+  return (run?.anchors || []).filter(a => a && selected[a.nodeId] === a.attemptId);
+}
+
+/**
+ * The source SHA a node must be exercised against: the run-private staging tip once any Git batch has
+ * been staged, else the promoted head, else the pinned base.
+ */
+export function resolveEffectiveSourceSha(run) {
+  const source = run?.provenance?.source;
+  if (!source) return null;
+  return source.stagedHeadSha || source.postIntegrationHeadSha || source.baseSha || null;
+}
+
+/**
+ * Proof integrity gate: every SELECTED Anchor proof and the designated PR checker proof must bind to the
+ * FINAL source SHA that verification is about to pass (and promotion is about to publish). A proof
+ * produced against an earlier SHA — e.g. an Anchor exercised before a later Git batch was staged — can
+ * never let a run pass verification or enter approval.
+ */
+export function validateFinalProofBinding(run, { finalSha = null, manifest = null } = {}) {
+  if (!run) throw new LoopError('RUN_NOT_FOUND', 'Run record is required to validate proof binding', { statusCode: 404 });
+  const selectedAnchors = selectRunAnchors(run);
+  const seenAnchorIds = new Set();
+  const stale = [];
+  for (const a of selectedAnchors) {
+    if (seenAnchorIds.has(a.anchorId)) {
+      throw new LoopError('DUPLICATE_ANCHOR_PROOF', `Multiple selected anchor proofs exist for anchorId "${a.anchorId}"`, { statusCode: 409 });
+    }
+    seenAnchorIds.add(a.anchorId);
+    if (a.subjectSha !== finalSha) {
+      stale.push({ kind: 'anchor', anchorId: a.anchorId, nodeId: a.nodeId, attemptId: a.attemptId, proofSha: a.subjectSha || null });
+    }
+  }
+  const checkerNodeId = manifest?.evidence?.mode === 'pr' ? manifest.evidence.checkerNodeId : null;
+  if (checkerNodeId) {
+    const review = run._checkerReview;
+    const selectedAttemptId = run.selectedAttempts?.[checkerNodeId] ?? null;
+    if (!review || review.nodeId !== checkerNodeId || review.attemptId !== selectedAttemptId) {
+      throw new LoopError('PR_EVIDENCE_INCOMPLETE', 'Designated checker review missing or mismatched', { statusCode: 409 });
+    }
+    if (review.reviewedSourceSha !== finalSha) {
+      stale.push({ kind: 'checker', nodeId: checkerNodeId, attemptId: review.attemptId, proofSha: review.reviewedSourceSha || null });
+    }
+  }
+  if (stale.length > 0) {
+    const first = stale[0];
+    const subject = first.kind === 'anchor' ? `Anchor "${first.anchorId}"` : `Checker "${first.nodeId}"`;
+    throw new LoopError(
+      first.kind === 'anchor' ? 'STALE_ANCHOR_PROOF' : 'STALE_CHECKER_PROOF',
+      `${subject} proof binds to ${first.proofSha} but the final source SHA is ${finalSha}`,
+      { statusCode: 409, details: { finalSha, stale } }
+    );
+  }
+  return { finalSha, selectedAnchors: selectRunAnchors(run) };
+}
+
 // ─── Plain-Code Reduce Execution ───────────────────────────────────────
 
 export function executeReduce(node, inputs, { loopStore, stagingDir, run, reducers = {} }) {
@@ -667,6 +762,122 @@ export function resolveChecker(node, roster, workerAssignments = [], { agentsMap
   };
 }
 
+// ─── Cancellation & Timeout Primitives (Graph & Loops PR 2) ─────────────
+
+/** How often a running Loop re-reads its durable phase so a cancel recorded by another process is observed. */
+const CANCEL_POLL_MS = 250;
+/** Grace window between SIGTERM and SIGKILL when tearing down an Anchor runner's process group. */
+const ANCHOR_KILL_GRACE_MS = 2_000;
+
+function cancelledError(message) {
+  return new LoopError('CANCELLED', message, { statusCode: 409 });
+}
+
+/**
+ * An AbortHub fans ONE durable abort source (user cancel, sibling batch failure) out to any number of
+ * in-flight attempt signals while registering exactly one listener on the source itself, so wide DAG
+ * batches never trip EventTarget MaxListeners warnings and every attempt can detach cleanly.
+ */
+function createAbortHub() {
+  const controller = new AbortController();
+  const members = new Set();
+  const reason = () => controller.signal.reason ?? cancelledError('Run cancelled');
+  controller.signal.addEventListener('abort', () => {
+    for (const member of members) {
+      if (!member.signal.aborted) member.abort(reason());
+    }
+    members.clear();
+  }, { once: true });
+  return {
+    signal: controller.signal,
+    get aborted() { return controller.signal.aborted; },
+    reason,
+    abort(why) {
+      if (!controller.signal.aborted) controller.abort(why ?? cancelledError('Run cancelled'));
+    },
+    join(child) {
+      if (controller.signal.aborted) {
+        if (!child.signal.aborted) child.abort(reason());
+        return;
+      }
+      members.add(child);
+    },
+    unjoin(child) { members.delete(child); },
+  };
+}
+
+/**
+ * Fork the per-attempt signal handed to adapters: it fires as soon as the user-cancel hub, the sibling
+ * batch-failure hub, or the per-attempt timeout fires — whichever happens first — and detaches from all
+ * of them on dispose() so a settled attempt never leaks listeners.
+ */
+function forkAttemptSignal(hubs, extraSignals = []) {
+  const child = new AbortController();
+  for (const hub of hubs) hub.join(child);
+  const detach = [];
+  for (const src of extraSignals) {
+    if (!src) continue;
+    if (src.aborted) {
+      if (!child.signal.aborted) child.abort(src.reason);
+      continue;
+    }
+    const handler = () => { if (!child.signal.aborted) child.abort(src.reason); };
+    src.addEventListener('abort', handler, { once: true });
+    detach.push(() => src.removeEventListener('abort', handler));
+  }
+  return {
+    signal: child.signal,
+    dispose() {
+      for (const hub of hubs) hub.unjoin(child);
+      for (const fn of detach) fn();
+      detach.length = 0;
+    },
+  };
+}
+
+/**
+ * Engine-level timeoutMs enforcement: the engine itself never waits longer than timeoutMs for an adapter.
+ * The adapter's attempt signal fires when the deadline passes so cooperative adapters can stop early, and
+ * the race rejects with NODE_TIMEOUT even when an adapter ignores its signal entirely.
+ */
+async function raceAttemptTimeout(start, { timeoutMs, attemptTimeout, nodeId, attemptId, signal }) {
+  const limit = Number(timeoutMs);
+  const hasLimit = Number.isFinite(limit) && limit > 0;
+  if (!hasLimit && !signal) return start(signal);
+  let timer = null;
+  let onAbort = null;
+  const racers = [Promise.resolve().then(() => start(signal))];
+  if (hasLimit) {
+    racers.push(new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new LoopError('NODE_TIMEOUT', `Node "${nodeId}" attempt "${attemptId}" exceeded timeoutMs=${limit}`);
+        attemptTimeout.abort(err);
+        reject(err);
+      }, limit);
+    }));
+  }
+  if (signal) {
+    racers.push(new Promise((_, reject) => {
+      const fail = () => reject(signal.reason || cancelledError(`Node "${nodeId}" attempt "${attemptId}" cancelled`));
+      if (signal.aborted) { fail(); return; }
+      onAbort = fail;
+      signal.addEventListener('abort', onAbort, { once: true });
+    }));
+  }
+  try {
+    return await Promise.race(racers);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+  }
+}
+
+/** Run-private ref holding a Loop run's intermediate worktree integration commits until promotion. */
+function runStagingRef(runId) {
+  const stagingBranch = `synapse/loop-stage/${runId}`;
+  return { stagingBranch, stagingRef: `refs/heads/${stagingBranch}` };
+}
+
 // ─── Exercised Anchor Subprocess Runner ────────────────────────────────
 
 export async function runAnchor(spec, {
@@ -679,6 +890,7 @@ export async function runAnchor(spec, {
   timeoutMs = 15_000,
   signal = null,
   loopStore,
+  killGraceMs = ANCHOR_KILL_GRACE_MS,
 } = {}) {
   const startedAt = new Date().toISOString();
   if (!runnerPath || !existsSync(runnerPath)) {
@@ -700,38 +912,56 @@ export async function runAnchor(spec, {
   }));
 
   const execRes = await new Promise((resolve) => {
+    // PR2: on POSIX the runner leads its own session/process group so an abort or timeout tears down the
+    // WHOLE subtree — runners that spawn build tools or test runners cannot leak them past the engine.
+    const processGroup = process.platform !== 'win32';
     const child = spawn(process.execPath, [runnerPath, ...(args || []).map(String)], {
       cwd: subjectDir,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { PATH: process.env.PATH, NODE_ENV: process.env.NODE_ENV || 'production' },
+      detached: processGroup,
     });
 
     const outChunks = [];
     const errChunks = [];
     let timedOut = false;
     let aborted = false;
+    let settled = false;
+    let timer = null;
+    let graceTimer = null;
+    let pipeFallbackTimer = null;
 
     child.stdout.on('data', d => outChunks.push(d));
     child.stderr.on('data', d => errChunks.push(d));
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill('SIGKILL'); } catch {}
-    }, Math.max(100, Number(timeoutMs) || 15_000));
-    timer.unref?.();
-
-    const onAbort = () => {
-      aborted = true;
-      try { child.kill('SIGTERM'); } catch {}
+    const signalTree = (sig) => {
+      if (!child.pid) return;
+      if (processGroup) {
+        try { process.kill(-child.pid, sig); return; } catch (err) { if (err?.code === 'ESRCH') return; }
+      }
+      try { child.kill(sig); } catch {}
     };
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    child.on('close', (code, sig) => {
+    const detach = () => {
+      if (signal) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+    };
+    let sigkillSent = false;
+    let pendingClose = null;
+    const isGroupGone = () => {
+      if (!processGroup || !child.pid) return true;
+      try { process.kill(-child.pid, 0); return false; } catch (err) { return err?.code === 'ESRCH'; }
+    };
+    const settle = (code, sig) => {
+      if (settled) return;
+      // On abort/timeout, wait until process group is gone or SIGKILL has been sent so grandchildren cannot outlive settlement.
+      if ((timedOut || aborted) && !sigkillSent && !isGroupGone()) {
+        pendingClose = { code, sig };
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
-      if (signal) try { signal.removeEventListener('abort', onAbort); } catch {}
+      clearTimeout(graceTimer);
+      clearTimeout(pipeFallbackTimer);
+      detach();
       resolve({
         exitCode: code,
         signal: sig || (timedOut ? 'TIMEOUT' : (aborted ? 'ABORTED' : null)),
@@ -740,11 +970,46 @@ export async function runAnchor(spec, {
         timedOut,
         aborted,
       });
-    });
+    };
+    // SIGTERM the whole group first so runners can flush proof output, then escalate to SIGKILL after the grace window (kept referenced).
+    const terminateTree = () => {
+      signalTree('SIGTERM');
+      graceTimer = setTimeout(() => {
+        signalTree('SIGKILL');
+        sigkillSent = true;
+        if (pendingClose) {
+          settle(pendingClose.code, pendingClose.sig || 'SIGKILL');
+          return;
+        }
+        // A descendant that escaped the group could still hold the stdio pipes open: never block the engine on it.
+        pipeFallbackTimer = setTimeout(() => settle(null, 'SIGKILL'), 1_000);
+      }, Math.max(0, Number(killGraceMs) || 0));
+    };
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      terminateTree();
+    }, Math.max(100, Number(timeoutMs) || 15_000));
+    timer.unref?.();
+
+    const onAbort = () => {
+      aborted = true;
+      terminateTree();
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.on('close', (code, sig) => settle(code, sig));
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      if (signal) try { signal.removeEventListener('abort', onAbort); } catch {}
+      clearTimeout(graceTimer);
+      clearTimeout(pipeFallbackTimer);
+      detach();
       resolve({
         exitCode: null,
         signal: 'SPAWN_ERROR',
@@ -940,7 +1205,8 @@ export function createLoopEngine({
 } = {}) {
   if (!loopStore) throw new Error('createLoopEngine requires loopStore');
 
-  const activeAbortControllers = new Map();
+  // PR2: runId → user-cancel hub. Sibling batch-failure hubs are run-private (never consulted by cancelRun).
+  const activeCancelHubs = new Map();
   const activeRunPromises = new Map();
 
   function publish(manifest, { baseVersion = 0 } = {}) {
@@ -1132,7 +1398,9 @@ export function createLoopEngine({
 
   function selectAttemptFenced(runId, nodeId, attemptId, claimGen) {
     return loopStore.updateRunAtomic(runId, (r) => {
-      if (r.phase === 'cancelling' || r.phase === 'terminal') {
+      // PR2 durable fence: anything other than a live 'running' phase (cancelling — including a cancel
+      // recorded by another process — or terminal) fences the late completion.
+      if (r.phase !== 'running') {
         const att = (r.nodeAttempts[nodeId] || []).find(a => a.attemptId === attemptId);
         if (att) att.terminalStatus = 'fenced';
         return r;
@@ -1148,15 +1416,40 @@ export function createLoopEngine({
     });
   }
 
+  /**
+   * Retire the run-private staging ref once it is obsolete (promoted, or the run terminalized without
+   * promoting): restore the destination checkout if integration left HEAD on the staging branch and
+   * delete the branch. Best-effort — a missing branch is not an error.
+   */
+  function releaseRunStagingRef(runId, projectDir) {
+    if (!projectDir) return;
+    const source = loopStore.getRun(runId)?.provenance?.source;
+    if (!source?.stagedRef) return;
+    const { stagingBranch } = runStagingRef(runId);
+    try {
+      const curBranch = runGit(projectDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+      if (curBranch === stagingBranch && source.sourceRef) {
+        runGit(projectDir, ['checkout', source.sourceRef.replace(/^refs\/heads\//, '')]);
+      }
+      runGit(projectDir, ['branch', '-D', stagingBranch]);
+    } catch {}
+  }
+
+  /**
+   * PR2 promotion fence — STAGE ONLY. Every worktree integration commit lands on the run-private ref
+   * (refs/heads/synapse/loop-stage/<runId>); the live destination branch is never touched here. Anchors
+   * and checkers bind to the persisted staging tip, and only promoteStagedRun() may publish it.
+   */
   async function integrateGitGroup(runId, gitNodesOrdered, { projectDir, checkFence, crashAfterFirstMerge = false }) {
     const run = loopStore.getRun(runId);
     const source = run.provenance?.source;
     if (!source?.baseSha || !source?.sourceRef) {
       throw new LoopError('MISSING_SOURCE_CONFIG', 'Git integration requires provenance.source.{baseSha, sourceRef}');
     }
-    const expectedBaseSha = source.postIntegrationHeadSha || source.baseSha;
-    const stagingBranch = `synapse/loop-stage/${runId}`;
-    const stagingRef = `refs/heads/${stagingBranch}`;
+    // The staging base is frozen on the first batch: it is the destination SHA the run-private ref was
+    // built on AND the CAS expectation the final promotion must still meet.
+    const expectedBaseSha = source.stagedBaseSha || source.postIntegrationHeadSha || source.baseSha;
+    const { stagingBranch, stagingRef } = runStagingRef(runId);
     const fullSourceRef = source.sourceRef.startsWith('refs/') ? source.sourceRef : `refs/heads/${source.sourceRef}`;
 
     const { discardSubtaskWorktree, integrateSubtaskWorktree, withRepoIntegrationLock } =
@@ -1185,6 +1478,8 @@ export function createLoopEngine({
             preparedCommitSha: batchIntents[idx]?.preparedCommitSha || g.commitSha || null,
           })),
         });
+        // The destination ref already carries the journaled tip (the promotion CAS landed before a crash).
+        releaseRunStagingRef(runId, projectDir);
         return journaledTipSha;
       }
 
@@ -1257,8 +1552,8 @@ export function createLoopEngine({
         });
       }
 
-      // Journal exact stagingTipSha BEFORE CAS so post-CAS crash recovery verifies exact SHA equality!
-      const promotedEntries = gitNodesOrdered.map(g => {
+      // Journal exact stagingTipSha BEFORE promotion so post-CAS crash recovery verifies exact SHA equality!
+      for (const g of gitNodesOrdered) {
         const intent = loopStore.getIntegrationIntent(runId, g.nodeId, g.attemptId);
         const prepSha = intent?.preparedCommitSha || g.commitSha || null;
         loopStore.recordIntegrationIntent({
@@ -1267,34 +1562,94 @@ export function createLoopEngine({
           postIntegrationHeadSha: latestPostHead,
           status: 'staging_complete',
         });
-        return { nodeId: g.nodeId, attemptId: g.attemptId, preparedCommitSha: prepSha };
+      }
+
+      // Persist the run-private staging tip: Anchors/checkers bind to THIS SHA and only promoteStagedRun()
+      // may move the live destination ref to it (after verification AND the final cancellation fence).
+      loopStore.updateRunAtomic(runId, (r) => {
+        r.provenance.source.stagedRef = stagingRef;
+        r.provenance.source.stagedHeadSha = latestPostHead;
+        r.provenance.source.stagedBaseSha = expectedBaseSha;
+        return r;
       });
 
+      return latestPostHead;
+    });
+  }
+
+  /**
+   * PR2 promotion fence — PUBLISH. Move the live destination ref to the run-private staging tip ONLY
+   * after the caller's verification passed, under the repo lock, with the final cancellation fence
+   * re-checked right before the compare-and-swap. A cancelled run therefore never advances the
+   * destination branch, and a drifted destination fails closed with STALE_SOURCE_SHA.
+   */
+  async function promoteStagedRun(runId, { projectDir, checkFence = () => true } = {}) {
+    const run = loopStore.getRun(runId);
+    const source = run?.provenance?.source;
+    const stagedHeadSha = source?.stagedHeadSha || null;
+    if (!stagedHeadSha) return null;
+    if (!source?.sourceRef || !source?.baseSha) {
+      throw new LoopError('MISSING_SOURCE_CONFIG', 'Git promotion requires provenance.source.{baseSha, sourceRef}');
+    }
+    const expectedBaseSha = source.stagedBaseSha || source.postIntegrationHeadSha || source.baseSha;
+    const { stagingRef } = runStagingRef(runId);
+    const fullSourceRef = source.sourceRef.startsWith('refs/') ? source.sourceRef : `refs/heads/${source.sourceRef}`;
+
+    const { withRepoIntegrationLock } = await import('./orchestrator/git-worktrees.js');
+    return withRepoIntegrationLock(projectDir, async () => {
+      // Atomically claim promotion inside SQLite BEFORE Git CAS so a concurrent cancelRun competes on this fence.
+      loopStore.updateRunAtomic(runId, (r) => {
+        if (r.phase !== 'running' || !checkFence()) {
+          throw cancelledError(`Run "${runId}" was cancelled before promotion of ${fullSourceRef}`);
+        }
+        r._promotionClaimed = true;
+        return r;
+      });
       try {
-        runGit(projectDir, ['update-ref', fullSourceRef, latestPostHead, expectedBaseSha]);
-      } catch (casErr) {
-        throw new LoopError('STALE_SOURCE_SHA', `CAS advance of ${fullSourceRef} failed (expected ${expectedBaseSha} drifted): ${casErr.message}`);
+      const liveSourceSha = runGit(projectDir, ['rev-parse', fullSourceRef]);
+      if (liveSourceSha !== stagedHeadSha) {
+        try {
+          runGit(projectDir, ['update-ref', fullSourceRef, stagedHeadSha, expectedBaseSha]);
+        } catch (casErr) {
+          throw new LoopError('STALE_SOURCE_SHA', `CAS advance of ${fullSourceRef} failed (expected ${expectedBaseSha}, live ${liveSourceSha}): ${casErr.message}`);
+        }
       }
 
       // Atomically mark intents promoted AND persist run.provenance.source.postIntegrationHeadSha in ONE transaction!
       loopStore.commitPromotedBatchAtomic({
         runId,
         stagingRef,
-        postIntegrationHeadSha: latestPostHead,
-        entries: promotedEntries,
+        postIntegrationHeadSha: stagedHeadSha,
+        entries: loopStore.listIntegrationIntents(runId)
+          .filter(i => i.status === 'staging_complete')
+          .map(i => ({ nodeId: i.nodeId, attemptId: i.attemptId, preparedCommitSha: i.preparedCommitSha || null })),
       });
 
-      try {
-        const curBranch = runGit(projectDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-        if (curBranch === stagingBranch) {
-          const shortSource = fullSourceRef.replace(/^refs\/heads\//, '');
-          runGit(projectDir, ['checkout', shortSource]);
-        }
-        runGit(projectDir, ['branch', '-D', stagingBranch]);
-      } catch {}
-
-      return latestPostHead;
+      releaseRunStagingRef(runId, projectDir);
+      return stagedHeadSha;
+      } finally {
+        try {
+          loopStore.updateRunAtomic(runId, (r) => {
+            if (r._promotionClaimed) delete r._promotionClaimed;
+            return r;
+          });
+        } catch {}
+      }
     });
+  }
+
+  /** Durable execution owner of a run regardless of phase (null when unowned). */
+  function resolveExecutionOwner(runId) {
+    if (typeof loopStore.listRunningRunOwners === 'function') {
+      const row = loopStore.listRunningRunOwners().find(r => r.runId === runId);
+      if (row?.executionOwner) return row.executionOwner;
+    }
+    // The owner of a run another process already marked 'cancelling' is not surfaced by listRunningRunOwners.
+    try {
+      return loopStore.db?.prepare?.('SELECT execution_owner AS owner FROM loop_runs WHERE run_id = ?')?.get?.(runId)?.owner ?? null;
+    } catch {
+      return null;
+    }
   }
 
   function resolveRunChecker(run, node, { nodeMap, predecessors }, priorSessionIds) {
@@ -1372,30 +1727,54 @@ export function createLoopEngine({
         throw new LoopError('MANIFEST_PIN_MISMATCH', 'Pinned LoopManifest no longer matches stored hash');
       }
       manifest = published.manifest;
-      compiled = validateLoopDAG(manifest, { anchors: anchorRunners, effects: effectRegistry });
+      compiled = validateLoopDAG(manifest, { anchors: anchorRunners, effects: effectRegistry, reducers });
       if (manifest.nodes.some(node => node.workspace === 'worktree')) {
         ({ createSubtaskWorktree, discardSubtaskWorktree } = await import('./orchestrator/git-worktrees.js'));
       }
       startState = loopStore.updateRunAtomic(runId, (r) => {
-        if (r.phase === 'cancelling' || r.phase === 'terminal') return r;
-        if (r.phase === 'queued') {
-          r.phase = 'running';
-          r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
-        }
+        // PR2 durable fence: only a live 'running' run may start executing (claimRunExecution already moved queued → running).
+        if (r.phase !== 'running') return r;
+        r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
         if (r.reasonCode === 'LOOP_ROUTE_DEFERRED') r.reasonCode = null;
         return r;
       });
     } catch (setupErr) {
+      try {
+        loopStore.updateRunAtomic(runId, (r) => {
+          if (r.phase !== 'running') return r;
+          r.phase = 'terminal';
+          r.verdict = 'failed';
+          r.reasonCode = setupErr?.code || 'SETUP_FAILED';
+          r.provenance.endedAt = new Date().toISOString();
+          return r;
+        });
+      } catch {}
       loopStore.releaseRunExecution(runId, executionOwnerToken);
       throw setupErr;
     }
-    if (startState.phase === 'terminal' || startState.phase === 'cancelling') {
+    if (startState.phase !== 'running') {
       loopStore.releaseRunExecution(runId, executionOwnerToken);
       return startState.phase === 'terminal' ? startState : cancelRun(runId);
     }
 
-    const abortController = new AbortController();
-    activeAbortControllers.set(runId, abortController);
+    // PR2: user/remote cancellation and sibling batch failure are DISTINCT abort sources so a cancel can
+    // never be misread as (or masked by) a node failure, and vice versa.
+    const cancelHub = createAbortHub();
+    const batchFailHub = createAbortHub();
+    activeCancelHubs.set(runId, cancelHub);
+    let runSettled = false;
+    // PR2 durable cancel fence: a cancel recorded by ANOTHER process (phase !== 'running') is observed within
+    // CANCEL_POLL_MS even while an adapter is mid-flight — the local signal alone could never carry it.
+    const cancelWatch = setInterval(() => {
+      if (runSettled) return;
+      try {
+        const live = loopStore.getRun(runId);
+        if (live && live.phase !== 'running' && !cancelHub.aborted) {
+          cancelHub.abort(cancelledError(`Run "${runId}" observed phase "${live.phase}" (cross-process cancellation)`));
+        }
+      } catch {}
+    }, CANCEL_POLL_MS);
+    cancelWatch.unref?.();
 
     const runPromise = (async () => {
       const baseRunsDir = runsBaseDir || join(loopStore.synapseDir, 'runs');
@@ -1448,7 +1827,9 @@ export function createLoopEngine({
       const failOrFlagRun = (verdict, reasonCode) => {
         return loopStore.updateRunAtomic(runId, (r) => {
           if (r.phase === 'terminal') return r;
-          if ((abortController.signal.aborted || r.phase === 'cancelling') && (verdict === 'passed' || verdict === 'completed_unverified')) {
+          if (cancelHub.aborted || r.phase !== 'running') {
+            // PR2: a cancel — observed via the local signal OR the durable phase fence (cross-process) —
+            // ALWAYS terminalizes as cancelled, never as flagged/failed.
             r.phase = 'terminal';
             r.verdict = 'cancelled';
             r.reasonCode = 'CANCELLED';
@@ -1461,6 +1842,24 @@ export function createLoopEngine({
           return r;
         });
       };
+
+      // PR2 hoisted cleanup: every terminal outcome releases worktrees still held for integration, and a
+      // cancelled run also retires its run-private staging ref (its work must never be promoted).
+      const discardPendingWorktrees = () => {
+        for (const wt of pendingGitWorktrees.values()) {
+          if (projectDir && discardSubtaskWorktree && wt.worktreePath && existsSync(wt.worktreePath)) {
+            try { discardSubtaskWorktree({ projectDir, worktreePath: wt.worktreePath, subtaskBranch: wt.subtaskBranch }); } catch {}
+          }
+        }
+        pendingGitWorktrees.clear();
+      };
+      const cleanupTerminalRun = (finalRun) => {
+        if (finalRun?.phase !== 'terminal') return finalRun;
+        discardPendingWorktrees();
+        if (finalRun.verdict === 'cancelled') releaseRunStagingRef(runId, projectDir);
+        return finalRun;
+      };
+      const terminalize = (verdict, reasonCode) => cleanupTerminalRun(failOrFlagRun(verdict, reasonCode));
 
       const flushPendingGitWorktrees = async (targetIds, barrierNode = null) => {
         if (targetIds.length === 0) return;
@@ -1476,7 +1875,7 @@ export function createLoopEngine({
         const gitBatch = orderedIds.map(id => pendingGitWorktrees.get(id)).filter(Boolean);
         await integrateGitGroup(runId, gitBatch, {
           projectDir,
-          checkFence: () => !abortController.signal.aborted && loopStore.getRun(runId).phase === 'running',
+          checkFence: () => !cancelHub.aborted && !batchFailHub.aborted && loopStore.getRun(runId).phase === 'running',
           crashAfterFirstMerge: simulateCrashAfterMerge,
         });
         for (const id of orderedIds) pendingGitWorktrees.delete(id);
@@ -1485,8 +1884,9 @@ export function createLoopEngine({
       try {
         while (completedNodes.size < compiled.order.length) {
           const snap = loopStore.getRun(runId);
-          if (abortController.signal.aborted || snap.phase === 'cancelling') {
-            return failOrFlagRun('cancelled', 'CANCELLED');
+          // PR2 durable fence: phase !== 'running' catches cancels recorded by any process, not just our own signal.
+          if (cancelHub.aborted || snap.phase !== 'running') {
+            return terminalize('cancelled', 'CANCELLED');
           }
 
           const ready = compiled.order.filter(id =>
@@ -1495,7 +1895,7 @@ export function createLoopEngine({
           );
 
           if (ready.length === 0) {
-            return failOrFlagRun('flagged', 'FAN_IN_SHORTFALL');
+            return terminalize('flagged', 'FAN_IN_SHORTFALL');
           }
 
           const neededGitIds = [];
@@ -1524,9 +1924,9 @@ export function createLoopEngine({
               });
             }
 
-            const currentSourceSha = runSnap.provenance?.source?.postIntegrationHeadSha
-              || runSnap.provenance?.source?.baseSha
-              || null;
+            // PR2: nodes are exercised against the run-private staging tip once any Git batch is staged
+            // (the SHA promotion will publish), else the promoted head, else the pinned base.
+            const currentSourceSha = resolveEffectiveSourceSha(runSnap);
             const depVer = computeDependencyVersion({
               manifestHash: runSnap.pin.manifestHash,
               nodeId,
@@ -1544,12 +1944,27 @@ export function createLoopEngine({
 
             let lastErr = null;
             for (let ordinal = 1; ordinal <= 2; ordinal++) {
-              if (abortController.signal.aborted || loopStore.getRun(runId).phase === 'cancelling') {
-                throw new LoopError('CANCELLED', 'Run cancelled');
+              // PR2 durable fences: a cancel (own signal, another process, or durable phase) stops before a
+              // new attempt is claimed; a sibling batch failure stops retrying work the batch already doomed.
+              if (cancelHub.aborted || loopStore.getRun(runId).phase !== 'running') {
+                throw cancelledError('Run cancelled');
+              }
+              if (batchFailHub.aborted) {
+                throw new LoopError('SIBLING_FAILED', `A sibling node in the batch failed; "${nodeId}" is not retried`);
               }
 
               const attemptId = `att_${nodeId}_${ordinal}_${randomUUID().slice(0, 6)}`;
               let claimGen = 0;
+              // PR2 hoisted per-attempt worktree handle: ANY non-success outcome of this attempt (error,
+              // timeout, cancel) discards its worktree before the retry starts, so nothing leaks on retry.
+              let worktreeObj = null;
+              let worktreeRetained = false;
+              // Per-attempt timeout source; the adapter signal forks it together with both run-level hubs.
+              const attemptTimeout = new AbortController();
+              const attemptSignal = forkAttemptSignal([cancelHub, batchFailHub], [attemptTimeout.signal]);
+              const runAttempt = (start) => raceAttemptTimeout(start, {
+                timeoutMs: node.timeoutMs, attemptTimeout, nodeId, attemptId, signal: attemptSignal.signal,
+              });
               loopStore.updateRunAtomic(runId, (r) => {
                 r._claimGenerations = r._claimGenerations || {};
                 claimGen = (r._claimGenerations[nodeId] || 0) + 1;
@@ -1642,7 +2057,6 @@ export function createLoopEngine({
                     },
                   });
                   let workingDir;
-                  let worktreeObj = null;
                   const workerBaseSha = currentSourceSha || 'HEAD';
                   if (node.workspace === 'worktree') {
                     if (!projectDir) {
@@ -1652,7 +2066,7 @@ export function createLoopEngine({
                       projectDir,
                       subtaskId: `${runId}-${nodeId}`,
                       attemptId,
-                      baseBranch: workerBaseSha,
+                      baseSha: workerBaseSha,
                     });
                     workingDir = worktreeObj.worktreePath;
                   } else if (node.workspace === 'node-dir') {
@@ -1687,7 +2101,7 @@ export function createLoopEngine({
                       const liveDef = agentsMap[assignment.agentId];
                       const { executeNativeDelegation } = await import('./orchestrator/native-delegation.js');
                       const resolvedHarnessReg = harnessRegistry || await import('./harnesses/registry.js');
-                      const nativeRes = await executeNativeDelegation(
+                      const nativeRes = await runAttempt(signal => executeNativeDelegation(
                         {
                           request: {
                             mode: node.nativeDelegation.mode,
@@ -1697,7 +2111,7 @@ export function createLoopEngine({
                             projectId: runSnap.provenance?.scope?.projectId || null,
                           },
                           attempt: { attemptId, subtaskId: `${runId}-${nodeId}`, agentId: assignment.agentId, projectId: runSnap.provenance?.scope?.projectId || null },
-                          signal: abortController.signal,
+                          signal,
                         },
                         {
                           poolArbiter,
@@ -1730,7 +2144,7 @@ export function createLoopEngine({
                               : { allowNativeDelegation: false };
                           })(),
                         }
-                      );
+                      ));
                       if (nativeRes.kind === 'succeeded') {
                         dispatchRes = { text: `native_delegation:${nativeRes.nativeHeadSha}`, nativeDelegation: nativeRes };
                         nativeHandled = true;
@@ -1740,7 +2154,7 @@ export function createLoopEngine({
                       // kind === 'fallback' falls through cleanly to standard Synapse dispatchVerbatim
                     }
                     if (!nativeHandled) {
-                      dispatchRes = await dispatchVerbatim({
+                      dispatchRes = await runAttempt(signal => dispatchVerbatim({
                         projectId,
                         runId,
                         nodeId,
@@ -1753,15 +2167,14 @@ export function createLoopEngine({
                         sessionId,
                         readOnly,
                         timeoutMs: node.timeoutMs,
-                        signal: abortController.signal,
+                        signal,
                         inputs: upstreamAttempts,
                         sourceSha: currentSourceSha,
-                      });
+                      }));
                     }
                   } catch (err) {
-                    if (err instanceof LoopRouteDeferredError && worktreeObj) {
-                      discardSubtaskWorktree({ projectDir, worktreePath: workingDir, subtaskBranch: worktreeObj.subtaskBranch });
-                    }
+                    // Worktree cleanup is hoisted to the attempt-level catch below so EVERY failure path
+                    // (error, timeout, cancel, deferred route) discards the unselected worktree exactly once.
                     throw err;
                   } finally {
                     if (cleanupIsolatedChecker) {
@@ -1777,6 +2190,7 @@ export function createLoopEngine({
                   const declaredSet = new Set(declaredOuts.map(o => o.path));
                   const recordedRefs = [];
                   let commitSha = null;
+                  let checkerReportRef = null;
 
                   if (node.workspace === 'worktree') {
                     try {
@@ -1846,7 +2260,9 @@ export function createLoopEngine({
                       }
                       commitSha = runGit(workingDir, ['rev-parse', 'HEAD']);
                     } catch (wtAuditErr) {
-                      discardSubtaskWorktree({ projectDir, worktreePath: workingDir, subtaskBranch: worktreeObj.subtaskBranch });
+                      const failedBranch = worktreeObj.subtaskBranch;
+                      worktreeObj = null; // discarded here; the hoisted attempt-level cleanup must not repeat it
+                      discardSubtaskWorktree({ projectDir, worktreePath: workingDir, subtaskBranch: failedBranch });
                       throw wtAuditErr;
                     }
 
@@ -1857,9 +2273,11 @@ export function createLoopEngine({
                       subtaskBranch: worktreeObj.subtaskBranch,
                       commitSha,
                     });
+                    // Ownership of this worktree passes to pendingGitWorktrees (released after staging, or by the terminal cleanup).
+                    worktreeRetained = true;
                     loopStore.recordIntegrationIntent({
                       runId, nodeId, attemptId,
-                      stagingRef: `refs/heads/synapse/loop-stage/${runId}`,
+                      stagingRef: runStagingRef(runId).stagingRef,
                       preparedCommitSha: commitSha,
                       status: 'pending_integration',
                     });
@@ -1884,41 +2302,49 @@ export function createLoopEngine({
                     const reportObj = dispatchRes?.review || dispatchRes?.json || dispatchRes;
                     const reportPath = declaredOuts[0]?.path || `${nodeId}-report.json`;
                     const reportBuf = Buffer.from(JSON.stringify(reportObj, null, 2) + '\n', 'utf8');
-                    const reportRef = loopStore.writeArtifactBytes(reportPath, reportBuf);
-                    recordedRefs.push(reportRef);
+                    checkerReportRef = loopStore.writeArtifactBytes(reportPath, reportBuf);
+                    recordedRefs.push(checkerReportRef);
+                  }
 
-                    if (node.kind === 'check' || node.kind === 'verify') {
-                      const disposition = reportObj?.disposition;
-                      const reviewedSourceSha = reportObj?.reviewedSourceSha;
-                      if (disposition !== 'approve') {
-                        finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'CHECKER_REJECTED', checkerVerdict: 'rejected' });
-                        throw new LoopError('CHECKER_REJECTED', `Checker "${nodeId}" returned disposition="${disposition}"`, { statusCode: 409 });
+                  if (node.kind === 'check' || node.kind === 'verify') {
+                    const reportObj = dispatchRes?.review || dispatchRes?.json || dispatchRes;
+                    const disposition = reportObj?.disposition;
+                    const reviewedSourceSha = reportObj?.reviewedSourceSha;
+                    if (disposition !== 'approve') {
+                      finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'CHECKER_REJECTED', checkerVerdict: 'rejected' });
+                      throw new LoopError('CHECKER_REJECTED', `Checker "${nodeId}" returned disposition="${disposition}"`, { statusCode: 409 });
+                    }
+                    const requireExplicitSha = Boolean(currentSourceSha) || (manifest.evidence?.mode === 'pr' && nodeId === manifest.evidence.checkerNodeId);
+                    if (requireExplicitSha) {
+                      if (!currentSourceSha || typeof reviewedSourceSha !== 'string' || reviewedSourceSha !== currentSourceSha) {
+                        finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'REVIEW_SHA_MISMATCH', checkerVerdict: 'sha_mismatch' });
+                        throw new LoopError('REVIEW_SHA_MISMATCH', `Checker "${nodeId}" reviewedSourceSha "${reviewedSourceSha}" != "${currentSourceSha}"`);
                       }
-                      const requireExplicitSha = Boolean(currentSourceSha) || (manifest.evidence?.mode === 'pr' && nodeId === manifest.evidence.checkerNodeId);
-                      if (requireExplicitSha) {
-                        if (!currentSourceSha || typeof reviewedSourceSha !== 'string' || reviewedSourceSha !== currentSourceSha) {
-                          finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'REVIEW_SHA_MISMATCH', checkerVerdict: 'sha_mismatch' });
-                          throw new LoopError('REVIEW_SHA_MISMATCH', `Checker "${nodeId}" reviewedSourceSha "${reviewedSourceSha}" != "${currentSourceSha}"`);
-                        }
+                    }
+                    updateAttempt({ checkerVerdict: 'approve' });
+                    if (manifest.evidence?.mode === 'pr' && nodeId === manifest.evidence.checkerNodeId) {
+                      if (!checkerReportRef) {
+                        checkerReportRef = loopStore.writeArtifactBytes(
+                          declaredOuts[0]?.path || `${nodeId}-report.json`,
+                          Buffer.from(JSON.stringify(reportObj, null, 2) + '\n', 'utf8')
+                        );
+                        recordedRefs.push(checkerReportRef);
                       }
-                      updateAttempt({ checkerVerdict: 'approve' });
-                      if (manifest.evidence?.mode === 'pr' && nodeId === manifest.evidence.checkerNodeId) {
-                        loopStore.updateRunAtomic(runId, (r) => {
-                          r._checkerReview = {
-                            nodeId,
-                            attemptId,
-                            sessionId,
-                            agentId: assignment.agentId,
-                            agentInstanceId: assignment.agentInstanceId,
-                            provider: assignment.provider,
-                            model: assignment.model,
-                            reviewedSourceSha,
-                            disposition: 'approve',
-                            report: reportRef,
-                          };
-                          return r;
-                        });
-                      }
+                      loopStore.updateRunAtomic(runId, (r) => {
+                        r._checkerReview = {
+                          nodeId,
+                          attemptId,
+                          sessionId,
+                          agentId: assignment.agentId,
+                          agentInstanceId: assignment.agentInstanceId,
+                          provider: assignment.provider,
+                          model: assignment.model,
+                          reviewedSourceSha,
+                          disposition: 'approve',
+                          report: checkerReportRef,
+                        };
+                        return r;
+                      });
                     }
                   }
 
@@ -1977,7 +2403,7 @@ export function createLoopEngine({
                       subjectSha: currentSourceSha,
                       args: anchorArgs,
                       timeoutMs: node.timeoutMs,
-                      signal: abortController.signal,
+                      signal: attemptSignal.signal,
                       loopStore,
                     });
                   } finally {
@@ -2087,7 +2513,7 @@ export function createLoopEngine({
                   }
 
                   try {
-                    const effRes = await executeEffect({
+                    const effRes = await runAttempt(signal => executeEffect({
                       runId,
                       nodeId,
                       attemptId,
@@ -2097,8 +2523,8 @@ export function createLoopEngine({
                       sideEffectKey,
                       requestDigest,
                       config: node.config || {},
-                      signal: abortController.signal,
-                    });
+                      signal,
+                    }));
                     loopStore.updateEffectReceipt(sideEffectKey, 'committed', effRes ?? { ok: true });
                     const outRef = loopStore.writeArtifactBytes(
                       (node.outputs?.[0]?.path) || `${nodeId}-result.json`,
@@ -2128,6 +2554,15 @@ export function createLoopEngine({
                   }
                 }
               } catch (attemptErr) {
+                // PR2 hoisted cleanup: this attempt did NOT hand its worktree to integration, so discard it
+                // now — before any retry — whether it errored, timed out, was cancelled, or deferred its route.
+                if (worktreeObj && !worktreeRetained) {
+                  const orphan = worktreeObj;
+                  worktreeObj = null;
+                  if (projectDir && discardSubtaskWorktree) {
+                    try { discardSubtaskWorktree({ projectDir, worktreePath: orphan.worktreePath, subtaskBranch: orphan.subtaskBranch }); } catch {}
+                  }
+                }
                 if (attemptErr instanceof LoopRouteDeferredError) {
                   finishAttempt('deferred', { errorCode: attemptErr.code });
                   throw attemptErr;
@@ -2139,7 +2574,7 @@ export function createLoopEngine({
                   const errorCode = attemptErr.code || 'EXECUTION_ERROR';
                   const evictionReason = errorCode === 'POOL_EVICTED' || errorCode === 'pool_eviction_tripped'
                     ? errorCode : classifyExitSignal(attemptErr).isExit143 ? 'exit_143' : null;
-                  finishAttempt('failed', { errorCode, ...(evictionReason ? { evictionReason } : {}) });
+                  finishAttempt((errorCode === 'RUN_CANCELLED' || cancelHub.aborted || postSnap.phase !== 'running') ? 'fenced' : 'failed', { errorCode, ...(evictionReason ? { evictionReason } : {}) });
                 }
 
                 const nonRetryable = new Set([
@@ -2164,6 +2599,8 @@ export function createLoopEngine({
                 if (nonRetryable.has(attemptErr.code) || ordinal === 2) {
                   throw attemptErr;
                 }
+              } finally {
+                attemptSignal.dispose();
               }
             }
             throw lastErr;
@@ -2175,13 +2612,20 @@ export function createLoopEngine({
               await executeSingleNode(id);
               completedNodes.add(id);
             } catch (e) {
-              if (!(e instanceof LoopRouteDeferredError) && !batchFirstErr) {
+              // PR2: only a GENUINE node failure trips the sibling batch-failure hub. Once the user-cancel
+              // hub has fired, every error is a consequence of the cancel — never a batch failure.
+              if (!(e instanceof LoopRouteDeferredError) && !cancelHub.aborted && !batchFirstErr) {
                 batchFirstErr = e;
-                abortController.abort();
+                batchFailHub.abort(e);
               }
               throw e;
             }
           }));
+
+          // PR2: a cancel (own signal or durable phase) always terminalizes as cancelled BEFORE any batch error is classified.
+          if (cancelHub.aborted || loopStore.getRun(runId).phase !== 'running') {
+            return terminalize('cancelled', 'CANCELLED');
+          }
 
           const rejected = results.find(r => r.status === 'rejected');
           if (rejected) {
@@ -2193,30 +2637,46 @@ export function createLoopEngine({
           await flushPendingGitWorktrees([...pendingGitWorktrees.keys()], null);
         }
 
+        // ── PR2 promotion fence: final cancellation check BEFORE any verification verdict or live-ref promotion ──
         const finalSnap = loopStore.getRun(runId);
-        if (abortController.signal.aborted || finalSnap.phase === 'cancelling') {
-          return failOrFlagRun('cancelled', 'CANCELLED');
+        if (cancelHub.aborted || finalSnap.phase !== 'running') {
+          return terminalize('cancelled', 'CANCELLED');
         }
 
         const declaredAnchors = manifest.anchors || [];
-        if (declaredAnchors.length === 0) {
-          return failOrFlagRun('completed_unverified', 'NO_ANCHORS_DECLARED');
-        }
-
-        const passedAnchorIds = new Set(
-          (finalSnap.anchors || [])
-            .filter(a => a.outcome === 'passed' && finalSnap.selectedAttempts?.[a.nodeId] === a.attemptId)
-            .map(a => a.anchorId)
-        );
-        for (const spec of declaredAnchors) {
-          if (!passedAnchorIds.has(spec.anchorId)) {
-            return failOrFlagRun('flagged', 'MISSING_ANCHOR_PROOF');
+        const finalSha = resolveEffectiveSourceSha(finalSnap);
+        if (declaredAnchors.length > 0) {
+          // Canonical selected-anchor set: identical to the set approveLoopRun and the UI summary hash.
+          const passedAnchorIds = new Set(
+            selectRunAnchors(finalSnap).filter(a => a.outcome === 'passed').map(a => a.anchorId)
+          );
+          for (const spec of declaredAnchors) {
+            if (!passedAnchorIds.has(spec.anchorId)) {
+              return terminalize('flagged', 'MISSING_ANCHOR_PROOF');
+            }
+          }
+          // PR2 proof integrity: every selected Anchor / designated checker proof must bind to the FINAL source
+          // SHA — a proof from an earlier SHA (before a later Git batch was staged) can never pass verification.
+          try {
+            validateFinalProofBinding(finalSnap, { finalSha, manifest });
+          } catch (bindErr) {
+            return terminalize('flagged', bindErr.code);
           }
         }
 
+        // ── PR2: the live destination ref advances ONLY now — verification passed and the run was not cancelled ──
+        await promoteStagedRun(runId, {
+          projectDir,
+          checkFence: () => !cancelHub.aborted && !batchFailHub.aborted && loopStore.getRun(runId)?.phase === 'running',
+        });
+
+        if (declaredAnchors.length === 0) {
+          return terminalize('completed_unverified', 'NO_ANCHORS_DECLARED');
+        }
+
         if (manifest.evidence?.mode === 'pr') {
-          return loopStore.updateRunAtomic(runId, (r) => {
-            if (abortController.signal.aborted || r.phase === 'cancelling') {
+          return cleanupTerminalRun(loopStore.updateRunAtomic(runId, (r) => {
+            if (cancelHub.aborted || r.phase !== 'running') {
               r.phase = 'terminal'; r.verdict = 'cancelled'; r.reasonCode = 'CANCELLED';
               r.provenance.endedAt = new Date().toISOString();
               return r;
@@ -2226,10 +2686,10 @@ export function createLoopEngine({
             r.verdict = null;
             r.reasonCode = null;
             return r;
-          });
+          }));
         }
 
-        return failOrFlagRun('passed', null);
+        return terminalize('passed', null);
       } catch (err) {
         if (err.code === 'SIMULATED_CRASH_POST_MERGE') {
           throw err;
@@ -2244,10 +2704,10 @@ export function createLoopEngine({
             return r;
           });
         }
-        for (const wt of pendingGitWorktrees.values()) {
-          if (projectDir && wt.worktreePath && existsSync(wt.worktreePath)) {
-            try { discardSubtaskWorktree({ projectDir, worktreePath: wt.worktreePath, subtaskBranch: wt.subtaskBranch }); } catch {}
-          }
+        // PR2: cancellation wins over every error classification — observed via the local cancel hub OR the
+        // durable phase fence (cross-process) — so a user cancel is never recorded as flagged/failed.
+        if (cancelHub.aborted || loopStore.getRun(runId).phase !== 'running' || err.code === 'CANCELLED' || routeDeferred) {
+          return terminalize('cancelled', 'CANCELLED');
         }
         const definitiveFailCodes = new Set([
           'ANCHOR_ASSERTION_FAILED',
@@ -2257,15 +2717,14 @@ export function createLoopEngine({
           'SYMLINK_ESCAPE',
           'PATH_ESCAPE',
         ]);
-        if (err.code === 'CANCELLED' || routeDeferred) {
-          return failOrFlagRun('cancelled', 'CANCELLED');
-        }
         if (definitiveFailCodes.has(err.code)) {
-          return failOrFlagRun('failed', err.code);
+          return terminalize('failed', err.code);
         }
-        return failOrFlagRun('flagged', err.code || 'RETRY_EXHAUSTED');
+        return terminalize('flagged', err.code || 'RETRY_EXHAUSTED');
       } finally {
-        activeAbortControllers.delete(runId);
+        runSettled = true;
+        clearInterval(cancelWatch);
+        activeCancelHubs.delete(runId);
         activeRunPromises.delete(runId);
         try { loopStore.releaseRunExecution(runId, executionOwnerToken); } catch {}
       }
@@ -2275,33 +2734,68 @@ export function createLoopEngine({
     return runPromise;
   }
 
+  /**
+   * Cancel a run durably and cleanly.
+   *  - Locally executing run: abort its cancel hub, wait for the owner to quiesce (it discards worktrees and
+   *    the run-private staging ref itself), then finalize.
+   *  - Owned by a LIVE remote process (no local promise): leave phase='cancelling' so the remote owner
+   *    observes phase !== 'running' at its next fence / cancel poll and finalizes cleanly.
+   *  - Unowned (queued, awaiting approval, or orphaned by a dead owner): finalize immediately.
+   */
   async function cancelRun(runId) {
-    const run = loopStore.getRun(runId);
-    if (!run) throw new LoopError('RUN_NOT_FOUND', `Run "${runId}" not found`, { statusCode: 404 });
-    if (run.phase === 'terminal') return run;
+    if (!loopStore.getRun(runId)) throw new LoopError('RUN_NOT_FOUND', `Run "${runId}" not found`, { statusCode: 404 });
+    const localPromise = activeRunPromises.get(runId) || null;
+    let ownedByLiveRemote = false;
+    let alreadyTerminal = null;
 
+    // Read phase, promotion claim, and remote execution_owner INSIDE the atomic immediate transaction (zero TOCTOU).
     loopStore.updateRunAtomic(runId, (r) => {
-      if (r.phase !== 'terminal') r.phase = 'cancelling';
+      if (r.phase === 'terminal') {
+        alreadyTerminal = r;
+        return r;
+      }
+      if (r._promotionClaimed) {
+        throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be cancelled mid-CAS`, { statusCode: 409 });
+      }
+      if (!localPromise && r.phase !== 'queued' && r.phase !== 'awaiting_approval') {
+        const owner = resolveExecutionOwner(runId);
+        ownedByLiveRemote = Boolean(owner)
+          && (typeof loopStore.isExecutionOwnerAlive === 'function' ? loopStore.isExecutionOwnerAlive(owner) : true);
+      }
+      r.phase = 'cancelling';
       return r;
     });
+    if (alreadyTerminal) return alreadyTerminal;
 
-    const ac = activeAbortControllers.get(runId);
-    if (ac) ac.abort();
+    const cancelHub = activeCancelHubs.get(runId);
+    if (cancelHub) cancelHub.abort(cancelledError(`Run "${runId}" cancelled`));
 
-    const p = activeRunPromises.get(runId);
-    if (p) {
-      try { await p; } catch {}
+    if (localPromise) {
+      try { await localPromise; } catch {}
+      return finalizeCancelledRun(runId);
     }
+    if (ownedByLiveRemote) {
+      return loopStore.getRun(runId);
+    }
+    return finalizeCancelledRun(runId);
+  }
 
-    return loopStore.updateRunAtomic(runId, (r) => {
+  function finalizeCancelledRun(runId) {
+    let flipped = false;
+    const finalRun = loopStore.updateRunAtomic(runId, (r) => {
       if (r.phase !== 'terminal') {
         r.phase = 'terminal';
         r.verdict = 'cancelled';
         r.reasonCode = 'CANCELLED';
         r.provenance.endedAt = new Date().toISOString();
+        flipped = true;
       }
       return r;
     });
+    if (flipped && finalRun.provenance?.source?.stagedRef) {
+      releaseRunStagingRef(runId, (typeof resolveRunContext === 'function' ? resolveRunContext(finalRun) : null)?.projectDir ?? null);
+    }
+    return finalRun;
   }
 
   return {
@@ -2312,5 +2806,6 @@ export function createLoopEngine({
     cancelRun,
     selectAttemptFenced,
     integrateGitGroup,
+    promoteStagedRun,
   };
 }

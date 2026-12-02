@@ -642,7 +642,7 @@ export class LoopStore {
       this.saveRun(next);
       return next;
     });
-    return tx();
+    return tx.immediate();
   }
 
   static _isExecutionOwnerAlive(ownerToken, isProcessAlive = null) {
@@ -699,7 +699,7 @@ export class LoopStore {
       }
       return { found: true, claimed: true, ...(reclaimedFrom ? { reclaimedFrom } : {}), run };
     });
-    return tx();
+    return tx.immediate();
   }
 
   releaseRunExecution(runId, ownerToken) {
@@ -734,7 +734,7 @@ export class LoopStore {
       }
       return run;
     });
-    return tx();
+    return tx.immediate();
   }
 
   listRuns(loopId = null) {
@@ -785,7 +785,7 @@ export class LoopStore {
         },
       };
     });
-    return tx();
+    return tx.immediate();
   }
 
   getEffectReceipt(sideEffectKey) {
@@ -856,6 +856,24 @@ export class LoopStore {
       ORDER BY created_at ASC
     `).all(loopId);
     return rows.map(r => JSON.parse(r.run_json));
+  }
+
+  listRunningRunOwners() {
+    const rows = this.db.prepare(`
+      SELECT run_id, execution_owner, run_json, updated_at FROM loop_runs
+      WHERE phase = 'running'
+      ORDER BY updated_at ASC
+    `).all();
+    return rows.map(r => ({
+      runId: r.run_id,
+      executionOwner: r.execution_owner ?? null,
+      updatedAt: r.updated_at,
+      run: JSON.parse(r.run_json),
+    }));
+  }
+
+  isExecutionOwnerAlive(ownerToken, isProcessAlive = null) {
+    return LoopStore._isExecutionOwnerAlive(ownerToken, isProcessAlive);
   }
 
   listIntegrationIntents(runId) {

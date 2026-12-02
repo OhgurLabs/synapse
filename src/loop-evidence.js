@@ -12,7 +12,7 @@ import { basename, dirname, join, relative, resolve as pathResolve, sep } from '
 import {
   GIT_SHA_RE, SHA256_RE, canonicalJson, sha256Buffer, sha256Hex,
 } from './loop-store.js';
-import { LoopError, normalizeSafeRelativePath } from './loops.js';
+import { LoopError, normalizeSafeRelativePath, selectRunAnchors, validateFinalProofBinding } from './loops.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 
@@ -89,6 +89,15 @@ export function computeAnchorSetSha256(anchors = []) {
       stderrSha256: a.stderr?.sha256 || null,
     }));
   return sha256Hex(canonicalJson(normalized));
+}
+
+/**
+ * PR2 canonical digest: the anchorSetSha256 of a run is ALWAYS computed over the run's SELECTED anchors
+ * (the exact set the evidence packet exports). The UI approval summary and approveLoopRun both call this
+ * one function, so an operator can never be shown a digest that approval then rejects (or vice versa).
+ */
+export function computeRunAnchorSetSha256(run) {
+  return computeAnchorSetSha256(selectRunAnchors(run));
 }
 
 function collectFilesStrictNoSymlinks(rootDir) {
@@ -253,9 +262,8 @@ function assembleEvidencePacket({ run, manifest, approvalEvent, writeFile, readA
     }
   }
 
-  // Export only the selected attempt's AnchorResult per declared anchor node (no duplicates)
-  const selectedAnchorResults = (run.anchors || []).filter(a => run.selectedAttempts?.[a.nodeId] === a.attemptId);
-  const packetAnchors = selectedAnchorResults.map(a => {
+  // Export only the selected attempt's AnchorResult per declared anchor node (the canonical selected set, no duplicates)
+  const packetAnchors = selectRunAnchors(run).map(a => {
     const stdoutWritten = copyNamespacedArtifact(a.stdout, `${a.nodeId}/${a.attemptId}`);
     const stderrWritten = copyNamespacedArtifact(a.stderr, `${a.nodeId}/${a.attemptId}`);
     return {
@@ -411,8 +419,8 @@ export async function approveLoopRun({
       throw new LoopError('PR_EVIDENCE_INCOMPLETE', 'Designated checker review missing or mismatched', { statusCode: 409 });
     }
     const expectedReviewSha = review?.report?.sha256 || null;
-    const selectedAnchors = (run.anchors || []).filter(a => run.selectedAttempts?.[a.nodeId] === a.attemptId);
-    const expectedAnchorSetSha = computeAnchorSetSha256(selectedAnchors);
+    // PR2: identical selected-anchor set (and digest) to the one shown in the UI approval summary.
+    const expectedAnchorSetSha = computeRunAnchorSetSha256(run);
 
     if (!expectedReviewSha || reviewSha256 !== expectedReviewSha) {
       throw new LoopError('REVIEW_DIGEST_MISMATCH', 'Approval reviewSha256 does not match checker review report digest', { statusCode: 409 });
@@ -473,6 +481,11 @@ export async function approveLoopRun({
       }
     }
 
+    // PR2 proof integrity: every selected Anchor / designated checker proof must bind to the FINAL promoted
+    // SHA of the run — a stale earlier-SHA proof can never be finalized, even if it reached awaiting_approval.
+    // (With a live repo the check above already proved liveHead === postIntegrationHeadSha === approvedSourceSha.)
+    validateFinalProofBinding(run, { finalSha: source?.postIntegrationHeadSha ?? null, manifest });
+
     // P1 #11: Validate approvalEventId reuse matches exact (runId, principalId, approvedSourceSha, reviewSha256, anchorSetSha256)!
     let approval = null;
     if (approvalEventId) {
@@ -504,6 +517,15 @@ export async function approveLoopRun({
       }
     }
 
+    // Atomically claim 'finalizing' BEFORE writing approval/PR events so a concurrent cancelRun fails closed.
+    loopStore.updateRunAtomic(runId, (r) => {
+      if (r.phase !== 'awaiting_approval' && r.phase !== 'finalizing') {
+        throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be approved/finalized from phase "${r.phase}"`, { statusCode: 409 });
+      }
+      r.phase = 'finalizing';
+      return r;
+    });
+
     if (!approval) {
       approval = loopStore.recordApprovalEvent({
         ...(approvalEventId ? { eventId: approvalEventId } : {}),
@@ -522,13 +544,6 @@ export async function approveLoopRun({
       approvedSourceSha,
       status: 'pending',
     });
-
-    if (run.phase !== 'finalizing') {
-      loopStore.updateRunAtomic(runId, (r) => {
-        r.phase = 'finalizing';
-        return r;
-      });
-    }
 
     const exported = exportEvidencePacket({
       loopStore,
@@ -642,7 +657,9 @@ export async function approveLoopRun({
     });
 
     const finalRun = loopStore.updateRunAtomic(runId, (r) => {
-      if (r.phase === 'cancelling' || r.phase === 'terminal') {
+      // PR2 durable fence: ONLY the 'finalizing' phase this transaction owns may be finalized — a cancel
+      // recorded by any process (cancelling), an already terminal run, or any other phase fails closed.
+      if (r.phase !== 'finalizing') {
         throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be finalized from phase "${r.phase}"`, { statusCode: 409 });
       }
       r.phase = 'terminal';

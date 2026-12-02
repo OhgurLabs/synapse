@@ -12,6 +12,7 @@ export function formatMcpInitSnippets({
 } = {}) {
   const base = String(serverUrl || 'http://127.0.0.1:8080').replace(/\/+$/, '');
   const mcpUrl = `${base}/mcp`;
+  const swarmMcpUrl = `${base}/mcp/swarm`;
   const authHeader = `Bearer ${tokenPlaceholder}`;
 
   const claudeSnippet = {
@@ -57,6 +58,29 @@ export function formatMcpInitSnippets({
     },
   };
 
+  const agySnippet = {
+    mcpServers: {
+      synapse: {
+        serverUrl: mcpUrl,
+        headers: {
+          Authorization: authHeader,
+        },
+      },
+      'synapse-swarm': {
+        serverUrl: swarmMcpUrl,
+        headers: {
+          Authorization: authHeader,
+        },
+      },
+    },
+  };
+
+  const grokToml = [
+    '[mcp_servers.synapse]',
+    `url = ${JSON.stringify(mcpUrl)}`,
+    `http_headers = { Authorization = ${JSON.stringify(authHeader)} }`,
+  ].join('\n');
+
   const text = [
     '=== Synapse Inbound MCP Connection Snippets (Operator Copy-Paste — Zero Bridge A) ===',
     `Endpoint: ${mcpUrl}`,
@@ -73,6 +97,12 @@ export function formatMcpInitSnippets({
     '--- oh-my-pi / omp (~/.omp/agent/mcp.json) ---',
     JSON.stringify(ompSnippet, null, 2),
     '',
+    '--- Antigravity CLI / agy (~/.gemini/config/mcp_config.json) ---',
+    JSON.stringify(agySnippet, null, 2),
+    '',
+    '--- Grok CLI (~/.grok/config.toml) ---',
+    grokToml,
+    '',
     'Note: Synapse never modifies external harness config files automatically.',
   ].join('\n');
 
@@ -83,6 +113,8 @@ export function formatMcpInitSnippets({
       codexToml,
       opencode: opencodeSnippet,
       omp: ompSnippet,
+      agy: agySnippet,
+      grokToml,
     },
     text,
   };

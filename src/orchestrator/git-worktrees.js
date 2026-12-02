@@ -28,6 +28,7 @@ const log = createLogger('git-worktrees');
 
 // Ephemeral subtask branches have a separate name from their campaign branches.
 const SUBTASK_BRANCH_RE = /^synapse\/(?:campaign-[^/]+-)?subtask-/;
+const FULL_SHA_RE = /^[0-9a-f]{40,64}$/;
 
 /**
  * Protect operator records in the maintenance, design, and audit directories
@@ -233,6 +234,8 @@ export function ensureWorktreeDirExcluded(projectDir, dirName = '.synapse-worktr
 export function createSubtaskWorktree({
   projectDir,
   campaignBranch = null,
+  baseBranch = null,
+  baseSha = null,
   subtaskId,
   attemptId,
   repoConfig = null,
@@ -270,10 +273,13 @@ export function createSubtaskWorktree({
   }
 
   const dirName = wtCfg.dirName || '.synapse-worktrees';
-  const baseBranch = campaignBranch || getCurrentBranch(projectDir) || repoConfig?.branch || 'main';
+  const legacyBase = campaignBranch || getCurrentBranch(projectDir) || repoConfig?.branch || 'main';
+  const explicitBase = baseSha || baseBranch || null;
+  const startPoint = String(explicitBase || legacyBase);
+  const pinnedSha = explicitBase !== null && FULL_SHA_RE.test(String(explicitBase)) ? String(explicitBase) : null;
   const safeAttemptDir = sanitizeToken(attemptId || `att-${Date.now()}`, 48);
   const worktreePath = assertConfinedWorktreePath(projectDir, join(projectDir, dirName, safeAttemptDir), dirName);
-  const subtaskBranch = subtaskBranchName(subtaskId, attemptId, baseBranch);
+  const subtaskBranch = subtaskBranchName(subtaskId, attemptId, legacyBase);
 
   mkdirSync(pathResolve(realpathSync(projectDir), dirName), { recursive: true });
   assertConfinedWorktreePath(projectDir, worktreePath, dirName);
@@ -289,10 +295,18 @@ export function createSubtaskWorktree({
   } catch { /* branch did not exist */ }
 
   assertConfinedWorktreePath(projectDir, worktreePath, dirName);
-  runGit(projectDir, ['worktree', 'add', '-b', subtaskBranch, worktreePath, baseBranch]);
+  runGit(projectDir, ['worktree', 'add', '-b', subtaskBranch, worktreePath, startPoint]);
+
+  const resolvedBaseSha = runGit(worktreePath, ['rev-parse', 'HEAD']);
+  if (pinnedSha && resolvedBaseSha !== pinnedSha) {
+    try { discardSubtaskWorktree({ projectDir, worktreePath, subtaskBranch, dirName }); } catch {}
+    throw new Error(
+      `Worktree HEAD ${resolvedBaseSha} does not match pinned base SHA ${pinnedSha} for subtask "${subtaskId}" attempt "${attemptId}"`
+    );
+  }
 
   log.info('Created isolated subtask worktree', {
-    projectDir, worktreePath, subtaskBranch, baseBranch, subtaskId, attemptId,
+    projectDir, worktreePath, subtaskBranch, baseBranch: startPoint, baseSha: resolvedBaseSha, subtaskId, attemptId,
   });
 
   return {
@@ -300,7 +314,8 @@ export function createSubtaskWorktree({
     workdir: worktreePath,
     worktreePath,
     subtaskBranch,
-    baseBranch,
+    baseBranch: startPoint,
+    baseSha: resolvedBaseSha,
     reason: 'created',
   };
 }

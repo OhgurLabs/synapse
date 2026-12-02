@@ -64,6 +64,8 @@ import { captureEvidencePacketSnapshot, resolveEvidencePrivatePaths, verifyEvide
 import { execFileSync as _execFileSync } from 'child_process';
 import { LoopError, validateLoopDAG } from '../loops.js';
 import { createCouncilService, CouncilError } from './council.js';
+import { createSwarmService, SwarmError } from './swarm-service.js';
+import { createSwarmMcpHandler } from './swarm-mcp.js';
 import { createCouncilStore } from './council-store.js';
 import { aggregateHealthData, setWss } from './health-aggregator.js';
 import { TRANSIENT_CATEGORIES, PERSISTENT_CATEGORIES, classifyError } from './error-classifier.js';
@@ -136,12 +138,15 @@ const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  * endpoint performs protocol-specific authentication and authorization.
  */
 export function mutationActionForRoute(method, path) {
-  if (!MUTATING_HTTP_METHODS.has(method) || path === '/mcp') return null;
+  if (!MUTATING_HTTP_METHODS.has(method) || path === '/mcp' || path === '/mcp/swarm') return null;
   if (/^\/api\/(?:project-tree\/(?:move|bulk-move)|project-groups(?:\/[^/]+)?)$/.test(path)) return 'project_layout';
   if (/^\/api\/projects\/[^/]+\/(?:lifecycle\/transitions|retire|revive)$/.test(path)) return 'project_lifecycle';
   if (/^\/api\/(?:projects\/[^/]+\/window(?:\/override)?|provider-windows(?:\/[^/]+\/override)?)$/.test(path)) return 'execution_windows';
   if (/^\/api\/provider-quotas(?:\/|$)/.test(path)) return 'provider_quota';
   if (path === '/api/config/chat') return 'chat_config';
+  if (path === '/api/config/swarm' || /^\/api\/projects\/[^/]+\/swarm-config$/.test(path)) return 'swarm_config';
+  if ((method === 'PATCH' && /^\/api\/swarms\/[^/]+$/.test(path)) || /^\/api\/swarms\/[^/]+\/close$/.test(path)) return 'swarm_admin';
+  if (/^\/api\/projects\/[^/]+\/swarms$/.test(path) || /^\/api\/swarms\/[^/]+(?:\/|$)/.test(path)) return 'swarm_peer_action';
   if (path === '/api/auth/rotate') return 'auth_token_rotate';
   if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/pause$/.test(path)) {
     return 'campaign_pause';
@@ -1986,6 +1991,45 @@ export function createHandleApi(deps) {
     },
   });
 
+  // ─── Configurable Cross-Ecosystem Swarm Coordinator ────────────
+  const swarmDataDir = stateManager?.synapseDir
+    || (stateManager?.rootDir ? join(stateManager.rootDir, '.synapse') : join(PROJECT_ROOT, '.synapse'));
+  const swarmService = deps.swarmService || createSwarmService({
+    dataDir: swarmDataDir,
+    stateManager,
+    getAgents: () => agents,
+    isAgentPaused,
+    onWakeup: async (wake) => {
+      if (typeof handleUserMessage !== 'function') return false;
+      const proj = stateManager?.getProject?.(wake.projectId);
+      if (!proj) return false;
+      if (isAgentPaused(wake.targetAgent)) return false;
+      const channel = proj?.defaultChannel || 'general';
+      const content = `@${wake.targetAgent} [Swarm ${wake.swarmId} seq=${wake.seq} from ${wake.fromActor}] ${wake.preview}\nUse swarm.status / swarm.read / swarm.post to coordinate on this swarm.`;
+      const runDispatch = () => handleUserMessage(
+        content,
+        wake.projectId,
+        channel,
+        {
+          replyTo: null,
+          mode: 'solo',
+          source: 'swarm_wakeup',
+          swarmId: wake.swarmId,
+          steer: { targetAgent: wake.targetAgent, operatorId: 'swarm' },
+        },
+        'Swarm',
+        wake.fromActor || 'swarm',
+      );
+      if (typeof queueTurn === 'function') {
+        await queueTurn(wake.projectId, channel, 'swarm', runDispatch);
+      } else {
+        await runDispatch();
+      }
+      return true;
+    },
+  });
+  queueMicrotask(() => { try { swarmService.drainPendingWakeups?.(); } catch {} });
+
   // ─── MCP Server ─────────────────────────────────────────────────
   const mcpServer = createMcpServer({
     credentialVault, stateManager, campaignManager, taskManager,
@@ -1998,6 +2042,7 @@ export function createHandleApi(deps) {
     loopService,
     councilService,
   });
+  const swarmMcp = createSwarmMcpHandler({ swarmService });
 
   // Initialize export job queue for background export processing
   let exportJobQueue = deps.exportJobQueue || null;
@@ -2501,6 +2546,163 @@ export function createHandleApi(deps) {
       return sprintRoute('provider_quota', body => requireSprintStore(providerQuotas)
         .setAutoClaim(providerId(decodeURIComponent(quotaAutoClaimMatch[1])), body));
     }
+    // ─── Configurable Cross-Ecosystem Swarm API (/api/config/swarm, /api/swarms/*) ───
+    const getSwarmIdentity = () => {
+      if (!authResult?.authenticated || !requestUserId) {
+        throw new SwarmError('Authentication required', { status: 401, code: 'UNAUTHENTICATED' });
+      }
+      const resolvedRole = policyEngine.resolveRole(requestUserId, requestUserRole);
+      if (!resolvedRole) {
+        throw new SwarmError('Role resolution failed', { status: 403, code: 'FORBIDDEN_ROLE' });
+      }
+      const principalId = (authResult?.credentialType === 'apiKey' && requestUserId.startsWith('apikey:'))
+        ? requestUserId.slice('apikey:'.length)
+        : requestUserId;
+      return {
+        principalId,
+        role: resolvedRole,
+        scopedProjectId: authResult?.scopedProjectId || null,
+      };
+    };
+    const sendSwarmErr = (err) => {
+      if (err instanceof SwarmError) {
+        json(res, { error: err.message, code: err.code, ...(err.details ? { details: err.details } : {}) }, err.status);
+      } else {
+        respondApiError(res, err, { status: 400 });
+      }
+    };
+    if (path === '/mcp/swarm' && req.method === 'GET') {
+      res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method Not Allowed: use POST for Streamable HTTP MCP' }));
+      return true;
+    }
+    if (path === '/mcp/swarm' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if (origin) {
+        let allowedOrigin = false;
+        try {
+          const parsedOrigin = new URL(origin);
+          const reqHost = String(req.headers.host || '').toLowerCase();
+          allowedOrigin = parsedOrigin.hostname === 'localhost'
+            || (reqHost && parsedOrigin.host.toLowerCase() === reqHost);
+        } catch {}
+        if (!allowedOrigin) {
+          json(res, { error: 'Forbidden origin' }, 403);
+          return true;
+        }
+      }
+      let idt;
+      try { idt = getSwarmIdentity(); } catch (err) { sendSwarmErr(err); return true; }
+      handleBody(req, res, body => {
+        try { swarmMcp.handleRawBody(body, idt, req.headers, res); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    if (path === '/api/config/swarm' && req.method === 'GET') {
+      try { json(res, swarmService.getGlobalConfig(getSwarmIdentity())); }
+      catch (err) { sendSwarmErr(err); }
+      return true;
+    }
+    if (path === '/api/config/swarm' && req.method === 'PUT') {
+      if (!requireOperatorRole('swarm_config')) return true;
+      handleBody(req, res, body => {
+        try { json(res, swarmService.updateGlobalConfig(getSwarmIdentity(), JSON.parse(body || '{}'))); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const projSwarmCfgMatch = path.match(/^\/api\/projects\/([^/]+)\/swarm-config$/);
+    if (projSwarmCfgMatch && req.method === 'GET') {
+      try { json(res, swarmService.getProjectConfig(getSwarmIdentity(), decodeURIComponent(projSwarmCfgMatch[1]))); }
+      catch (err) { sendSwarmErr(err); }
+      return true;
+    }
+    if (projSwarmCfgMatch && req.method === 'PUT') {
+      const pid = decodeURIComponent(projSwarmCfgMatch[1]);
+      if (!requireOperatorRole('swarm_config', { projectId: pid })) return true;
+      handleBody(req, res, body => {
+        try { json(res, swarmService.updateProjectConfig(getSwarmIdentity(), pid, JSON.parse(body || '{}'))); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const projSwarmsMatch = path.match(/^\/api\/projects\/([^/]+)\/swarms$/);
+    if (projSwarmsMatch && req.method === 'GET') {
+      try {
+        const statusFilter = url.searchParams.get('status') || null;
+        json(res, swarmService.listProjectSwarms(getSwarmIdentity(), decodeURIComponent(projSwarmsMatch[1]), { status: statusFilter }));
+      } catch (err) { sendSwarmErr(err); }
+      return true;
+    }
+    if (projSwarmsMatch && req.method === 'POST') {
+      const pid = decodeURIComponent(projSwarmsMatch[1]);
+      handleBody(req, res, body => {
+        try { json(res, swarmService.createSwarm(getSwarmIdentity(), pid, JSON.parse(body || '{}')), 201); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const swarmSliceActMatch = path.match(/^\/api\/swarms\/([^/]+)\/slices\/([^/]+)\/(claim|handoff|complete)$/);
+    if (swarmSliceActMatch && req.method === 'POST') {
+      const [, sid, sliceId, act] = swarmSliceActMatch;
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body || '{}');
+          const idt = getSwarmIdentity();
+          const decSid = decodeURIComponent(sid);
+          const decSlice = decodeURIComponent(sliceId);
+          const out = act === 'claim'
+            ? swarmService.claimSlice(idt, decSid, decSlice, payload)
+            : act === 'handoff'
+              ? swarmService.handoffSlice(idt, decSid, decSlice, payload)
+              : swarmService.completeSlice(idt, decSid, decSlice, payload);
+          json(res, out);
+        } catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const swarmBoardMatch = path.match(/^\/api\/swarms\/([^/]+)\/board$/);
+    if (swarmBoardMatch && req.method === 'GET') {
+      try {
+        json(res, swarmService.readBoard(getSwarmIdentity(), decodeURIComponent(swarmBoardMatch[1]), {
+          since: url.searchParams.get('since') || 0,
+          limit: url.searchParams.get('limit') || 50,
+        }));
+      } catch (err) { sendSwarmErr(err); }
+      return true;
+    }
+    if (swarmBoardMatch && req.method === 'POST') {
+      handleBody(req, res, body => {
+        try { json(res, swarmService.postBoard(getSwarmIdentity(), decodeURIComponent(swarmBoardMatch[1]), JSON.parse(body || '{}')), 201); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const swarmCloseMatch = path.match(/^\/api\/swarms\/([^/]+)\/close$/);
+    if (swarmCloseMatch && req.method === 'POST') {
+      if (!requireOperatorRole('swarm_admin')) return true;
+      handleBody(req, res, body => {
+        try { json(res, swarmService.closeSwarm(getSwarmIdentity(), decodeURIComponent(swarmCloseMatch[1]), JSON.parse(body || '{}'))); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+    const swarmDetailMatch = path.match(/^\/api\/swarms\/([^/]+)$/);
+    if (swarmDetailMatch && req.method === 'GET') {
+      try { json(res, swarmService.getSwarmStatus(getSwarmIdentity(), decodeURIComponent(swarmDetailMatch[1]))); }
+      catch (err) { sendSwarmErr(err); }
+      return true;
+    }
+    if (swarmDetailMatch && req.method === 'PATCH') {
+      if (!requireOperatorRole('swarm_admin')) return true;
+      handleBody(req, res, body => {
+        try { json(res, swarmService.updateSwarm(getSwarmIdentity(), decodeURIComponent(swarmDetailMatch[1]), JSON.parse(body || '{}'))); }
+        catch (err) { sendSwarmErr(err); }
+      });
+      return true;
+    }
+
     if (path === '/api/config/chat' && req.method === 'GET') {
       return sprintRoute('chat_config', () => readChatSettings(config), { read: true });
     }
@@ -10497,8 +10699,50 @@ export function createHandleApi(deps) {
         return true;
       }
 
+      const requestedProjectRaw = url.searchParams.get('projectId') ?? url.searchParams.get('project');
+      let causalProjectId = null;
+      if (requestedProjectRaw !== null) {
+        causalProjectId = requestedProjectRaw.trim();
+        if (!causalProjectId) {
+          json(res, { error: 'projectId must be a non-empty string' }, 400);
+          return true;
+        }
+      }
+      if (!causalProjectId && authResult?.scopedProjectId) {
+        causalProjectId = authResult.scopedProjectId;
+      }
+      if (causalProjectId) {
+        try { assertRequestProject(causalProjectId); }
+        catch (err) {
+          json(res, { error: err.message, code: err.code || 'INVALID_PROJECT_ID' }, err.statusCode || 400);
+          return true;
+        }
+        if (typeof stateManager?.getProject !== 'function' || !stateManager.getProject(causalProjectId)) {
+          json(res, { error: `Project "${causalProjectId}" not found` }, 404);
+          return true;
+        }
+      }
+
+      const maxNodesRaw = url.searchParams.get('maxNodes');
+      let causalMaxNodes;
+      if (maxNodesRaw !== null) {
+        causalMaxNodes = parseInt(maxNodesRaw, 10);
+        if (Number.isNaN(causalMaxNodes)) {
+          json(res, { error: 'maxNodes must be an integer' }, 400);
+          return true;
+        }
+        causalMaxNodes = Math.max(1, Math.min(causalMaxNodes, 500));
+      }
+
       try {
-        const subgraph = buildCausalSubgraph(correlationId, timelineStore);
+        const causalCampaignIds = causalProjectId && typeof campaignManager?.listCampaigns === 'function'
+          ? campaignManager.listCampaigns(causalProjectId).map(campaign => campaign.id)
+          : null;
+        const subgraph = buildCausalSubgraph(correlationId, timelineStore, {
+          projectId: causalProjectId,
+          campaignIds: causalCampaignIds,
+          maxNodes: causalMaxNodes,
+        });
         json(res, {
           correlationId: subgraph.correlationId,
           rootEvent: subgraph.rootEvent,
@@ -18888,7 +19132,7 @@ export function createApiServer(deps) {
         res.end(html);
         return;
       }
-      if (req.url.startsWith('/api/') || req.url === '/metrics' || req.url.startsWith('/metrics/') || req.url === '/mcp') {
+      if (req.url.startsWith('/api/') || req.url === '/metrics' || req.url.startsWith('/metrics/') || req.url === '/mcp' || req.url === '/mcp/swarm' || req.url.startsWith('/mcp/swarm?')) {
         if (handleApiRequestSafely(handleApi, req, res)) return;
       }
       res.writeHead(404);

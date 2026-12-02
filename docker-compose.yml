@@ -1,0 +1,39 @@
+services:
+  synapse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ohgurlabs/synapse:local
+    container_name: synapse
+    ports:
+      - "${SYNAPSE_PORT:-8080}:8080"
+    environment:
+      NODE_ENV: production
+      SYNAPSE_SERVER_PORT: "8080"
+      SYNAPSE_PROJECT_DIR: /data
+      # Authentication is ON by default. Set SYNAPSE_PASSWORD in .env or read the
+      # generated token from /data/.synapse/auth.json inside the synapse_data volume.
+      SYNAPSE_PASSWORD: "${SYNAPSE_PASSWORD:-}"
+      # Optional provider credentials / local model endpoints (passed through if set in host .env)
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      XAI_API_KEY: "${XAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OLLAMA_HOST: "${OLLAMA_HOST:-}"
+    volumes:
+      - synapse_data:/data
+      - synapse_workspaces:/workspaces
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  synapse_data:
+  synapse_workspaces:

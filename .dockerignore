@@ -1,7 +1,7 @@
-# Dependencies
+# Dependencies (installed cleanly in builder stage)
 node_modules/
 
-# Environment and secrets
+# Secrets & local env
 .env
 .env.*
 *.env
@@ -10,40 +10,43 @@ node_modules/
 .git/
 .gitignore
 
-# Synapse runtime data (use volume mounts instead)
-.synapse/projects/
-.synapse/snapshots/
-.synapse/*.json
-.synapse/*.jsonl
-
-# Temporary files
+# Local runtime state & scratch artifacts
+.synapse/
 tmp/
-
-# Tests
+tmp-*
 test/
+tests/
+test-*
 *.test.js
+*.test.mjs
+*.test.cjs
+*.spec.js
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+logs/
+coverage/
+.nyc_output/
+shootout*
+stress-*
+*.bak
+*.bak.*
 
-# Docker files (not needed in image)
+# Docs (except OpenAPI spec served at /api/openapi.json)
+docs/
+!docs/openapi.json
+*.md
+vault/
+UX/
+skills/
+
+# Docker & editor files
 Dockerfile
 docker-compose.yml
 .dockerignore
-
-# Documentation
-*.md
-docs/
-
-# Editor and OS artifacts
 .vscode/
 .idea/
 *.swp
 *.swo
 .DS_Store
-Thumbs.db
-
-# Logs
-*.log
-logs/
-
-# Coverage and CI artifacts
-coverage/
-.nyc_output/

@@ -43,7 +43,8 @@ export class PolicyEngine {
     if (action === 'auth_token_rotate') return isAdmin;
     return isAdmin || userRole === this.roles.OPERATOR
       || action === 'routing_recommendation'
-      || (userRole === this.roles.REVIEWER && action === 'campaign_pause');
+      || (userRole === this.roles.REVIEWER && (action === 'campaign_pause' || action === 'swarm_peer_action'))
+      || (userRole === 'agent_operator' && action === 'swarm_peer_action');
   }
 
   /** Enforce the request policy and audit denials. */

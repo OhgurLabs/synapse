@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.25] — 2026-12-02
+
+### Added
+
+- **Configurable Cross-Ecosystem Swarm API & dedicated `/mcp/swarm` Streamable HTTP MCP server**
+  (`src/orchestrator/swarm-service.js`, `src/orchestrator/swarm-mcp.js`, `docs/openapi.json`) —
+  lets heterogeneous agent harnesses (Antigravity, Codex, Grok, OpenCode, Claude, local models,
+  and external MCP peers) coordinate through one serialized board with monotonic CAS fencing
+  generations, lease TTLs, atomic shared hop budgets, argument-fingerprinted `opLog` idempotency,
+  fail-closed per-swarm ACLs, project-scoped `reviewer` RBAC, and an acknowledged transactional
+  wakeup outbox drained on startup.
+- **Reproducible Cross-Ecosystem Swarm Showcase Demo (`examples/swarm-demo/`)** — zero-dependency
+  Node 20 demo (`run-demo.mjs`) exercising `/mcp/swarm`, CAS slice ownership, stale-generation
+  fencing, hop-budget exhaustion, and deterministic verification against any live Synapse instance.
+
+### Fixed & Hardened
+
+- **Graph & Loops Engine PR 1 + PR 2 (`src/loops.js`, `src/loop-store.js`, `src/loop-service.js`,
+  `src/loop-evidence.js`, `src/scheduler.js`, `src/orchestrator/git-worktrees.js`)** —
+  - Enforced `workspace === 'read-only'` on `check`/`verify` nodes and hoisted checker `reject`
+    enforcement; rejected duplicate `anchorId` wiring at publish and enforced final-SHA proof
+    binding across canonical selected-anchor digests (`computeRunAnchorSetSha256`).
+  - Switched RMW SQLite transactions in `loop-store.js` to `tx.immediate()`; added post-claim
+    setup-error terminalization and owner-fenced `sweepStrandedRunningRuns` recovery in
+    `scheduler.js`; aligned missed-run schedule policies (`run-once-if-missed` ↔ `catch-up-one`)
+    and arm-time `resolveLoopParams` validation; fixed `lastRun` ordering (`visibleRuns.at(-1)`).
+  - Hardened cancellation & Git promotion: `phase !== 'running'` fences, split `cancelSignal` vs
+    `batchFailSignal`, cancel-raced `timeoutMs` wrapper, POSIX detached process-group
+    `SIGTERM` → `SIGKILL` anchor termination, atomic `cancelRun`/`_promotionClaimed`/`finalizing`
+    fences, and pinned `baseSha` worktree HEAD assertion.
+- **Causal Graph Traversal Isolation & Safety (`src/orchestrator/causal-graph-traversal.js`,
+  `src/orchestrator/api.js`)** — table-qualified `event_type:id` node keys with O(1) indexed
+  lookups, iterative `buildCausalTree` with cycle markers and `maxTreeDepth` continuation refs
+  (safe `JSON.stringify` even on 5,000-node chains), fail-closed project/campaign scoping, exact
+  JSON-tuple cache keys with `structuredClone` isolation, and root-first tiered queries.
+- **Containerized Synapse (`Dockerfile`, `docker-compose.yml`, `.dockerignore`)** — fixed `node:20-slim`
+  UID 1000 collision, added native build tools in builder stage (`better-sqlite3`) and `git`/`tini`
+  in runtime, kept auth enabled by default, aligned `/data` persistent volume and `/api/health`
+  healthcheck, and bundled `docs/openapi.json`.
+
 ## [0.1.0-beta.24] — 2026-12-01
 
 ### Security & Policy
