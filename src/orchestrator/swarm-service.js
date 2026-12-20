@@ -19,6 +19,13 @@
  *  4. Own-key bounded `opLog` keyed by (actor, op, opId) with argument-fingerprint
  *     conflict detection (409) + crash-durable fsync+rename persistence (fails closed
  *     on corrupt store) + acknowledged transactional wakeup outbox with startup drain.
+ *  5. Optional slice DAG (`dependsOn` / `quorumFrom`), blind write-only visibility,
+ *     immutable completion verdicts, and reusable graph templates. Dependency and
+ *     quorum gates fail closed: `ready` and claims require a reached quorum unless
+ *     `requireQuorum` is false, and only an operator may claim an unreached quorum
+ *     with `allowUnreachedQuorum`. Active blind-slice owners cannot read the board,
+ *     peer verdicts/summaries/quorum tallies (status and list), or mention-wakeup
+ *     previews. Only `role === 'operator'` bypasses blind board reads.
  */
 
 import {
@@ -28,6 +35,7 @@ import {
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
+import { principalAllowsProject, principalIsUnscoped } from './policy.js';
 
 export class SwarmError extends Error {
   constructor(message, { status = 400, code = 'SWARM_ERROR', details = null } = {}) {
@@ -60,6 +68,58 @@ const ALLOWED_PROJECT_KEYS = new Set([
 const MAX_OPLOG_PER_SLICE = 64;
 const MAX_BOARD_HISTORY = 500;
 const MAX_DELIVERED_WAKEUPS_RETAINED = 200;
+const MAX_BOARD_POST_CHARS = 16384;
+const MAX_VERDICT_CHARS = 128;
+const MAX_ROLE_TYPE_CHARS = 64;
+const MAX_STAGE_STRING_CHARS = 64;
+const VALID_SLICE_VISIBILITY = new Set(['board', 'blind']);
+const RESERVED_SLICE_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertSliceId(id) {
+  const sid = assertSafeId(id, 'sliceId');
+  if (RESERVED_SLICE_IDS.has(sid)) {
+    throw new SwarmError(`Slice id "${sid}" is reserved`, {
+      status: 400,
+      code: 'INVALID_SLICE_ID',
+      details: { sliceId: sid },
+    });
+  }
+  return sid;
+}
+
+function asNullProtoMap(obj) {
+  const out = Object.create(null);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const key of Object.getOwnPropertyNames(obj)) out[key] = obj[key];
+  return out;
+}
+
+function serializeQuorumCounts(tally) {
+  const internal = Object.create(null);
+  for (const key of [...tally.keys()].sort()) internal[key] = tally.get(key);
+  const counts = {};
+  for (const key of Object.keys(internal)) {
+    Object.defineProperty(counts, key, {
+      value: internal[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return counts;
+}
+
+function coerceCompletionText(raw, field, max) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    throw new SwarmError(`${field} must be a string`, {
+      status: 400,
+      code: 'INVALID_COMPLETION',
+      details: { field },
+    });
+  }
+  return raw.slice(0, max);
+}
 
 function atomicWriteJson(filePath, data) {
   const dir = dirname(filePath);
@@ -192,6 +252,453 @@ function recordOpReplay(slice, actor, op, opId, fingerprint, result) {
     }
   }
 }
+function unmetDependencyIds(swarm, slice) {
+  const deps = Array.isArray(slice?.dependsOn) ? slice.dependsOn : [];
+  const slices = swarm?.slices || {};
+  const unmet = [];
+  for (const id of deps) {
+    const dep = Object.hasOwn(slices, id) ? slices[id] : null;
+    if (!dep || dep.state !== 'completed') unmet.push(id);
+  }
+  return unmet;
+}
+
+function computeQuorum(swarm, slice) {
+  const ballots = Array.isArray(slice?.quorumFrom) ? slice.quorumFrom : [];
+  if (ballots.length === 0) return null;
+  const threshold = Number.isInteger(slice.quorumThreshold)
+    ? slice.quorumThreshold
+    : Math.ceil(ballots.length / 2);
+  const tally = new Map();
+  const slicesForVerdict = new Map();
+  let completedBallots = 0;
+  const slices = swarm?.slices || {};
+  for (const id of ballots) {
+    const ballot = Object.hasOwn(slices, id) ? slices[id] : null;
+    if (!ballot || ballot.state !== 'completed') continue;
+    completedBallots += 1;
+    const verdict = typeof ballot.verdict === 'string' ? ballot.verdict.trim() : '';
+    if (!verdict) continue;
+    tally.set(verdict, (tally.get(verdict) || 0) + 1);
+    if (!slicesForVerdict.has(verdict)) slicesForVerdict.set(verdict, []);
+    slicesForVerdict.get(verdict).push(id);
+  }
+  const counts = serializeQuorumCounts(tally);
+  const ranked = [...tally.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const top = ranked[0] || null;
+  const secondCount = ranked[1] ? ranked[1][1] : 0;
+  const allCompleted = completedBallots === ballots.length;
+  const winner = allCompleted && top && top[0] && top[1] >= threshold && top[1] > secondCount
+    ? top[0]
+    : null;
+  return {
+    counts,
+    totalBallots: ballots.length,
+    completedBallots,
+    threshold,
+    reached: winner !== null,
+    winner,
+    winningSlices: winner ? [...slicesForVerdict.get(winner)] : [],
+  };
+}
+
+function serializeSlice(swarm, slice, ts) {
+  const unmetDependencies = unmetDependencyIds(swarm, slice);
+  const hasQuorum = Array.isArray(slice.quorumFrom) && slice.quorumFrom.length > 0;
+  const requireQuorum = hasQuorum && slice.requireQuorum !== false;
+  const quorum = hasQuorum ? computeQuorum(swarm, slice) : null;
+  const ready = unmetDependencies.length === 0 && (!requireQuorum || quorum.reached === true);
+  const serialized = {
+    id: slice.id,
+    title: slice.title,
+    files: slice.files || [],
+    dependsOn: Array.isArray(slice.dependsOn) ? [...slice.dependsOn] : [],
+    visibility: slice.visibility === 'blind' ? 'blind' : 'board',
+    stage: slice.stage ?? null,
+    roleType: slice.roleType ?? null,
+    state: slice.state,
+    owner: slice.owner,
+    generation: slice.generation,
+    leaseExpiresAt: slice.leaseExpiresAt,
+    leaseExpired: Boolean(slice.state === 'claimed' && slice.leaseExpiresAt && Date.parse(slice.leaseExpiresAt) <= ts),
+    summary: slice.summary || null,
+    artifactRef: slice.artifactRef || null,
+    verification: slice.verification || null,
+    verdict: typeof slice.verdict === 'string' && slice.verdict ? slice.verdict : null,
+    ready,
+    unmetDependencies,
+    updatedAt: slice.updatedAt,
+  };
+  if (hasQuorum) {
+    serialized.quorumFrom = [...slice.quorumFrom];
+    serialized.quorumThreshold = Number.isInteger(slice.quorumThreshold)
+      ? slice.quorumThreshold
+      : Math.ceil(slice.quorumFrom.length / 2);
+    serialized.requireQuorum = slice.requireQuorum !== false;
+    serialized.quorum = quorum;
+  }
+  return serialized;
+}
+
+function normalizeSliceRefList(raw, field, ownerId, idSet) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new SwarmError(`${field} must be an array of slice IDs`, {
+      status: 400,
+      code: 'INVALID_SLICE',
+      details: { sliceId: ownerId, field },
+    });
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new SwarmError(`${field} entries must be non-empty slice ID strings`, {
+        status: 400,
+        code: 'INVALID_SLICE',
+        details: { sliceId: ownerId, field },
+      });
+    }
+    const id = item.trim();
+    if (id === ownerId) {
+      throw new SwarmError(`Slice "${ownerId}" cannot reference itself in ${field}`, {
+        status: 400,
+        code: 'SWARM_SELF_DEPENDENCY',
+        details: { sliceId: ownerId, field },
+      });
+    }
+    if (!idSet.has(id)) {
+      throw new SwarmError(`${field} references unknown slice "${id}"`, {
+        status: 400,
+        code: 'SWARM_UNKNOWN_DEPENDENCY',
+        details: { sliceId: ownerId, dependency: id, field },
+      });
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function mergeDependsOn(dependsOn, quorumFrom) {
+  const out = [...dependsOn];
+  const seen = new Set(out);
+  for (const id of quorumFrom) {
+    if (!seen.has(id)) {
+      out.push(id);
+      seen.add(id);
+    }
+  }
+  return out;
+}
+
+function assertDagAcyclic(ids, depsById) {
+  const indegree = new Map();
+  const dependents = new Map();
+  for (const id of ids) {
+    indegree.set(id, 0);
+    dependents.set(id, []);
+  }
+  for (const id of ids) {
+    for (const dep of depsById.get(id) || []) {
+      if (!indegree.has(dep)) {
+        throw new SwarmError(`dependsOn references unknown slice "${dep}"`, {
+          status: 400,
+          code: 'SWARM_UNKNOWN_DEPENDENCY',
+          details: { sliceId: id, dependency: dep },
+        });
+      }
+      indegree.set(id, indegree.get(id) + 1);
+      dependents.get(dep).push(id);
+    }
+  }
+  const queue = [];
+  for (const [id, deg] of indegree) {
+    if (deg === 0) queue.push(id);
+  }
+  let seen = 0;
+  while (queue.length > 0) {
+    const id = queue.shift();
+    seen += 1;
+    for (const child of dependents.get(id)) {
+      const next = indegree.get(child) - 1;
+      indegree.set(child, next);
+      if (next === 0) queue.push(child);
+    }
+  }
+  if (seen !== ids.length) {
+    throw new SwarmError('Slice dependency graph contains a cycle', {
+      status: 400,
+      code: 'SWARM_DAG_CYCLE',
+    });
+  }
+}
+
+function normalizeVisibility(raw, sliceId) {
+  if (raw === undefined || raw === null || raw === '') return 'board';
+  if (!VALID_SLICE_VISIBILITY.has(raw)) {
+    throw new SwarmError(`Slice "${sliceId}" visibility must be "board" or "blind"`, {
+      status: 400,
+      code: 'SWARM_INVALID_VISIBILITY',
+      details: { sliceId },
+    });
+  }
+  return raw;
+}
+
+function normalizeStage(raw, sliceId) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) {
+      throw new SwarmError(`Slice "${sliceId}" stage must be an integer or string`, {
+        status: 400,
+        code: 'INVALID_SLICE',
+        details: { sliceId },
+      });
+    }
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const stage = raw.trim();
+    if (!stage) return null;
+    if (stage.length > MAX_STAGE_STRING_CHARS) {
+      throw new SwarmError(`Slice "${sliceId}" stage string is too long`, {
+        status: 400,
+        code: 'INVALID_SLICE',
+        details: { sliceId },
+      });
+    }
+    return stage;
+  }
+  throw new SwarmError(`Slice "${sliceId}" stage must be an integer or string`, {
+    status: 400,
+    code: 'INVALID_SLICE',
+    details: { sliceId },
+  });
+}
+
+function normalizeRoleType(raw, sliceId) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    throw new SwarmError(`Slice "${sliceId}" roleType must be a short string`, {
+      status: 400,
+      code: 'INVALID_SLICE',
+      details: { sliceId },
+    });
+  }
+  const roleType = raw.trim();
+  if (!roleType) return null;
+  if (roleType.length > MAX_ROLE_TYPE_CHARS) {
+    throw new SwarmError(`Slice "${sliceId}" roleType must be a short string`, {
+      status: 400,
+      code: 'INVALID_SLICE',
+      details: { sliceId },
+    });
+  }
+  return roleType;
+}
+
+function resolveQuorumThreshold(raw, quorumFrom, sliceId) {
+  if (quorumFrom.length === 0) {
+    if (raw !== undefined && raw !== null) {
+      throw new SwarmError(`Slice "${sliceId}" quorumThreshold requires quorumFrom`, {
+        status: 400,
+        code: 'SWARM_INVALID_QUORUM',
+        details: { sliceId },
+      });
+    }
+    return null;
+  }
+  if (raw === undefined || raw === null) return Math.ceil(quorumFrom.length / 2);
+  if (!Number.isInteger(raw) || raw < 1 || raw > quorumFrom.length) {
+    throw new SwarmError(`Slice "${sliceId}" quorumThreshold must be a positive integer <= quorumFrom.length (${quorumFrom.length})`, {
+      status: 400,
+      code: 'SWARM_INVALID_QUORUM',
+      details: { sliceId, quorumFrom: quorumFrom.length },
+    });
+  }
+  return raw;
+}
+
+function normalizeRequireQuorum(raw, sliceId) {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw !== 'boolean') {
+    throw new SwarmError(`Slice "${sliceId}" requireQuorum must be a boolean`, {
+      status: 400,
+      code: 'SWARM_INVALID_QUORUM',
+      details: { sliceId },
+    });
+  }
+  return raw;
+}
+
+function normalizeVerdict(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new SwarmError('verdict must be a string', { status: 400, code: 'INVALID_VERDICT' });
+  }
+  const verdict = raw.trim();
+  if (!verdict) return null;
+  if (verdict.length > MAX_VERDICT_CHARS) {
+    throw new SwarmError(`verdict must be at most ${MAX_VERDICT_CHARS} characters`, {
+      status: 400,
+      code: 'INVALID_VERDICT',
+    });
+  }
+  return verdict;
+}
+
+function freezeSlice(slice) {
+  if (slice.dependsOn) Object.freeze(slice.dependsOn);
+  if (slice.quorumFrom) Object.freeze(slice.quorumFrom);
+  if (slice.files) Object.freeze(slice.files);
+  return Object.freeze(slice);
+}
+
+function freezeTemplate(tpl) {
+  for (const slice of tpl.slices) freezeSlice(slice);
+  Object.freeze(tpl.slices);
+  return Object.freeze(tpl);
+}
+
+function buildDiagnosticDagSlices() {
+  const facts = Array.from({ length: 8 }, (_, i) => ({
+    id: `fact-${i + 1}`,
+    title: `Stage-1 fact ${i + 1}`,
+    visibility: 'blind',
+    stage: 1,
+    roleType: 'fact',
+    dependsOn: [],
+    files: [],
+  }));
+  const factIds = facts.map(s => s.id);
+  const stage2 = [
+    ['steelman-1', 'steelman', 'Stage-2 steelman 1'],
+    ['steelman-2', 'steelman', 'Stage-2 steelman 2'],
+    ['auditor-1', 'auditor', 'Stage-2 auditor 1'],
+    ['auditor-2', 'auditor', 'Stage-2 auditor 2'],
+  ].map(([id, roleType, title]) => ({
+    id,
+    title,
+    visibility: 'board',
+    stage: 2,
+    roleType,
+    dependsOn: [...factIds],
+    files: [],
+  }));
+  const stage2Ids = stage2.map(s => s.id);
+  const stage3 = [1, 2].map(n => ({
+    id: `soundness-${n}`,
+    title: `Stage-3 soundness ${n}`,
+    visibility: 'board',
+    stage: 3,
+    roleType: 'soundness',
+    dependsOn: [...stage2Ids],
+    files: [],
+  }));
+  const stage3Ids = stage3.map(s => s.id);
+  const judges = [1, 2, 3].map(n => ({
+    id: `judge-${n}`,
+    title: `Stage-4 judge ${n}`,
+    visibility: 'blind',
+    stage: 4,
+    roleType: 'judge',
+    dependsOn: [...stage3Ids],
+    files: [],
+  }));
+  const merger = {
+    id: 'panel-merger',
+    title: 'Stage-5 panel merger',
+    visibility: 'board',
+    stage: 5,
+    roleType: 'merger',
+    dependsOn: [],
+    quorumFrom: judges.map(s => s.id),
+    quorumThreshold: 2,
+    files: [],
+  };
+  return [...facts, ...stage2, ...stage3, ...judges, merger];
+}
+
+function buildVerifyDagSlices() {
+  return [
+    { id: 'plan', title: 'Plan', visibility: 'board', stage: 1, roleType: 'plan', dependsOn: [], files: [] },
+    { id: 'build-a', title: 'Build A', visibility: 'board', stage: 2, roleType: 'build', dependsOn: ['plan'], files: [] },
+    { id: 'build-b', title: 'Build B', visibility: 'board', stage: 2, roleType: 'build', dependsOn: ['plan'], files: [] },
+    { id: 'verify', title: 'Verify', visibility: 'board', stage: 3, roleType: 'verify', dependsOn: ['build-a', 'build-b'], files: [] },
+    { id: 'merge', title: 'Merge', visibility: 'board', stage: 4, roleType: 'merge', dependsOn: ['verify'], files: [] },
+  ];
+}
+
+export const SWARM_TEMPLATES = Object.freeze({
+  'diagnostic-dag': freezeTemplate({
+    id: 'diagnostic-dag',
+    title: 'Diagnostic DAG',
+    description: '18-slice diagnostic panel: 8 blind stage-1 fact slices, 4 stage-2 steelman/auditor slices, 2 stage-3 soundness slices, 3 blind stage-4 judge slices, and a stage-5 panel-merger quorum gate (2 of 3).',
+    slices: buildDiagnosticDagSlices(),
+  }),
+  'build-verify-dag': freezeTemplate({
+    id: 'build-verify-dag',
+    title: 'Build-Verify DAG',
+    description: '5-slice pipeline: plan, parallel build-a and build-b, verify, then merge.',
+    slices: buildVerifyDagSlices(),
+  }),
+});
+
+export function listSwarmTemplates() {
+  return Object.values(SWARM_TEMPLATES).map(tpl => ({
+    id: tpl.id,
+    title: tpl.title,
+    description: tpl.description,
+    sliceCount: tpl.slices.length,
+    slices: tpl.slices.map(s => {
+      const quorumFrom = Array.isArray(s.quorumFrom) ? [...s.quorumFrom] : [];
+      const out = {
+        id: s.id,
+        title: s.title,
+        files: [...(s.files || [])],
+        dependsOn: mergeDependsOn([...(s.dependsOn || [])], quorumFrom),
+        visibility: s.visibility || 'board',
+        stage: s.stage ?? null,
+        roleType: s.roleType ?? null,
+      };
+      if (quorumFrom.length > 0) {
+        out.quorumFrom = quorumFrom;
+        out.quorumThreshold = s.quorumThreshold ?? Math.ceil(quorumFrom.length / 2);
+      }
+      return out;
+    }),
+  }));
+}
+
+function resolveTemplateId(payload) {
+  if (payload?.template === undefined || payload.template === null || payload.template === '') return null;
+  if (typeof payload.template !== 'string' || !payload.template.trim() || !Object.hasOwn(SWARM_TEMPLATES, payload.template.trim())) {
+    const label = typeof payload.template === 'string' ? payload.template.trim() : String(payload.template);
+    throw new SwarmError(`Unknown swarm template "${label}"`, { status: 400, code: 'SWARM_UNKNOWN_TEMPLATE' });
+  }
+  return payload.template.trim();
+}
+
+function cloneTemplateSlices(tpl) {
+  return tpl.slices.map(s => ({
+    ...s,
+    files: [...(s.files || [])],
+    dependsOn: [...(s.dependsOn || [])],
+    ...(s.quorumFrom ? { quorumFrom: [...s.quorumFrom] } : {}),
+  }));
+}
+
+function resolveCreateSlices(payload) {
+  const templateId = resolveTemplateId(payload);
+  const hasSlices = Array.isArray(payload?.slices) && payload.slices.length > 0;
+  if (!hasSlices && templateId) {
+    return { templateId, slices: cloneTemplateSlices(SWARM_TEMPLATES[templateId]) };
+  }
+  return { templateId: null, slices: Array.isArray(payload?.slices) ? payload.slices : [] };
+}
+
 
 export function createSwarmService(deps) {
   const {
@@ -211,6 +718,11 @@ export function createSwarmService(deps) {
   if (!state.swarms || typeof state.swarms !== 'object' || Array.isArray(state.swarms)) {
     throw new SwarmError(`Invalid swarm store schema at ${storePath}`, { status: 500, code: 'SWARM_STORE_CORRUPT' });
   }
+  for (const swarm of Object.values(state.swarms)) {
+    if (swarm && typeof swarm.slices === 'object' && swarm.slices) {
+      swarm.slices = asNullProtoMap(swarm.slices);
+    }
+  }
 
   function persistConfig() {
     atomicWriteJson(configPath, globalConfig);
@@ -228,7 +740,7 @@ export function createSwarmService(deps) {
   }
 
   function enforceProjectScope(identity, projectId) {
-    if (identity?.scopedProjectId && identity.scopedProjectId !== projectId) {
+    if (identity && !principalAllowsProject(identity, projectId)) {
       throw new SwarmError('Forbidden: credential is scoped to another project', { status: 403, code: 'FORBIDDEN_SCOPE' });
     }
   }
@@ -315,6 +827,33 @@ export function createSwarmService(deps) {
     return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
   }
 
+  function ownsActiveClaimedBlindSlice(swarm, principal) {
+    const actor = String(principal || '').trim();
+    if (!actor) return false;
+    for (const slice of Object.values(swarm.slices || {})) {
+      if (slice?.state === 'claimed' && slice.visibility === 'blind' && isSamePrincipal(slice.owner, actor)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function ownsClaimedBlindSlice(swarm, identity) {
+    if (identity?.role === 'operator') return false;
+    return ownsActiveClaimedBlindSlice(swarm, identity?.principalId);
+  }
+
+  function redactPeerSlice(serialized) {
+    return {
+      ...serialized,
+      summary: null,
+      verdict: null,
+      verification: null,
+      artifactRef: null,
+      quorum: null,
+    };
+  }
+
   function appendBoardMessage(swarm, { actor, speaker, text, kind = 'message', sliceId = null, mentions = [] }) {
     const seq = (swarm.nextSeq || 1);
     swarm.nextSeq = seq + 1;
@@ -326,7 +865,7 @@ export function createSwarmService(deps) {
       kind,
       sliceId,
       mentions,
-      text: String(text || '').slice(0, 8000),
+      text: String(text || '').slice(0, MAX_BOARD_POST_CHARS),
     };
     swarm.board.push(entry);
     if (swarm.board.length > MAX_BOARD_HISTORY) {
@@ -442,7 +981,7 @@ export function createSwarmService(deps) {
     }
   }
 
-  function formatSwarmSummary(swarm) {
+  function serializeSwarm(swarm, identity = null) {
     const liveAgents = getAgents() || {};
     const rosterStatus = (swarm.roster || []).map(id => ({
       id,
@@ -453,19 +992,13 @@ export function createSwarmService(deps) {
       paused: Boolean(isAgentPaused(id)),
     }));
     const ts = now();
-    const slices = Object.values(swarm.slices || {}).map(s => ({
-      id: s.id,
-      title: s.title,
-      files: s.files || [],
-      state: s.state,
-      owner: s.owner,
-      generation: s.generation,
-      leaseExpiresAt: s.leaseExpiresAt,
-      leaseExpired: Boolean(s.state === 'claimed' && s.leaseExpiresAt && Date.parse(s.leaseExpiresAt) <= ts),
-      summary: s.summary || null,
-      artifactRef: s.artifactRef || null,
-      updatedAt: s.updatedAt,
-    }));
+    let slices = Object.values(swarm.slices || {}).map(s => serializeSlice(swarm, s, ts));
+    if (identity && !isOperator(identity) && ownsClaimedBlindSlice(swarm, identity)) {
+      const actor = identity.principalId;
+      slices = slices.map((serialized) => (
+        isSamePrincipal(serialized.owner, actor) ? serialized : redactPeerSlice(serialized)
+      ));
+    }
     return {
       id: swarm.id,
       projectId: swarm.projectId,
@@ -483,6 +1016,7 @@ export function createSwarmService(deps) {
       maxMentionsPerPost: swarm.maxMentionsPerPost,
       defaultLeaseSec: swarm.defaultLeaseSec,
       latestSeq: (swarm.nextSeq || 1) - 1,
+      template: swarm.template || null,
       slices,
     };
   }
@@ -490,14 +1024,14 @@ export function createSwarmService(deps) {
   // ─── Config API ───────────────────────────────────────────────────────────
 
   function getGlobalConfig(identity) {
-    if (identity?.scopedProjectId) {
+    if (identity && !principalIsUnscoped(identity)) {
       throw new SwarmError('Forbidden: global swarm config requires an unscoped credential', { status: 403, code: 'FORBIDDEN_SCOPE' });
     }
     return { ...globalConfig };
   }
 
   function updateGlobalConfig(identity, patch) {
-    if (identity?.scopedProjectId || !isOperator(identity)) {
+    if ((identity && !principalIsUnscoped(identity)) || !isOperator(identity)) {
       throw new SwarmError('Forbidden: updating global swarm config requires an unscoped operator credential', { status: 403, code: 'FORBIDDEN_ROLE' });
     }
     const clean = validateConfigPatch(patch, ALLOWED_GLOBAL_KEYS);
@@ -537,7 +1071,7 @@ export function createSwarmService(deps) {
     let items = Object.values(state.swarms).filter(s => s.projectId === pid && isActorInSwarmAcl(s, identity));
     if (status) items = items.filter(s => s.status === status);
     items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    return { projectId: pid, swarms: items.map(formatSwarmSummary) };
+    return { projectId: pid, swarms: items.map((swarm) => serializeSwarm(swarm, identity)) };
   }
 
   function getActiveSwarmForProject(identity, projectId) {
@@ -600,33 +1134,58 @@ export function createSwarmService(deps) {
       maxHops = payload.maxHops;
     }
 
-    const slicesObj = {};
-    const rawSlices = Array.isArray(payload.slices) ? payload.slices : [];
+    const { templateId, slices: rawSlices } = resolveCreateSlices(payload);
     if (rawSlices.length > 64) {
       throw new SwarmError('At most 64 slices allowed per swarm', { status: 400, code: 'TOO_MANY_SLICES' });
     }
     const createdIso = new Date(now()).toISOString();
+    const prepared = [];
+    const idSet = new Set();
     for (let i = 0; i < rawSlices.length; i++) {
       const s = rawSlices[i];
-      if (!s || typeof s !== 'object') throw new SwarmError(`Invalid slice at index ${i}`, { status: 400, code: 'INVALID_SLICE' });
-      const sid = assertSafeId(String(s.id || `slice-${i + 1}`), 'sliceId');
-      if (Object.hasOwn(slicesObj, sid)) throw new SwarmError(`Duplicate slice id "${sid}"`, { status: 400, code: 'DUPLICATE_SLICE' });
-      const title = String(s.title || sid).trim().slice(0, 200);
-      const files = Array.isArray(s.files) ? s.files.filter(f => typeof f === 'string' && f.trim()).slice(0, 50) : [];
-      slicesObj[sid] = {
-        id: sid,
-        title,
-        files,
+      if (!s || typeof s !== 'object' || Array.isArray(s)) throw new SwarmError(`Invalid slice at index ${i}`, { status: 400, code: 'INVALID_SLICE' });
+      const sid = assertSliceId(String(s.id || `slice-${i + 1}`));
+      if (idSet.has(sid)) throw new SwarmError(`Duplicate slice id "${sid}"`, { status: 400, code: 'DUPLICATE_SLICE' });
+      idSet.add(sid);
+      prepared.push({
+        raw: s,
+        sid,
+        title: String(s.title || sid).trim().slice(0, 200),
+        files: Array.isArray(s.files) ? s.files.filter(f => typeof f === 'string' && f.trim()).slice(0, 50) : [],
+        visibility: normalizeVisibility(s.visibility, sid),
+        stage: normalizeStage(s.stage, sid),
+        roleType: normalizeRoleType(s.roleType, sid),
+      });
+    }
+    const depsById = new Map();
+    const slicesObj = Object.create(null);
+    for (const p of prepared) {
+      const quorumFrom = normalizeSliceRefList(p.raw.quorumFrom, 'quorumFrom', p.sid, idSet);
+      const dependsOn = mergeDependsOn(normalizeSliceRefList(p.raw.dependsOn, 'dependsOn', p.sid, idSet), quorumFrom);
+      depsById.set(p.sid, dependsOn);
+      slicesObj[p.sid] = {
+        id: p.sid,
+        title: p.title,
+        files: p.files,
+        dependsOn,
+        visibility: p.visibility,
+        stage: p.stage,
+        roleType: p.roleType,
+        quorumFrom: quorumFrom.length > 0 ? quorumFrom : null,
+        quorumThreshold: resolveQuorumThreshold(p.raw.quorumThreshold, quorumFrom, p.sid),
+        requireQuorum: normalizeRequireQuorum(p.raw.requireQuorum, p.sid),
         state: 'open',
         owner: null,
         generation: 0,
         leaseExpiresAt: null,
         summary: null,
         artifactRef: null,
+        verdict: null,
         opLog: {},
         updatedAt: createdIso,
       };
     }
+    assertDagAcyclic([...idSet], depsById);
 
     const swarmId = `swarm_${now()}_${randomBytes(4).toString('hex')}`;
     const swarm = {
@@ -646,6 +1205,7 @@ export function createSwarmService(deps) {
       defaultLeaseSec: Math.max(30, cfg.defaultLeaseSec),
       nextSeq: 1,
       slices: slicesObj,
+      template: templateId,
       board: [],
       pendingWakeups: [],
     };
@@ -659,13 +1219,13 @@ export function createSwarmService(deps) {
 
     state.swarms[swarmId] = swarm;
     persistState();
-    return formatSwarmSummary(swarm);
+    return serializeSwarm(swarm, identity);
   }
 
   function getSwarmStatus(identity, swarmId) {
     const swarm = getSwarmRecord(swarmId, identity);
     assertActorAllowed(swarm, identity, { write: false });
-    return formatSwarmSummary(swarm);
+    return serializeSwarm(swarm, identity);
   }
 
   function updateSwarm(identity, swarmId, patch = {}) {
@@ -707,7 +1267,7 @@ export function createSwarmService(deps) {
     swarm.maxHops = nextMaxHops;
     swarm.updatedAt = new Date(now()).toISOString();
     persistState();
-    return formatSwarmSummary(swarm);
+    return serializeSwarm(swarm, identity);
   }
 
   function closeSwarm(identity, swarmId, { status = 'completed', summary = '' } = {}) {
@@ -722,7 +1282,7 @@ export function createSwarmService(deps) {
       text: summary ? `Swarm ${finalStatus}: ${String(summary).slice(0, 1000)}` : `Swarm ${finalStatus}.`,
     });
     persistState();
-    return formatSwarmSummary(swarm);
+    return serializeSwarm(swarm, identity);
   }
 
   // ─── Board API ────────────────────────────────────────────────────────────
@@ -730,6 +1290,12 @@ export function createSwarmService(deps) {
   function readBoard(identity, swarmId, { since = 0, limit = 50 } = {}) {
     const swarm = getSwarmRecord(swarmId, identity);
     assertActorAllowed(swarm, identity, { write: false });
+    if (ownsClaimedBlindSlice(swarm, identity)) {
+      throw new SwarmError('Blind slice owners cannot read the swarm board while a blind slice is claimed', {
+        status: 403,
+        code: 'SWARM_BLIND_SLICE_READ_DENIED',
+      });
+    }
     const sinceNum = Number.isFinite(Number(since)) ? Math.max(0, Math.floor(Number(since))) : 0;
     const lim = Number.isFinite(Number(limit)) ? Math.min(200, Math.max(1, Math.floor(Number(limit)))) : 50;
     const messages = swarm.board.filter(m => m.seq > sinceNum).slice(0, lim);
@@ -753,6 +1319,13 @@ export function createSwarmService(deps) {
     const actor = getActorId(identity);
     const text = String(payload.text || '').trim();
     if (!text) throw new SwarmError('text is required', { status: 400, code: 'INVALID_TEXT' });
+    if (text.length > MAX_BOARD_POST_CHARS) {
+      throw new SwarmError(`text exceeds ${MAX_BOARD_POST_CHARS} characters`, {
+        status: 400,
+        code: 'TEXT_TOO_LONG',
+        details: { maxChars: MAX_BOARD_POST_CHARS, length: text.length },
+      });
+    }
 
     const explicitMentions = Array.isArray(payload.mentions)
       ? payload.mentions.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().replace(/^@/, '').toLowerCase())
@@ -783,7 +1356,14 @@ export function createSwarmService(deps) {
       mentions,
       text,
     });
-    const wakeups = enqueueWakeups(swarm, wakeTargets, entry.seq, actor, text);
+    // Active blind-slice owners must not receive board text via mention wakeup previews.
+    const wakeups = enqueueWakeups(
+      swarm,
+      wakeTargets.filter((target) => !ownsActiveClaimedBlindSlice(swarm, target)),
+      entry.seq,
+      actor,
+      text,
+    );
     swarm.updatedAt = entry.at;
     persistState();
     dispatchOutboxBestEffort(swarm);
@@ -800,7 +1380,7 @@ export function createSwarmService(deps) {
   // ─── Slice CAS Operations (Claim / Handoff / Complete) ────────────────────
 
   function getSlice(swarm, sliceId) {
-    const sid = assertSafeId(sliceId, 'sliceId');
+    const sid = assertSliceId(sliceId);
     const slice = Object.hasOwn(swarm.slices, sid) ? swarm.slices[sid] : null;
     if (!slice) throw new SwarmError(`Slice "${sid}" not found in swarm "${swarm.id}"`, { status: 404, code: 'SLICE_NOT_FOUND' });
     return slice;
@@ -822,6 +1402,28 @@ export function createSwarmService(deps) {
 
     if (slice.state === 'completed') {
       throw new SwarmError(`Slice "${slice.id}" is already completed (terminal)`, { status: 409, code: 'SLICE_COMPLETED' });
+    }
+
+    const unmetDependencies = unmetDependencyIds(swarm, slice);
+    if (unmetDependencies.length > 0) {
+      throw new SwarmError(`Slice "${slice.id}" has unmet dependencies: ${unmetDependencies.join(', ')}`, {
+        status: 409,
+        code: 'SWARM_DEPENDENCY_UNMET',
+        details: { unmetDependencies },
+      });
+    }
+
+    if (Array.isArray(slice.quorumFrom) && slice.quorumFrom.length > 0 && slice.requireQuorum !== false) {
+      const quorum = computeQuorum(swarm, slice);
+      if (!quorum || quorum.reached !== true) {
+        if (!(isOperator(identity) && payload.allowUnreachedQuorum === true)) {
+          throw new SwarmError(`Slice "${slice.id}" quorum has not been reached`, {
+            status: 409,
+            code: 'SWARM_QUORUM_UNREACHED',
+            details: { quorum },
+          });
+        }
+      }
     }
 
     const expectedGen = payload.expectedGeneration;
@@ -873,6 +1475,7 @@ export function createSwarmService(deps) {
       text: `Slice "${slice.id}" ${action} by ${actor} (gen=${slice.generation}, lease until ${leaseExpiresAt})`,
     });
 
+    const serialized = serializeSlice(swarm, slice, ts);
     const result = {
       ok: true,
       action,
@@ -882,6 +1485,9 @@ export function createSwarmService(deps) {
       generation: slice.generation,
       leaseExpiresAt: slice.leaseExpiresAt,
       seq: boardEvent.seq,
+      ready: serialized.ready,
+      unmetDependencies: serialized.unmetDependencies,
+      ...(serialized.quorum ? { quorum: serialized.quorum } : {}),
     };
     recordOpReplay(slice, actor, 'claim', opId, fp, result);
     persistState();
@@ -994,7 +1600,13 @@ export function createSwarmService(deps) {
     const actor = getActorId(identity);
     const slice = getSlice(swarm, sliceId);
     const opId = payload.opId ? String(payload.opId).slice(0, 128) : null;
-    const fp = opFingerprint({ expectedGeneration: payload.expectedGeneration ?? null, summary: payload.summary ?? null });
+    const summaryText = coerceCompletionText(payload.summary, 'summary', 2000);
+    const artifactText = coerceCompletionText(payload.artifactRef, 'artifactRef', 500);
+    const verificationText = coerceCompletionText(payload.verification, 'verification', 2000);
+    const verdict = normalizeVerdict(payload.verdict);
+    const fpFields = { expectedGeneration: payload.expectedGeneration ?? null, summary: payload.summary ?? null };
+    if (verdict) fpFields.verdict = verdict;
+    const fp = opFingerprint(fpFields);
     const replay = checkOpReplay(slice, actor, 'complete', opId, fp);
     if (replay) return replay;
 
@@ -1019,22 +1631,27 @@ export function createSwarmService(deps) {
       });
     }
 
+    const summaryValue = summaryText || 'Completed';
+    const artifactValue = artifactText || slice.artifactRef;
+    const verificationValue = verificationText || null;
     const iso = new Date(ts).toISOString();
     slice.state = 'completed';
     slice.generation += 1;
     slice.leaseExpiresAt = null;
-    slice.summary = payload.summary ? String(payload.summary).slice(0, 2000) : 'Completed';
-    slice.artifactRef = payload.artifactRef ? String(payload.artifactRef).slice(0, 500) : slice.artifactRef;
-    slice.verification = payload.verification ? String(payload.verification).slice(0, 2000) : null;
+    slice.summary = summaryValue;
+    slice.artifactRef = artifactValue;
+    slice.verification = verificationValue;
+    slice.verdict = verdict;
     slice.updatedAt = iso;
     swarm.updatedAt = iso;
 
+    const completionText = `Slice "${slice.id}" completed by ${actor} (gen=${slice.generation}): ${slice.summary}${verdict ? ` [verdict=${verdict}]` : ''}`;
     const boardEvent = appendBoardMessage(swarm, {
       actor,
       speaker: resolveSpeaker(identity, actor, payload.speaker),
       kind: 'slice_completed',
       sliceId: slice.id,
-      text: `Slice "${slice.id}" completed by ${actor} (gen=${slice.generation}): ${slice.summary}`,
+      text: completionText,
     });
 
     const result = {
@@ -1045,6 +1662,7 @@ export function createSwarmService(deps) {
       owner: slice.owner,
       generation: slice.generation,
       seq: boardEvent.seq,
+      verdict: slice.verdict,
     };
     recordOpReplay(slice, actor, 'complete', opId, fp, result);
     persistState();
@@ -1068,5 +1686,6 @@ export function createSwarmService(deps) {
     handoffSlice,
     completeSlice,
     drainPendingWakeups,
+    listSwarmTemplates,
   };
 }

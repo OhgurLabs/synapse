@@ -469,11 +469,29 @@ export function createStrategistSystem(deps) {
     });
     if (deferredDueSoon) return;
 
+    // A failed task is salvageable only while its campaign is running. Parked
+    // campaigns (paused, awaiting_approval, completed, ...) hold their work on
+    // purpose; requeueing it produced zombie `executing` rows after a restart.
+    // Fail closed: if campaign state could not be read, every owner would look
+    // missing and parked work would be swept. Skip the sweep entirely.
+    const campaignData = campaignManager.load(projectId);
+    if (!campaignData || campaignData._loadFailed === true || !Array.isArray(campaignData.campaigns)) {
+      log.warn('Backlog sweep skipped: campaign state could not be read', { projectId });
+      return;
+    }
+    const campaignStatuses = new Map();
     const activeMilestoneTaskIds = new Set();
-    for (const c of campaignManager.listCampaigns(projectId, 'active')) {
+    for (const c of campaignData.campaigns) {
+      campaignStatuses.set(c.id, c.status);
+      if (c.status !== 'active') continue;
       const ms = c.milestones?.find(m => m.status === 'active');
       for (const taskId of (ms?.tasks || [])) activeMilestoneTaskIds.add(taskId);
     }
+    // A task with a campaignId is campaignless-orphan work only when the
+    // owner is absent from a healthy read. A present owner is swept only on
+    // an explicit `active` status; undefined/unknown status parks the task.
+    const ownedByParkedCampaign = t =>
+      Boolean(t.campaignId) && campaignStatuses.has(t.campaignId) && campaignStatuses.get(t.campaignId) !== 'active';
 
     // Hard stop: a backlog task gets at most MAX_BACKLOG_RETRIES idle-time
     // salvage attempts. The counter persists on the task (backlogRetryCount)
@@ -482,6 +500,7 @@ export function createStrategistSystem(deps) {
     const failedBacklog = allTasks.filter(t =>
       t.status === 'failed' &&
       !activeMilestoneTaskIds.has(t.id) &&
+      !ownedByParkedCampaign(t) &&
       !t.subtasks?.some(st => st.meta?.verbatim === true) &&
       (t.backlogRetryCount || backlogRetryCounts.get(t.id) || 0) < MAX_BACKLOG_RETRIES
     );
@@ -1387,6 +1406,10 @@ export function createStrategistSystem(deps) {
 
   /** Periodic tick — catches edge cases the event-driven triggers miss. */
   async function strategistTick() {
+    if (deps.drainController?.isDraining?.()) {
+      log.info('Drain mode: skipping strategist tick — no new tasks or campaigns');
+      return;
+    }
     if (strategistRunning) return;
     strategistRunning = true;
     try {

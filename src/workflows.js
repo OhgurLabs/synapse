@@ -15,7 +15,7 @@
 // Persistence: CAS-protected workflows.json per project (same pattern as tasks/campaigns/triggers).
 // Execution: createWorkflowLoop() subscribes to task:completed events and advances runs.
 
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync } from 'fs';
 import { dirname, resolve } from 'path';
 import http from 'http';
@@ -24,6 +24,9 @@ import { createLogger } from './logger.js';
 import { computeBackoffWithJitter } from './utils/backoff.js';
 import { createCheckpoint, restoreCheckpoint, cleanupCheckpoint } from './filesystem-checkpoint.js';
 import { detectDangerousCommands, formatForCheckpoint, createDangerousCommandProposal, createDangerousCommandCheckpoint, checkAllowlist } from './dangerous-command-detector.js';
+import {
+  canonicalExactCallPayload, computeExactCallHash, createFrozenConsent, createMemoryConsumeStore, verifyAndConsumeExactCallConsent,
+} from './exact-call-consent.js';
 
 const log = createLogger('workflows');
 
@@ -528,6 +531,192 @@ export function createWorkflowLoop(deps) {
     return result;
   }
 
+  // --- Exact-call consent (Phase 4.3) ---------------------------------------
+  // With `deps.exactCallConsent` supplied, every governance-gated dispatch freezes the exact call
+  // before the review and, once approved, reloads the run/node and consumes a matching
+  // operator-bound consent right before dispatch. Anything else dispatches nothing.
+  const exactCallConsent = deps.exactCallConsent && deps.exactCallConsent.enabled !== false ? deps.exactCallConsent : null;
+  const consumeStore = exactCallConsent?.consumeStore ?? createMemoryConsumeStore();
+  const CONSENT_TTL_MS = exactCallConsent?.consentTtlMs ?? 300000;
+  const GOVERNANCE_APPROVAL_TIMEOUT_MS = config.workflows?.governanceApprovalTimeoutMs ?? 300000;
+  const sha256Text = (text) => createHash('sha256').update(text).digest('hex');
+
+  // --- Governance approval waits ------------------------------------------------
+  // A review is opened for ONE execution attempt of ONE node. The attempt's wait is closed when that
+  // attempt ends (node timeout, failure, cancellation, or a newer attempt replacing it), and every
+  // gate re-checks it AFTER the decision arrives: a decision for an attempt that already ended
+  // consumes nothing, dispatches nothing and writes nothing.
+  const approvalWaits = new Map();
+  const waitKey = (projectId, runId, nodeId) => `${projectId}:${runId}:${nodeId}`;
+  function openApprovalWait(projectId, run, node) {
+    const key = waitKey(projectId, run.id, node.id);
+    const previous = approvalWaits.get(key);
+    if (previous) previous.live = false;
+    const wait = { projectId, runId: run.id, workflowId: run.workflowId, nodeId: node.id, attemptId: randomUUID(), live: true };
+    approvalWaits.set(key, wait);
+    return wait;
+  }
+  function closeApprovalWait(wait) {
+    if (!wait.live) return;
+    wait.live = false;
+    const key = waitKey(wait.projectId, wait.runId, wait.nodeId);
+    if (approvalWaits.get(key) === wait) approvalWaits.delete(key);
+  }
+  /** The attempt that opened `wait` is still the one parked under review: same attempt, run still running, node still waiting. */
+  function approvalAttemptLive(wait) {
+    if (!wait.live || approvalWaits.get(waitKey(wait.projectId, wait.runId, wait.nodeId)) !== wait) return false;
+    const run = workflowManager.getRun(wait.projectId, wait.runId);
+    if (!run || run.status !== 'running') return false;
+    return run.nodeStates[wait.nodeId]?.status === 'running';
+  }
+
+  /** The dispatch values of a node, resolved ONCE: what is scanned, frozen, reviewed and dispatched. */
+  function resolveNodeCall(projectId, node, runContext) {
+    const cfg = node.config || {};
+    const resolve = (template) => resolveAll(projectId, template, runContext);
+    switch (node.type) {
+      case 'task': {
+        const title = resolve(cfg.title || node.title);
+        return {
+          channel: cfg.channel || 'general', title,
+          description: cfg.description ? resolve(cfg.description) : title,
+          doneCriteria: cfg.doneCriteria || null,
+        };
+      }
+      case 'http': {
+        const method = (cfg.method || 'GET').toUpperCase();
+        const headers = {};
+        for (const [k, v] of Object.entries(cfg.headers || {})) headers[k] = resolve(String(v));
+        let body = null;
+        if (cfg.body && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+          body = typeof cfg.body === 'string' ? resolve(cfg.body) : resolve(JSON.stringify(cfg.body));
+          if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/json';
+        }
+        return { method, url: resolve(cfg.url || ''), headers, body };
+      }
+      case 'action':
+        return { action: resolve(cfg.action || ''), payload: cfg.payload ? resolve(JSON.stringify(cfg.payload)) : '{}' };
+      default:
+        return { command: resolve(cfg.command || ''), args: cfg.args };
+    }
+  }
+
+  /**
+   * Exact-call descriptor of a governance-gated dispatch: the complete redacted call, frozen BEFORE
+   * the review is published. Environment values are per-key digests; a bodyless HTTP call (e.g. GET)
+   * carries no body element at all, a body is present as one `body:`-prefixed element, so absence is
+   * part of the identity. Task criteria and channel are part of the call.
+   */
+  function exactCallDescriptorFor(projectId, run, node, detection, subjectId, call) {
+    const project = stateManager.getProject(projectId);
+    let operation;
+    let args;
+    let executable;
+    switch (node.type) {
+      case 'task':
+        operation = 'task.create';
+        args = [call.title, call.description, call.doneCriteria ?? '', call.channel];
+        executable = 'task';
+        break;
+      case 'http':
+        operation = `http.${call.method}`;
+        args = [call.url, JSON.stringify(call.headers), ...(call.body === null ? [] : [`body:${call.body}`])];
+        executable = 'http';
+        break;
+      case 'action':
+        operation = call.action;
+        args = [call.payload];
+        executable = operation;
+        break;
+      default:
+        operation = call.command;
+        args = call.args;
+        executable = call.command.trim().split(/\s+/)[0] || call.command;
+    }
+    return canonicalExactCallPayload({
+      projectId,
+      subjectId,
+      subjectVersion: run.id,
+      target: `${node.type}:${node.id}`,
+      cwd: project ? project.projectDir : process.cwd(),
+      env: exactCallConsent?.getExecutionEnvironment ? exactCallConsent.getExecutionEnvironment(projectId) : process.env,
+      operation,
+      args,
+      executableDigest: sha256Text(executable),
+      secretVersionRefs: [],
+      observedSha: sha256Text(JSON.stringify({ risk: detection.risk, matches: (detection.matches || []).map(m => m.matched) })),
+    });
+  }
+
+  /** Freeze the call an operator will review: the resolved dispatch values and their descriptor. */
+  function planGovernedCall(projectId, run, node, runContext, detection, attempt) {
+    const call = resolveNodeCall(projectId, node, runContext);
+    const descriptor = exactCallDescriptorFor(projectId, run, node, detection, `${run.id}:${node.id}:${attempt.attemptId}`, call);
+    return { call, descriptor, exactCallHash: computeExactCallHash(descriptor) };
+  }
+
+  /** Freeze the approved exact call into a single-use, operator-bound consent. */
+  function mintGovernanceConsent(descriptor, operatorId) {
+    try {
+      return { ok: true, consent: createFrozenConsent({ descriptor, operatorId, expiresAt: Date.now() + CONSENT_TTL_MS }) };
+    } catch (err) {
+      log.warn('Dangerous command governance approval is not bound to an operator — denying', { projectId: descriptor.projectId, subjectId: descriptor.subjectId, code: err.code });
+      return { ok: false, code: err.code };
+    }
+  }
+
+  /**
+   * One denial, one announcement: the node fails with the reason and exactly ONE
+   * `workflow:node:dangerous_command_rejected` event is emitted for the decision.
+   */
+  function denyGovernedDispatch(attempt, node, proposalId, code, message, verdict = {}) {
+    const { projectId, runId, nodeId } = attempt;
+    const errorMsg = `Dangerous command not dispatched: ${code} — ${message} (proposal: ${proposalId})`;
+    log.warn('Dangerous command denied after approval — the approved call is not the verified call', { projectId, runId, nodeId, proposalId, code });
+    workflowManager.updateNodeStatus(projectId, runId, nodeId, 'failed', null, errorMsg);
+    events.emit('workflow:node:dangerous_command_rejected', {
+      projectId, runId, workflowId: attempt.workflowId, nodeId,
+      proposalId, reason: 'exact_call_consent', consentCode: code,
+      expected: verdict.expected ?? null, actual: verdict.actual ?? null,
+    });
+    return { denied: errorMsg, code };
+  }
+
+  /**
+   * Immediately before a governance-approved dispatch: confirm the attempt that was reviewed is
+   * still the live one, rebuild the LIVE descriptor from the reloaded run and node, verify and
+   * consume the consent. The consent is touched only after the attempt check, so a decision that
+   * arrives after the attempt ended (timeout, cancellation, superseded by a retry) consumes
+   * nothing, dispatches nothing and leaves the terminal state untouched. On any mismatch the node
+   * is failed and the denial is announced once.
+   */
+  function consumeExactCallBeforeDispatch(attempt, node, plan, detection, proposalId, consent) {
+    const { projectId, runId, nodeId } = attempt;
+    const stillWaiting = approvalAttemptLive(attempt);
+    const freshRun = stillWaiting ? workflowManager.getRun(projectId, runId) : null;
+    const freshNode = freshRun && workflowManager.getWorkflow(projectId, freshRun.workflowId)?.nodes.find(n => n.id === nodeId);
+    let live = null;
+    if (freshNode) {
+      try {
+        live = exactCallDescriptorFor(projectId, freshRun, freshNode, detection, plan.descriptor.subjectId, resolveNodeCall(projectId, freshNode, freshRun.context || {}));
+      } catch {
+        live = null;
+      }
+    }
+    const verdict = live
+      ? verifyAndConsumeExactCallConsent(consent, live, { consumeStore, now: exactCallConsent.now?.() })
+      : { ok: false, code: 'EXACT_CALL_HASH_MISMATCH', message: 'the run or node under review no longer matches the reviewed attempt' };
+    if (!verdict.ok) return denyGovernedDispatch(attempt, node, proposalId, verdict.code, verdict.message, verdict);
+    log.info('Exact-call consent consumed — dispatching the reviewed command', {
+      projectId, runId, nodeId, proposalId, exactCallHash: verdict.exactCallHash, operatorId: verdict.operatorId,
+    });
+    events.emit('workflow:node:exact_call_consumed', {
+      projectId, runId, workflowId: freshRun.workflowId, nodeId,
+      proposalId, exactCallHash: verdict.exactCallHash, operatorId: verdict.operatorId, nonce: verdict.nonce,
+    });
+    return { denied: null };
+  }
+
   /**
    * Load and check dangerous command allowlist.
    * Returns true if the detected command is allowlisted.
@@ -598,11 +787,12 @@ export function createWorkflowLoop(deps) {
 
   /**
    * Wait for governance approval on a proposal.
-   * Returns true if approved, false if rejected or timed out.
+   * Resolves `{ approved, consent }`: `approved` is false when rejected or timed out. With a
+   * frozen `descriptor`, an approval also mints the exact-call consent bound to the approving
+   * operator (`approvedBy` / `operatorId` / `userId`); an approval without an operator is denied.
    */
-  async function waitForGovernanceApproval(projectId, proposalId, timeoutMs = 300000) {
+  async function waitForGovernanceApproval(projectId, proposalId, timeoutMs = GOVERNANCE_APPROVAL_TIMEOUT_MS, { descriptor = null } = {}) {
     return new Promise((resolve) => {
-      const startTime = Date.now();
       let resolved = false;
 
       const approvalHandler = (data) => {
@@ -610,8 +800,24 @@ export function createWorkflowLoop(deps) {
           if (!resolved) {
             resolved = true;
             cleanup();
+            if (descriptor) {
+              // The review is bound to the frozen call: an approval naming another call approves nothing.
+              if (data.exactCallHash && data.exactCallHash !== computeExactCallHash(descriptor)) {
+                log.warn('Dangerous command governance approval names a different exact call than the one under review — denying', { projectId, proposalId });
+                resolve({ approved: false, consent: null, code: 'EXACT_CALL_HASH_MISMATCH' });
+                return;
+              }
+              const minted = mintGovernanceConsent(descriptor, data.approvedBy ?? data.operatorId ?? data.userId ?? null);
+              if (!minted.ok) {
+                resolve({ approved: false, consent: null, code: minted.code });
+                return;
+              }
+              log.info('Dangerous command governance proposal approved and bound to the exact call', { projectId, proposalId });
+              resolve({ approved: true, consent: minted.consent });
+              return;
+            }
             log.info('Dangerous command governance proposal approved', { projectId, proposalId });
-            resolve(true);
+            resolve({ approved: true, consent: null });
           }
         }
       };
@@ -622,7 +828,7 @@ export function createWorkflowLoop(deps) {
             resolved = true;
             cleanup();
             log.warn('Dangerous command governance proposal rejected', { projectId, proposalId });
-            resolve(false);
+            resolve({ approved: false, consent: null });
           }
         }
       };
@@ -630,7 +836,7 @@ export function createWorkflowLoop(deps) {
       const cleanup = () => {
         events.off('governance:proposal_approved', approvalHandler);
         events.off('governance:proposal_rejected', rejectionHandler);
-        if (timeoutHandle) clearTimeout(timeoutHandle);
+        clearTimeout(timeoutHandle);
       };
 
       // Listen for approval/rejection events
@@ -647,7 +853,7 @@ export function createWorkflowLoop(deps) {
             proposalId,
             timeoutMs
           });
-          resolve(false);
+          resolve({ approved: false, consent: null, code: 'APPROVAL_TIMEOUT' });
         }
       }, timeoutMs);
     });
@@ -656,7 +862,7 @@ export function createWorkflowLoop(deps) {
   /**
    * Execute a single node's logic (no retry/error handling — raw execution).
    */
-  async function executeNodeCore(projectId, run, node, runContext, channel) {
+  async function executeNodeCore(projectId, run, node, runContext, channel, attempt) {
     const { id: runId } = run;
     const wf = workflowManager.getWorkflow(projectId, run.workflowId);
 
@@ -672,8 +878,10 @@ export function createWorkflowLoop(deps) {
       }
 
       case 'task': {
-        const title = resolveAll(projectId, node.config.title || node.title, runContext);
-        const description = node.config.description ? resolveAll(projectId, node.config.description, runContext) : title;
+        // Resolved once; a governed dispatch uses the frozen copy of exactly these values.
+        let call = resolveNodeCall(projectId, node, runContext);
+        const { title, description } = call;
+        let plan = null;
 
         // Detect dangerous commands in task node before execution
         if (governanceManager) {
@@ -754,7 +962,8 @@ export function createWorkflowLoop(deps) {
                 }
               }
 
-              // Create governance proposal
+              // Freeze the complete call BEFORE the review is published; the proposal carries its hash.
+              plan = exactCallConsent ? planGovernedCall(projectId, run, node, runContext, detection, attempt) : null;
               const proposal = createDangerousCommandProposal(governanceManager, projectId, detection, {
                 workflowId: run.workflowId,
                 runId,
@@ -763,6 +972,7 @@ export function createWorkflowLoop(deps) {
                 fullText: textToScan,
                 checkpointId,
                 agentId: 'workflow-engine',
+                exactCall: plan ? { exactCallHash: plan.exactCallHash, descriptor: plan.descriptor } : null,
               });
 
               // Emit event for audit trail
@@ -787,8 +997,10 @@ export function createWorkflowLoop(deps) {
                 messageType: 'warning',
               });
 
-              // Wait for governance decision (5 minute timeout)
-              const approved = await waitForGovernanceApproval(projectId, proposal.id, 300000);
+              // Wait for governance decision; the consent minted on approval is bound to the frozen call
+              const { approved, consent } = await waitForGovernanceApproval(projectId, proposal.id, undefined, { descriptor: plan?.descriptor ?? null });
+              // A decision for an attempt that already ended (timeout, cancellation) decides nothing.
+              if (!approvalAttemptLive(attempt)) return;
 
               if (!approved) {
                 // Governance rejected or timed out — fail the node
@@ -814,6 +1026,14 @@ export function createWorkflowLoop(deps) {
 
                 throw new Error(errorMsg);
               }
+
+              // Immediately before dispatch: reload and consume the consent against the LIVE call
+              if (exactCallConsent) {
+                const gate = consumeExactCallBeforeDispatch(attempt, node, plan, detection, proposal.id, consent);
+                if (gate.denied) throw new Error(gate.denied);
+              }
+              // Dispatch exactly the frozen, verified values — nothing is resolved again.
+              if (plan) call = plan.call;
 
               // Approved — log and proceed
               log.info('Dangerous command approved by governance — proceeding with execution', {
@@ -845,10 +1065,10 @@ export function createWorkflowLoop(deps) {
 
         // Proceed with task creation
         const task = taskManager.createTask(projectId, {
-          title,
-          description,
-          doneCriteria: node.config.doneCriteria || null,
-          channel,
+          title: call.title,
+          description: call.description,
+          doneCriteria: call.doneCriteria || null,
+          channel: call.channel,
         });
         workflowManager.setNodeTaskId(projectId, runId, node.id, task.id);
         addMessage(projectId, channel, 'System',
@@ -896,8 +1116,11 @@ export function createWorkflowLoop(deps) {
       }
 
       case 'http': {
+        // Resolved once; a governed dispatch uses the frozen copy of exactly these values.
+        let call = resolveNodeCall(projectId, node, runContext);
+        let plan = null;
         // Scan URL, body, and headers for dangerous commands before execution
-        const url = resolveAll(projectId, node.config.url || '', runContext);
+        let url = call.url;
         const bodyContent = node.config.body ? (typeof node.config.body === 'string' ? node.config.body : JSON.stringify(node.config.body)) : null;
         const headersContent = node.config.headers ? JSON.stringify(node.config.headers) : null;
         
@@ -950,6 +1173,8 @@ export function createWorkflowLoop(deps) {
                 }
               }
 
+              // Freeze the complete call BEFORE the review is published; the proposal carries its hash.
+              plan = exactCallConsent ? planGovernedCall(projectId, run, node, runContext, detection, attempt) : null;
               const proposal = createDangerousCommandProposal(governanceManager, projectId, detection, {
                 workflowId: run.workflowId,
                 runId,
@@ -958,9 +1183,12 @@ export function createWorkflowLoop(deps) {
                 fullText: textToScan,
                 checkpointId,
                 agentId: 'workflow-engine',
+                exactCall: plan ? { exactCallHash: plan.exactCallHash, descriptor: plan.descriptor } : null,
               });
 
-              const approval = await governanceManager.waitForGovernanceApproval(projectId, proposal.id, 300000);
+              const approval = await governanceManager.waitForGovernanceApproval(projectId, proposal.id, GOVERNANCE_APPROVAL_TIMEOUT_MS);
+              // A decision for an attempt that already ended (timeout, cancellation) decides nothing.
+              if (!approvalAttemptLive(attempt)) return;
 
               if (!approval || approval.status !== 'approved') {
                 log.error('Governance rejected dangerous command in http node', {
@@ -973,6 +1201,18 @@ export function createWorkflowLoop(deps) {
                 workflowManager.updateNodeStatus(projectId, runId, node.id, 'failed', 'Governance rejected');
                 return;
               }
+
+              // Immediately before dispatch: bind the approving operator, reload, consume (one denial = one event)
+              if (exactCallConsent) {
+                const operatorId = approval.approvedBy ?? approval.operatorId ?? approval.userId ?? null;
+                const minted = mintGovernanceConsent(plan.descriptor, operatorId);
+                const gate = minted.ok
+                  ? consumeExactCallBeforeDispatch(attempt, node, plan, detection, proposal.id, minted.consent)
+                  : denyGovernedDispatch(attempt, node, proposal.id, minted.code, 'the approval is not bound to an operator');
+                if (gate.denied) return;
+              }
+              // The request goes out with exactly the frozen, verified values — nothing is resolved again.
+              if (plan) { call = plan.call; url = call.url; }
 
               log.info('Dangerous command in http node approved by governance', {
                 projectId,
@@ -991,22 +1231,7 @@ export function createWorkflowLoop(deps) {
           }
         }
 
-        const method = (node.config.method || 'GET').toUpperCase();
-        const headers = {};
-        if (node.config.headers) {
-          for (const [k, v] of Object.entries(node.config.headers)) {
-            headers[k] = resolveAll(projectId, String(v), runContext);
-          }
-        }
-        let body = null;
-        if (node.config.body && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-          body = typeof node.config.body === 'string'
-            ? resolveAll(projectId, node.config.body, runContext)
-            : resolveAll(projectId, JSON.stringify(node.config.body), runContext);
-          if (!headers['Content-Type'] && !headers['content-type']) {
-            headers['Content-Type'] = 'application/json';
-          }
-        }
+        const { method, headers, body } = call;
 
         const response = await httpRequest(url, method, headers, body);
         const result = { status: response.status, headers: response.headers, body: response.body };
@@ -1023,8 +1248,11 @@ export function createWorkflowLoop(deps) {
       }
 
       case 'action': {
-        const actionName = resolveAll(projectId, node.config.action || '', runContext);
-        const actionPayload = node.config.payload ? resolveAll(projectId, JSON.stringify(node.config.payload), runContext) : '{}';
+        // Resolved once; a governed dispatch uses the frozen copy of exactly these values.
+        const call = resolveNodeCall(projectId, node, runContext);
+        let plan = null;
+        let actionName = call.action;
+        let actionPayload = call.payload;
 
         // Detect dangerous commands in action node before execution
         if (governanceManager) {
@@ -1066,9 +1294,12 @@ export function createWorkflowLoop(deps) {
                   if (checkpointId) workflowManager.setNodeCheckpointId(projectId, runId, node.id, checkpointId);
                 }
 
+                // Freeze the complete call BEFORE the review is published; the proposal carries its hash.
+                plan = exactCallConsent ? planGovernedCall(projectId, run, node, runContext, detection, attempt) : null;
                 const proposal = createDangerousCommandProposal(governanceManager, projectId, detection, {
                   workflowId: run.workflowId, runId, nodeId: node.id, nodeTitle: node.title,
                   fullText: textToScan, checkpointId, agentId: 'workflow-engine',
+                  exactCall: plan ? { exactCallHash: plan.exactCallHash, descriptor: plan.descriptor } : null,
                 });
 
                 events.emit('workflow:dangerous_command_blocked', {
@@ -1079,7 +1310,10 @@ export function createWorkflowLoop(deps) {
                 addMessage(projectId, channel, 'System',
                   `⚠️ [Workflow] Dangerous command detected in action node "${node.title}" — governance approval required (proposal: ${proposal.id})`, 'warning');
 
-                const approved = await waitForGovernanceApproval(projectId, proposal.id, 300000);
+                // The consent minted on approval is bound to the frozen call
+                const { approved, consent } = await waitForGovernanceApproval(projectId, proposal.id, undefined, { descriptor: plan?.descriptor ?? null });
+                // A decision for an attempt that already ended (timeout, cancellation) decides nothing.
+                if (!approvalAttemptLive(attempt)) return;
 
                 if (!approved) {
                   const errorMsg = `Dangerous command execution blocked by governance or timed out (proposal: ${proposal.id})`;
@@ -1089,6 +1323,14 @@ export function createWorkflowLoop(deps) {
                   });
                   throw new Error(errorMsg);
                 }
+
+                // Immediately before dispatch: reload and consume the consent against the LIVE call
+                if (exactCallConsent) {
+                  const gate = consumeExactCallBeforeDispatch(attempt, node, plan, detection, proposal.id, consent);
+                  if (gate.denied) throw new Error(gate.denied);
+                }
+                // Dispatch exactly the frozen, verified values — nothing is resolved again.
+                if (plan) { actionName = plan.call.action; actionPayload = plan.call.payload; }
 
                 events.emit('workflow:node:dangerous_command_approved', {
                   projectId, runId, workflowId: run.workflowId, nodeId: node.id, proposalId: proposal.id,
@@ -1112,7 +1354,10 @@ export function createWorkflowLoop(deps) {
       }
 
       case 'shell': {
-        const command = resolveAll(projectId, node.config.command || '', runContext);
+        // Resolved once; a governed dispatch uses the frozen copy of exactly these values.
+        const call = resolveNodeCall(projectId, node, runContext);
+        let plan = null;
+        let command = call.command;
 
         if (!command) {
           workflowManager.updateNodeStatus(projectId, runId, node.id, 'failed', null, 'Shell node missing required config.command');
@@ -1164,9 +1409,12 @@ export function createWorkflowLoop(deps) {
               if (shellCheckpointId) workflowManager.setNodeCheckpointId(projectId, runId, node.id, shellCheckpointId);
             }
 
+            // Freeze the complete call BEFORE the review is published; the proposal carries its hash.
+            plan = exactCallConsent ? planGovernedCall(projectId, run, node, runContext, shellDetection, attempt) : null;
             const shellProposal = createDangerousCommandProposal(governanceManager, projectId, shellDetection, {
               workflowId: run.workflowId, runId, nodeId: node.id, nodeTitle: node.title,
               fullText: shellTextToScan, checkpointId: shellCheckpointId, agentId: 'workflow-engine',
+              exactCall: plan ? { exactCallHash: plan.exactCallHash, descriptor: plan.descriptor } : null,
             });
 
             events.emit('workflow:dangerous_command_blocked', {
@@ -1178,7 +1426,10 @@ export function createWorkflowLoop(deps) {
             addMessage(projectId, channel, 'System',
               `⚠️ [Workflow] Dangerous shell command detected in "${node.title}" — governance approval required (proposal: ${shellProposal.id})`, 'warning');
 
-            const shellApproved = await waitForGovernanceApproval(projectId, shellProposal.id, 300000);
+            // The consent minted on approval is bound to the frozen call
+            const { approved: shellApproved, consent } = await waitForGovernanceApproval(projectId, shellProposal.id, undefined, { descriptor: plan?.descriptor ?? null });
+            // A decision for an attempt that already ended (timeout, cancellation) decides nothing.
+            if (!approvalAttemptLive(attempt)) return;
 
             if (!shellApproved) {
               const errorMsg = `Dangerous shell command blocked by governance or timed out (proposal: ${shellProposal.id})`;
@@ -1188,6 +1439,14 @@ export function createWorkflowLoop(deps) {
               });
               throw new Error(errorMsg);
             }
+
+            // Immediately before dispatch: reload and consume the consent against the LIVE call
+            if (exactCallConsent) {
+              const gate = consumeExactCallBeforeDispatch(attempt, node, plan, shellDetection, shellProposal.id, consent);
+              if (gate.denied) throw new Error(gate.denied);
+            }
+            // Dispatch exactly the frozen, verified values — nothing is resolved again.
+            if (plan) command = plan.call.command;
 
             events.emit('workflow:node:dangerous_command_approved', {
               projectId, runId, workflowId: run.workflowId, nodeId: node.id, proposalId: shellProposal.id,
@@ -1202,7 +1461,7 @@ export function createWorkflowLoop(deps) {
         // Execute shell command via event — consumers handle actual execution
         events.emit('workflow:shell', {
           projectId, runId: run.id, nodeId: node.id,
-          command, args: node.config.args || null,
+          command, args: call.args || null,
         });
         workflowManager.updateNodeStatus(projectId, runId, node.id, 'completed', { command });
         break;
@@ -1362,15 +1621,18 @@ export function createWorkflowLoop(deps) {
     workflowManager.updateNodeStatus(projectId, runId, node.id, 'running', null, null, startingRetryCount, new Date().toISOString());
 
     let lastError = null;
-    for (let attempt = startingRetryCount; attempt <= maxRetries; attempt++) {
+    for (let attemptNo = startingRetryCount; attemptNo <= maxRetries; attemptNo++) {
+      // One governance-review attempt per loop iteration; closed when this iteration ends.
+      const attempt = openApprovalWait(projectId, run, node);
+      let timeoutHandle = null;
       try {
-        if (attempt > 0) {
-          const backoffDelay = computeBackoffWithJitter(attempt - 1, baseDelay, maxBackoffMs);
+        if (attemptNo > 0) {
+          const backoffDelay = computeBackoffWithJitter(attemptNo - 1, baseDelay, maxBackoffMs);
           log.info('Node retry with exponential backoff', {
             projectId,
             runId,
             nodeId: node.id,
-            attempt,
+            attempt: attemptNo,
             maxRetries,
             baseDelay,
             maxBackoffMs,
@@ -1383,26 +1645,30 @@ export function createWorkflowLoop(deps) {
             workflowId: run.workflowId,
             nodeId: node.id,
             nodeTitle: node.title,
-            attempt,
+            attempt: attemptNo,
             maxRetries,
             backoffDelay,
             error: lastError?.message || 'Unknown error'
           });
           await new Promise(resolve => setTimeout(resolve, backoffDelay));
           const now = new Date().toISOString();
-          workflowManager.updateNodeStatus(projectId, runId, node.id, 'running', null, null, attempt, now);
+          workflowManager.updateNodeStatus(projectId, runId, node.id, 'running', null, null, attemptNo, now);
         }
 
         if (timeoutMs > 0) {
           await Promise.race([
-            executeNodeCore(projectId, run, node, runContext, channel),
-            new Promise((_, reject) => setTimeout(() => reject(new Error(`Node timed out after ${timeoutMs}ms`)), timeoutMs)),
+            executeNodeCore(projectId, run, node, runContext, channel, attempt),
+            new Promise((_, reject) => { timeoutHandle = setTimeout(() => reject(new Error(`Node timed out after ${timeoutMs}ms`)), timeoutMs); }),
           ]);
         } else {
-          await executeNodeCore(projectId, run, node, runContext, channel);
+          await executeNodeCore(projectId, run, node, runContext, channel, attempt);
         }
         
-        // Success - executeNodeCore already set status='completed'
+        // Post-success writes belong to an attempt that actually completed the node. An attempt that
+        // ended under review (timeout, cancellation, superseded by a retry) or was denied returns
+        // normally too, with the node already left failed/cancelled: that status is final here.
+        const settledNode = workflowManager.getRun(projectId, runId)?.nodeStates[node.id];
+        if (settledNode?.status !== 'completed') return;
 
         // Cleanup checkpoint if successful (get fresh reference in case run was reloaded)
         const nodeState = run.nodeStates[node.id];
@@ -1413,18 +1679,22 @@ export function createWorkflowLoop(deps) {
         }
 
         // If we had any retries, update the node state to clear error and preserve retry count
-        if (attempt > 0) {
+        if (attemptNo > 0) {
           const successState = run.nodeStates[node.id];
           workflowManager.updateNodeStatus(projectId, runId, node.id, 'completed',
-            successState.result, '', attempt, new Date().toISOString());
+            successState.result, '', attemptNo, new Date().toISOString());
         }
         return;
       } catch (err) {
         lastError = err;
-        log.error('Node execution failed', { projectId, runId, nodeId: node.id, attempt, error: err.message });
+        log.error('Node execution failed', { projectId, runId, nodeId: node.id, attempt: attemptNo, error: err.message });
         // Persist retry count after each failure
         const now = new Date().toISOString();
-        workflowManager.updateNodeStatus(projectId, runId, node.id, 'running', null, err.message, attempt + 1, now);
+        workflowManager.updateNodeStatus(projectId, runId, node.id, 'running', null, err.message, attemptNo + 1, now);
+      } finally {
+        // This attempt is over: a governance decision arriving later decides nothing.
+        closeApprovalWait(attempt);
+        clearTimeout(timeoutHandle);
       }
     }
 

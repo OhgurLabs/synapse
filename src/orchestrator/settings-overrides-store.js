@@ -14,7 +14,7 @@
  * Keys are stored config-shaped (e.g. cost_weight, not costWeight).
  */
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'fs';
-import { join, dirname } from 'path';
+import { isAbsolute, join, dirname, resolve } from 'path';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('settings-overrides');
@@ -22,6 +22,29 @@ const FILE = 'settings-overrides.json';
 
 export function overridesPath(synapseDir) {
   return join(synapseDir, FILE);
+}
+
+/**
+ * Canonical operator-state directory: <workspace>/.synapse.
+ *
+ * StateManager.baseDir is already that directory. The API harness and older
+ * callers expose the same directory as synapseDir. rootDir is the workspace
+ * root. A relative '.synapse' is the cwd bug and is never accepted. Returns
+ * null when nothing absolute is configured so a caller that must keep booting
+ * without a StateManager can choose its own absolute fallback.
+ */
+export function resolveSettingsStateDir(stateManager) {
+  if (!stateManager || typeof stateManager !== 'object') return null;
+  for (const key of ['baseDir', 'synapseDir']) {
+    const dir = stateManager[key];
+    if (typeof dir === 'string' && isAbsolute(dir)) return dir;
+  }
+  const root = stateManager.rootDir;
+  if (typeof root === 'string' && root.length > 0 && root !== '.synapse') {
+    const abs = isAbsolute(root) ? root : resolve(root);
+    if (isAbsolute(abs)) return join(abs, '.synapse');
+  }
+  return null;
 }
 
 export function loadSettingsOverrides(synapseDir) {

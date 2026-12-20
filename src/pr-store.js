@@ -29,6 +29,7 @@ import { join, dirname, resolve } from 'path';
 import { createLogger } from './logger.js';
 import { assertSafeProjectId, assertSafeId } from './safe-id.js';
 import { assertRegularProjectFile, withProjectLocalDb } from './persistence/project-local-db.js';
+import { AUTO_APPROVAL_PRINCIPAL } from './auto-approval-policy.js';
 
 const log = createLogger('pr-store');
 
@@ -513,6 +514,11 @@ export class PrStore {
       // Grok R1 invariant + recommended default: strict author≠reviewer
       throw new Error(`addReview: reviewer "${review.reviewer}" cannot equal author "${pr.author}"`);
     }
+    if (review.status === 'approved' && review.reviewer === AUTO_APPROVAL_PRINCIPAL) {
+      // Store invariant: the auto-approval policy verifies evidence, it is never human consent and can
+      // never be an approving review (it would count toward a merge quorum).
+      throw new Error(`addReview: policy principal "${AUTO_APPROVAL_PRINCIPAL}" cannot approve a PR`);
+    }
 
     const now = new Date().toISOString();
     const newReview = {
@@ -648,6 +654,9 @@ export class PrStore {
   recordOperatorAction(projectId, prId, action, { note = null, by = 'operator', loopRunId = null, evidencePacketSha256 = null, approvalEventId = null } = {}) {
     const pr = this.getPR(projectId, prId);
     if (!pr) throw new Error(`recordOperatorAction: PR ${prId} not found`);
+    if (action === 'approve' && by === AUTO_APPROVAL_PRINCIPAL) {
+      throw new Error(`recordOperatorAction: policy principal "${AUTO_APPROVAL_PRINCIPAL}" cannot record an operator approval`);
+    }
     pr.operatorActions.push({
       action,
       at: new Date().toISOString(),

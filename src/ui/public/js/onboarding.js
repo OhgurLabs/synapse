@@ -37,12 +37,103 @@
   let currentState = {
     currentStep: 0,
     completedSteps: [],
+    skippedSteps: [],
+    failedSteps: [],
     agentData: {},
     validationResults: {},
     testResult: null,
     inFlightValidations: {},
     asyncValidationPromises: {}
   };
+
+  function ensureOutcomeArrays() {
+    if (!Array.isArray(currentState.skippedSteps)) currentState.skippedSteps = [];
+    if (!Array.isArray(currentState.failedSteps)) currentState.failedSteps = [];
+    if (!Array.isArray(currentState.completedSteps)) currentState.completedSteps = [];
+  }
+
+  function validationResultFailed(result) {
+    return !!(result && (result.overallStatus === 'fail' || result.status === 'error'));
+  }
+
+  function validationResultPassed(result) {
+    return !!(result && (result.complete === true || result.overallStatus === 'pass') && !validationResultFailed(result));
+  }
+
+  /**
+   * Positive success only. A completedSteps id is not evidence: the previous
+   * format recorded skips as completions (104cf2d32 onboarding.js:1154).
+   */
+  function hasPositiveSuccessEvidence(stepId) {
+    if (stepId === 'validate') {
+      const agents = currentState.agentData?.agents || [];
+      const results = currentState.validationResults || {};
+      const ids = agents.length ? agents.map(agent => agent.id) : Object.keys(results);
+      if (ids.length === 0) return false;
+      return ids.every(id => validationResultPassed(results[id]));
+    }
+    if (stepId === 'test') return currentState.testResult?.success === true;
+    if (stepId === 'project') return Boolean(currentState.firstProject?.id);
+    return false;
+  }
+
+  function hasContradictingFailure(stepId) {
+    if (stepId === 'validate') {
+      return Object.values(currentState.validationResults || {}).some(validationResultFailed);
+    }
+    if (stepId === 'test') {
+      const result = currentState.testResult;
+      return !!(result && result.success === false && !result.skipped && !result.inProgress);
+    }
+    return false;
+  }
+
+  /** completed = positive success; skipped = operator bypassed; failed = ran and did not pass. */
+  function stepOutcome(stepId) {
+    ensureOutcomeArrays();
+    if (currentState.skippedSteps.includes(stepId)) return 'skipped';
+    if (hasContradictingFailure(stepId)) return 'failed';
+    if (currentState.failedSteps.includes(stepId) && !hasPositiveSuccessEvidence(stepId)) return 'failed';
+    if (currentState.completedSteps.includes(stepId) && hasPositiveSuccessEvidence(stepId)) return 'completed';
+    return 'pending';
+  }
+
+  function isStepSettled(stepId) {
+    const outcome = stepOutcome(stepId);
+    return outcome === 'completed' || outcome === 'skipped';
+  }
+
+  function markCompleted(stepId) {
+    ensureOutcomeArrays();
+    if (!currentState.completedSteps.includes(stepId)) currentState.completedSteps.push(stepId);
+    currentState.skippedSteps = currentState.skippedSteps.filter(id => id !== stepId);
+    currentState.failedSteps = currentState.failedSteps.filter(id => id !== stepId);
+  }
+
+  function markSkipped(stepId) {
+    ensureOutcomeArrays();
+    if (!currentState.skippedSteps.includes(stepId)) currentState.skippedSteps.push(stepId);
+    currentState.completedSteps = currentState.completedSteps.filter(id => id !== stepId);
+  }
+
+  function markFailed(stepId) {
+    ensureOutcomeArrays();
+    if (!currentState.failedSteps.includes(stepId)) currentState.failedSteps.push(stepId);
+    currentState.completedSteps = currentState.completedSteps.filter(id => id !== stepId);
+  }
+
+  function recordSkipFailure(stepId) {
+    if (stepId === 'validate') {
+      const agents = currentState.agentData.agents || [];
+      const anyFail = agents.some(agent => {
+        const result = currentState.validationResults[agent.id] || {};
+        return result.overallStatus === 'fail' || result.status === 'error';
+      });
+      if (anyFail) markFailed('validate');
+    } else if (stepId === 'test' && currentState.testResult && currentState.testResult.success === false) {
+      markFailed('test');
+    }
+  }
 
   let dom = {};
 
@@ -145,6 +236,12 @@
       fixInstruction: (failingStep && failingStep.fixInstruction) || null
     };
 
+    // Record the outcome BEFORE the footer and redraw the stepper on every
+    // result. A prior pass leaves the step in completedSteps; painting the
+    // footer first kept ✓ Done and left Continue enabled (Pass → Back → Fail).
+    checkAllValidationsComplete();
+    renderProgressBar();
+
     // Re-render the entire validate panel so error/fix sub-elements get
     // created (updateValidationCard can't add nodes that didn't exist on the
     // initial pending render — it only toggles visibility on existing ones).
@@ -152,15 +249,13 @@
       renderCurrentPanel();
       renderFooter();
     } else {
-      // Off the validate step — keep the partial in-place update
+      // Off the validate step — keep the partial in-place update. The stepper
+      // above already reflects the new outcome.
       const agentCard = dom.wizard?.querySelector(`[data-agent-id="${agentId}"]`);
       if (agentCard) {
         updateValidationCard(agentCard, currentState.validationResults[agentId]);
       }
     }
-
-    // If all validations are complete and we're on validation step, enable Next button
-    checkAllValidationsComplete();
   }
 
   /**
@@ -169,6 +264,9 @@
    * @param {Object} result - Validation result object
    */
   function updateValidationCard(card, result) {
+    // Skip re-renders the panel while a canary is still in flight. The card
+    // is gone; the result is already stored on currentState.
+    if (!card) return;
     const iconEl = card.querySelector('.onboarding-validation-card-icon');
     const statusEl = card.querySelector('.onboarding-validation-card-status');
     const errorEl = card.querySelector('.onboarding-validation-card-error');
@@ -216,19 +314,29 @@
    */
   function checkAllValidationsComplete() {
     const agents = currentState.agentData.agents || [];
+    const anyFail = agents.some(agent => validationResultFailed(currentState.validationResults[agent.id]))
+      || Object.values(currentState.validationResults || {}).some(validationResultFailed);
+    if (anyFail) {
+      markFailed('validate');
+      saveProgress();
+      return;
+    }
     if (agents.length === 0) return;
 
+    const allSettled = agents.every(agent => {
+      const result = currentState.validationResults[agent.id];
+      return result && (result.complete === true || result.status === 'skip' || validationResultFailed(result));
+    });
     const allComplete = agents.every(agent => {
       const result = currentState.validationResults[agent.id];
-      return result && (result.complete === true || result.status === 'skip');
+      return result && (validationResultPassed(result) || result.status === 'skip');
     });
 
-    // Only mark step as complete if all validations pass or are skipped
-    // Do NOT allow progression when all validations fail
-    if (allComplete && !currentState.completedSteps.includes('validate')) {
-      currentState.completedSteps.push('validate');
-      saveProgress();
-    }
+    // Completion still requires every agent to have passed or been skipped.
+    // Failures already returned above, before any footer paint.
+    if (!allSettled || !allComplete) return;
+    markCompleted('validate');
+    saveProgress();
   }
 
   /**
@@ -248,14 +356,32 @@
   }
 
   /**
-   * Load progress from localStorage
+   * Old saves stored skips as completedSteps ids and could keep a failed
+   * validation or test in that list. Require positive success evidence;
+   * a contradicting result becomes failed, anything else ambiguous becomes skipped.
    */
+  function migrateLegacyProgress() {
+    ensureOutcomeArrays();
+    let changed = false;
+    const demote = (stepId, failed) => {
+      if (!currentState.completedSteps.includes(stepId) || hasPositiveSuccessEvidence(stepId)) return;
+      changed = true;
+      if (failed) markFailed(stepId);
+      else markSkipped(stepId);
+    };
+    demote('validate', hasContradictingFailure('validate'));
+    demote('test', hasContradictingFailure('test'));
+    demote('project', false);
+    if (changed) saveProgress();
+  }
+
   function loadProgress() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
         currentState = { ...currentState, ...parsed };
+        migrateLegacyProgress();
       }
     } catch (e) {
       console.warn('Failed to load onboarding progress:', e);
@@ -281,6 +407,8 @@
     currentState = {
       currentStep: 0,
       completedSteps: [],
+      skippedSteps: [],
+      failedSteps: [],
       agentData: {},
       validationResults: {},
       testResult: null
@@ -317,25 +445,28 @@
     if (!dom.progressBar) return;
 
     dom.progressBar.innerHTML = STEPS.map((step, index) => {
-      const isCompleted = currentState.completedSteps.includes(step.id);
+      const outcome = stepOutcome(step.id);
       const isActive = index === currentState.currentStep;
-      const isDisabled = index > currentState.currentStep && !isCompleted;
-
-      let statusHtml = '';
-      if (isCompleted) {
-        statusHtml = '<span class="step-icon">✓</span>';
-      }
-      // Active step is already marked by its own styling (blue pill + step
-      // number); the redundant hourglass glyph is gone.
+      const isDisabled = index > currentState.currentStep && !isStepSettled(step.id);
+      // A skip or a failure must never wear the green validated check.
+      const marker = outcome === 'completed' ? '✓'
+        : outcome === 'skipped' ? '–'
+        : outcome === 'failed' ? '!'
+        : String(index + 1);
+      const statusText = outcome === 'skipped' ? 'Skipped'
+        : outcome === 'failed' ? 'Failed'
+        : outcome === 'completed' ? 'Done'
+        : '';
 
       return `
-        <div class="onboarding-progress-step ${isCompleted ? 'completed' : ''} ${isActive ? 'active' : ''} ${isDisabled ? 'disabled' : ''}"
+        <div class="onboarding-progress-step ${outcome !== 'pending' ? outcome : ''} ${isActive ? 'active' : ''} ${isDisabled ? 'disabled' : ''}"
              data-step-index="${index}"
+             data-outcome="${outcome}"
              ${isDisabled ? '' : 'data-onb-action="goto-step"'}>
-          <div class="step-number">${isCompleted ? '✓' : index + 1}</div>
+          <div class="step-number">${marker}</div>
           <div class="step-info">
             <div class="step-label">${step.label}</div>
-            ${statusHtml}
+            ${statusText ? `<div class="step-status">${statusText}</div>` : ''}
           </div>
         </div>
       `;
@@ -717,12 +848,15 @@ Test Dispatch
       `;
     }
 
-    // Build error details HTML for failure case
+    // Retry Test is a separate action on every failed dispatch, including
+    // HTTP 400/503 bodies with classifiedError: null. Continue stays disabled
+    // until a dispatch succeeds; Back → Continue re-renders this same result.
     let errorDetailsHtml = '';
-    if (!isSuccess && testResult.classifiedError) {
+    if (!isSuccess) {
       const err = testResult.classifiedError;
       errorDetailsHtml = `
         <div class="onboarding-error-section">
+          ${err ? `
           <div class="onboarding-error-header">
             <span class="error-icon">!</span>
 <div>
@@ -735,6 +869,7 @@ Test Dispatch
               <div class="fix-label">Suggested Fix:</div>
               <div class="fix-content">${err.suggestedFix}</div>
             </div>
+          ` : ''}
           ` : ''}
           <div class="onboarding-error-actions">
             <button class="onboarding-btn onboarding-btn-primary" data-onb-action="run-test">
@@ -945,7 +1080,7 @@ Test Dispatch Result
       });
       if (!vResp.ok) showToast('Project created, but setting the vision failed — set it from the sidebar', 'error');
       currentState.firstProject = { id, displayName };
-      if (!currentState.completedSteps.includes('project')) currentState.completedSteps.push('project');
+      markCompleted('project');
       saveProgress();
       showToast(`Project "${displayName}" created`, 'success');
       renderCurrentPanel();
@@ -958,15 +1093,41 @@ Test Dispatch Result
   /**
    * Render completion panel
    */
+  function stepStatusCopy(step) {
+    const outcome = stepOutcome(step.id);
+    if (outcome === 'completed') return 'Completed';
+    if (outcome === 'failed') return 'Failed — configure/validate in Settings later';
+    if (outcome === 'skipped' && (currentState.failedSteps || []).includes(step.id)) {
+      return 'Failed, then skipped — configure/validate in Settings later';
+    }
+    if (outcome === 'skipped') return 'Skipped — configure/validate in Settings later';
+    return 'Not finished — configure/validate in Settings later';
+  }
+
   function renderCompletePanel() {
+    const setupSteps = STEPS.filter(step => step.id !== 'complete');
+    const allCompleted = setupSteps.every(step => stepOutcome(step.id) === 'completed');
+    const summary = allCompleted ? 'complete' : 'partial';
+    const title = allCompleted ? 'Onboarding Complete!' : 'Setup not fully validated';
+    const description = allCompleted
+      ? 'Your Synapse agents are validated and configured. You\'re ready to start using Synapse.'
+      : 'Some setup steps were skipped or failed. You can start using Synapse now and finish them in Settings.';
+    const items = setupSteps.map(step => {
+      const outcome = stepOutcome(step.id);
+      return `<li data-outcome="${outcome}"><strong>${escapeHtml(step.label)}:</strong> ${escapeHtml(stepStatusCopy(step))}</li>`;
+    }).join('');
+
     return `
       <div class="onboarding-wizard-panel visible" data-step="complete">
         <div class="onboarding-completion">
           <div class="onboarding-completion-wordmark" aria-hidden="true">SYNAPSE</div>
-          <h3 class="onboarding-completion-title">Onboarding Complete!</h3>
-          <p class="onboarding-completion-description">
-            Your Synapse agents are validated and configured. You're ready to start using Synapse.
+          <h3 class="onboarding-completion-title">${title}</h3>
+          <p class="onboarding-completion-description" data-onboarding-summary="${summary}">
+            ${description}
           </p>
+          <ul class="onboarding-completion-status" aria-label="Setup status">
+            ${items}
+          </ul>
           <div class="onboarding-completion-actions">
             <button class="onboarding-btn onboarding-btn-primary" data-onb-action="close">
               Start Using Synapse
@@ -1018,33 +1179,35 @@ Test Dispatch Result
       if (currentStepId === 'validate') {
         const agents = currentState.agentData.agents || [];
         
-        // Check if user explicitly skipped this step
-        const wasSkipped = currentState.completedSteps.includes('validate') && 
-                          currentState.currentStep > 0;
-        
-        if (!wasSkipped) {
-          // Count failures
-          const failures = agents.filter(a => {
-            const result = currentState.validationResults[a.id] || {};
-            return result.overallStatus === 'fail' || result.status === 'error';
-          });
-          
+        // A skip settles the step for navigation, but it is not a pass.
+        // completedSteps alone is not a pass either — a restored or stale id
+        // with a failed result must keep Continue disabled.
+        const outcome = stepOutcome('validate');
+        const wasSkipped = outcome === 'skipped';
+        const alreadyPassed = outcome === 'completed';
+
+        if (!wasSkipped && !alreadyPassed) {
+          const failures = agents.filter(a => validationResultFailed(currentState.validationResults[a.id]));
           blockingFailures = failures;
-          
-          // Can only proceed if all validations pass or are skipped
-          canProceed = agents.every(a => {
+          canProceed = agents.length > 0 && agents.every(a => {
             const result = currentState.validationResults[a.id] || {};
-            return result.complete === true || result.status === 'skip';
+            return validationResultPassed(result) || result.status === 'skip';
           });
         }
       }
 
-      // Test step: can only proceed if test hasn't been run or was successful
+      // Test step: can only proceed if the step was skipped or succeeded.
+      // A failed dispatch, including Pass → Back → Fail, keeps Continue disabled.
       if (currentStepId === 'test') {
-        if (currentState.testResult) {
-          canProceed = currentState.testResult.success === true;
-        } else {
+        const outcome = stepOutcome('test');
+        if (outcome === 'skipped' || outcome === 'completed') {
           canProceed = true;
+        } else if (currentState.testResult && !currentState.testResult.inProgress) {
+          canProceed = currentState.testResult.success === true;
+        } else if (!currentState.testResult) {
+          canProceed = true;
+        } else {
+          canProceed = false;
         }
       }
 
@@ -1120,7 +1283,7 @@ Test Dispatch Result
       dom.nextBtn.addEventListener('click', () => {
         const currentStepId = STEPS[currentState.currentStep].id;
 
-        if (currentStepId !== 'complete' && currentState.completedSteps.includes(currentStepId)) {
+        if (currentStepId !== 'complete' && isStepSettled(currentStepId)) {
           currentState.currentStep = Math.min(currentState.currentStep + 1, STEPS.length - 1);
           saveProgress();
           render();
@@ -1144,15 +1307,15 @@ Test Dispatch Result
       });
     }
 
-    // Skip button — generic: mark the current step complete and advance.
-    // (Was index-hardcoded; adding the project step made that a trap.)
+    // Skip settles the step so the operator can move on, but it is not a
+    // successful validation. Do not put it in completedSteps — that painted
+    // a green check and a false "validated and configured" claim on Done.
     if (dom.skipBtn) {
       dom.skipBtn.addEventListener('click', () => {
         const stepId = STEPS[currentState.currentStep].id;
         if (stepId === 'complete') return;
-        if (!currentState.completedSteps.includes(stepId)) {
-          currentState.completedSteps.push(stepId);
-        }
+        recordSkipFailure(stepId);
+        markSkipped(stepId);
         currentState.currentStep = Math.min(currentState.currentStep + 1, STEPS.length - 1);
         saveProgress();
         render();
@@ -1173,9 +1336,9 @@ Test Dispatch Result
    */
   function goToStep(stepIndex) {
     if (stepIndex < 0 || stepIndex >= STEPS.length) return;
-    if (stepIndex > currentState.currentStep && !currentState.completedSteps.includes(STEPS[stepIndex].id)) {
-      // Cannot jump ahead without completing steps
-      return;
+    if (stepIndex > currentState.currentStep) {
+      const blocked = STEPS.slice(currentState.currentStep, stepIndex).some(step => !isStepSettled(step.id));
+      if (blocked) return;
     }
 
     currentState.currentStep = stepIndex;
@@ -1211,9 +1374,7 @@ Test Dispatch Result
       // No agents → runTest will also auto-skip itself, so the user lands on
       // Done after one more click rather than getting stuck on a spinner.
       if (!Array.isArray(agents) || agents.length === 0) {
-        if (!currentState.completedSteps.includes('validate')) {
-          currentState.completedSteps.push('validate');
-        }
+        markSkipped('validate');
         currentState.currentStep = 1;
         saveProgress();
         render();
@@ -1271,7 +1432,14 @@ Test Dispatch Result
           };
           delete currentState.inFlightValidations[agent.id];
           delete currentState.asyncValidationPromises[agent.id];
-          updateValidationCard(dom.wizard?.querySelector(`[data-agent-id="${agent.id}"]`), currentState.validationResults[agent.id]);
+          checkAllValidationsComplete();
+          renderProgressBar();
+          if (currentState.currentStep === 0) {
+            renderCurrentPanel();
+            renderFooter();
+          } else {
+            updateValidationCard(dom.wizard?.querySelector(`[data-agent-id="${agent.id}"]`), currentState.validationResults[agent.id]);
+          }
         }
       }
 
@@ -1301,10 +1469,8 @@ Test Dispatch Result
     // destination step isn't yet in completedSteps.
     const agents = currentState.agentData.agents || [];
     if (agents.length === 0) {
-      if (!currentState.completedSteps.includes('test')) {
-        currentState.completedSteps.push('test');
-      }
-      currentState.testResult = { success: true, skipped: true };
+      markSkipped('test');
+      currentState.testResult = { success: false, skipped: true };
       currentState.currentStep = STEPS.findIndex(s => s.id === 'complete');
       saveProgress();
       render();
@@ -1350,21 +1516,17 @@ Test Dispatch Result
         };
 
         // Mark step as complete
-        if (!currentState.completedSteps.includes('test')) {
-          currentState.completedSteps.push('test');
-        }
+        markCompleted('test');
+        currentState.failedSteps = (currentState.failedSteps || []).filter(id => id !== 'test');
 
         saveProgress();
+        renderProgressBar();
         renderCurrentPanel();
         renderFooter();
-
-        // Enable next button
-        if (nextBtn) {
-          nextBtn.disabled = false;
-          nextBtn.textContent = 'Continue';
-        }
       } else {
-        // Failure case with classified error
+        // Failure case with classified error. Record it before the footer so
+        // a previous pass cannot leave ✓ Done and Continue enabled.
+        markFailed('test');
         currentState.testResult = {
           success: false,
           error: result.error || 'Test dispatch failed',
@@ -1372,16 +1534,14 @@ Test Dispatch Result
           timestamp: result.timestamp || new Date().toISOString()
         };
 
+        saveProgress();
+        renderProgressBar();
         renderCurrentPanel();
         renderFooter();
-
-        if (nextBtn) {
-          nextBtn.disabled = false;
-          nextBtn.textContent = 'Retry Test';
-        }
       }
     } catch (error) {
       console.error('Test dispatch failed:', error);
+      markFailed('test');
       currentState.testResult = {
         success: false,
         error: error.message || 'Network error - could not reach server',
@@ -1393,13 +1553,10 @@ Test Dispatch Result
         timestamp: new Date().toISOString()
       };
 
+      saveProgress();
+      renderProgressBar();
       renderCurrentPanel();
       renderFooter();
-
-      if (nextBtn) {
-        nextBtn.disabled = false;
-        nextBtn.textContent = 'Retry Test';
-      }
     }
   }
 
@@ -1451,7 +1608,15 @@ Test Dispatch Result
 
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    toast.textContent = message;
+    const text = document.createElement('span');
+    text.className = 'toast-text';
+    text.textContent = message;
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'toast-dismiss';
+    dismiss.textContent = 'Dismiss';
+    dismiss.addEventListener('click', () => toast.remove());
+    toast.append(text, dismiss);
 
     container.appendChild(toast);
 
@@ -1702,6 +1867,9 @@ Test Dispatch Result
       };
       delete currentState.inFlightValidations[agentId];
       delete currentState.asyncValidationPromises[agentId];
+      checkAllValidationsComplete();
+      renderProgressBar();
+      renderFooter();
       updateValidationCard(agentCard, currentState.validationResults[agentId]);
     }
   }

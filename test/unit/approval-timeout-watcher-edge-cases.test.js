@@ -47,7 +47,9 @@ function createMockStateManager(projects = []) {
 function createMockCampaignManager(campaigns = [], updateFn = null) {
   return {
     listCampaigns: (projectId, status) => campaigns,
-    updateMilestoneStatus: updateFn || async function() {},
+    updateMilestoneStatus: updateFn || async function(projectId, campaignId, milestoneId, newStatus) {
+      return { id: milestoneId, status: newStatus, approvalTimeoutResult: 'resumed' };
+    },
   };
 }
 

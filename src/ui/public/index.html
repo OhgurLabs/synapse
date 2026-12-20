@@ -18,8 +18,10 @@
   <link rel="stylesheet" href="./css/modals.css">
   <link rel="stylesheet" href="./css/keyboard-navigation.css">
   <link rel="stylesheet" href="./css/chat-overrides.css">
+  <link rel="stylesheet" href="./css/access-control.css">
   <link rel="stylesheet" href="./css/loops.css">
   <link rel="stylesheet" href="./css/prs.css">
+  <link rel="stylesheet" href="./css/fleet-context.css">
 </head>
 <body>
   <a href="#messages" class="skip-to-content">Skip to main content</a>
@@ -68,6 +70,7 @@
       <button id="nav-tab-projects" class="sidebar-nav-tab active" type="button" role="tab" aria-selected="true" aria-controls="messages">Projects</button>
       <button id="nav-tab-loops" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="loops-view">Loops</button>
       <button id="nav-tab-prs" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="prs-view">PRs</button>
+      <button id="nav-tab-fleet" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="fleet-view">Fleet</button>
     </div>
     <div class="project-tree-toolbar">
       <input id="project-search" type="search" placeholder="Search projects" aria-label="Search projects">
@@ -130,6 +133,7 @@
   </div>
   <section id="loops-view" class="loops-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-loops" aria-label="Loops"></section>
   <section id="prs-view" class="prs-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-prs" aria-label="Pull Requests"></section>
+  <section id="fleet-view" class="fleet-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-fleet" aria-label="Fleet Context"></section>
   </main>
   <!-- System messages column. Direct child of body so grid-area: system
        places it in row 2 / column 3 (right of messages, above input bar).
@@ -632,6 +636,7 @@
         <button class="settings-tab" data-tab="escalation">Escalation</button>
         <button class="settings-tab" data-tab="timezone">Time</button>
         <button class="settings-tab" data-tab="apikeys">API Keys</button>
+        <button class="settings-tab" data-tab="access">Access Control</button>
       </div>
       <div class="settings-body synapse-dialog-body" id="settings-body">
         <div id="settings-panel-projects" class="settings-tab-panel"></div>
@@ -644,6 +649,7 @@
         <div id="settings-panel-escalation" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-timezone" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-apikeys" class="settings-tab-panel" style="display:none"></div>
+        <div id="settings-panel-access" class="settings-tab-panel" style="display:none"></div>
       </div>
     </div>
   </div>

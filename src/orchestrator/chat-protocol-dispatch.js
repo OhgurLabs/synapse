@@ -10,6 +10,7 @@ import { FAILURE_RESPONSES } from './agent-interaction.js';
 import { isNoiseResponse, rankAgentsByRelevance } from './conversation.js';
 import { createChatTurn } from './chat-latency.js';
 import { parseConversationOptions, runChatProtocol } from './chat-protocol.js';
+import { principalAllowsProject } from './policy.js';
 
 const log = createLogger('chat-protocol');
 const PHASE_LABELS = {
@@ -132,7 +133,7 @@ export function createChatProtocolDispatch({
       const identity = meta.authIdentity;
       const agentPost = identity?.role === 'agent_operator';
       if (identity?.role !== 'operator' && !agentPost) throw new Error('Conversation chat requires an operator or agent token.');
-      if (identity.scopedProjectId && identity.scopedProjectId !== projectId) throw new Error('This token is scoped to another project.');
+      if (identity && !principalAllowsProject(identity, projectId)) throw new Error('This token is scoped to another project.');
       if (agentPost && (!canAnswer(identity.agentId || identity.principalId, projectId) || options.mode !== 'discussion')) {
         throw new Error('Agent tokens can join discussions as an eligible project agent.');
       }

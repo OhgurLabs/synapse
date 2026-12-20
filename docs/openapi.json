@@ -13571,6 +13571,7 @@
     "/api/projects/{projectId}/swarms": {
       "get": {
         "summary": "List coordinated swarms for a project",
+        "description": "Each serialized slice includes ready and unmetDependencies. Slices that define quorumFrom also include the deterministic quorum tally.",
         "tags": [
           "Swarms"
         ],
@@ -13582,9 +13583,20 @@
       },
       "post": {
         "summary": "Create a coordinated cross-ecosystem swarm",
+        "description": "Optional template (diagnostic-dag or build-verify-dag) instantiates slices when slices is omitted or empty. Slice fields: dependsOn (string[], default []), visibility (board|blind, default board), stage (string or integer, default null), roleType (short string, default null), quorumFrom (upstream ballot slice IDs, merged into dependsOn), quorumThreshold (positive integer <= quorumFrom.length, default ceil(n/2)). Unknown dependsOn, self-dependencies, and cycles fail closed (400 SWARM_DAG_CYCLE). Unknown template is 400 SWARM_UNKNOWN_TEMPLATE.",
         "tags": [
           "Swarms"
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmCreate"
+              }
+            }
+          }
+        },
         "responses": {
           "201": {
             "description": "Created swarm"
@@ -13594,13 +13606,14 @@
     },
     "/api/swarms/{swarmId}": {
       "get": {
-        "summary": "Get swarm status, roster, slices, and latest board seq",
+        "summary": "Get swarm status, roster, slices, DAG readiness, quorum, and latest board seq",
+        "description": "Serialized slices include ready (unmetDependencies.length === 0), unmetDependencies, verdict, and a deterministic quorum object when the slice defines quorumFrom.",
         "tags": [
           "Swarms"
         ],
         "responses": {
           "200": {
-            "description": "Swarm status"
+            "description": "Swarm status with DAG and quorum fields"
           }
         }
       },
@@ -13643,6 +13656,7 @@
       },
       "post": {
         "summary": "Post a message to the swarm board with optional @mention wakeups",
+        "description": "Single board post text is accepted up to 16384 characters and rejected above that limit so verbatim citations are not truncated.",
         "tags": [
           "Swarms"
         ],
@@ -13682,12 +13696,47 @@
     "/api/swarms/{swarmId}/slices/{sliceId}/complete": {
       "post": {
         "summary": "Atomically mark an owned swarm slice completed (terminal)",
+        "description": "Optional verdict (trimmed string, max 128 characters) is stored immutably on the slice and appended to the completion board entry as [verdict=...]. Downstream quorum gates tally non-empty verdicts.",
+        "tags": [
+          "Swarms"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwarmSliceComplete"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed slice"
+          }
+        }
+      }
+    },
+    "/api/swarm-templates": {
+      "get": {
+        "summary": "List reusable swarm graph templates",
+        "description": "Authenticated. Returns built-in Graph-Engineered Swarm templates diagnostic-dag (18 slices) and build-verify-dag (5 slices), including dependsOn, visibility, stage, roleType, quorumFrom, and quorumThreshold.",
         "tags": [
           "Swarms"
         ],
         "responses": {
           "200": {
-            "description": "Completed slice"
+            "description": "Template list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwarmTemplateList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
           }
         }
       }
@@ -19382,6 +19431,103 @@
           "local",
           "cloud"
         ]
+      },
+      "SwarmSliceCreate": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "files": { "type": "array", "items": { "type": "string" } },
+          "dependsOn": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Upstream slice IDs that must be completed before claim. Default []. Deduplicated. Self-edges and unknown IDs are rejected. Cycles fail closed with 400 SWARM_DAG_CYCLE."
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["board", "blind"],
+            "default": "board",
+            "description": "blind owners cannot read the board while the slice is claimed. Operators bypass."
+          },
+          "stage": {
+            "description": "Pipeline stage label (string or integer). Default null.",
+            "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }]
+          },
+          "roleType": { "type": "string", "description": "Short role label. Default null." },
+          "quorumFrom": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Upstream ballot slice IDs. Validated to exist and merged into dependsOn before cycle detection."
+          },
+          "quorumThreshold": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Positive integer <= quorumFrom.length. Default Math.ceil(quorumFrom.length / 2)."
+          }
+        }
+      },
+      "SwarmCreate": {
+        "type": "object",
+        "properties": {
+          "goal": { "type": "string" },
+          "template": {
+            "type": "string",
+            "description": "Built-in template id. Instantiates slices when slices is omitted or empty. Unknown template is 400 SWARM_UNKNOWN_TEMPLATE."
+          },
+          "roster": { "type": "array", "items": { "type": "string" } },
+          "externalPeers": { "type": "array", "items": { "type": "string" } },
+          "maxHops": { "type": "integer" },
+          "slices": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmSliceCreate" } }
+        },
+        "required": ["goal"]
+      },
+      "SwarmSliceComplete": {
+        "type": "object",
+        "properties": {
+          "expectedGeneration": { "type": "integer" },
+          "summary": { "type": "string" },
+          "verification": { "type": "string" },
+          "artifactRef": { "type": "string" },
+          "verdict": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Optional immutable ballot. Trimmed, max 128 characters. Appended to the completion board entry as [verdict=...]."
+          },
+          "opId": { "type": "string" }
+        },
+        "required": ["expectedGeneration"]
+      },
+      "SwarmQuorum": {
+        "type": "object",
+        "description": "Deterministic tally. reached is true only when every quorumFrom slice is completed and one non-empty verdict has count >= threshold and strictly beats second place.",
+        "properties": {
+          "counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "totalBallots": { "type": "integer" },
+          "completedBallots": { "type": "integer" },
+          "threshold": { "type": "integer" },
+          "reached": { "type": "boolean" },
+          "winner": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "winningSlices": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["counts", "totalBallots", "completedBallots", "threshold", "reached", "winner", "winningSlices"]
+      },
+      "SwarmTemplate": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "sliceCount": { "type": "integer" },
+          "slices": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmSliceCreate" } }
+        },
+        "required": ["id", "title", "description", "sliceCount", "slices"]
+      },
+      "SwarmTemplateList": {
+        "type": "object",
+        "properties": {
+          "templates": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmTemplate" } }
+        },
+        "required": ["templates"]
       }
     }
   }

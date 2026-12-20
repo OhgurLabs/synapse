@@ -26,6 +26,8 @@
  *          window.SynapseConversation.appendMessage, getCurrentThreadId, refetchIfOpen
  * @init init() — call last, after all other modules are initialized
  */
+import { renderDrainBanner } from './drain-banner.js';
+
 (function () {
   'use strict';
 
@@ -95,7 +97,9 @@
 
     const type = msg.type || '';
 
-    if (type === 'project_layout_changed') {
+    if (type === 'system:draining') {
+      renderDrainBanner(msg);
+    } else if (type === 'project_layout_changed') {
       if (window.SynapseInput) {
         authFetch('/api/projects').then(response => response.ok ? response.json() : null).then(projects => {
           if (projects) window.SynapseInput.projects = projects;
@@ -366,14 +370,20 @@
       wsRetries = 0;
       updateConnectionStatus('connected');
       wsSend({ type: 'subscribe' });
+      window.SynapseInput?.restoreComposerDraft?.();
       if (window.SynapseConversation) window.SynapseConversation.refetchIfOpen();
     };
 
     ws.onmessage = handleWsMessage;
 
-    ws.onclose = function () {
+    ws.onclose = function (event) {
       updateConnectionStatus('disconnected');
       window.SynapseMessages?.clearDeltas();
+      if (event && event.code === 1001) {
+        window.SynapseInput?.persistComposerDraft?.();
+        window.SynapseInput?.restoreComposerDraft?.();
+        wsBackoff = 1000;
+      }
       if (wsRetries >= WS_MAX_RETRIES) return;
       wsRetries++;
       wsBackoff = Math.min(wsBackoff * 2, WS_MAX_BACKOFF);

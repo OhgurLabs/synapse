@@ -14,7 +14,7 @@
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, readdirSync, statSync } from 'fs';
 import { join, dirname, extname, basename, relative } from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { createLogger } from '../logger.js';
 import { createHash } from 'crypto';
 import { assertSafeProjectId } from '../safe-id.js';
@@ -264,11 +264,19 @@ export class VaultWriter {
   // ─── Git diff helper ──────────────────────────────────────
 
   _getChangedFiles(workingDir) {
+    // No shell, and repo-level hooks (fsmonitor) neutralised: workingDir is agent-controlled.
+    const gitArgs = ['-c', 'core.fsmonitor=', 'diff'];
+    const diffArgs = ['--name-only', '--diff-filter=ACMR'];
+    const run = (args) => execFileSync('git', [...gitArgs, ...args], {
+      cwd: workingDir, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
     try {
-      const output = execSync(
-        'git diff HEAD~1 HEAD --name-only --diff-filter=ACMR 2>/dev/null || git diff --cached --name-only --diff-filter=ACMR 2>/dev/null',
-        { cwd: workingDir, encoding: 'utf8', timeout: 5000 }
-      );
+      let output;
+      try {
+        output = run(['HEAD~1', 'HEAD', ...diffArgs]);
+      } catch {
+        output = run(['--cached', ...diffArgs]);
+      }
       return output.trim().split('\n').filter(f => f.trim().length > 0);
     } catch {
       return [];

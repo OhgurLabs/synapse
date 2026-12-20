@@ -16,7 +16,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install Bubblewrap
         run: |
@@ -25,8 +24,11 @@ jobs:
             sudo apt-get install -y bubblewrap
           fi
 
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@10.34.10 --activate
+
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Verify Recovery Artifacts
         if: hashFiles('release-tooling/build-curated-tree.sh') != ''

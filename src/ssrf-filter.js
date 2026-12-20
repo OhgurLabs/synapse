@@ -207,7 +207,7 @@ function parseCidr(cidr) {
  * Test whether an IPv4 address falls within a CIDR block.
  * Uses unsigned 32-bit arithmetic to avoid sign-extension with high octets.
  * @param {string} ip   - dotted-decimal IPv4 address
- * @param {string} cidr - e.g. "10.0.0.0/8" or "192.168.1.0/24"
+ * @param {string} cidr - e.g. "10.0.0.0/8" or "198.51.100.0/24"
  */
 function ipv4InCidr(ip, cidr) {
   const parsed = parseCidr(cidr);

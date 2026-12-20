@@ -9,10 +9,15 @@ import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 import { join, dirname } from 'path';
 import { createLogger } from './logger.js';
 import { createApiKeyStore } from './orchestrator/api-key-store.js';
+import { createUserStore } from './orchestrator/user-store.js';
 
 const log = createLogger('auth');
 
 const TOKEN_BYTES = 32; // 256-bit
+// SYNAPSE_AUTH_TOKEN becomes the master credential, the session HMAC key and the
+// credential-vault key, with no rotation — it must carry at least the same entropy
+// as a generated token. Anything shorter refuses to start.
+const MIN_ENV_TOKEN_BYTES = 32;
 
 // ─── Auth-at-rest encryption (machine-keyed AES-256-GCM) ────────────────────
 // auth.json is encrypted using a key derived from /etc/machine-id + a fixed salt.
@@ -100,7 +105,9 @@ export function createAuth(config, baseDir) {
   const expiryDays = config.auth.tokenExpiryDays ?? DEFAULT_EXPIRY_DAYS;
   const gracePeriodMs = config.auth.graceMs ?? DEFAULT_GRACE_MS;
   const tokenPath = join(baseDir, '.synapse', 'auth.json');
-  const apiKeys = createApiKeyStore(join(baseDir, '.synapse'));
+  const synapseDir = join(baseDir, '.synapse');
+  const apiKeys = createApiKeyStore(synapseDir);
+  const userStore = createUserStore(synapseDir);
   const password = process.env.SYNAPSE_PASSWORD || null;
   let token = null;
   let previousToken = null;     // old token during grace period
@@ -121,7 +128,15 @@ export function createAuth(config, baseDir) {
   function loadOrGenerate() {
     // ENV override takes priority — no rotation/expiry for ENV tokens
     if (process.env.SYNAPSE_AUTH_TOKEN) {
-      token = process.env.SYNAPSE_AUTH_TOKEN;
+      const raw = process.env.SYNAPSE_AUTH_TOKEN;
+      // Whitespace or control characters anywhere (padding, stray newline from an
+      // env file, whitespace-only) must not count towards the entropy floor.
+      if (/[\s\x00-\x1f\x7f]/.test(raw) || Buffer.byteLength(raw, 'utf8') < MIN_ENV_TOKEN_BYTES) {
+        throw new Error(
+          `SYNAPSE_AUTH_TOKEN must be at least ${MIN_ENV_TOKEN_BYTES} bytes with no whitespace/control characters — refusing to start with a weak master token`
+        );
+      }
+      token = raw;
       tokenExpiresAt = null; // ENV tokens don't expire
       return token;
     }
@@ -194,8 +209,8 @@ export function createAuth(config, baseDir) {
   function validate(candidate) {
     if (!enabled || !token) return true;
     if (!candidate || typeof candidate !== 'string') return false;
-    // Check current token
-    if (safeEqual(token, candidate)) return true;
+    // Check current token — rejected once tokenExpiresAt has passed, even without a restart
+    if (isCurrentToken(candidate)) return true;
     // Check previous token during grace period
     if (previousToken && graceExpiresAt && new Date() < graceExpiresAt) {
       if (safeEqual(previousToken, candidate)) return true;
@@ -219,14 +234,73 @@ export function createAuth(config, baseDir) {
     return createHmac('sha256', key).update('browser-session-v2:').update(data).digest('hex').slice(0, 32);
   }
 
-  function createSession() {
+  // SYNAPSE_PASSWORD is a static credential with no expiry of its own, so a
+  // password login is signed with its own key instead of the expiring master
+  // token — otherwise a login after tokenExpiresAt would mint a dead cookie.
+  function _passwordSessionKey(master) {
+    return createHmac('sha256', master).update('synapse-password-session-v1:').update(password).digest();
+  }
+
+  function createSession(credential) {
     const ts = `${Date.now().toString(36)}-${randomBytes(16).toString('hex')}`;
-    const sig = _hmacSign(ts, token);
-    return `${ts}.${sig}`;
+    if (password && !isCurrentToken(credential) && safeEqual(password, credential)) {
+      return `pw.${ts}.${_hmacSign(ts, _passwordSessionKey(token))}`;
+    }
+    return `${ts}.${_hmacSign(ts, token)}`;
+  }
+
+  function createUserSession(user) {
+    const payload = Buffer.from(JSON.stringify({
+      v: 1,
+      userId: user.id,
+      username: user.username,
+      tokenVersion: user.tokenVersion,
+      role: user.role,
+      iat: Date.now(),
+    })).toString('base64url');
+    const sig = _hmacSign(`user:${payload}`, token);
+    return `u1.${payload}.${sig}`;
+  }
+
+  function validateUserSession(cookie) {
+    const unauthenticated = { authenticated: false, userId: null };
+    const parts = cookie.split('.');
+    if (parts.length !== 3 || parts[0] !== 'u1') return unauthenticated;
+    const payload = parts[1];
+    const sig = parts[2];
+    if (!payload || !sig) return unauthenticated;
+    const currentOk = safeEqual(_hmacSign(`user:${payload}`, token), sig);
+    const graceOk = !currentOk && previousToken && graceExpiresAt && new Date() < graceExpiresAt
+      && safeEqual(_hmacSign(`user:${payload}`, previousToken), sig);
+    if (!currentOk && !graceOk) return unauthenticated;
+    let data;
+    try { data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); } catch { return unauthenticated; }
+    const age = Date.now() - Number(data?.iat);
+    if (!(age >= 0 && age < SESSION_MAX_AGE_S * 1000)) return unauthenticated;
+    const user = userStore.getUser(data.userId);
+    if (!user || user.disabled || user.tokenVersion !== data.tokenVersion || user.username !== data.username) {
+      return unauthenticated;
+    }
+    const scope = Array.isArray(user.allowedProjects) ? user.allowedProjects : null;
+    return {
+      authenticated: true,
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
+      credentialType: 'user',
+      allowedProjects: scope,
+      allowActions: user.allowActions || [],
+      denyActions: user.denyActions || [],
+      scopedProjectId: scope && scope.length === 1 ? scope[0] : null,
+      granular: true,
+    };
   }
 
   function validateSession(cookie) {
     if (!cookie || typeof cookie !== 'string') return { authenticated: false, userId: null };
+    if (cookie.startsWith('u1.')) return validateUserSession(cookie);
+    if (cookie.startsWith('pw.')) return _validatePasswordSession(cookie.slice(3));
     const dot = cookie.indexOf('.');
     if (dot < 0) return { authenticated: false, userId: null };
     const ts = cookie.slice(0, dot);
@@ -234,8 +308,8 @@ export function createAuth(config, baseDir) {
     if (!/^[0-9a-z]+-[0-9a-f]{32}$/.test(ts) || !sig) return { authenticated: false, userId: null };
     const age = Date.now() - parseInt(ts.split('-', 1)[0], 36);
     if (!(age >= 0 && age < SESSION_MAX_AGE_S * 1000)) return { authenticated: false, userId: null };
-    // Verify HMAC with current token
-    if (safeEqual(_hmacSign(ts, token), sig)) {
+    // Verify HMAC with current token (an expired token no longer vouches for sessions)
+    if (currentTokenIsLive() && safeEqual(_hmacSign(ts, token), sig)) {
       return { authenticated: true, userId: 'default' };
     }
     // Try previous token during grace period
@@ -247,12 +321,33 @@ export function createAuth(config, baseDir) {
     return { authenticated: false, userId: null };
   }
 
+  // A password session is bound to the master token that signed it (or its
+  // predecessor during the grace period) and to the configured password — not
+  // to tokenExpiresAt.
+  function _validatePasswordSession(cookie) {
+    const fail = { authenticated: false, userId: null };
+    if (!password) return fail;
+    const dot = cookie.indexOf('.');
+    if (dot < 0) return fail;
+    const ts = cookie.slice(0, dot);
+    const sig = cookie.slice(dot + 1);
+    if (!/^[0-9a-z]+-[0-9a-f]{32}$/.test(ts) || !sig) return fail;
+    const age = Date.now() - parseInt(ts.split('-')[0], 36);
+    if (!(age >= 0 && age < SESSION_MAX_AGE_S * 1000)) return fail;
+    if (token && safeEqual(_hmacSign(ts, _passwordSessionKey(token)), sig)) return { authenticated: true, userId: 'default' };
+    if (previousToken && graceExpiresAt && new Date() < graceExpiresAt &&
+        safeEqual(_hmacSign(ts, _passwordSessionKey(previousToken)), sig)) {
+      return { authenticated: true, userId: 'default' };
+    }
+    return fail;
+  }
+
   function getSessionCookie(req) {
     return parseCookies(req)[COOKIE_NAME] || null;
   }
 
-  function setSessionCookie(res) {
-    const session = createSession();
+  function setSessionCookie(res, credential) {
+    const session = createSession(credential);
     const parts = [
       `${COOKIE_NAME}=${session}`,
       `Path=/`,
@@ -261,6 +356,20 @@ export function createAuth(config, baseDir) {
       `Max-Age=${SESSION_MAX_AGE_S}`,
     ];
     // Append existing Set-Cookie headers (don't overwrite)
+    const existing = res.getHeader('Set-Cookie');
+    const cookies = existing ? [].concat(existing, parts.join('; ')) : [parts.join('; ')];
+    res.setHeader('Set-Cookie', cookies);
+  }
+
+  function setUserSessionCookie(res, user) {
+    const session = createUserSession(user);
+    const parts = [
+      `${COOKIE_NAME}=${session}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${SESSION_MAX_AGE_S}`,
+    ];
     const existing = res.getHeader('Set-Cookie');
     const cookies = existing ? [].concat(existing, parts.join('; ')) : [parts.join('; ')];
     res.setHeader('Set-Cookie', cookies);
@@ -300,13 +409,17 @@ export function createAuth(config, baseDir) {
         return {
           authenticated: true, userId: `apikey:${keyResult.name}`, credentialType: 'apiKey',
           role: keyResult.role, apiKeyId: keyResult.keyId, scopedProjectId: keyResult.scopedProjectId || null,
+          allowedProjects: keyResult.allowedProjects ?? null,
+          allowActions: keyResult.allowActions || [],
+          denyActions: keyResult.denyActions || [],
+          granular: keyResult.granular === true,
         };
       }
     }
     // Check session cookie
     if (candidate || req.headers?.authorization) return { authenticated: false, userId: null };
     const sessionResult = validateSession(getSessionCookie(req));
-    return sessionResult.authenticated ? { ...sessionResult, credentialType: 'cookie' } : sessionResult;
+    return sessionResult.authenticated ? { ...sessionResult, credentialType: sessionResult.credentialType || 'cookie' } : sessionResult;
   }
 
   // REST middleware: returns true if request is authorized
@@ -345,14 +458,17 @@ export function createAuth(config, baseDir) {
   // WS upgrade check: token OR session cookie
   function checkUpgrade(req) {
     const identity = isAuthenticated(req);
-    if (identity.credentialType !== 'cookie') return identity;
+    if (identity.credentialType !== 'cookie' && identity.credentialType !== 'user') return identity;
     if (isAllowedWebSocketOrigin(req, config.server?.publicOrigin)) return identity;
     return { authenticated: false, userId: null, statusCode: 403 };
   }
 
   function getToken() { return token; }
+  function currentTokenIsLive() {
+    return !tokenExpiresAt || tokenExpiresAt > new Date();
+  }
   function isCurrentToken(candidate) {
-    return (!tokenExpiresAt || tokenExpiresAt > new Date()) && safeEqual(token, candidate);
+    return currentTokenIsLive() && safeEqual(token, candidate);
   }
   function isEnabled() { return enabled; }
   function getExpiresAt() { return tokenExpiresAt; }
@@ -371,10 +487,11 @@ export function createAuth(config, baseDir) {
     getToken, isCurrentToken, isEnabled, getExpiresAt, getGraceExpiresAt, rotate, hasPassword,
     // Session methods
     checkCredential, isAuthenticated,
-    createSession, validateSession, getSessionCookie,
-    setSessionCookie, clearSessionCookie,
+    createSession, createUserSession, validateSession, getSessionCookie,
+    setSessionCookie, setUserSessionCookie, clearSessionCookie,
     // API keys for external harnesses (Hermes/OpenClaw/scripts)
     apiKeys,
+    userStore,
   };
 }
 

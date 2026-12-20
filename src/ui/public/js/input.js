@@ -263,7 +263,34 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     badge.classList.toggle('visible', count > 0);
   }
 
+  function draftKey(projectId = activeProject, channelId = activeChannel) {
+    if (!projectId || !channelId) return null;
+    return `synapse:draft:${projectId}:${channelId}`;
+  }
+
+  function persistComposerDraft() {
+    const key = draftKey();
+    if (!key || !inputEl) return;
+    try {
+      if (inputEl.value) sessionStorage.setItem(key, inputEl.value);
+      else sessionStorage.removeItem(key);
+    } catch { /* sessionStorage may be unavailable */ }
+  }
+
+  function restoreComposerDraft() {
+    const key = draftKey();
+    if (!key || !inputEl || inputEl.value) return;
+    try {
+      const saved = sessionStorage.getItem(key);
+      if (typeof saved === 'string' && saved.length) {
+        inputEl.value = saved;
+        inputEl.dispatchEvent(new Event('input'));
+      }
+    } catch { /* sessionStorage may be unavailable */ }
+  }
+
   function switchChannel(projectId, channelId) {
+    persistComposerDraft();
     activeProject = projectId;
     activeChannel = channelId;
     locateTreeProject(projectId);
@@ -284,6 +311,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         window.SynapseSidebar?.collapseSidebar?.(false);
       }
     }
+    restoreComposerDraft();
   }
 
   function updateContextLabel() {
@@ -547,6 +575,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     if (replyRef && window.SynapseMessages?.clearReplyTo) window.SynapseMessages.clearReplyTo();
     inputEl.value = '';
     inputEl.style.height = '';
+    persistComposerDraft();
   }
 
   const COMPOSER_HEIGHT_KEY = 'synapse:ui:composer-height';
@@ -698,6 +727,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         const grown = Math.min(COMPOSER_MAX_PX, Math.max(inputEl.scrollHeight, floor));
         inputEl.style.height = grown + 'px';
         updateSlashMenu();
+        persistComposerDraft();
       });
       inputEl.addEventListener('blur', () => { setTimeout(() => { slashMenu.hidden = true; }, 120); });
     }
@@ -742,6 +772,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     get projects() { return projects; },
     set projects(v) { projects = v; },
     get unreadCounts() { return unreadCounts; },
+    persistComposerDraft,
+    restoreComposerDraft,
     init,
   };
 })();

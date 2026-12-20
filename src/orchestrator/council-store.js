@@ -140,6 +140,7 @@ export class CouncilStore {
 
   close() {
     for (const { db } of this._dbs.values()) {
+      try { db?.pragma?.('wal_checkpoint(TRUNCATE)'); } catch {}
       try { db.close(); } catch {}
     }
     this._dbs.clear();

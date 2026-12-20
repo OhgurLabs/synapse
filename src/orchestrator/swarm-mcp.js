@@ -21,7 +21,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const SWARM_MCP_TOOLS = [
   {
     name: 'swarm.create',
-    description: 'Create a coordinated cross-ecosystem swarm on a Synapse project with slices, roster, and hop budget',
+    description: 'Create a coordinated cross-ecosystem swarm on a Synapse project with slices, roster, hop budget, or a reusable graph template',
     inputSchema: {
       type: 'object',
       properties: {
@@ -30,6 +30,7 @@ export const SWARM_MCP_TOOLS = [
         roster: { type: 'array', items: { type: 'string' }, description: 'Allowed internal agent IDs (defaults to project roster)' },
         externalPeers: { type: 'array', items: { type: 'string' }, description: 'Optional external MCP peer principal allowlist' },
         maxHops: { type: 'integer', description: 'Shared cross-agent hop budget' },
+        template: { type: 'string', description: 'Built-in graph template id (diagnostic-dag or build-verify-dag). Used when slices is omitted or empty.' },
         slices: {
           type: 'array',
           items: {
@@ -38,6 +39,12 @@ export const SWARM_MCP_TOOLS = [
               id: { type: 'string' },
               title: { type: 'string' },
               files: { type: 'array', items: { type: 'string' } },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Upstream slice IDs that must be completed before claim' },
+              visibility: { type: 'string', enum: ['board', 'blind'], description: 'board (default) or blind write-only while claimed' },
+              stage: { description: 'Pipeline stage label (string or integer)' },
+              roleType: { type: 'string', description: 'Short role label' },
+              quorumFrom: { type: 'array', items: { type: 'string' }, description: 'Upstream ballot slice IDs; merged into dependsOn' },
+              quorumThreshold: { type: 'integer', description: 'Positive integer <= quorumFrom.length. Default ceil(n/2)' },
             },
           },
         },
@@ -118,7 +125,7 @@ export const SWARM_MCP_TOOLS = [
   },
   {
     name: 'swarm.complete',
-    description: 'Atomically mark an owned swarm slice as completed (terminal state; requires current fencing generation).',
+    description: 'Atomically mark an owned swarm slice as completed (terminal state; requires current fencing generation). Optional verdict is stored immutably and tallied by downstream quorum gates.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -129,6 +136,7 @@ export const SWARM_MCP_TOOLS = [
         verification: { type: 'string', description: 'Test/verification receipt' },
         artifactRef: { type: 'string', description: 'Optional branch/commit/file reference' },
         opId: { type: 'string', description: 'Idempotent operation ID' },
+        verdict: { type: 'string', description: 'Optional immutable ballot verdict (trimmed, max 128 characters)' },
       },
       required: ['swarmId', 'sliceId', 'expectedGeneration'],
     },
@@ -197,7 +205,10 @@ export function createSwarmMcpHandler({ swarmService }) {
       return swarmService.handoffSlice(svcIdentity, requireExplicitSwarmId(args), args.sliceId, args);
     }
     if (name === 'swarm.complete') {
-      return swarmService.completeSlice(svcIdentity, requireExplicitSwarmId(args), args.sliceId, args);
+      return swarmService.completeSlice(svcIdentity, requireExplicitSwarmId(args), args.sliceId, {
+        ...args,
+        verdict: args.verdict,
+      });
     }
     throw new SwarmError(`Unknown swarm MCP tool: ${name}`, { status: 404, code: 'UNKNOWN_TOOL' });
   }

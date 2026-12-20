@@ -710,3 +710,59 @@ select:focus-visible {
     outline-offset: 2px;
   }
 }
+
+/* Drain notice. Fixed so it stays visible above the app grid. Colors are
+   literal so light and dark themes both keep >= 7:1 text contrast. */
+.drain-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  min-height: 48px;
+  background: #7c2d12;
+  color: #fff7ed;
+  border-bottom: 3px solid #fdba74;
+  font: 600 14px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+.drain-banner-text {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #fff7ed;
+}
+.drain-banner-dismiss {
+  flex: 0 0 auto;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
+  background: #fff7ed;
+  color: #7c2d12;
+  border: 2px solid #fff7ed;
+  border-radius: 6px;
+  font: 700 13px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  cursor: pointer;
+}
+.drain-banner-dismiss:focus-visible {
+  outline: 3px solid #111827;
+  outline-offset: 2px;
+}
+html.synapse-draining body {
+  padding-top: var(--drain-banner-height, 52px);
+}
+@media (max-width: 420px) {
+  .drain-banner {
+    flex-wrap: wrap;
+    align-items: stretch;
+    padding: 10px 12px;
+  }
+  .drain-banner-dismiss {
+    width: 100%;
+  }
+}

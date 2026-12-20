@@ -7,11 +7,16 @@ import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, ren
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
+import { AUTO_APPROVAL_PRINCIPAL, HIGH_BLAST_CLASSES, LOW_BLAST_CLASSES, evaluateAutoApprovalPolicy } from './auto-approval-policy.js';
 import { detectConstraintConflict } from './constraint-conflict.js';
 import { startSpan, endSpan, addSpanEvent } from './tracing.js';
 import { createCampaignBranch, campaignBranchName, checkoutBranch as gitCheckout } from './orchestrator/git-branches.js';
 import { getDb, withProjectStateReader, rowToCampaign, rowToMilestone, persistCampaigns, getCampaignStateVersion } from './orchestrator/state-db.js';
 import { assertSafeProjectId } from './safe-id.js';
+import {
+  canonicalExactCallPayload, computeExactCallHash, createFrozenConsent, createMemoryConsumeStore,
+  exactCallConsumeKey, verifyAndConsumeExactCallConsent,
+} from './exact-call-consent.js';
 
 const log = createLogger('campaigns');
 
@@ -59,6 +64,9 @@ const MILESTONE_TRANSITIONS = {
 };
 
 const APPROVAL_STATES = ['pending', 'approved', 'rejected', 'timeout'];
+
+/** Principal of record for an approval resolved by the clock (never an operator, never the policy). */
+const APPROVAL_TIMEOUT_PRINCIPAL = 'system:approval-timeout';
 
 // Fields a retirement/revive caller may write through updateCampaignStatus's `extra`
 // argument. A whitelist, not a merge: nothing here can reach status, id, or milestones.
@@ -648,7 +656,11 @@ export class CampaignManager {
     this._onEvent = null;
     this._afterSave = null;
     this._config = null;
+    // Single-use consumption of exact-call consents (see ./exact-call-consent.js).
+    this._exactCallConsumeStore = createMemoryConsumeStore();
   }
+
+  setExactCallConsumeStore(store) { this._exactCallConsumeStore = store; }
 
   setConfig(config) { this._config = config; }
   setOnEvent(fn) { this._onEvent = fn; }
@@ -705,7 +717,12 @@ export class CampaignManager {
     }
   }
 
-  _saveWithRetry(projectId, mutator) {
+  /**
+   * `onWriteFailed(err)` runs whenever a mutator ran but its write did not commit (before a retry,
+   * and before the final throw), so side effects spent on the abandoned attempt — e.g. a consumed
+   * consent — are handed back and re-decided on freshly loaded state.
+   */
+  _saveWithRetry(projectId, mutator, onWriteFailed = null) {
     this.stateManager.assertProjectCommittedWritable?.(projectId);
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
       const data = this.load(projectId);
@@ -723,6 +740,7 @@ export class CampaignManager {
         if (this._afterSave) this._afterSave(projectId);
         return modified;
       } catch (err) {
+        if (onWriteFailed) onWriteFailed(err);
         const retryable = err?.code === 'SQLITE_BUSY' || err?.code === 'SQLITE_LOCKED'
           || err?.code === 'CAMPAIGN_VERSION_CONFLICT';
         if (!retryable || i === MAX_CAS_RETRIES - 1) throw err;
@@ -768,7 +786,7 @@ export class CampaignManager {
    * and _assertOwnership verifies the user still has access before the mutator runs.
    * This prevents user A's retry from succeeding on data that user B now owns.
    */
-  _saveWithRetryScoped(projectId, userId, entityFinder, mutator) {
+  _saveWithRetryScoped(projectId, userId, entityFinder, mutator, onWriteFailed = null) {
     return this._saveWithRetry(projectId, (data) => {
       if (userId) {
         const entity = entityFinder(data);
@@ -776,7 +794,7 @@ export class CampaignManager {
         this._assertOwnership(entity, userId);
       }
       return mutator(data);
-    });
+    }, onWriteFailed);
   }
 
   _appendEvent(projectId, event) {
@@ -2378,13 +2396,36 @@ export class CampaignManager {
 
   // --- Milestone Management ---
 
-  addMilestone(projectId, campaignId, { title, description, doneCriteria, contingency, blockedBy, order, requireApproval, priority }, userId = null) {
+  addMilestone(projectId, campaignId, {
+    title, description, doneCriteria, contingency, blockedBy, order, requireApproval, priority,
+    blastClass = null, autoApproveOnEvidence = false, exactCallDescriptor = null,
+  }, userId = null) {
     const milestoneId = `ms_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
     // Validate requireApproval is a boolean (null is treated as false)
     if (requireApproval !== undefined && requireApproval !== null && typeof requireApproval !== 'boolean') {
       throw new Error(`requireApproval must be a boolean, got ${typeof requireApproval}`);
+    }
+    // Approval-policy inputs are explicit: an unknown blast class or a truthy flag is rejected here
+    // rather than silently classified at approval time.
+    if (typeof autoApproveOnEvidence !== 'boolean') {
+      throw new Error(`autoApproveOnEvidence must be a boolean, got ${typeof autoApproveOnEvidence}`);
+    }
+    if (blastClass !== undefined && blastClass !== null &&
+        (typeof blastClass !== 'string' || ![...HIGH_BLAST_CLASSES, ...LOW_BLAST_CLASSES].includes(blastClass))) {
+      throw new Error(`blastClass must be one of ${[...HIGH_BLAST_CLASSES, ...LOW_BLAST_CLASSES].join(', ')}, got ${JSON.stringify(blastClass)}`);
+    }
+
+    // Exact-call gate: the reviewed execution descriptor is canonicalized once (environment values
+    // reduced to digests — no raw secret is ever persisted) and bound to this milestone.
+    let exactCall = null;
+    if (exactCallDescriptor) {
+      const canonical = canonicalExactCallPayload({ ...exactCallDescriptor, subjectId: exactCallDescriptor.subjectId ?? milestoneId });
+      if (canonical.projectId !== projectId) {
+        throw new Error(`Exact-call descriptor project '${canonical.projectId}' does not match milestone project '${projectId}'`);
+      }
+      exactCall = { descriptor: canonical, exactCallHash: computeExactCallHash(canonical) };
     }
 
     const milestone = {
@@ -2407,6 +2448,15 @@ export class CampaignManager {
       approvalRequestedAt: null,
       approvalReason: null,
       priority: priority || null,
+      // Approval policy: low-blast gates MAY be auto-approved on green evidence when opted in.
+      blastClass: blastClass ?? null,
+      autoApproveOnEvidence,
+      approvalPolicy: null,          // audit record of a policy approval
+      approvalPolicyDecision: null,  // outcome of the last policy evaluation that did NOT approve
+      exactCall,                     // bound execution descriptor + hash (null for a legacy, unbound gate)
+      approvalRequestId: null,       // identity of the current approval request
+      approvalFreeze: null,          // fields frozen when the gate entered waiting_approval
+      approvalConsent: null,         // exact-call consent consumed by an operator approval
     };
 
     this._saveWithRetryScoped(projectId, userId,
@@ -2431,16 +2481,38 @@ export class CampaignManager {
     return milestone;
   }
 
-  updateMilestoneStatus(projectId, campaignId, milestoneId, newStatus, reason, userId = null) {
+  /**
+   * Resolve an expired approval request in ONE write. `approvalTimeout` (from the approval-timeout watcher)
+   * binds the resolution to the exact request: the reloaded milestone must still be `waiting_approval` /
+   * `pending` for the same `approvalRequestedAt`, and still be expired. An explicitly LOW-blast gate is
+   * resumed (approvalState `timeout`); a high-blast or unclassified gate is escalated and stays held —
+   * it is never resumed by the clock alone. The returned milestone carries `approvalTimeoutResult`
+   * ('resumed' | 'escalated' | 'skipped') so the caller announces only what was persisted.
+   */
+  updateMilestoneStatus(projectId, campaignId, milestoneId, newStatus, reason, userId = null, { approvalTimeout = null } = {}) {
     let previousStatus = null;
     let milestoneTitle = null;
     let campaignTraceContext = null;
     let shouldCreateSpan = false;
     let autoPaused = false;
+    // Outcome flags are reset per attempt: a CAS retry re-decides on freshly loaded state.
+    let timeoutResult = null;
+    let timeoutBlastClass = null;
+    let resumedCampaign = false;
+    // The status actually committed by the last (winning) attempt.
+    let committedStatus = newStatus;
 
     const data = this._saveWithRetryScoped(projectId, userId,
       (d) => d.campaigns.find(c => c.id === campaignId),
       (d) => {
+      timeoutResult = null;
+      timeoutBlastClass = null;
+      resumedCampaign = false;
+      autoPaused = false;
+      shouldCreateSpan = false;
+      // Derived from the ORIGINAL input on every attempt: an earlier attempt's auto-pause interception
+      // must never turn this parameter into a bare `waiting_approval` write on retry.
+      let next = newStatus;
       const campaign = d.campaigns.find(c => c.id === campaignId);
       if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -2451,18 +2523,55 @@ export class CampaignManager {
       milestoneTitle = milestone.title;
       campaignTraceContext = campaign.traceContext;
 
+      if (approvalTimeout) {
+        // Request-specific recheck on the reloaded state: nothing is written unless this is still the
+        // same expired, unanswered request the watcher scanned.
+        const requestedAt = Date.parse(milestone.approvalRequestedAt);
+        if (milestone.status !== 'waiting_approval' || milestone.approvalState !== 'pending' ||
+            milestone.approvalRequestedAt !== approvalTimeout.requestedAt || !Number.isFinite(requestedAt)) {
+          timeoutResult = 'skipped';
+          return d;
+        }
+        if ((approvalTimeout.now ?? Date.now()) - requestedAt <= approvalTimeout.timeoutMs) {
+          timeoutResult = 'skipped';
+          return d;
+        }
+        // This request was already resolved by the clock (e.g. escalated): it is decided once, and only the
+        // campaign this gate actually holds may be released — a campaign an operator paused stays paused.
+        if (milestone.approvalTimeout?.requestedAt === milestone.approvalRequestedAt || campaign.status !== 'awaiting_approval') {
+          timeoutResult = 'skipped';
+          return d;
+        }
+      const record = { requestedAt: milestone.approvalRequestedAt, timeoutMs: approvalTimeout.timeoutMs, resolvedAt: new Date().toISOString() };
+      if (LOW_BLAST_CLASSES.includes(milestone.blastClass)) {
+        // Explicitly low-blast: the expiry itself is the recorded decision, so the approval
+        // auto-pause interception below must not re-lock this same request.
+        milestone.approvalTimeout = { ...record, resolution: 'auto_resume', blastClass: milestone.blastClass };
+        milestone.approvalState = 'timeout';
+        milestone.approverId = APPROVAL_TIMEOUT_PRINCIPAL;
+        milestone.approvalReason = reason;
+      } else {
+          milestone.approvalTimeout = { ...record, resolution: 'escalated', blastClass: milestone.blastClass ?? null };
+          timeoutBlastClass = milestone.blastClass ?? null;
+          timeoutResult = 'escalated';
+          campaign.updatedAt = new Date().toISOString();
+          return d;
+        }
+      }
+
       const allowed = MILESTONE_TRANSITIONS[milestone.status];
-      if (!allowed || !allowed.includes(newStatus)) {
-        throw new Error(`Invalid milestone transition: ${milestone.status} → ${newStatus}`);
+      if (!allowed || !allowed.includes(next)) {
+        throw new Error(`Invalid milestone transition: ${milestone.status} → ${next}`);
       }
 
       // Auto-pause interception: if transitioning to 'active' and milestone requires approval,
       // automatically transition to 'waiting_approval' instead and pause the campaign
-      if (newStatus === 'active' && milestone.requireApproval === true) {
-        newStatus = 'waiting_approval';
+      if (next === 'active' && milestone.requireApproval === true && !approvalTimeout) {
+        next = 'waiting_approval';
         autoPaused = true;
         milestone.approvalState = 'pending';
         milestone.approvalRequestedAt = new Date().toISOString();
+        this._freezeApprovalRequest(milestone, milestone.approvalRequestedAt);
         milestone.approverId = null;
         milestone.approvalReason = reason || 'Auto-paused for approval';
         // Set campaign status to awaiting_approval to halt further task processing
@@ -2472,19 +2581,52 @@ export class CampaignManager {
       }
 
       // OTel: Check if we need to create a span when transitioning to active
-      if (newStatus === 'active' && !milestone.traceContext) {
+      if (next === 'active' && !milestone.traceContext) {
         shouldCreateSpan = true;
       }
 
-      milestone.status = newStatus;
+      milestone.status = next;
       milestone.updatedAt = new Date().toISOString();
-      if (newStatus === 'completed' || newStatus === 'failed') {
+      committedStatus = next;
+      if (next === 'completed' || next === 'failed') {
         milestone.completedAt = milestone.updatedAt;
+      }
+      if (approvalTimeout) {
+        timeoutResult = 'resumed';
+        // Only the gate that paused the campaign is released; any other pending gate keeps it held.
+        if (!campaign.milestones.some(m => m.id !== milestoneId && m.status === 'waiting_approval')) {
+          campaign.status = 'active';
+          resumedCampaign = true;
+        }
       }
 
       campaign.updatedAt = milestone.updatedAt;
       return d;
     });
+    if (approvalTimeout && timeoutResult === 'skipped') {
+      // Nothing was decided for this request: report the persisted state as it is.
+      return { ...this.load(projectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId), approvalTimeoutResult: 'skipped' };
+    }
+    if (approvalTimeout && timeoutResult === 'escalated') {
+      this._appendEvent(projectId, {
+        action: 'approval_timeout_escalated',
+        campaignId,
+        milestoneId,
+        agent: APPROVAL_TIMEOUT_PRINCIPAL,
+        // Never the caller's auto-resume text: an escalation is a hold, not a resume.
+        reason: 'Approval timed out; held for operator disposition',
+        blastClass: timeoutBlastClass,
+        timeoutMs: approvalTimeout.timeoutMs,
+      });
+      if (this._onEvent) {
+        this._onEvent('campaign:approval_timeout_escalated', {
+          projectId, campaignId, milestoneId, blastClass: timeoutBlastClass, timeoutMs: approvalTimeout.timeoutMs,
+        });
+      }
+      this._renderCampaignMd(projectId);
+      const held = this.load(projectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId);
+      return { ...held, approvalTimeoutResult: 'escalated' };
+    }
 
     // OTel: Create child span under campaign root span when milestone becomes active
     if (shouldCreateSpan && campaignTraceContext) {
@@ -2513,8 +2655,8 @@ export class CampaignManager {
     if (span) {
       addSpanEvent(span, 'milestone_status_change', {
         from: previousStatus,
-        to: newStatus,
-        reason: reason || `Status: ${newStatus}`,
+        to: committedStatus,
+        reason: reason || `Status: ${committedStatus}`,
       });
 
       // End span on terminal states
@@ -2529,7 +2671,7 @@ export class CampaignManager {
       campaignId,
       milestoneId,
       agent: 'system',
-      reason: reason || `Status: ${newStatus}`,
+      reason: reason || `Status: ${committedStatus}`,
     });
 
     // Auto-pause logic: if we intercepted an activation and paused for approval
@@ -2577,9 +2719,9 @@ export class CampaignManager {
      } else {
       // Normal event emission for non-auto-pause transitions
       if (this._onEvent) {
-        if (newStatus === 'completed') {
+        if (committedStatus === 'completed') {
           this._onEvent('campaign:milestone_completed', { projectId, campaignId, milestoneId });
-        } else if (newStatus === 'active') {
+        } else if (committedStatus === 'active') {
           this._onEvent('campaign:milestone_activated', { projectId, campaignId, milestoneId });
         }
       }
@@ -2589,8 +2731,27 @@ export class CampaignManager {
 
     // Re-fetch to get the latest state including traceContext from second save
     const finalData = this.load(projectId);
-    return finalData.campaigns.find(c => c.id === campaignId)
+    const milestone = finalData.campaigns.find(c => c.id === campaignId)
       ?.milestones.find(m => m.id === milestoneId);
+    if (approvalTimeout && milestone) {
+      this._appendEvent(projectId, {
+        action: 'approval_timeout_resolved',
+        campaignId,
+        milestoneId,
+        agent: APPROVAL_TIMEOUT_PRINCIPAL,
+        reason: reason || 'Approval timeout resolved',
+        resolution: timeoutResult,
+      });
+      if (resumedCampaign) {
+        this._appendEvent(projectId, {
+          action: 'campaign_status_changed', campaignId, agent: APPROVAL_TIMEOUT_PRINCIPAL,
+          reason: 'Campaign resumed after approval timeout (low-blast gate)',
+        });
+        if (this._onEvent) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
+      }
+      return { ...milestone, approvalTimeoutResult: timeoutResult };
+    }
+    return milestone;
   }
 
   requestApproval(projectId, campaignId, milestoneId, reason, userId = null) {
@@ -2619,6 +2780,7 @@ export class CampaignManager {
         milestone.approvalState = 'pending';
         milestone.approvalRequestedAt = now;
         milestone.approverId = null;
+        this._freezeApprovalRequest(milestone, now);
         milestone.approvalReason = reason || null;
         milestone.updatedAt = now;
 
@@ -2665,9 +2827,298 @@ export class CampaignManager {
     this._renderCampaignMd(projectId);
   }
 
- approveMilestone(projectId, campaignId, milestoneId, reason, userId = null) {
+  /**
+   * Freeze what an operator will review the moment a gate enters `waiting_approval`: the exact
+   * call hash (when the milestone is bound to a descriptor), blast class, auto-approval opt-in and
+   * a fresh request id. Approval later revalidates all of it, so a gate cannot be swapped out
+   * from under the review.
+   */
+  _freezeApprovalRequest(milestone, requestedAt) {
+    milestone.approvalRequestId = randomUUID();
+    milestone.approvalFreeze = {
+      requestId: milestone.approvalRequestId,
+      milestoneId: milestone.id,
+      requestedAt,
+      exactCallHash: milestone.exactCall?.exactCallHash ?? null,
+      blastClass: milestone.blastClass ?? null,
+      autoApproveOnEvidence: milestone.autoApproveOnEvidence === true,
+    };
+  }
+
+  /** A campaign stays held while any OTHER gate is still waiting, or while an operator paused it. */
+  _campaignReleased(campaign, milestoneId) {
+    if (campaign.status !== 'awaiting_approval') return false;
+    return !campaign.milestones.some(m => m.id !== milestoneId && m.status === 'waiting_approval');
+  }
+
+  /**
+   * Operator approval of an exact-call-bound gate: mint the consent record for the frozen
+   * descriptor so the API can show the reviewed fields and the operator can issue it.
+   */
+  createMilestoneConsent(projectId, campaignId, milestoneId, { operatorId, expiresAt, nonce = null, issuedAt, requestId = null } = {}) {
+    const campaign = this.getCampaign(projectId, campaignId);
+    if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const milestone = campaign.milestones.find(m => m.id === milestoneId);
+    if (!milestone?.exactCall) throw new Error(`Milestone ${milestoneId} is not bound to an exact call`);
+    // The consent answers ONE pending request of ONE milestone. Bound at issuance; compared on every
+    // write attempt, so a replacement request (fresh request id, even at the same millisecond) can
+    // never be approved with consent issued for the request it replaced.
+    if (milestone.status !== 'waiting_approval' || milestone.approvalState !== 'pending') {
+      throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
+    }
+    const pendingRequestId = milestone.approvalFreeze?.requestId;
+    if (typeof milestone.approvalRequestId !== 'string' || !milestone.approvalRequestId || pendingRequestId !== milestone.approvalRequestId) {
+      throw new Error(`Milestone ${milestoneId} has no complete pending approval request to consent to`);
+    }
+    if (requestId !== null && requestId !== milestone.approvalRequestId) {
+      throw new Error(`Approval request ${requestId} is not the pending request for milestone ${milestoneId}`);
+    }
+    return createFrozenConsent({
+      descriptor: milestone.exactCall.descriptor, operatorId, expiresAt, nonce, ...(issuedAt !== undefined ? { issuedAt } : {}),
+      binding: { requestId: milestone.approvalRequestId, milestoneId, campaignId },
+    });
+  }
+
+  /**
+   * Apply an approval to a `waiting_approval` milestone and resume the campaign. Shared by the
+   * operator path (approveMilestone) and the policy path (autoApproveMilestone); `approverId` is
+   * whoever/whatever actually decided, and `policy` is the policy audit record when it did.
+   *
+   * A gate bound to an exact call (`milestone.exactCall`) requires a complete persisted freeze and —
+   * on the operator path — an exact-call consent plus an independently supplied `liveDescriptor`,
+   * revalidated inside the CAS write on EVERY attempt (freeze drift, the consent's request binding,
+   * and a single consumption against the live call). Anything missing holds the gate and spends
+   * nothing. A consent spent on an attempt whose write did not commit is handed back before the
+   * retry, so a version conflict never costs the operator a review.
+   */
+  _grantMilestoneApproval(projectId, campaignId, milestoneId, { reason, approverId, policy = null, actorId = approverId, consent = null, liveDescriptor = null }) {
+    const now = new Date().toISOString();
+    // Committed outcome of the winning attempt only (announced after the write).
+    let campaignResumed = false;
+    let consumedConsent = null;
+    let spentConsentKey = null;
+    const releaseSpentConsent = () => {
+      if (spentConsentKey) this._exactCallConsumeStore.release?.(spentConsentKey);
+      spentConsentKey = null;
+      consumedConsent = null;
+      campaignResumed = false;
+    };
+
+    this._saveWithRetryScoped(projectId, actorId,
+      (d) => d.campaigns.find(c => c.id === campaignId),
+      (d) => {
+        const campaign = d.campaigns.find(c => c.id === campaignId);
+        if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+
+        const milestone = campaign.milestones.find(m => m.id === milestoneId);
+        if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
+
+        if (milestone.status !== 'waiting_approval') {
+          throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
+        }
+
+        if (milestone.approvalState !== 'pending') {
+          throw new Error(`Milestone ${milestoneId} approvalState is not 'pending' (current state: ${milestone.approvalState})`);
+        }
+
+        campaignResumed = false;
+        if (milestone.exactCall) {
+          consumedConsent = this._consumeBoundConsent(milestone, { policy, consent, liveDescriptor, approverId });
+          spentConsentKey = consumedConsent ? exactCallConsumeKey(consent) : null;
+        }
+
+        milestone.approvalState = 'approved';
+        milestone.approverId = approverId;
+        milestone.approvalReason = reason || null;
+        if (policy) milestone.approvalPolicy = policy;
+        if (consumedConsent) milestone.approvalConsent = consumedConsent;
+        milestone.status = 'active';
+        milestone.updatedAt = now;
+
+        // Resume campaign only when no other gate holds it (an operator pause is never lifted here)
+        if (this._campaignReleased(campaign, milestoneId)) {
+          campaign.status = 'active';
+          campaignResumed = true;
+        }
+        campaign.updatedAt = now;
+        return d;
+      }, releaseSpentConsent);
+
+    this._appendEvent(projectId, {
+      action: 'approval_granted',
+      campaignId,
+      milestoneId,
+      agent: approverId,
+      reason: reason || 'Approval granted',
+      ...(policy ? { policy } : {}),
+      ...(consumedConsent ? { exactCallConsent: consumedConsent } : {}),
+    });
+
+    if (campaignResumed) {
+      // Append campaign status change event if resumed
+      this._appendEvent(projectId, {
+        action: 'campaign_status_changed',
+        campaignId,
+        agent: approverId,
+        reason: 'Campaign resumed after approval',
+      });
+    }
+
+    if (this._onEvent) {
+      this._onEvent('campaign:approval_granted', { projectId, campaignId, milestoneId, approverId, reason, ...(policy ? { policy } : {}) });
+      if (campaignResumed) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
+      this._onEvent('campaign:milestone_activated', { projectId, campaignId, milestoneId });
+    }
+
+    this._renderCampaignMd(projectId);
+  }
+
+  /**
+   * The freeze a bound gate needs before it may be decided at all: every frozen field present and
+   * still equal to the milestone it was frozen from. Drift of a frozen field is reported as such;
+   * a structurally missing piece is `APPROVAL_FREEZE_INCOMPLETE`. Either way nothing is consumed.
+   */
+  _requireBoundFreeze(milestone) {
+    const freeze = milestone.approvalFreeze;
+    const drift = (field) => {
+      const err = new Error(`Approval request for ${milestone.id} drifted: ${field} changed since review (request ${milestone.approvalRequestId})`);
+      err.code = 'APPROVAL_REQUEST_DRIFT';
+      err.field = field;
+      throw err;
+    };
+    const incomplete = (detail) => {
+      const err = new Error(`Milestone ${milestone.id} approval held: the persisted approval freeze is incomplete (${detail})`);
+      err.code = 'APPROVAL_FREEZE_INCOMPLETE';
+      err.detail = detail;
+      throw err;
+    };
+    if (!freeze || typeof freeze !== 'object') incomplete('no freeze');
+    if (milestone.approvalRequestId !== freeze.requestId) drift('requestId');
+    if (milestone.exactCall.exactCallHash !== freeze.exactCallHash || computeExactCallHash(milestone.exactCall.descriptor) !== freeze.exactCallHash) drift('exactCallHash');
+    if ((milestone.blastClass ?? null) !== freeze.blastClass) drift('blastClass');
+    if (milestone.autoApproveOnEvidence !== freeze.autoApproveOnEvidence) drift('autoApproveOnEvidence');
+    if (typeof freeze.requestId !== 'string' || !freeze.requestId) incomplete('request id');
+    if (freeze.milestoneId !== milestone.id) incomplete('milestone identity');
+    if (typeof freeze.requestedAt !== 'string' || !Number.isFinite(Date.parse(freeze.requestedAt))) incomplete('request time');
+    return freeze;
+  }
+
+  /**
+   * Fail-closed revalidation of an exact-call-bound gate, run inside the CAS write on every attempt.
+   * @returns the durable consent record to persist, or null on the policy path.
+   */
+  _consumeBoundConsent(milestone, { policy, consent, liveDescriptor, approverId }) {
+    const freeze = this._requireBoundFreeze(milestone);
+    if (policy) return null; // policy path: operator-sanctioned low-blast auto-approval, not wired to consent
+
+    const deny = (code, message, field = undefined) => {
+      const err = new Error(`Milestone ${milestone.id} approval denied: ${message}`);
+      err.code = code;
+      if (field !== undefined) err.field = field;
+      throw err;
+    };
+    if (!consent) deny('LEGACY_UNBOUND_CONSENT', 'an approval of an exact-call gate requires exact-call consent');
+    if (consent.operatorId !== (approverId || 'system')) deny('CONSENT_MISSING_OPERATOR', `consent operator '${consent.operatorId}' is not the approving operator`);
+    // The live call comes from the executor, independently of what is stored for review — never the
+    // stored descriptor's word for it.
+    if (!liveDescriptor || typeof liveDescriptor !== 'object' || Array.isArray(liveDescriptor)) {
+      deny('LIVE_DESCRIPTOR_REQUIRED', 'an approval of an exact-call gate requires the live execution descriptor');
+    }
+    // Every consent check runs dry first so a binding failure never spends the consent.
+    const options = { consumeStore: this._exactCallConsumeStore };
+    const live = liveDescriptor;
+    const dry = verifyAndConsumeExactCallConsent(consent, live, { ...options, consume: false });
+    if (!dry.ok) deny(dry.code, dry.message);
+    if (consent.exactCallHash !== freeze.exactCallHash) {
+      deny('EXACT_CALL_HASH_MISMATCH', 'consent was issued for a different exact call than the one under review');
+    }
+    // The consent must answer THIS pending request of THIS milestone (bound at issuance): a consent
+    // issued for a replaced request — even one re-requested at the same millisecond — approves nothing.
+    const binding = consent.binding;
+    if (binding?.requestId !== freeze.requestId || binding?.milestoneId !== milestone.id) {
+      deny('APPROVAL_REQUEST_DRIFT', `consent was issued for request '${binding?.requestId ?? 'none'}' of milestone '${binding?.milestoneId ?? 'none'}'`, 'requestId');
+    }
+    if (!(consent.issuedAt >= Date.parse(freeze.requestedAt))) {
+      deny('APPROVAL_REQUEST_DRIFT', 'consent predates the current approval request');
+    }
+    const verdict = verifyAndConsumeExactCallConsent(consent, live, options);
+    if (!verdict.ok) deny(verdict.code, verdict.message);
+    return {
+      exactCallHash: consent.exactCallHash, operatorId: consent.operatorId, nonce: consent.nonce,
+      issuedAt: consent.issuedAt, expiresAt: consent.expiresAt, consumedAt: verdict.consumedAt, requestId: freeze.requestId,
+    };
+  }
+
+  /**
+    * Operator approval. A gate bound to an exact call requires `{ consent, liveDescriptor }` and a
+    * complete persisted freeze: `consent` from createMilestoneConsent for the pending request, and
+    * `liveDescriptor` the execution descriptor as it will run now, supplied by the executor — never
+    * the stored one (re-hashed and consumed once inside every CAS write attempt). Anything missing
+    * holds the gate and spends nothing.
+   */
+  approveMilestone(projectId, campaignId, milestoneId, reason, userId = null, { consent = null, liveDescriptor = null } = {}) {
+    // Operator path: the caller (API requireOperatorRole / CLI operator) has already been authorized.
+    this._grantMilestoneApproval(projectId, campaignId, milestoneId, { reason, approverId: userId || 'system', actorId: userId, consent, liveDescriptor });
+  }
+
+  /**
+   * Policy path for a `waiting_approval` milestone: decide, fail-closed, whether the supplied
+   * evidence may replace the operator approval. The gate must have opted in
+   * (`autoApproveOnEvidence`) and carry an explicit low blast class; every high-blast class holds.
+   * A held decision is recorded on the milestone and in the event log, and the operator-only
+   * approveMilestone path is untouched.
+   * @returns {{ autoApproved: boolean, code: string, audit: object|null }}
+   */
+  autoApproveMilestone(projectId, campaignId, milestoneId, evidence, userId = null) {
+    const campaign = this.getCampaign(projectId, campaignId);
+    if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const milestone = campaign.milestones.find(m => m.id === milestoneId);
+    if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
+    if (milestone.status !== 'waiting_approval' || milestone.approvalState !== 'pending') {
+      throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
+    }
+
+    const decision = evaluateAutoApprovalPolicy({
+      autoApproveRequested: milestone.autoApproveOnEvidence === true,
+      blastClass: milestone.blastClass,
+      evidence,
+    });
+
+    if (!decision.autoApproved) {
+      const held = { autoApproved: false, code: decision.code, detail: decision.detail, decidedAt: decision.decidedAt };
+      this._saveWithRetryScoped(projectId, userId,
+        (d) => d.campaigns.find(c => c.id === campaignId),
+        (d) => {
+          const ms = d.campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId);
+          if (ms) ms.approvalPolicyDecision = held;
+          return d;
+        });
+      this._appendEvent(projectId, {
+        action: 'approval_auto_hold',
+        campaignId,
+        milestoneId,
+        agent: userId || 'system',
+        code: decision.code,
+        detail: decision.detail,
+      });
+      if (this._onEvent) this._onEvent('campaign:approval_auto_hold', { projectId, campaignId, milestoneId, code: decision.code });
+      return { autoApproved: false, code: decision.code, audit: null };
+    }
+
+    const audit = { ...decision.audit, requestedBy: userId || 'system' };
+    this._grantMilestoneApproval(projectId, campaignId, milestoneId, {
+      reason: `Auto-approved by ${audit.policy} (${audit.blastClass}): checker ${audit.checker.agentId}, anchors bound to ${audit.finalSha}`,
+      approverId: AUTO_APPROVAL_PRINCIPAL,
+      policy: audit,
+      actorId: userId,
+    });
+    return { autoApproved: true, code: decision.code, audit };
+  }
+
+   rejectMilestone(projectId, campaignId, milestoneId, reason, userId = null) {
      const now = new Date().toISOString();
-     let previousApprovalState = null;
+     // Committed outcome of the winning attempt only.
+     let campaignResumed = false;
 
      this._saveWithRetryScoped(projectId, userId,
        (d) => d.campaigns.find(c => c.id === campaignId),
@@ -2682,65 +3133,7 @@ export class CampaignManager {
            throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
          }
 
-         if (milestone.approvalState !== 'pending') {
-           throw new Error(`Milestone ${milestoneId} approvalState is not 'pending' (current state: ${milestone.approvalState})`);
-         }
-
-         previousApprovalState = milestone.approvalState;
-         milestone.approvalState = 'approved';
-         milestone.approverId = userId || 'system';
-         milestone.approvalReason = reason || null;
-         milestone.status = 'active';
-         milestone.updatedAt = now;
-
-         // Resume campaign from awaiting_approval state
-         if (campaign.status === 'awaiting_approval') {
-           campaign.status = 'active';
-         }
-         campaign.updatedAt = now;
-         return d;
-       });
-
-     this._appendEvent(projectId, {
-       action: 'approval_granted',
-       campaignId,
-       milestoneId,
-       agent: userId || 'system',
-       reason: reason || 'Approval granted',
-     });
-
-     // Append campaign status change event if resumed
-     this._appendEvent(projectId, {
-       action: 'campaign_status_changed',
-       campaignId,
-       agent: userId || 'system',
-       reason: 'Campaign resumed after approval',
-     });
-
-     if (this._onEvent) {
-       this._onEvent('campaign:approval_granted', { projectId, campaignId, milestoneId, approverId: userId, reason });
-       this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
-       this._onEvent('campaign:milestone_activated', { projectId, campaignId, milestoneId });
-     }
-
-     this._renderCampaignMd(projectId);
-   }
-
-rejectMilestone(projectId, campaignId, milestoneId, reason, userId = null) {
-     const now = new Date().toISOString();
-
-     this._saveWithRetryScoped(projectId, userId,
-       (d) => d.campaigns.find(c => c.id === campaignId),
-       (d) => {
-         const campaign = d.campaigns.find(c => c.id === campaignId);
-         if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
-
-         const milestone = campaign.milestones.find(m => m.id === milestoneId);
-         if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
-
-         if (milestone.status !== 'waiting_approval') {
-           throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
-         }
+         campaignResumed = false;
 
          milestone.approvalState = 'rejected';
          milestone.approverId = userId || 'system';
@@ -2748,34 +3141,37 @@ rejectMilestone(projectId, campaignId, milestoneId, reason, userId = null) {
          milestone.status = 'pending';
          milestone.updatedAt = now;
 
-         // Resume campaign from awaiting_approval state
-         if (campaign.status === 'awaiting_approval') {
+         // Resume campaign only when no other gate holds it (an operator pause is never lifted here)
+         if (this._campaignReleased(campaign, milestoneId)) {
            campaign.status = 'active';
+           campaignResumed = true;
          }
          campaign.updatedAt = now;
          return d;
        });
 
      this._appendEvent(projectId, {
-       action: 'approval_rejected',
-       campaignId,
-       milestoneId,
-       agent: userId || 'system',
-       reason: reason || 'Approval rejected',
-     });
+      action: 'approval_rejected',
+      campaignId,
+      milestoneId,
+      agent: userId || 'system',
+      reason: reason || 'Approval rejected',
+    });
 
-     // Append campaign status change event if resumed
-     this._appendEvent(projectId, {
-       action: 'campaign_status_changed',
-       campaignId,
-       agent: userId || 'system',
-       reason: 'Campaign resumed after approval rejection',
-     });
+    if (campaignResumed) {
+      // Append campaign status change event if resumed
+      this._appendEvent(projectId, {
+        action: 'campaign_status_changed',
+        campaignId,
+        agent: userId || 'system',
+        reason: 'Campaign resumed after approval rejection',
+      });
+    }
 
-     if (this._onEvent) {
-       this._onEvent('campaign:approval_rejected', { projectId, campaignId, milestoneId, approverId: userId, reason });
-       this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
-     }
+    if (this._onEvent) {
+      this._onEvent('campaign:approval_rejected', { projectId, campaignId, milestoneId, approverId: userId, reason });
+      if (campaignResumed) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
+    }
 
      this._renderCampaignMd(projectId);
    }

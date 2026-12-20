@@ -57,6 +57,7 @@ import './conversation.js';
 import './campaigns.js';
 import './loops.js';
 import './prs.js';
+import './fleet-context.js';
 import './input.js';
 import './modal-base.js';
 import './modals.js';
@@ -109,6 +110,10 @@ document.addEventListener('DOMContentLoaded', function () {
       if (tabLoops) { tabLoops.classList.remove('active'); tabLoops.setAttribute('aria-selected', 'false'); }
       if (tabPrs) { tabPrs.classList.add('active'); tabPrs.setAttribute('aria-selected', 'true'); }
       if (loopsView) loopsView.style.display = 'none';
+      const fleetView = document.getElementById('fleet-view');
+      const tabFleet = document.getElementById('nav-tab-fleet');
+      if (fleetView) fleetView.style.display = 'none';
+      if (tabFleet) { tabFleet.classList.remove('active'); tabFleet.setAttribute('aria-selected', 'false'); }
       if (projectHeader) projectHeader.style.display = 'none';
       if (transcriptStage) transcriptStage.style.display = 'none';
       if (messagesEl) messagesEl.style.display = 'none';
@@ -125,7 +130,8 @@ document.addEventListener('DOMContentLoaded', function () {
       projectId: window.SynapseInput?.activeProject || null,
       activateTab: openPrsView,
     });
-    const tabs = [tabProjects, tabLoops, tabPrs].filter(Boolean);
+    const tabFleet = document.getElementById('nav-tab-fleet');
+    const tabs = [tabProjects, tabLoops, tabPrs, tabFleet].filter(Boolean);
     tabs.forEach((tab, idx) => {
       tab.addEventListener('keydown', (ev) => {
         let next = null;

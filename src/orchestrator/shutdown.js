@@ -7,6 +7,25 @@ function errorMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** TRUNCATE so a clean shutdown leaves a 0-byte wal before close unlinks it. */
+export function checkpointSqliteWal(db) {
+  if (!db || typeof db.pragma !== 'function') return;
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } catch (err) {
+    console.error('[shutdown] wal_checkpoint failed:', errorMessage(err));
+  }
+}
+
+export function checkpointCloseable(resource) {
+  if (!resource || typeof resource !== 'object') return;
+  checkpointSqliteWal(resource.db);
+  const handles = resource._dbs;
+  if (handles && typeof handles.values === 'function') {
+    for (const handle of handles.values()) checkpointSqliteWal(handle?.db);
+  }
+}
+
 /**
  * Build the orchestrator's ordered, idempotent shutdown sequence.
  *
@@ -59,13 +78,32 @@ export function createShutdownHandler(deps = {}) {
     const server = typeof getWss === 'function' ? getWss() : null;
     if (!server) return;
 
-    for (const client of server.clients || []) {
+    const clients = [...(server.clients || [])];
+    let announced = 0;
+    for (const client of clients) {
       try {
-        if (typeof client.terminate === 'function') client.terminate();
-        else if (typeof client.close === 'function') client.close(1001, 'Server shutting down');
+        if (typeof client.close === 'function') {
+          client.close(1001, 'Server restarting');
+          announced += 1;
+        }
       } catch {
         // A client may disappear between iteration and close. Continue closing
         // the server so one stale socket cannot block the whole shutdown.
+      }
+    }
+    if (announced > 0) {
+      const deadline = Date.now() + 500;
+      const stillOpen = () => clients.some(client => client.readyState !== 3);
+      while (stillOpen() && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    for (const client of clients) {
+      try {
+        if (client.readyState === 3) continue;
+        if (typeof client.terminate === 'function') client.terminate();
+      } catch {
+        // Already gone. Keep closing the rest.
       }
     }
 
@@ -117,6 +155,7 @@ export function createShutdownHandler(deps = {}) {
     for (const entry of closeables) {
       const label = entry?.label || entry?.name || 'resource';
       const resource = entry?.resource || entry;
+      await runStep(`${label} checkpoint`, () => { checkpointCloseable(resource); });
       await runStep(`${label} close`, () => resource?.close?.());
     }
 

@@ -99,7 +99,8 @@ export function detectDangerousCommands(text, context = {}) {
  * @param {Object} governanceManager - governance manager instance
  * @param {string} projectId - project identifier
  * @param {Object} detection - detection result from detectDangerousCommands
- * @param {Object} additionalContext - task/workflow context
+ * @param {Object} additionalContext - task/workflow context (`exactCall: { exactCallHash, descriptor }`
+ *   binds the proposal to the frozen call under review)
  * @returns {Object} proposal result { id, proposal }
  */
 export function createDangerousCommandProposal(governanceManager, projectId, detection, additionalContext = {}) {
@@ -124,6 +125,9 @@ export function createDangerousCommandProposal(governanceManager, projectId, det
       matchCount: matches.length,
     }, null, 2),
   };
+  // The frozen exact call (`{ exactCallHash, descriptor }`) travels WITH the proposal, so the review
+  // is published bound to the one call an approval can consent to.
+  if (additionalContext.exactCall) proposalData.exactCall = additionalContext.exactCall;
 
   const proposal = governanceManager.createProposal(projectId, proposalData);
 

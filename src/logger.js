@@ -21,6 +21,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let fileHandle = null;
 let currentFileSize = 0;
+let currentLogPath = null;
+
+// File-transport work runs strictly one operation at a time: a queued write can
+// never re-open a handle that shutdownLogger() already closed, and a retargeted
+// log path always closes the previous file before the new one is opened.
+let writeChain = Promise.resolve();
+
+function serialize(task) {
+  const result = writeChain.then(task, task);
+  writeChain = result.catch(() => {});
+  return result;
+}
+
+function closeFile() {
+  const handle = fileHandle;
+  fileHandle = null;
+  currentLogPath = null;
+  currentFileSize = 0;
+  return handle ? handle.close() : undefined;
+}
 
 function getLogConfig() {
   return {
@@ -92,11 +112,7 @@ async function rotateLogs() {
 
   try {
     await fs.rename(logPath, `${logPath}.1`);
-    currentFileSize = 0;
-    if (fileHandle) {
-      await fileHandle.close();
-      fileHandle = null;
-    }
+    await closeFile();
   } catch (err) {
     if (err.code !== 'ENOENT') {
       console.error(`[logger] Failed to rotate log file: ${err.message}`);
@@ -105,38 +121,43 @@ async function rotateLogs() {
 }
 
 async function writeToFile(logEntry) {
-  const config = getLogConfig();
-  if (!config.enabled) return;
+  // Enqueue synchronously so ordering with other writes and shutdown is exact.
+  return serialize(async () => {
+    const config = getLogConfig();
+    if (!config.enabled) return;
 
-  await ensureLogDirectory();
+    await ensureLogDirectory();
 
-  const logPath = path.join(config.directory, config.filename);
-  const line = JSON.stringify(logEntry) + '\n';
-  const lineBytes = Buffer.byteLength(line, 'utf8');
+    const logPath = path.join(config.directory, config.filename);
+    const line = JSON.stringify(logEntry) + '\n';
+    const lineBytes = Buffer.byteLength(line, 'utf8');
 
-  if (currentFileSize + lineBytes > config.maxSizeBytes) {
-    await rotateLogs();
-  }
+    if (fileHandle && currentLogPath !== logPath) {
+      await closeFile();
+    }
 
-  if (!fileHandle) {
+    if (currentFileSize + lineBytes > config.maxSizeBytes) {
+      await rotateLogs();
+    }
+
+    if (!fileHandle) {
+      try {
+        fileHandle = await fs.open(logPath, 'a');
+        currentLogPath = logPath;
+      } catch (err) {
+        console.error(`[logger] Failed to open log file ${logPath}: ${err.message}`);
+        return;
+      }
+    }
+
     try {
-      fileHandle = await fs.open(logPath, 'a');
+      await fileHandle.write(line);
+      currentFileSize += lineBytes;
     } catch (err) {
-      console.error(`[logger] Failed to open log file ${logPath}: ${err.message}`);
-      return;
+      console.error(`[logger] Failed to write to log file: ${err.message}`);
+      await closeFile();
     }
-  }
-
-  try {
-    await fileHandle.write(line);
-    currentFileSize += lineBytes;
-  } catch (err) {
-    console.error(`[logger] Failed to write to log file: ${err.message}`);
-    if (fileHandle) {
-      await fileHandle.close();
-      fileHandle = null;
-    }
-  }
+  });
 }
 
 /**
@@ -180,13 +201,11 @@ async function log(level, module, message, data = {}) {
 export { redactSensitive };
 
 export async function shutdownLogger() {
-  if (fileHandle) {
-    try {
-      await fileHandle.close();
-      fileHandle = null;
-    } catch (err) {
-      console.error(`[logger] Failed to close log file: ${err.message}`);
-    }
+  // Queued behind every already-enqueued write: drains them, then closes.
+  try {
+    await serialize(closeFile);
+  } catch (err) {
+    console.error(`[logger] Failed to close log file: ${err.message}`);
   }
 }
 

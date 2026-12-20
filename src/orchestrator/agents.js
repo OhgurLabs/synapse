@@ -7,6 +7,9 @@ import { commitPaths } from './git-branches.js';
 import { createLogger } from '../logger.js';
 import { wrapAgentWithPoolArbiter } from './execution-contract.js';
 const log = createLogger('agents');
+// First boot calls loadAgentsConfig from many request paths before agents.json
+// exists. Warn once per missing path, not once per call.
+const fallbackRosterWarned = new Set();
 
 // Phase 4 — bespoke per-CLI classes (claude.js, codex.js, gemini.js, opencode.js)
 // were deleted after Phase 2 migrated their behavior into descriptors in
@@ -392,6 +395,7 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
   if (existsSync(configPath)) {
     try {
       agentsCfg = JSON.parse(readFileSync(configPath, 'utf-8'));
+      fallbackRosterWarned.delete(configPath);
     } catch (e) {
       // Quarantine (rename) is BOOT-ONLY. This function also runs inside
       // request handlers (GET /api/agents, WS init, broadcast) — a read
@@ -447,12 +451,15 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
       if (!harness) return false;
       try { return detectHarness(harness).found; } catch { return false; }
     });
-    log.warn('Using default agent configuration', {
-      reason: 'agents.json missing',
-      configPath,
-      seeded: seeded.map((a) => a.id),
-      skipped: candidates.filter((c) => !seeded.includes(c)).map((a) => a.id),
-    });
+    if (!fallbackRosterWarned.has(configPath)) {
+      fallbackRosterWarned.add(configPath);
+      log.warn('Using default agent configuration', {
+        reason: 'agents.json missing',
+        configPath,
+        seeded: seeded.map((a) => a.id),
+        skipped: candidates.filter((c) => !seeded.includes(c)).map((a) => a.id),
+      });
+    }
     agentsCfg = { agents: seeded.map(({ harnessId, ...agent }) => agent) };
   }
 

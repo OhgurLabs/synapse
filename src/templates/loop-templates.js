@@ -674,9 +674,12 @@ export function verifyNodeTests(subjectSha, { subjectDir, allowHostFallback = fa
 
     // Minimal-root bubblewrap mount set:
     // - ZERO host /tmp, /run, /var/run, /home, or host childTmp dir mounted (uses isolated --tmpfs /work-tmp!)
-    // - Mounts ONLY the Node binary file itself (--ro-bind execPath execPath) if outside /usr|/bin, NEVER its parent dir
+    // - If Node is outside /usr|/bin, bind ONLY the binary at /work-tmp/node. Binding it onto its host
+    //   path fails closed: that parent directory is not in the mount set, so execvp returns ENOENT.
     // - Enforces --unshare-all + --die-with-parent for deterministic teardown!
     const bwrapWorkTmp = '/work-tmp';
+    const nodeInBase = process.execPath.startsWith('/usr/') || process.execPath.startsWith('/bin/');
+    const sandboxNode = nodeInBase ? process.execPath : `${bwrapWorkTmp}/node`;
     const bwrapMinimalArgs = [
       '--die-with-parent',
       '--ro-bind', '/usr', '/usr',
@@ -684,12 +687,11 @@ export function verifyNodeTests(subjectSha, { subjectDir, allowHostFallback = fa
       '--ro-bind-try', '/lib64', '/lib64',
       '--ro-bind-try', '/bin', '/bin',
       '--ro-bind-try', '/etc/alternatives', '/etc/alternatives',
-      ...(process.execPath.startsWith('/usr/') || process.execPath.startsWith('/bin/')
-        ? [] : ['--ro-bind', process.execPath, process.execPath]),
       '--tmpfs', '/tmp',
       '--tmpfs', '/run',
       '--tmpfs', '/var',
       '--tmpfs', bwrapWorkTmp,
+      ...(nodeInBase ? [] : ['--ro-bind', process.execPath, sandboxNode]),
       '--dev', '/dev',
       '--proc', '/proc',
       '--unshare-all',
@@ -757,7 +759,7 @@ export function verifyNodeTests(subjectSha, { subjectDir, allowHostFallback = fa
       if (sandboxMode === 'bwrap') {
         return spawnSync('bwrap', [
           ...bwrapMinimalArgs,
-          '--', process.execPath, ...permFlags, ...nodeArgs,
+          '--', sandboxNode, ...permFlags, ...nodeArgs,
         ], spawnOpts);
       }
       return spawnSync('unshare', [

@@ -75,6 +75,15 @@ class SsrfConfigStore extends EventEmitter {
   }
 
   _startWatcher() {
+    // fs.watch on a missing file throws ENOENT on every boot. The policy is
+    // optional; _loadPolicy already logged the default. Do not warn, and do
+    // not start a watcher that cannot exist yet. A file created later is
+    // applied on the next process start.
+    if (!existsSync(CONFIG_FILE_PATH)) {
+      log.debug('SSRF policy file not present; file watcher not started', { path: CONFIG_FILE_PATH });
+      return;
+    }
+
     const dir = dirname(CONFIG_FILE_PATH);
     if (!existsSync(dir)) {
       try {

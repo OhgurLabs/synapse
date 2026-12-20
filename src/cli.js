@@ -241,8 +241,9 @@ init mode (planned post-beta).
     // Write the concrete project dir into the MCP server config instead of a
     // shell-style `${SYNAPSE_PROJECT_DIR}` placeholder. Synapse doesn't run a
     // shell on this string before parsing the JSON, so a literal ${VAR}
-    // reaches the filesystem-server's args list and the npx invocation fails
-    // with `MCP error -32000` / `Failed to connect` every reconnect cycle.
+    // reaches the filesystem server's args list and the server fails to start
+    // every reconnect cycle. The wizard launches the in-repo native server by
+    // absolute path, so the args contain no package name and no shell placeholder.
     // The wizard already knows cwd; pinning the absolute path here makes the
     // config concrete, debuggable, and survives env-var changes later.
     // Scope the filesystem MCP root to <cwd>/workspace, NOT cwd. cwd is the
@@ -256,11 +257,12 @@ init mode (planned post-beta).
     // first project (and thus first workspace subdir) exists.
     const mcpRoot = join(cwd, 'workspace');
     mkdirSync(mcpRoot, { recursive: true });
+    const synapseRoot = dirname(dirname(fileURLToPath(import.meta.url)));
     const mcpServers = [{
       id: 'filesystem',
       transport: 'stdio',
-      command: 'npx',
-      args: ['-y', '@modelcontextprotocol/server-filesystem', mcpRoot],
+      command: 'node',
+      args: [join(synapseRoot, 'src/mcp/native-vault-fs.mjs'), join(cwd, 'workspace')],
     }];
     envLines.push(`SYNAPSE_MCP_SERVERS=${JSON.stringify(mcpServers)}`);
   }

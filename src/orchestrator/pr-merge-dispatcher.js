@@ -25,6 +25,7 @@ import { realpathSync } from 'fs';
 import { resolve as pathResolve, sep as pathSep, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { createLogger } from '../logger.js';
+import { AUTO_APPROVAL_PRINCIPAL } from '../auto-approval-policy.js';
 
 const log = createLogger('pr-merge-dispatcher');
 
@@ -196,9 +197,10 @@ export function evaluateMergePolicy(pr, repoConfig = {}, projectDir = null) {
   if (!m) return { action: 'wait', reason: 'policy_unknown' };
   const required = parseInt(m[1], 10);
 
-  // Distinct approvers whose approvedSourceSha matches the LATEST approval's
-  // SHA. Stale approvals (against an older source SHA) don't count.
-  const approvals = (pr.reviews || []).filter(r => r.status === 'approved');
+  // Distinct HUMAN approvers whose approvedSourceSha matches the LATEST approval's SHA. Stale approvals
+  // (against an older source SHA) don't count, and neither does the auto-approval policy: its reviews only
+  // record evidence verification, never operator consent.
+  const approvals = (pr.reviews || []).filter(r => r.status === 'approved' && r.reviewer !== AUTO_APPROVAL_PRINCIPAL);
   if (approvals.length === 0) return { action: 'wait', reason: 'not_approved' };
   const latestSha = approvals[approvals.length - 1].approvedSourceSha;
   if (!latestSha) return { action: 'wait', reason: 'no_approved_source_sha' };

@@ -32,6 +32,7 @@ import { AgentMemoryStore } from './agent-memory-store.js';
 import { MemoryRetrievalService } from './memory-retrieval-service.js';
 import { createChatProtocolDispatch } from './chat-protocol-dispatch.js';
 import { rosterAllowsAgentAnyRole } from '../roster.js';
+import { principalAllowsProject } from './policy.js';
 
 function getTraceId(span) {
   const traceId = span?.spanContext?.().traceId;
@@ -414,7 +415,7 @@ export function createDispatchSystem(deps) {
 
     // Cross-reference detection
     const crossRef = parseCrossReference(text, stateManager);
-    if (crossRef && wsThreadMeta.authIdentity?.scopedProjectId && crossRef.project !== projectId) {
+    if (crossRef && wsThreadMeta.authIdentity && !principalAllowsProject(wsThreadMeta.authIdentity, crossRef.project)) {
       addMessage(projectId, channelId, 'System', 'This token is scoped to this project.', 'system', { threadId });
       return;
     }

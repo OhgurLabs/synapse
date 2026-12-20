@@ -1,5 +1,6 @@
 import { projectState, refreshProjectTree, LIFECYCLE_LABELS, projectRuntime, openControlDialog, element } from './project-tree.js';
 import { renderChatSettings, renderLayoutManagement, renderProjectManagement, renderProviders } from './sprint-b-settings.js';
+import { renderAccessControl } from './access-control.js';
 import { escapeHtml as esc } from './markdown-sanitize.js';
 import { bindProjectEscalation, projectEscalationMarkup } from './projects.js';
 
@@ -14,7 +15,15 @@ export function initSettings() {
     // etc.; the old `toast-${type}` form matched nothing and every settings
     // toast rendered uncoloured.
     t.className = `toast ${type}`;
-    t.textContent = msg;
+    const text = document.createElement('span');
+    text.className = 'toast-text';
+    text.textContent = msg;
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'toast-dismiss';
+    dismiss.textContent = 'Dismiss';
+    dismiss.addEventListener('click', () => t.remove());
+    t.append(text, dismiss);
     tc.appendChild(t);
     setTimeout(() => t.remove(), 3000);
   }
@@ -84,13 +93,26 @@ export function initSettings() {
     render();
   }
 
+  function revealSettingsTab(tab) {
+    const bar = document.querySelector('.settings-tabs');
+    const button = document.querySelector(`.settings-tab[data-tab="${tab}"]`);
+    if (!bar || !button) return;
+    const left = button.offsetLeft;
+    const right = left + button.offsetWidth;
+    if (left < bar.scrollLeft) bar.scrollLeft = Math.max(0, left - 12);
+    else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth + 12;
+  }
+
   function switchTab(tab) {
     document.querySelectorAll('.settings-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
     document.querySelectorAll('.settings-tab-panel').forEach(p => p.style.display = p.id === `settings-panel-${tab}` ? '' : 'none');
+    revealSettingsTab(tab);
     const loaders = {
       providers: () => renderProviders(document.getElementById('settings-panel-providers')),
       chat: () => renderChatSettings(document.getElementById('settings-panel-chat')),
-      projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, escalation: loadEscalation, timezone: loadTimezone, apikeys: loadApiKeys };
+      projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, escalation: loadEscalation, timezone: loadTimezone, apikeys: loadApiKeys,
+      access: () => renderAccessControl(document.getElementById('settings-panel-access')),
+    };
     if (loaders[tab]) loaders[tab]();
   }
 
@@ -120,6 +142,8 @@ export function initSettings() {
         const rcMode = rc.mode || 'local';
         const rcBranch = esc(rc.branch || 'main');
         const rcRemote = esc(rc.remote || '');
+        const rcRemoteName = esc(rc.remoteName || 'origin');
+        const rcWorkingDir = esc(rc.workingDir || '');
         const rcAutoInit = rc.autoInit !== false;
         const status = projectState(p);
         html += `<tr><td>${esc(p.displayName || p.id)} · ${LIFECYCLE_LABELS[status]}</td>`;
@@ -143,14 +167,20 @@ export function initSettings() {
         html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="none"${rcMode==='none'?' checked':''}> None <span class="repo-mode-hint">— no git ops</span></label>`;
         html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="local"${rcMode==='local'?' checked':''}> Local <span class="repo-mode-hint">— branch + commit, no push</span></label>`;
         html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="github"${rcMode==='github'?' checked':''}> GitHub <span class="repo-mode-hint">— local + push to remote (beta: push gated)</span></label>`;
+        html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="git"${rcMode==='git'?' checked':''}> Git Remote <span class="repo-mode-hint">— fetch/push via git (push gated)</span></label>`;
         html += `</div>`;
         html += `<div class="repo-config-detail">`;
         html += `<label class="repo-field-label">Base branch:</label>`;
         html += `<input type="text" class="repo-input" data-project="${esc(p.id)}" data-field="branch" value="${rcBranch}" placeholder="main">`;
-        html += `<label class="repo-field-label repo-remote-label">Remote (github only):</label>`;
-        html += `<input type="text" class="repo-input repo-remote-input" data-project="${esc(p.id)}" data-field="remote" value="${rcRemote}" placeholder="owner/repo or full URL">`;
+        html += `<label class="repo-field-label repo-remote-label">Remote URL:</label>`;
+        html += `<input type="text" class="repo-input repo-remote-input" data-project="${esc(p.id)}" data-field="remote" value="${rcRemote}" placeholder="owner/repo, git@host:org/repo.git, or https://..." autocomplete="off" spellcheck="false">`;
+        html += `<label class="repo-field-label repo-remote-name-label">Remote name:</label>`;
+        html += `<input type="text" class="repo-input repo-remote-name-input" data-project="${esc(p.id)}" data-field="remoteName" value="${rcRemoteName}" placeholder="origin" autocomplete="off" spellcheck="false">`;
+        html += `<label class="repo-field-label repo-working-dir-label">Local repo path (allowlisted):</label>`;
+        html += `<input type="text" class="repo-input repo-working-dir-input" data-project="${esc(p.id)}" data-field="workingDir" value="${rcWorkingDir}" placeholder="empty = project workspace" autocomplete="off" spellcheck="false">`;
         html += `<label class="repo-field-label"><input type="checkbox" class="repo-autoinit" data-project="${esc(p.id)}"${rcAutoInit?' checked':''}> Auto-init repo if missing</label>`;
         html += `<button class="repo-save-btn" data-project="${esc(p.id)}">Save Repository</button>`;
+        html += `<div class="settings-hint repo-working-dir-hint">Must be inside SYNAPSE_ALLOWED_WORKSPACE_ROOTS. Empty uses the project workspace.</div>`;
         html += `</div>`;
         // Vision editor — continuous mode generates campaigns FROM this text;
         // the hint above referenced it but no UI could set it (P1).
@@ -262,18 +292,22 @@ export function initSettings() {
 
       // Repository config save — PATCH /api/projects/:id with { repoConfig }.
       // Branch and remote fields are always sent; the backend's normalizer
-      // discards `remote` when mode != github, so it's safe to send everything.
+      // discards `remote` when mode is neither github nor git.
       container.querySelectorAll('.repo-save-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
           const proj = btn.dataset.project;
           const modeRadio = container.querySelector(`input[name="repo-mode-${proj}"]:checked`);
           const branchIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="branch"]`);
           const remoteIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="remote"]`);
+          const remoteNameIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="remoteName"]`);
+          const workingDirIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="workingDir"]`);
           const autoInit = container.querySelector(`.repo-autoinit[data-project="${proj}"]`);
           const repoConfig = {
             mode: modeRadio?.value || 'local',
             branch: (branchIn?.value || '').trim() || 'main',
             remote: (remoteIn?.value || '').trim(),
+            remoteName: (remoteNameIn?.value || '').trim() || 'origin',
+            workingDir: (workingDirIn?.value || '').trim() || null,
             autoInit: autoInit?.checked === true,
           };
           btn.disabled = true;
@@ -323,14 +357,22 @@ export function initSettings() {
         });
       });
 
-      // Show/hide the remote field based on selected mode (github only).
+      // Show/enable the remote URL and remote name for github and git.
       const refreshRemoteVisibility = (proj) => {
         const checked = container.querySelector(`input[name="repo-mode-${proj}"]:checked`);
-        const label = container.querySelector(`.repo-config-row[data-project="${proj}"] .repo-remote-label`);
-        const input = container.querySelector(`.repo-config-row[data-project="${proj}"] .repo-remote-input`);
-        const show = checked?.value === 'github';
-        if (label) label.style.display = show ? '' : 'none';
-        if (input) input.style.display = show ? '' : 'none';
+        const row = container.querySelector(`.repo-config-row[data-project="${proj}"]`);
+        if (!row) return;
+        const mode = checked?.value || 'local';
+        const showRemote = mode === 'github' || mode === 'git';
+        const showWorkingDir = mode === 'local' || mode === 'github' || mode === 'git';
+        for (const sel of ['.repo-remote-label', '.repo-remote-input', '.repo-remote-name-label', '.repo-remote-name-input']) {
+          const el = row.querySelector(sel);
+          if (el) el.style.display = showRemote ? '' : 'none';
+        }
+        for (const sel of ['.repo-working-dir-label', '.repo-working-dir-input', '.repo-working-dir-hint']) {
+          const el = row.querySelector(sel);
+          if (el) el.style.display = showWorkingDir ? '' : 'none';
+        }
       };
       container.querySelectorAll('.repo-config-row').forEach(row => {
         const proj = row.dataset.project;
@@ -385,9 +427,9 @@ export function initSettings() {
         html += `<tr class="pace-local"><td>${esc(prov)}</td><td>${used}</td><td>Unlimited</td><td>${dailyUsed}</td><td>Unlimited</td><td><span class="pace-badge pace-unlimited">local</span></td><td></td></tr>`;
       } else {
         html += `<tr><td>${esc(prov)}</td><td>${used} / ${max}</td>`;
-        html += `<td><input type="number" class="pace-input" data-provider="${esc(prov)}" value="${max}" min="0" max="1000" step="1" style="width:64px"></td>`;
+        html += `<td data-label="Hourly"><input type="number" class="pace-input" data-label="Hourly" data-provider="${esc(prov)}" value="${max}" min="0" max="1000" step="1" style="width:64px"></td>`;
         html += `<td>${dailyUsed}${dailyMax !== '' && dailyMax !== null ? ' / ' + dailyMax : ''}</td>`;
-        html += `<td><input type="number" class="pace-daily-input" data-provider="${esc(prov)}" value="${dailyMax ?? ''}" min="0" max="5000" step="1" placeholder="-" style="width:68px"></td>`;
+        html += `<td data-label="Daily"><input type="number" class="pace-daily-input" data-label="Daily" data-provider="${esc(prov)}" value="${dailyMax ?? ''}" min="0" max="5000" step="1" placeholder="-" style="width:68px"></td>`;
         html += `<td><span class="pace-badge ${blocked ? 'pace-blocked' : 'pace-ok'}">${esc(statusText)}</span></td>`;
         html += `<td><button class="pace-save-btn" data-provider="${esc(prov)}">Save</button></td></tr>`;
       }
@@ -750,14 +792,14 @@ export function initSettings() {
       }
 
       const picker = zones.length
-        ? `<select class="pace-input" id="tz-select" style="width:340px">
+        ? `<select class="pace-input settings-tz-select" id="tz-select">
              <option value=""${current ? '' : ' selected'}>Follow server (${esc(data.hostTimezone)})</option>
              ${Object.keys(byCountry).sort().map((country) => `<optgroup label="${esc(country)}">${
                  byCountry[country].map((z) => opt(z.id, labelFor(z, country))).join('')
                }</optgroup>`).join('')}
              <optgroup label="Fixed UTC offset (no daylight saving)">${utcOffsets.map(([id, l]) => opt(id, l)).join('')}</optgroup>
            </select>`
-        : `<input type="text" class="pace-input" id="tz-select" value="${esc(current)}" placeholder="e.g. Europe/Berlin, Asia/Tokyo, UTC (blank = follow server)" style="width:340px">`;
+        : `<input type="text" class="pace-input settings-tz-select" id="tz-select" value="${esc(current)}" placeholder="e.g. Europe/Berlin, Asia/Tokyo, UTC (blank = follow server)">`;
 
       const sourceNote = data.zoneSource === 'tzdata'
         ? `${zones.length} zones from system tzdata`
@@ -810,8 +852,8 @@ export function initSettings() {
       const keys = await res.json();
       let html = '<div class="settings-section-title">API Keys</div>';
       html += '<div class="settings-hint">Feed a key to an external harness (Hermes, OpenClaw, scripts) as <code>Authorization: Bearer syn_…</code> — it can drive everything this UI can, scoped by role. Keys are shown once at creation.</div>';
-      html += '<div style="display:flex;gap:8px;align-items:center;margin:8px 0">';
-      html += '<input type="text" class="pace-input" id="apikey-name" placeholder="key name (e.g. hermes-laptop)" style="flex:1">';
+      html += '<div class="settings-inline-form">';
+      html += '<input type="text" class="pace-input" id="apikey-name" placeholder="key name (e.g. hermes-laptop)">';
       html += '<select class="settings-select" id="apikey-role"><option value="operator">operator — full control</option><option value="reviewer">reviewer — approvals only</option><option value="viewer">viewer — read only</option></select>';
       html += '<button class="pace-save-btn" id="apikey-create-btn">Create Key</button></div>';
       if (keys.length === 0) {

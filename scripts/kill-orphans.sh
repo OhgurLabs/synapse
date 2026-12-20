@@ -1,27 +1,42 @@
 #!/bin/bash
-# Kill orphan agent processes left from prior Synapse runs.
-# Used by systemd ExecStartPre.
-# Uses pgrep+kill to avoid pkill self-matching problem.
+# ExecStartPre: free ONLY the Synapse listen port, and only if the listener
+# is this orchestrator. Host-wide pgrep of opencode / mcp-server.js /
+# test-api-server is intentionally absent — those patterns kill unrelated
+# tooling and any other listener on the box.
 
+set -euo pipefail
+
+PORT="${SYNAPSE_SERVER_PORT:-8080}"
 SELF=$$
 
-for pattern in "test-api-server" "mcp-server.js" "opencode"; do
-  pids=$(pgrep -f "$pattern" 2>/dev/null || true)
-  for pid in $pids; do
-    [ "$pid" = "$SELF" ] && continue
-    # Don't kill our parent either
-    [ "$pid" = "$PPID" ] && continue
-    kill "$pid" 2>/dev/null && echo "Killed orphan: pid=$pid pattern=$pattern" || true
-  done
-done
-
-# Also free port 8080 if anything is holding it
-PORT_PID=$(lsof -ti:8080 2>/dev/null || true)
-if [ -n "$PORT_PID" ]; then
-  echo "Freeing port 8080 (PID: $PORT_PID)"
-  kill "$PORT_PID" 2>/dev/null || true
-  sleep 1
-  kill -9 "$PORT_PID" 2>/dev/null || true
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "Invalid SYNAPSE_SERVER_PORT: $PORT" >&2
+  exit 1
 fi
+
+if ! command -v lsof >/dev/null 2>&1; then
+  echo "lsof not available; skipping Synapse port check for $PORT"
+  exit 0
+fi
+
+PIDS=$(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)
+for pid in $PIDS; do
+  [ "$pid" = "$SELF" ] && continue
+  [ "$pid" = "$PPID" ] && continue
+  cmd=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  case "$cmd" in
+    *src/orchestrator.js*)
+      echo "Freeing Synapse port $PORT (pid $pid)"
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+      ;;
+    *)
+      echo "Port $PORT held by non-Synapse pid $pid; not killing" >&2
+      ;;
+  esac
+done
 
 exit 0

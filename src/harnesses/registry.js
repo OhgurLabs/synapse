@@ -234,6 +234,9 @@ export const DESCRIPTORS = [
     knownPaths: ['~/.codex/bin/codex', '~/.local/bin/codex', '/usr/local/bin/codex'],
     subcommand: 'exec',
     promptMode: 'positional-last',
+    // Ordinary prompts stay a raw positional (codex resume already ends options
+    // with `-- <sessionId>`). A dash-leading prompt still gets `--` from buildArgs.
+    positionalSeparator: false,
     promptFlag: null,
     modelFlag: '-m',
     outputFormatArgs: ['--json'],
@@ -572,6 +575,9 @@ export const DESCRIPTORS = [
     // ── Invocation ──
     subcommand: null,
     promptMode: 'positional-last',
+    // Measured omp argv is a raw positional. A leading '-' (checker persona
+    // preamble) is still shielded with `--` so omp does not parse it as a flag.
+    positionalSeparator: false,
     modelFlag: '--model',
     outputFormatArgs: ['-p', '--mode', 'json', '--no-session', '--no-title'],
     bypassPermissionsFlag: null,

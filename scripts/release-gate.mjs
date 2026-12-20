@@ -22,7 +22,7 @@ export const RELEASE_TEST_NAMES = Object.freeze([
   'gemini-antigravity-only', 'orphan-reconciliation-preserves-daemon', 'release-gate-fail-closed',
 ]);
 export const REQUIRED_RELEASE_FILES = Object.freeze([
-  ...RUNTIME_FILES, 'package-lock.json', 'README.md', 'LICENSE', ...RELEASE_TEST_FILES,
+  ...RUNTIME_FILES, 'pnpm-lock.yaml', 'README.md', 'LICENSE', ...RELEASE_TEST_FILES,
 ]);
 const FORBIDDEN_DIRS = new Set([
   '.git', '.synapse', 'vault', 'node_modules', '.ssh', '.aws', '.cache', '.agents', '.codex',
@@ -147,7 +147,11 @@ const IP_SOURCE_EXAMPLES = new Map([
     '32459efda8bf8a6778f57e9dc77987b31c7372b70996db3275eef202003fc3c7',
     'faea5d02173b8914bf43bbf3842df14ffc4352481f7962ecf9aca43e86a334a4',
     'ce1fd40a095d7e1bf0921e16033a765b1610ac611169aa3c757b12a4a3ce0ce7',
-    'a5844b3e17a45c621f0645f56f630b8098b6b03b9c64004eee9d131864587bbd',
+    '256e0d15aaf27548bf14c7a3398d3254c574afafed97d1b6e21f8d1491fe169b',
+  ])],
+  // Secret-safe project template local-address deny rule (regex source, not a live address).
+  ['src/project-templates.js', new Set([
+    '2f5684b9c40dd2f970ae367d16cdffd0d2820818f43a5bd231b95b7e1a3e9e65',
   ])],
   ['src/ui/public/js/sidebar.js', new Set([
     'dd397a08145c551cbcb15a43735916d61423e81e0866acaa78ce6077f5329d8d',
@@ -463,10 +467,22 @@ function dryMembers(summary) {
 
 async function packageCheck({ cwd, scratch, env, snapshot, compiled, digest, summary, check, runOfflineCmd }) {
   const runNpm = (args, runCwd = cwd) => runOfflineCmd('npm', args, { cwd: runCwd, env, timeout: 120_000 });
+  // Frozen + offline + ignore-scripts. Copy, do not hardlink: the later chmod
+  // walk must not change modes in the shared pnpm store.
+  const runPnpmInstall = (extra, runCwd = cwd) => {
+    const storeDir = env.npm_config_store_dir;
+    ensure(typeof storeDir === 'string' && storeDir.startsWith('/'), 'PNPM_STORE_UNAVAILABLE', 2);
+    return runOfflineCmd('pnpm', [
+      'install', '--frozen-lockfile', '--offline', '--ignore-scripts',
+      '--package-import-method=copy', '--store-dir', storeDir,
+      ...extra,
+    ], { cwd: runCwd, env, timeout: 180_000 });
+  };
   const pkgJson = JSON.parse(snapshot.entries.get('package.json')?.bytes?.toString('utf8') || '{}');
   const hasDeps = Object.keys(pkgJson.dependencies || {}).length > 0 || Object.keys(pkgJson.devDependencies || {}).length > 0;
   if (hasDeps) {
-    const install = await runNpm(['install', '--ignore-scripts', '--offline', '--no-audit', '--no-fund']);
+    ensure(snapshot.entries.get('pnpm-lock.yaml')?.bytes && snapshot.entries.get('pnpm-workspace.yaml')?.bytes, 'PNPM_LOCK_MISSING');
+    const install = await runPnpmInstall([]);
     ensure(install.status === 0, 'NPM_INSTALL_FAILED');
     ensure(treeDigest(await snapshotTree(cwd, { ignoreInstalledModules: true })) === digest, 'NPM_SOURCE_DRIFT');
   }
@@ -507,7 +523,14 @@ async function packageCheck({ cwd, scratch, env, snapshot, compiled, digest, sum
     }
   }
   if (hasDeps) {
-    const extInstall = await runNpm(['install', '--ignore-scripts', '--offline', '--omit=dev', '--no-audit', '--no-fund'], extractedDir);
+    // npm pack does not ship the lock. Install the extracted package.json
+    // against the reviewed lock so ^ ranges are not resolved again.
+    for (const lockName of ['pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
+      const entry = snapshot.entries.get(lockName);
+      ensure(entry?.bytes, 'PNPM_LOCK_MISSING');
+      await fs.writeFile(join(extractedDir, lockName), entry.bytes, { flag: 'wx', mode: 0o644 });
+    }
+    const extInstall = await runPnpmInstall(['--prod'], extractedDir);
     ensure(extInstall.status === 0, 'EXTRACTED_NPM_INSTALL_FAILED');
     // Because --ignore-scripts intentionally blocks npm lifecycle hooks for supply-chain safety,
     // hydrate ONLY the native better_sqlite3.node binary from the local npm _prebuilds cache (zero scripts executed).
@@ -719,9 +742,16 @@ export async function runReleaseGate({ target, policyPath, skipNpm = false, allo
     const runnerTmp = join(scratch, 'runner-tmp');
     await fs.mkdir(runnerTmp, { mode: 0o700 });
     const npmCache = process.env.npm_config_cache || (process.env.HOME ? join(process.env.HOME, '.npm') : join(home, '.npm'));
+    const pnpmStore = process.env.npm_config_store_dir
+      || process.env.PNPM_STORE_DIR
+      || join(homedir(), '.local/share/pnpm/store');
     const baseEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', NO_COLOR: '1' };
     const env = { ...baseEnv, HOME: home,
       TMPDIR: scratch, npm_config_cache: npmCache,
+      npm_config_store_dir: pnpmStore,
+      npm_config_package_import_method: 'copy',
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+      ...(process.env.COREPACK_HOME ? { COREPACK_HOME: process.env.COREPACK_HOME } : {}),
       npm_config_userconfig: join(home, 'npmrc'), npm_config_globalconfig: join(home, 'global-npmrc') };
     // Nested gate fixtures need npm's writable cache even for offline dry-run packs.
     // With the package-phase npm config omitted, they default to runnerTmp/.npm.

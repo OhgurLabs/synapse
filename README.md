@@ -11,9 +11,15 @@ Bring your own agent. Any harness, any provider. Subscription or API. Local or c
 ## Quick Start
 
 ```bash
-npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.23/synapse-0.1.0-beta.23.tgz   # provides the `synapse` command
+npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.26/synapse-0.1.0-beta.26.tgz   # provides the `synapse` command
 synapse init          # interactive setup: detect CLIs, configure providers
 synapse start
+```
+
+From a source checkout (`package-lock.json` is not shipped):
+
+```bash
+corepack enable && pnpm install --frozen-lockfile
 ```
 
 First launch opens an onboarding wizard in the browser: Synapse seeds agents
@@ -175,7 +181,7 @@ persistence layer to the current SQLite-backed storage and are tracked for clean
 
 ## Requirements
 
-- **Requirements:** Node.js 22 recommended on Linux x64, Node.js 20 supported, plus Python 3, make, and a C/C++ compiler when SQLite builds from source (snap-packaged Node: see [Known issues](#known-issues))
+- **Requirements:** Node.js 22+ recommended, Node.js 24 LTS tested, plus Python 3, make, and a C/C++ compiler when SQLite builds from source (snap-packaged Node: see [Known issues](#known-issues))
 - **Linux** (uses `/proc`, `pgrep`, process groups)
 - One or more agents reachable. Any of: a CLI-based harness (`claude`, `codex`, `gemini`, your own), a local runtime (Ollama, llama.cpp, vLLM), or an HTTP endpoint (OpenAI-compatible, MCP, custom).
 - One working agent is enough to start. Roles (developer / architect / reviewer / governor / researcher) are **optional specialization**: an agent with no role is a generalist and can pick up any work. Assign roles in the agent settings modal when you want division of labor — see [docs/agent-roles-and-minimums.md](docs/agent-roles-and-minimums.md).
@@ -190,7 +196,7 @@ Apache 2.0 — see [LICENSE](LICENSE)
 
 ## Cross-Ecosystem Swarms (`/mcp/swarm`) & Docker Quickstart
 
-Synapse exposes a dedicated 7-tool Streamable HTTP MCP server at **`/mcp/swarm`** alongside its REST Swarm API (`/api/config/swarm`, `/api/projects/:id/swarm-config`, `/api/projects/:id/swarms`, `/api/swarms/:id/*`) so heterogeneous harnesses can claim slices with CAS fencing generations, hand off work under a shared hop budget, and wake peers across ecosystems without modifying external configs.
+Synapse exposes a dedicated 7-tool Streamable HTTP MCP server at **`/mcp/swarm`** alongside its REST Swarm API (`/api/config/swarm`, `/api/projects/:id/swarm-config`, `/api/projects/:id/swarms`, `/api/swarm-templates`, `/api/swarms/:id/*`) so heterogeneous harnesses can claim DAG-gated slices with CAS fencing generations, blind write-only stages, quorum verdicts, hand off work under a shared hop budget, and wake peers across ecosystems without modifying external configs.
 
 Run the zero-dependency flagship showcase demo against any live Synapse instance:
 

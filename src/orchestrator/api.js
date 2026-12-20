@@ -8,7 +8,7 @@ import { canRoleHandleSuggestedRole } from './lifecycle.js';
 import { summarizeChatLatency } from './chat-latency.js';
 import { detectSandboxCapabilities, validateSandboxLimits } from '../sandbox.js';
 import { createServer } from 'http';
-import { readFileSync, writeFileSync, chmodSync, existsSync, createReadStream, statSync, lstatSync, realpathSync, readdirSync } from 'fs';
+import { readFileSync, writeFileSync, chmodSync, existsSync, createReadStream, statSync, lstatSync, realpathSync, readdirSync, mkdirSync } from 'fs';
 import { join, dirname, extname, basename, resolve, sep } from 'path';
 import { execFile } from 'child_process';
 import { createHash as _createHash, randomUUID } from 'crypto';
@@ -36,6 +36,7 @@ import { listProjectRecoveryAttempts } from '../snapshot-manager.js';
 import { createResumeQualificationStore, qualifyHarnessResume } from './resume-qualification.js';
 import { collectSnapshot, listSnapshots } from '../snapshots.js';
 import { mergeCampaignBranch, rollbackLastMerge, commitPaths, promoteToOrigin } from './git-branches.js';
+import { prepareRepoConfigPatch, GitRemoteError } from './git-remotes.js';
 import { createMcpServer } from './mcp-server.js';
 import { parseConversationOptions } from './chat-protocol.js';
 import { createLoopService, projectAttemptLineage } from '../loop-service.js';
@@ -69,7 +70,7 @@ import { createSwarmMcpHandler } from './swarm-mcp.js';
 import { createCouncilStore } from './council-store.js';
 import { aggregateHealthData, setWss } from './health-aggregator.js';
 import { TRANSIENT_CATEGORIES, PERSISTENT_CATEGORIES, classifyError } from './error-classifier.js';
-import { saveSettingsOverride, loadSettingsOverrides } from './settings-overrides-store.js';
+import { saveSettingsOverride, loadSettingsOverrides, resolveSettingsStateDir } from './settings-overrides-store.js';
 import { runValidation } from './agent-validator.js';
 import { loadOpenApiSpec } from './openapi-spec.js';
 import { VALID_EVENT_TYPES, extractCorrelationKeys } from './timeline-schema.js';
@@ -78,7 +79,8 @@ import { buildCausalSubgraph } from './causal-graph-traversal.js';
 import { computeProviderDeltas, generateRecommendations } from './routing-analytics.js';
 import { generateMetricsText } from './metrics.js';
 import { recordIntent, getPending } from './mock-control.js';
-import { createPolicyEngine } from './policy.js';
+import { createPolicyEngine, principalAllowsProject, principalIsUnscoped, projectScopeOf } from './policy.js';
+import { tryHandleAccessRoutes, buildAuthMeBody } from './access-routes.js';
 import { AnalyticsSignalsStore } from './analytics-signals-store.js';
 import ssrfConfigStore from '../ssrf-config-store.js';
 import { loadAlertHistory } from './alert-history-store.js';
@@ -125,35 +127,12 @@ import {
   AgentTemplateStore,
   AgentTemplateValidationError,
 } from './agent-template-store.js';
+import { TemplateStore, handleProjectTemplateRequest } from '../project-templates.js';
+import { mutationActionForRoute, readScopeForRoute } from './api-route-policy.js';
+import { buildFleetDag } from '../fleet-context.js';
+export { mutationActionForRoute, readScopeForRoute };
 const log = createLogger('api');
 
-const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-/**
- * Central authorization policy for state-changing API routes.
- *
- * Route handlers may still perform more specific authorization checks, but a
- * new mutation cannot accidentally become available to read-only API keys just
- * because its author forgot to add one. MCP is excluded because its HTTP
- * endpoint performs protocol-specific authentication and authorization.
- */
-export function mutationActionForRoute(method, path) {
-  if (!MUTATING_HTTP_METHODS.has(method) || path === '/mcp' || path === '/mcp/swarm') return null;
-  if (/^\/api\/(?:project-tree\/(?:move|bulk-move)|project-groups(?:\/[^/]+)?)$/.test(path)) return 'project_layout';
-  if (/^\/api\/projects\/[^/]+\/(?:lifecycle\/transitions|retire|revive)$/.test(path)) return 'project_lifecycle';
-  if (/^\/api\/(?:projects\/[^/]+\/window(?:\/override)?|provider-windows(?:\/[^/]+\/override)?)$/.test(path)) return 'execution_windows';
-  if (/^\/api\/provider-quotas(?:\/|$)/.test(path)) return 'provider_quota';
-  if (path === '/api/config/chat') return 'chat_config';
-  if (path === '/api/config/swarm' || /^\/api\/projects\/[^/]+\/swarm-config$/.test(path)) return 'swarm_config';
-  if ((method === 'PATCH' && /^\/api\/swarms\/[^/]+$/.test(path)) || /^\/api\/swarms\/[^/]+\/close$/.test(path)) return 'swarm_admin';
-  if (/^\/api\/projects\/[^/]+\/swarms$/.test(path) || /^\/api\/swarms\/[^/]+(?:\/|$)/.test(path)) return 'swarm_peer_action';
-  if (path === '/api/auth/rotate') return 'auth_token_rotate';
-  if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/pause$/.test(path)) {
-    return 'campaign_pause';
-  }
-  if (path === '/api/routing-recommendations') return 'routing_recommendation';
-  return 'control_plane_mutation';
-}
 
 /** Explicit agent ids referenced by a roster input (legacy array or
  *  RosterSpec incl. role sub-lists) — for unknown-id validation. Classes are
@@ -321,7 +300,10 @@ export async function computeReviewerAccuracyAcrossProjects(stateManager, window
 
   for (const project of projects) {
     const projectId = project?.id || null;
-    if (scopedProjectId && projectId !== scopedProjectId) continue;
+    const scopePrincipal = scopedProjectId && typeof scopedProjectId === 'object'
+      ? scopedProjectId
+      : (scopedProjectId ? { scopedProjectId } : null);
+    if (scopePrincipal && !principalAllowsProject(scopePrincipal, projectId)) continue;
     const projectDir = project?.projectDir || (projectId ? stateManager?.getProject?.(projectId)?.projectDir : null);
     if (!projectDir || !stateDbExists(projectDir)) continue;
 
@@ -1120,8 +1102,8 @@ export function broadcast(msg, options = {}) {
     if (client.readyState !== 1) continue;
     const sub = clientSubs.get(client);
     if (userId && sub?.userId !== userId) continue;
-    if (options?.unscopedOnly && (!sub || sub.scopedProjectId)) continue;
-    if (projectId && sub?.scopedProjectId && sub.scopedProjectId !== projectId) continue;
+    if (options?.unscopedOnly && !principalIsUnscoped(sub)) continue;
+    if (projectId && sub && !principalAllowsProject(sub, projectId)) continue;
     client.send(data);
   }
 }
@@ -1280,7 +1262,7 @@ function getAuditContext(req, payload) {
 // payload into process memory (OOM DoS). On overflow the socket is destroyed
 // and the promise resolves to '' — callers' existing JSON.parse try/catch
 // turns that into a 400.
-const MAX_BODY_BYTES = 1024 * 1024;
+export const MAX_BODY_BYTES = 1024 * 1024;
 
 // Auth tokens are accepted as ?token= query params (dashboard bootstrap, WS,
 // health) — any log line containing a raw URL would persist the master token
@@ -1317,6 +1299,56 @@ export function readBody(req) {
       chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
     };
     const onEnd = () => finish(resolve, Buffer.concat(chunks).toString('utf8'));
+    const onError = err => finish(reject, err || new Error('request body stream failed'));
+    const onAborted = () => finish(reject, new Error('request body stream aborted'));
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
+    req.once('aborted', onAborted);
+  });
+}
+
+// Drain start must not treat an oversized body as the empty-body start.
+// Overflow chunks are discarded, then the response is 413 after the client
+// finishes sending so the status is readable. Drain is not started.
+function readDrainBody(req, res) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let received = 0;
+    let overflow = false;
+    let settled = false;
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    const onData = c => {
+      if (overflow) return;
+      received += Buffer.byteLength(c);
+      if (received > MAX_BODY_BYTES) {
+        overflow = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    };
+    const onEnd = () => {
+      if (overflow) {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          json(res, { error: 'Payload too large' }, 413);
+        }
+        finish(resolve, null);
+        return;
+      }
+      finish(resolve, Buffer.concat(chunks).toString('utf8'));
+    };
     const onError = err => finish(reject, err || new Error('request body stream failed'));
     const onAborted = () => finish(reject, new Error('request body stream aborted'));
     req.on('data', onData);
@@ -1479,7 +1511,7 @@ function loginPageHtml(hasPassword, nonce) {
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     background: #0f0f0f; color: #e0e0e0;
     display: flex; align-items: center; justify-content: center;
-    min-height: 100vh;
+    min-height: 100vh; padding: 16px;
   }
   .login-card {
     background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px;
@@ -1502,8 +1534,13 @@ function loginPageHtml(hasPassword, nonce) {
   }
   button:hover { background: #1d4ed8; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .hint { color: #666; font-size: 0.75rem; margin-top: 1rem; line-height: 1.4; }
+  .hint { color: #b6bfce; font-size: 0.75rem; margin-top: 1rem; line-height: 1.4; }
   .toggle { color: #60a5fa; cursor: pointer; font-size: 0.8rem; margin-top: 0.4rem; display: inline-block; }
+  .optional { color: #777; font-weight: 400; text-transform: none; }
+  .field-gap { margin-top: 0.85rem; }
+  @media (max-width: 420px) {
+    .login-card { padding: 1.4rem; }
+  }
 </style>
 </head>
 <body>
@@ -1511,13 +1548,15 @@ function loginPageHtml(hasPassword, nonce) {
   <h1>Synapse</h1>
   <p class="subtitle">Multi-agent workspace</p>
   <form id="loginForm">
-    <label for="credential">${placeholder}</label>
-    <input type="password" id="credential" name="credential" placeholder="${placeholder}" autocomplete="current-password" autofocus>
+    <label for="username">Username <span class="optional">(optional)</span></label>
+    <input type="text" id="username" name="username" placeholder="Leave blank for master login" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus>
+    <label for="credential" class="field-gap">Password or auth token</label>
+    <input type="password" id="credential" name="credential" placeholder="Password or auth token" autocomplete="current-password">
     <span class="toggle" id="toggleVis">Show</span>
     <div class="error" id="error"></div>
     <button type="submit">Sign in</button>
   </form>
-  <p class="hint">${hint}</p>
+  <p class="hint">Username is optional. Leave it blank to sign in with the master password or token.</p>
 </div>
 <script nonce="${nonce}">
 const form = document.getElementById('loginForm');
@@ -1538,7 +1577,12 @@ form.addEventListener('submit', async (e) => {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential: input.value }),
+      body: JSON.stringify((() => {
+        const username = document.getElementById('username').value.trim();
+        return username
+          ? { username, password: input.value }
+          : { credential: input.value, password: input.value, token: input.value };
+      })()),
     });
     const data = await res.json();
     if (data.ok) {
@@ -1692,6 +1736,7 @@ export function createHandleApi(deps) {
   const channelBroadcast = typeof deps.broadcastToChannel === 'function'
     ? deps.broadcastToChannel
     : broadcastToChannel;
+  const drainController = deps.drainController || null;
 
   const loadConversationAgentsConfig = () => {
     const loader = typeof loadAgentsConfig === 'function' ? loadAgentsConfig : _loadAgentsConfig;
@@ -1710,8 +1755,11 @@ export function createHandleApi(deps) {
   const agentTemplateStore = deps.agentTemplateStore || new AgentTemplateStore(
     join(stateManager.synapseDir || stateManager.baseDir || '.synapse', 'agent-templates.json')
   );
-  const escalationStore = deps.escalationStore || createEscalationStore(
+  const projectTemplateStore = deps.projectTemplateStore || new TemplateStore(
     stateManager?.baseDir || stateManager?.synapseDir || join(PROJECT_ROOT, '..', '.synapse')
+  );
+  const escalationStore = deps.escalationStore || createEscalationStore(
+    resolveSettingsStateDir(stateManager) || join(PROJECT_ROOT, '..', '.synapse')
   );
 
   function sendEscalationError(res, err) {
@@ -2262,13 +2310,114 @@ export function createHandleApi(deps) {
     // Role carried by the credential itself (API keys) — undefined for
     // master-token/session auth, which default to operator downstream.
     const requestUserRole = authResult?.role || undefined;
+    if (tryHandleAccessRoutes({
+      req, res, path, auth, authResult, json, handleBody, stateManager,
+    })) return true;
+    function projectIdFromRoute(routePath) {
+      const match = typeof routePath === 'string' ? routePath.match(/^\/api\/projects\/([^/]+)/) : null;
+      if (!match) return null;
+      try { return decodeURIComponent(match[1]); } catch { return null; }
+    }
+    function principalPermits(action, additionalContext = {}) {
+      const ctx = { action, roleHint: requestUserRole, ...additionalContext };
+      const scoped = authResult && !principalIsUnscoped(authResult);
+      const hasGrants = authResult?.granular === true
+        || (authResult?.denyActions?.length > 0)
+        || (authResult?.allowActions?.length > 0);
+      if (scoped || hasGrants) {
+        ctx.granular = true;
+        ctx.allowActions = authResult.allowActions || [];
+        ctx.denyActions = authResult.denyActions || [];
+        ctx.allowedProjects = Array.isArray(authResult.allowedProjects)
+          ? authResult.allowedProjects
+          : (authResult.scopedProjectId ? [authResult.scopedProjectId] : null);
+        ctx.scopedProjectId = authResult.scopedProjectId || null;
+      }
+      return policyEngine.authorize(req, requestUserId, ctx);
+    }
+
+
+    // System-wide drain. principalIsUnscoped rejects allowedProjects arrays and
+    // legacy scopedProjectId (a multi-project admin has scopedProjectId null).
+    // principalPermits('control_plane_mutation') makes denyActions win on the
+    // POSTs and on GET drain-status, which is not a mutation route but exposes
+    // commit SHAs and run counts. Master and auth-disabled credentials stay
+    // allowed; every other credential must be role admin.
+    function drainAdminPermits(action) {
+      if (!authResult?.authenticated || typeof action !== 'string' || !action) return false;
+      const unscoped = principalIsUnscoped(authResult);
+      const permitted = principalPermits(action);
+      const systemCredential = authResult.credentialType === 'master'
+        || authResult.credentialType === 'disabled';
+      if (!unscoped || !permitted) return false;
+      return systemCredential || requestUserRole === 'admin';
+    }
+
+    if (path === '/api/admin/drain' || path === '/api/admin/drain-status' || path === '/api/admin/drain/cancel') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      // GET is not a mutating method, so register and permit it with the POST
+      // drain action. denyActions on control_plane_mutation then covers all three.
+      const drainAction = mutationActionForRoute(
+        'POST',
+        path === '/api/admin/drain-status' ? '/api/admin/drain' : path,
+      );
+      if (!drainAdminPermits(drainAction)) {
+        json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      if (!drainController) {
+        json(res, { error: 'Drain controller unavailable' }, 503);
+        return true;
+      }
+      if (path === '/api/admin/drain' && req.method === 'POST') {
+        readDrainBody(req, res).then(raw => {
+          if (raw === null) return;
+          let body = {};
+          const text = String(raw || '').trim();
+          if (text) {
+            try { body = JSON.parse(text); }
+            catch {
+              json(res, { error: 'Expected a JSON object' }, 400);
+              return;
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              json(res, { error: 'Expected a JSON object' }, 400);
+              return;
+            }
+          }
+          json(res, drainController.start({ reason: body.reason }), 200);
+        }).catch(err => {
+          log.error('HTTP request handler failed', {
+            method: req.method,
+            url: redactUrlForLog(req.url),
+            error: err?.message || String(err),
+          });
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            json(res, { error: 'Internal server error' }, 500);
+          }
+        });
+        return true;
+      }
+      if (path === '/api/admin/drain-status' && req.method === 'GET') {
+        json(res, drainController.status(), 200);
+        return true;
+      }
+      if (path === '/api/admin/drain/cancel' && req.method === 'POST') {
+        json(res, drainController.cancel(), 200);
+        return true;
+      }
+      json(res, { error: 'Method not allowed' }, 405);
+      return true;
+    }
+
     function canManageMasterCredential() {
-      if (authResult?.scopedProjectId) return false;
+      if (!principalIsUnscoped(authResult)) return false;
+      if (Array.isArray(authResult?.denyActions) && authResult.denyActions.includes('auth_token_rotate')) return false;
       const header = req.headers.authorization;
       if (!header?.startsWith('Bearer ')) return false;
       return (authResult.credentialType === 'master' && auth.isCurrentToken(header.slice(7))) ||
-        (authResult.credentialType === 'apiKey' &&
-          policyEngine.authorize(req, requestUserId, { action: 'auth_token_rotate', roleHint: requestUserRole }));
+        (authResult.credentialType === 'apiKey' && principalPermits('auth_token_rotate'));
     }
 
     if (rotatingToken) {
@@ -2287,17 +2436,24 @@ export function createHandleApi(deps) {
     // centralized: endpoint-local checks remain useful for action-specific
     // policy, but are no longer the only barrier protecting a new route.
     const mutationAction = mutationActionForRoute(req.method, path);
-    if (mutationAction && !policyEngine.authorize(req, requestUserId, {
-      action: mutationAction,
-      roleHint: requestUserRole,
-    })) {
+    const mutationProjectId = projectIdFromRoute(path);
+    if (mutationAction && !principalIsUnscoped(authResult) && (!mutationProjectId || !principalAllowsProject(authResult, mutationProjectId))) {
       json(res, { error: 'Forbidden: operator role required' }, 403);
+      return true;
+    }
+    if (mutationAction && !principalPermits(mutationAction, mutationProjectId ? { projectId: mutationProjectId } : {})) {
+      json(res, { error: 'Forbidden: operator role required' }, 403);
+      return true;
+    }
+    const readScope = readScopeForRoute(req.method, path);
+    if (readScope && !principalPermits(readScope)) {
+      json(res, { error: 'Forbidden: view scope required' }, 403);
       return true;
     }
 
     // ─── RBAC Helper: Check if user has required role for action ───────────────
     function requireOperatorRole(action = null, additionalContext = {}) {
-      if (!policyEngine.authorize(req, requestUserId, { action, roleHint: requestUserRole, ...additionalContext })) {
+      if (!principalPermits(action, additionalContext)) {
         json(res, { error: 'Forbidden: operator role required' }, 403);
         return false;
       }
@@ -2305,7 +2461,7 @@ export function createHandleApi(deps) {
     }
 
     function assertRequestProject(projectId) {
-      if (authResult?.scopedProjectId && authResult.scopedProjectId !== projectId) {
+      if (!principalAllowsProject(authResult, projectId)) {
         throw new LoopError('FORBIDDEN', 'Requested project does not match the authorized project', { statusCode: 403 });
       }
       return assertSafeProjectId(projectId);
@@ -2321,9 +2477,8 @@ export function createHandleApi(deps) {
     }
 
 
-    const scope = authResult?.scopedProjectId ?? null;
-    const layoutRole = policyEngine.resolveRole(requestUserId, requestUserRole);
-    const canEditLayout = !scope && policyEngine.allowsAction(layoutRole, 'project_layout');
+    const scope = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+    const canEditLayout = principalIsUnscoped(authResult) && principalPermits('project_layout');
     function sprintRoute(action, operation, { read = false, scopedRead = false, status = 200, projectId = null, legacy = false } = {}) {
       res.setHeader?.('Cache-Control', 'no-store');
       res.setHeader?.('Vary', 'Authorization, Cookie');
@@ -2399,9 +2554,19 @@ export function createHandleApi(deps) {
 
     if (path === '/api/project-tree' && req.method === 'GET') {
       return sprintRoute('project_layout', () => {
-        const result = requireSprintStore(projectCatalog).read({ scope, canEdit: canEditLayout });
+        const allowedIds = Array.isArray(scope) ? scope : null;
+        const result = !allowedIds
+          ? requireSprintStore(projectCatalog).read({ scope: null, canEdit: canEditLayout })
+          : allowedIds.length === 1
+            ? requireSprintStore(projectCatalog).read({ scope: allowedIds[0], canEdit: false })
+            : {
+              revision: null,
+              groups: [],
+              placements: Object.fromEntries(allowedIds.filter(id => stateManager.getProject(id)).map((id, index) => [id, { groupId: null, sortOrder: index }])),
+              capabilities: { canEdit: false },
+            };
         if (url.searchParams.get('include') === 'runtime') {
-          result.runtime = Object.fromEntries(stateManager.listProjects().filter(project => !scope || project.id === scope)
+          result.runtime = Object.fromEntries(stateManager.listProjects().filter(project => principalAllowsProject(authResult, project.id))
             .map(project => [project.id, { lifecycle: projectLifecycle.get(project.id), window: readProjectWindow(project.id) }]));
         }
         return result;
@@ -2562,6 +2727,7 @@ export function createHandleApi(deps) {
         principalId,
         role: resolvedRole,
         scopedProjectId: authResult?.scopedProjectId || null,
+        allowedProjects: Array.isArray(authResult?.allowedProjects) ? authResult.allowedProjects : null,
       };
     };
     const sendSwarmErr = (err) => {
@@ -2635,10 +2801,23 @@ export function createHandleApi(deps) {
       } catch (err) { sendSwarmErr(err); }
       return true;
     }
+    if (path === '/api/swarm-templates' && req.method === 'GET') {
+      try {
+        getSwarmIdentity();
+        json(res, { templates: swarmService.listSwarmTemplates() });
+      } catch (err) { sendSwarmErr(err); }
+      return true;
+    }
     if (projSwarmsMatch && req.method === 'POST') {
       const pid = decodeURIComponent(projSwarmsMatch[1]);
       handleBody(req, res, body => {
-        try { json(res, swarmService.createSwarm(getSwarmIdentity(), pid, JSON.parse(body || '{}')), 201); }
+        try {
+          const payload = JSON.parse(body || '{}');
+          json(res, swarmService.createSwarm(getSwarmIdentity(), pid, {
+            ...payload,
+            template: payload.template,
+          }), 201);
+        }
         catch (err) { sendSwarmErr(err); }
       });
       return true;
@@ -2656,7 +2835,7 @@ export function createHandleApi(deps) {
             ? swarmService.claimSlice(idt, decSid, decSlice, payload)
             : act === 'handoff'
               ? swarmService.handoffSlice(idt, decSid, decSlice, payload)
-              : swarmService.completeSlice(idt, decSid, decSlice, payload);
+              : swarmService.completeSlice(idt, decSid, decSlice, { ...payload, verdict: payload.verdict });
           json(res, out);
         } catch (err) { sendSwarmErr(err); }
       });
@@ -2710,7 +2889,9 @@ export function createHandleApi(deps) {
       return sprintRoute('chat_config', body => {
         const patch = validateChatSettings(body);
         const chat = config.chat || (config.chat = {});
-        saveSettingsOverride(stateManager.synapseDir || stateManager.baseDir, 'chat', patch);
+        const chatDir = resolveSettingsStateDir(stateManager);
+        if (!chatDir) throw new Error('settings state directory is not configured');
+        saveSettingsOverride(chatDir, 'chat', patch);
         Object.assign(chat, patch);
         return readChatSettings(config);
       });
@@ -2718,7 +2899,7 @@ export function createHandleApi(deps) {
 
     // Project-local mutations reach a single lifecycle fence before domain
     // writers. Lifecycle and window controls above retain their own policy.
-    if (projectPath && mutationAction && !/\/(?:retire|revive)$/.test(path) &&
+    if (projectPath && mutationAction && !/\/(?:retire|revive|save-template)$/.test(path) &&
         projectLifecycle?.isReadOnly(decodeURIComponent(projectPath[1]))) {
       json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
       return true;
@@ -3049,6 +3230,15 @@ export function createHandleApi(deps) {
       }
       return true;
     }
+    if (handleProjectTemplateRequest({
+      req, res, path, url, json, handleBody,
+      store: projectTemplateStore,
+      stateManager,
+      taskManager,
+      loopStore: deps.loopStore,
+      agents,
+      authResult,
+    })) return true;
     if (agentConfigMatch && req.method === 'GET') {
       const agentId = decodeURIComponent(agentConfigMatch[1]);
       if (!agents[agentId]) {
@@ -4239,7 +4429,9 @@ export function createHandleApi(deps) {
     function persistSettingsSection(section, patch) {
       if (!patch || Object.keys(patch).length === 0) return;
       try {
-        saveSettingsOverride(stateManager.synapseDir || '.synapse', section, patch);
+        const dir = resolveSettingsStateDir(stateManager);
+        if (!dir) throw new Error('settings state directory is not configured');
+        saveSettingsOverride(dir, section, patch);
       } catch (e) {
         log.warn('Failed to persist settings override — change is live but will revert on restart', { section, error: e.message });
       }
@@ -4249,7 +4441,7 @@ export function createHandleApi(deps) {
     // Scoped bearer keys (syn_*) let external harnesses — Hermes, OpenClaw,
     // scripts — drive the same REST surface the UI uses. Managed here,
     // consumed by the auth layer.
-    if (authResult?.scopedProjectId && (path === '/api/keys' || path.startsWith('/api/keys/'))) {
+    if (!principalIsUnscoped(authResult) && (path === '/api/keys' || path.startsWith('/api/keys/'))) {
       json(res, { error: 'Forbidden: API key management requires an unscoped credential' }, 403);
       return true;
     }
@@ -4330,20 +4522,33 @@ export function createHandleApi(deps) {
           if (!setPaceOverride) { json(res, { error: 'Pace override not available' }, 503); return; }
           // Merge with existing persisted override for this provider so partial PATCHes
           // (e.g. changing only maxPerWindow or only maxPerDay) never wipe other windows on restart.
-          const existingAll = loadSettingsOverrides(join(PROJECT_DIR, '.synapse'))?.pace || {};
+          const paceDir = resolveSettingsStateDir(stateManager);
+          if (!paceDir) throw new Error('settings state directory is not configured');
+          const existingAll = loadSettingsOverrides(paceDir)?.pace || {};
           const prevRaw = existingAll[provider];
           const prevObj = typeof prevRaw === 'number'
             ? { maxPerWindow: prevRaw }
             : (prevRaw && typeof prevRaw === 'object' ? { ...prevRaw } : {});
           const merged = { ...prevObj };
+          // setPaceOverride merges into the previous in-memory cap and only
+          // deletes a field when that field is present and null. Strip nulls
+          // for the file, but keep them on the setter call so a cleared limit
+          // reverts to its default immediately instead of after restart.
+          const liveOverride = {};
           for (const [k, v] of [['maxPerWindow', maxPerWindow], ['maxPerDay', maxPerDay], ['maxPerWeek', maxPerWeek]]) {
+            if (k in merged) liveOverride[k] = merged[k];
             if (k in parsed) {
-              if (v === null || v === undefined) delete merged[k];
-              else merged[k] = v;
+              if (v === null || v === undefined) {
+                delete merged[k];
+                liveOverride[k] = null;
+              } else {
+                merged[k] = v;
+                liveOverride[k] = v;
+              }
             }
           }
           const persistedVal = Object.keys(merged).length === 0 ? null : merged;
-          setPaceOverride(provider, persistedVal);
+          setPaceOverride(provider, persistedVal === null ? null : liveOverride);
           persistSettingsSection('pace', { [provider]: persistedVal });
           log.info('Pace override applied', { provider, override: persistedVal, operator: requestUserId });
           json(res, { ok: true, provider, maxPerWindow, maxPerDay, maxPerWeek });
@@ -5133,11 +5338,11 @@ export function createHandleApi(deps) {
 
     // --- Project routes ---
     if (path === '/api/projects' && req.method === 'GET') {
-      json(res, stateManager.listProjects().filter(p => !authResult?.scopedProjectId || p.id === authResult.scopedProjectId));
+      json(res, stateManager.listProjects().filter(p => principalAllowsProject(authResult, p.id)));
       return true;
     }
     if (path === '/api/projects' && req.method === 'POST') {
-      if (authResult?.scopedProjectId) {
+      if (!principalIsUnscoped(authResult)) {
         json(res, { error: 'Forbidden: project creation requires an unscoped credential' }, 403);
         return true;
       }
@@ -5182,6 +5387,7 @@ export function createHandleApi(deps) {
       principalId: requestUserId || config?.operator?.name || 'operator',
       role: policyEngine.resolveRole(requestUserId, requestUserRole),
       scopedProjectId: authResult?.scopedProjectId || null,
+      allowedProjects: Array.isArray(authResult?.allowedProjects) ? authResult.allowedProjects : null,
     });
     const sendLoopErr = (err) => {
       const status = (err instanceof LoopError && Number.isInteger(err.statusCode)) ? err.statusCode : 400;
@@ -5200,11 +5406,19 @@ export function createHandleApi(deps) {
         if (runId && !loopService) { json(res, { error: 'Loop service unavailable' }, 503); return true; }
         const run = runId ? loopService.getRun(identity, runId) : null;
         const runProject = run?.provenance?.scope?.projectId ?? null;
-        if ((requested && identity.scopedProjectId && requested !== identity.scopedProjectId) ||
-            (run && requested && runProject !== requested)) {
+        if (requested && !principalAllowsProject(authResult, requested)) {
           throw new LoopError('FORBIDDEN', 'Requested scope does not match the authorized project or run', { statusCode: 403 });
         }
-        const projectId = run ? runProject : requested ?? identity.scopedProjectId;
+        if (runProject && !principalAllowsProject(authResult, runProject)) {
+          throw new LoopError('FORBIDDEN', 'Requested scope does not match the authorized project or run', { statusCode: 403 });
+        }
+        if (run && requested && runProject !== requested) {
+          throw new LoopError('FORBIDDEN', 'Requested scope does not match the authorized project or run', { statusCode: 403 });
+        }
+        if (!principalIsUnscoped(authResult) && !requested && !runProject) {
+          throw new LoopError('FORBIDDEN', 'Requested scope does not match the authorized project or run', { statusCode: 403 });
+        }
+        const projectId = run ? runProject : requested ?? (principalIsUnscoped(authResult) ? null : ((projectScopeOf(authResult) || []).length === 1 ? projectScopeOf(authResult)[0] : null));
         if (projectId && !stateManager?.getProject?.(projectId)) {
           throw new LoopError('PROJECT_NOT_FOUND', 'Project not found', { statusCode: 404 });
         }
@@ -5431,6 +5645,7 @@ export function createHandleApi(deps) {
             reviewSha256: parsed.reviewSha256,
             anchorSetSha256: parsed.anchorSetSha256,
             approvalEventId: parsed.approvalEventId || null,
+            autoApprove: parsed.autoApprove === true,
           });
           json(res, out, 200);
         } catch (e) { sendLoopErr(e); }
@@ -5488,6 +5703,7 @@ export function createHandleApi(deps) {
             reviewSha256: parsed.reviewSha256,
             anchorSetSha256: parsed.anchorSetSha256,
             approvalEventId: parsed.approvalEventId || null,
+            autoApprove: parsed.autoApprove === true,
           });
           json(res, out, 200);
         } catch (e) { sendLoopErr(e); }
@@ -5782,7 +5998,7 @@ export function createHandleApi(deps) {
               }, forbidden ? 403 : (err?.statusCode || 400));
               return;
             }
-          } else if (authResult?.scopedProjectId) {
+          } else if (!principalIsUnscoped(authResult)) {
             json(res, { error: 'Requested project does not match the authorized project', code: 'FORBIDDEN' }, 403);
             return;
           }
@@ -5959,6 +6175,35 @@ export function createHandleApi(deps) {
             }
           }
           if (repoConfig !== undefined) {
+            const scopedRepoFields = ['mode', 'remote', 'remoteName', 'workingDir', 'branch', 'defaultBranch'];
+            if (
+              authResult?.scopedProjectId &&
+              repoConfig &&
+              typeof repoConfig === 'object' &&
+              !Array.isArray(repoConfig) &&
+              scopedRepoFields.some((key) => Object.prototype.hasOwnProperty.call(repoConfig, key))
+            ) {
+              json(res, {
+                error: 'changing mode, remote, remoteName, workingDir, branch, or defaultBranch requires an unscoped operator credential',
+                code: 'UNSCOPED_REQUIRED',
+              }, 403);
+              return;
+            }
+            try {
+              const existingRepo = stateManager.getProjectRepoConfig?.(projId);
+              prepareRepoConfigPatch(repoConfig, {
+                scopedProjectId: authResult?.scopedProjectId || null,
+                effectiveMode: existingRepo?.mode || null,
+                effectiveRemote: existingRepo?.remote ?? null,
+              });
+            } catch (err) {
+              const status = err instanceof GitRemoteError ? (err.statusCode || 400) : 400;
+              json(res, {
+                error: err?.message || 'Invalid repoConfig',
+                code: err?.code || 'INVALID_REPO_CONFIG',
+              }, status);
+              return;
+            }
             const updatedRepo = stateManager.setProjectRepoConfig(projId, repoConfig);
             response.repoConfig = updatedRepo;
             broadcast(
@@ -6731,10 +6976,9 @@ export function createHandleApi(deps) {
       }
       const projects = stateManager.listProjects();
       const result = { enabled: true, projects: {} };
-      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const p of projects) {
         const pid = p.id || p;
-        if (scopedProjectId && pid !== scopedProjectId) continue;
+        if (!principalAllowsProject(authResult, pid)) continue;
         result.projects[pid] = vaultWriter.getHealth(pid);
       }
       json(res, result);
@@ -6745,10 +6989,9 @@ export function createHandleApi(deps) {
     if (path === '/api/vault/impact' && req.method === 'GET') {
       const projects = stateManager.listProjects();
       const impact = { withVault: { total: 0, passed: 0, failed: 0 }, withoutVault: { total: 0, passed: 0, failed: 0 } };
-      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const p of projects) {
         const pid = p.id || p;
-        if (scopedProjectId && pid !== scopedProjectId) continue;
+        if (!principalAllowsProject(authResult, pid)) continue;
         const data = taskManager.load(pid);
         if (!data?.tasks) continue;
         for (const task of data.tasks) {
@@ -6861,6 +7104,11 @@ export function createHandleApi(deps) {
       healthData.circuitBreaker = healthData.circuitBreakers;
       delete healthData.circuitBreakers;
 
+      healthData.build = { bootCommitSha: drainController?.bootCommitSha ?? null };
+      healthData.drain = typeof drainController?.healthSummary === 'function'
+        ? drainController.healthSummary()
+        : { draining: false, activeExecutions: 0, activeLoopRuns: 0, degraded: false, readyToRestart: false };
+
       json(res, healthData);
       return true;
     }
@@ -6886,7 +7134,11 @@ export function createHandleApi(deps) {
         if (requested.length > 1 || requested[0] === '') {
           throw new LoopError('INVALID_PROJECT_ID', 'Specify at most one valid project ID', { statusCode: 400 });
         }
-        const projectId = requested[0] ?? authResult?.scopedProjectId ?? stateManager?.config?.defaultProject ?? null;
+        const scopedIds = projectScopeOf(authResult) || [];
+        const projectId = requested[0] ?? (principalIsUnscoped(authResult) ? (stateManager?.config?.defaultProject ?? null) : (scopedIds.length === 1 ? scopedIds[0] : null));
+        if (!principalIsUnscoped(authResult) && !requested[0] && scopedIds.length !== 1) {
+          throw new LoopError('FORBIDDEN', 'projectId is required for a scoped credential', { statusCode: 403 });
+        }
         if (projectId !== null) {
           assertRequestProject(projectId);
           if (!stateManager?.getProject?.(projectId)) {
@@ -7479,7 +7731,7 @@ export function createHandleApi(deps) {
 
     if (path === '/api/metrics/chat-latency' && req.method === 'GET') {
       res.setHeader?.('Cache-Control', 'no-store');
-      json(res, summarizeChatLatency(authResult?.scopedProjectId));
+      json(res, summarizeChatLatency(principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || [])));
       return true;
     }
 
@@ -7827,7 +8079,7 @@ export function createHandleApi(deps) {
         windowStart.toISOString(),
         windowEnd.toISOString(),
         reviewerId,
-        authResult?.scopedProjectId || null,
+        authResult,
       ).then(({ reviewers: reviewersArray, teamWideAccuracy }) => {
         json(res, {
           window: windowParam,
@@ -8464,17 +8716,29 @@ export function createHandleApi(deps) {
       const anchor = a.projectId || a.evidence?.[0]?.entry || a.evidence?.[0]?.project || '';
       return `${a.type || 'system'}|${cond}|${anchor}`;
     }
-    const ALERTS_ACK_PATH = '.synapse/alerts-acked.json';
+    function alertStatePaths() {
+      const dir = resolveSettingsStateDir(stateManager);
+      if (!dir) return { ack: null, history: null };
+      return {
+        ack: join(dir, 'alerts-acked.json'),
+        history: join(dir, 'anomaly-alerts.jsonl'),
+      };
+    }
     function loadAlertAcks() {
+      const ackPath = alertStatePaths().ack;
+      if (!ackPath) return { keys: [], watermark: null };
       try {
-        const d = JSON.parse(readFileSync(ALERTS_ACK_PATH, 'utf-8'));
+        const d = JSON.parse(readFileSync(ackPath, 'utf-8'));
         return { keys: Array.isArray(d.keys) ? d.keys : [], watermark: d.watermark || null };
       } catch { return { keys: [], watermark: null }; }
     }
     function saveAlertAcks(acks) {
+      const ackPath = alertStatePaths().ack;
+      if (!ackPath) throw new Error('alert acknowledgement directory is not configured');
       // Cap stored keys so the file can't grow unbounded
       if (acks.keys.length > 5000) acks.keys = acks.keys.slice(-5000);
-      writeFileSync(ALERTS_ACK_PATH, JSON.stringify(acks, null, 2));
+      mkdirSync(dirname(ackPath), { recursive: true });
+      writeFileSync(ackPath, JSON.stringify(acks, null, 2));
     }
 
     // Mark a single alert read: body { key } (the _key field served by GET)
@@ -8499,7 +8763,8 @@ export function createHandleApi(deps) {
       if (!requireOperatorRole('alert_ack_all')) return true;
       try {
         const active = alertMonitor ? alertMonitor.getActiveAlerts() : [];
-        const history = loadAlertHistory('.synapse/anomaly-alerts.jsonl');
+        const historyPath = alertStatePaths().history;
+        const history = historyPath ? loadAlertHistory(historyPath) : [];
         const acks = loadAlertAcks();
         const keySet = new Set(acks.keys);
         for (const a of [...active, ...history]) keySet.add(alertIdentityKey(a));
@@ -8517,8 +8782,8 @@ export function createHandleApi(deps) {
         const activeAlerts = alertMonitor ? alertMonitor.getActiveAlerts() : [];
 
         // Load pattern findings from anomaly-alerts.jsonl
-        const anomalyAlertsPath = '.synapse/anomaly-alerts.jsonl';
-        const patternFindings = loadAlertHistory(anomalyAlertsPath);
+        const anomalyAlertsPath = alertStatePaths().history;
+        const patternFindings = anomalyAlertsPath ? loadAlertHistory(anomalyAlertsPath) : [];
 
         // Merge alerts: active alerts + pattern findings
         let allAlerts = [...activeAlerts, ...patternFindings];
@@ -10708,8 +10973,13 @@ export function createHandleApi(deps) {
           return true;
         }
       }
-      if (!causalProjectId && authResult?.scopedProjectId) {
-        causalProjectId = authResult.scopedProjectId;
+      if (!causalProjectId && !principalIsUnscoped(authResult)) {
+        const allowed = projectScopeOf(authResult) || [];
+        if (allowed.length !== 1) {
+          json(res, { error: 'projectId is required for a scoped credential' }, 403);
+          return true;
+        }
+        causalProjectId = allowed[0];
       }
       if (causalProjectId) {
         try { assertRequestProject(causalProjectId); }
@@ -12561,10 +12831,9 @@ export function createHandleApi(deps) {
       } else {
         stats = performanceStore.getAllAgentStats();
       }
-      const scopedProjectId = authResult?.scopedProjectId || null;
-      const visibleStats = scopedProjectId
-        ? (Array.isArray(stats) ? stats : (stats ? [stats] : [])).filter(s => s && (s.projectId === scopedProjectId || s.project_id === scopedProjectId))
-        : (Array.isArray(stats) ? stats : [stats]);
+      const visibleStats = (Array.isArray(stats) ? stats : (stats ? [stats] : [])).filter(s => s && (
+        principalIsUnscoped(authResult) || principalAllowsProject(authResult, s.projectId || s.project_id)
+      ));
       const mappedStats = visibleStats.filter(Boolean).map(s => ({
         agent_id: s.agentId,
         task_category: s.taskCategory,
@@ -14718,6 +14987,71 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    if (path === '/api/fleet/context' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Vary', 'Authorization, Cookie');
+      const scoped = !principalIsUnscoped(authResult);
+      const allowProject = scoped ? (projectId) => principalAllowsProject(authResult, projectId) : null;
+      const store = deps.fleetContext || null;
+      const tasks = [];
+      if (taskManager && stateManager?.listProjects) {
+        for (const proj of stateManager.listProjects()) {
+          const pid = proj.id || proj;
+          if (scoped && !allowProject(pid)) continue;
+          try {
+            const listed = taskManager.listTasks?.(pid) || [];
+            for (const task of listed) {
+              const taskProject = task?.project || task?.projectId || pid;
+              if (scoped && !allowProject(taskProject)) continue;
+              tasks.push(task);
+            }
+          } catch { /* a project without a task store is not a fleet failure */ }
+        }
+      }
+      const visibleAgents = {};
+      for (const [id, agent] of Object.entries(agents || {})) {
+        if (!agent) continue;
+        if (!scoped) {
+          visibleAgents[id] = agent;
+          continue;
+        }
+        const pid = agent.projectId || agent.project || store?.snapshot?.(id)?.projectId || null;
+        if (pid && allowProject(pid)) visibleAgents[id] = agent;
+      }
+      const dag = buildFleetDag({
+        agents: visibleAgents,
+        tasks,
+        thinking: deps.thinkingAgents || thinkingAgents,
+        store,
+        allowProject,
+      });
+      if (scoped) {
+        const allowedIds = new Set();
+        dag.nodes = (dag.nodes || []).filter((node) => {
+          if (!node?.projectId || !allowProject(node.projectId)) return false;
+          allowedIds.add(node.id);
+          return true;
+        });
+        for (const node of dag.nodes) {
+          if (node.parentId && !allowedIds.has(node.parentId)) node.parentId = null;
+        }
+        dag.edges = (dag.edges || []).filter((edge) => {
+          if (edge.projectId && !allowProject(edge.projectId)) return false;
+          return allowedIds.has(edge.from) && allowedIds.has(edge.to);
+        });
+        const agentNodes = dag.nodes.filter((node) => node.kind !== 'task');
+        dag.totals = {
+          agents: agentNodes.length,
+          running: agentNodes.filter((node) => node.status === 'running' || node.status === 'thinking').length,
+          workItems: dag.nodes.filter((node) => node.kind === 'task').length,
+          messages: dag.nodes.reduce((sum, node) => sum + (node.messageCount || 0), 0),
+          tokensInContext: dag.nodes.reduce((sum, node) => sum + (node.tokens || 0), 0),
+        };
+      }
+      json(res, dag);
+      return true;
+    }
+
     // --- Telemetry polling fallback ---
     if (path === '/api/telemetry/recent' && req.method === 'GET') {
       const project = url.searchParams.get('project');
@@ -14828,9 +15162,8 @@ export function createHandleApi(deps) {
       const byProject = {};
       let total = 0;
       let returned = 0;
-      const scopedProjectId = authResult?.scopedProjectId || null;
       for (const proj of stateManager.listProjects()) {
-        if (scopedProjectId && proj.id !== scopedProjectId) continue;
+        if (!principalAllowsProject(authResult, proj.id)) continue;
         // 'active' is a UI pseudo-status meaning "not finished" — same
         // treatment as the per-project route, kept identical on purpose.
         const tasks = statusParam === 'active'
@@ -15366,9 +15699,8 @@ export function createHandleApi(deps) {
       if (taskManager) {
         try {
           const projectIds = stateManager ? stateManager.listProjects().map(p => p.id || p) : [];
-          const scopedProjectId = authResult?.scopedProjectId || null;
           for (const projectId of projectIds) {
-            if (scopedProjectId && projectId !== scopedProjectId) continue;
+            if (!principalAllowsProject(authResult, projectId)) continue;
             try {
               const tasks = taskManager.listTasks(projectId);
               for (const task of tasks) {
@@ -15887,7 +16219,7 @@ export function createHandleApi(deps) {
     function getDraftContext(projId, prId) {
       assertSafeProjectId(projId);
       assertSafeId(prId, 'PR ID');
-      if (authResult?.scopedProjectId && authResult.scopedProjectId !== projId) {
+      if (!principalAllowsProject(authResult, projId)) {
         throw new LoopError('FORBIDDEN', 'Token cannot access this project', { statusCode: 403 });
       }
       const project = stateManager?.getProject?.(projId);
@@ -15952,7 +16284,7 @@ export function createHandleApi(deps) {
     const prsDetailMatch = path.match(/^\/api\/projects\/([^/]+)\/prs\/([^/]+)$/);
     if (prsDetailMatch && req.method === 'GET' && prStore) {
       const projId = decodeURIComponent(prsDetailMatch[1]);
-      if (authResult?.scopedProjectId && authResult.scopedProjectId !== projId) {
+      if (!principalAllowsProject(authResult, projId)) {
         json(res, { error: 'Token cannot access this project', code: 'FORBIDDEN' }, 403);
         return true;
       }
@@ -16040,7 +16372,7 @@ export function createHandleApi(deps) {
           const projId = decodeURIComponent(prsReviewMatch[1]);
           const prId = decodeURIComponent(prsReviewMatch[2]);
           const payload = body && body.trim() ? JSON.parse(body) : {};
-          if (authResult?.scopedProjectId && authResult.scopedProjectId !== projId) {
+          if (!principalAllowsProject(authResult, projId)) {
             throw new LoopError('FORBIDDEN', 'Token cannot access this project', { statusCode: 403 });
           }
           if (Object.hasOwn(payload, 'draftHeadSha')) {
@@ -19039,9 +19371,27 @@ export function createApiServer(deps) {
         req.on('end', () => {
           if (received > MAX_BODY_BYTES) return;
           try {
-            const { credential } = JSON.parse(body);
-            if (auth.checkCredential(credential)) {
-              auth.setSessionCookie(res);
+            const parsed = JSON.parse(body);
+            const username = typeof parsed.username === 'string' ? parsed.username.trim() : '';
+            const password = typeof parsed.password === 'string' ? parsed.password : '';
+            const tokenField = typeof parsed.token === 'string' ? parsed.token : '';
+            const credential = typeof parsed.credential === 'string' ? parsed.credential : '';
+            if (username) {
+              const user = auth.userStore?.verifyCredentials(username, password);
+              if (!user) {
+                json(res, { error: 'Invalid credential' }, 401);
+                log.warn('Login failed', { ip: req.socket.remoteAddress, username });
+                return;
+              }
+              auth.setUserSessionCookie(res, user);
+              res.setHeader('Cache-Control', 'no-store');
+              json(res, { ok: true, username: user.username });
+              log.info('User login successful', { ip: req.socket.remoteAddress, username: user.username });
+              return;
+            }
+            const legacy = credential || password || tokenField;
+            if (legacy && auth.checkCredential(legacy)) {
+              auth.setSessionCookie(res, legacy);
               res.setHeader('Cache-Control', 'no-store');
               json(res, { ok: true });
               log.info('Login successful', { ip: req.socket.remoteAddress });
@@ -19071,7 +19421,7 @@ export function createApiServer(deps) {
         if (authResult.authenticated) {
           const userId = authResult.userId;
           const userRole = policyEngine.resolveRole(userId, authResult.role);
-          json(res, { ok: true, userId, userRole, scopedProjectId: authResult.scopedProjectId || null });
+          json(res, buildAuthMeBody(authResult, policyEngine));
         } else {
           json(res, { ok: false, error: 'Unauthorized' }, 401);
         }
@@ -19180,6 +19530,10 @@ export function createApiServer(deps) {
       req.userId = authResult.userId;
       req.userRole = policyEngine.resolveRole(authResult.userId, authResult.role);
       req.scopedProjectId = authResult.scopedProjectId || null;
+      req.allowedProjects = Array.isArray(authResult.allowedProjects) ? authResult.allowedProjects : null;
+      req.allowActions = Array.isArray(authResult.allowActions) ? authResult.allowActions : [];
+      req.denyActions = Array.isArray(authResult.denyActions) ? authResult.denyActions : [];
+      req.granular = authResult.granular === true;
 
       // Handle upgrade
       wss.handleUpgrade(req, socket, head, (ws) => {
@@ -19190,15 +19544,44 @@ export function createApiServer(deps) {
     wss.on('connection', (ws, req) => {
       const userId = req.userId || 'default';
       const { userRole, scopedProjectId } = req;
+      const wsPrincipal = {
+        scopedProjectId: req.scopedProjectId || null,
+        allowedProjects: req.allowedProjects ?? null,
+        allowActions: req.allowActions || [],
+        denyActions: req.denyActions || [],
+        granular: req.granular === true,
+      };
       const sendError = message => ws.send(JSON.stringify({ type: 'error', message }));
-      const canAccessProject = projectId => !scopedProjectId || projectId === scopedProjectId;
+      const canAccessProject = projectId => principalAllowsProject(wsPrincipal, projectId);
+      const wsSub = (project, channel) => ({
+        project, channel, userId,
+        scopedProjectId: wsPrincipal.scopedProjectId,
+        allowedProjects: wsPrincipal.allowedProjects,
+      });
       const authorizeMutation = (path, projectId) => {
-        if (canAccessProject(projectId) && stateManager.projectLifecycle?.isReadOnly(projectId)) {
+        if (!canAccessProject(projectId)) {
+          sendError('Forbidden');
+          return false;
+        }
+        if (stateManager.projectLifecycle?.isReadOnly(projectId)) {
           sendError('This project is read-only');
           return false;
         }
-        if (canAccessProject(projectId) && policyEngine.authorize(req, userId, {
-          action: mutationActionForRoute('POST', path), roleHint: userRole, projectId,
+        const scoped = !principalIsUnscoped(wsPrincipal);
+        const hasGrants = wsPrincipal.granular || scoped || wsPrincipal.denyActions.length || wsPrincipal.allowActions.length;
+        if (policyEngine.authorize(req, userId, {
+          action: mutationActionForRoute('POST', path),
+          roleHint: userRole,
+          projectId,
+          ...(hasGrants ? {
+            granular: true,
+            allowActions: wsPrincipal.allowActions,
+            denyActions: wsPrincipal.denyActions,
+            allowedProjects: Array.isArray(wsPrincipal.allowedProjects)
+              ? wsPrincipal.allowedProjects
+              : (wsPrincipal.scopedProjectId ? [wsPrincipal.scopedProjectId] : null),
+            scopedProjectId: wsPrincipal.scopedProjectId,
+          } : {}),
         })) return true;
         sendError('Forbidden');
         return false;
@@ -19236,7 +19619,7 @@ export function createApiServer(deps) {
         operatorName: config.operator?.name || 'operator',
       }));
 
-      clientSubs.set(ws, { project: defaultProject, channel: defaultChannel, userId, scopedProjectId });
+      clientSubs.set(ws, wsSub(defaultProject, defaultChannel));
       if (defaultProject && stateManager.getChannel(defaultProject, defaultChannel)) {
         ws.send(JSON.stringify({ type: 'channel_history', messages: stateManager.getMessages(defaultProject, defaultChannel, config.orchestrator.defaultMessageLimit) }));
         sendThinkingState(ws, defaultProject, defaultChannel);
@@ -19245,8 +19628,11 @@ export function createApiServer(deps) {
       ws.on('message', async (data) => {
         try {
           const current = auth.checkUpgrade(req);
-          if (!current.authenticated || current.userId !== userId ||
-              (current.scopedProjectId || null) !== scopedProjectId ||
+          const sameScope = (current.scopedProjectId || null) === (wsPrincipal.scopedProjectId || null)
+            && JSON.stringify(Array.isArray(current.allowedProjects) ? current.allowedProjects : null) === JSON.stringify(wsPrincipal.allowedProjects ?? null)
+            && JSON.stringify(current.allowActions || []) === JSON.stringify(wsPrincipal.allowActions || [])
+            && JSON.stringify(current.denyActions || []) === JSON.stringify(wsPrincipal.denyActions || []);
+          if (!current.authenticated || current.userId !== userId || !sameScope ||
               policyEngine.resolveRole(userId, current.role) !== userRole) {
             sendError('Forbidden');
             return;
@@ -19262,7 +19648,7 @@ export function createApiServer(deps) {
               sendError('Channel not found');
               return;
             }
-            clientSubs.set(ws, { project, channel, userId, scopedProjectId });
+            clientSubs.set(ws, wsSub(project, channel));
             if (project && channel) {
               ws.send(JSON.stringify({ type: 'channel_history', messages: stateManager.getMessages(project, channel, config.orchestrator.defaultMessageLimit) }));
               sendThinkingState(ws, project, channel);
@@ -19318,7 +19704,7 @@ export function createApiServer(deps) {
             }));
           } else if (parsed.type === 'create_project') {
             if (!parsed.id) return;
-            if (scopedProjectId) { sendError('Forbidden'); return; }
+            if (!principalIsUnscoped(wsPrincipal)) { sendError('Forbidden'); return; }
             if (!authorizeMutation('/api/projects', parsed.id)) return;
             assertSafeProjectId(parsed.id);
             if (stateManager.getProject(parsed.id)) { sendError('Project already exists'); return; }

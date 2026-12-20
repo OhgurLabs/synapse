@@ -32,7 +32,7 @@ import { homedir } from 'os';
 
 export const PROMPT_MODES = Object.freeze([
   'flag',                  // claude/gemini/grok: `-p <msg>`
-  'positional-last',       // codex: args end with the message
+  'positional-last',       // codex/omp: args end with the message; `--` before a dash-leading message
   'stdin-heredoc',         // opencode: `sh -c 'cat <<X | binary args\n<msg>\nX\n'`
 ]);
 
@@ -146,6 +146,11 @@ export function validateDescriptor(input) {
   }
   if (d.promptMode === 'flag') {
     if (!isStr(d.promptFlag)) push('promptFlag: required when promptMode=flag');
+  }
+  // false: raw positional unless the message starts with '-'. Omitted or true:
+  // always emit `--` before a positional-last message (buildArgs).
+  if (d.positionalSeparator != null && !isBool(d.positionalSeparator)) {
+    push('positionalSeparator: must be boolean');
   }
   if (d.modelFlag != null && !isStr(d.modelFlag)) push('modelFlag: must be string or null');
   if (d.outputFormatArgs != null && !isStrArr(d.outputFormatArgs)) {

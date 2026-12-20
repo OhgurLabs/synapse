@@ -31,7 +31,7 @@ import Ajv from 'ajv';
 import { execFileSync, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, relative, resolve as pathResolve, sep } from 'path';
@@ -48,7 +48,9 @@ import {
 import { modelClass, rosterAllowsAgentAnyRole } from './roster.js';
 import { classifyExitSignal } from './orchestrator/execution-exit.js';
 import { LoopRouteDeferredError, providerRouteAllowed as defaultProviderRouteAllowed } from './orchestrator/provider-route.js';
-import { createLogger } from './logger.js';
+import { createLogger, redactSensitive } from './logger.js';
+import { FIXED_CHILD_ENV, readVerifiedBytes, VerifiedExecError } from './verified-exec.js';
+import { casUpdateRef, normalizeRepoPrecondition, RepoPreconditionError, resolveRepoIdentity, sameRepoIdentity, validateMutatingRepoPrecondition } from './repo-precondition.js';
 
 const log = createLogger('loops');
 const ajv = new Ajv({ allErrors: true, strict: false });
@@ -68,6 +70,37 @@ export class LoopError extends Error {
     this.statusCode = statusCode;
     this.details = details;
   }
+}
+
+// Journal detail for a sub-second CLI death. exitCode is a process status
+// (0–255) or null — never an unbounded string. The message is redacted, control
+// characters stripped, and cut so a persona-sized stderr cannot flood journald.
+const EXECUTION_ERROR_DETAIL_MAX = 480;
+
+function boundedProcessExitCode(err) {
+  const classified = classifyExitSignal(err);
+  let code = classified.exitCode;
+  if (typeof code !== 'number') {
+    const msg = err instanceof Error ? err.message : '';
+    const matched = /^\s*exit(?:\s+code)?\s*[:=]?\s*(\d{1,3})\b/i.exec(msg);
+    if (matched) code = Number(matched[1]);
+  }
+  if (typeof code !== 'number' || !Number.isInteger(code) || code < 0 || code > 255) return null;
+  return code;
+}
+
+function sanitizedAttemptDetail(err) {
+  const message = err instanceof Error
+    ? err.message
+    : (err && typeof err === 'object' && typeof err.message === 'string' ? err.message : '');
+  const stderr = err && typeof err === 'object' && typeof err.stderr === 'string' ? err.stderr : '';
+  const raw = message || stderr || (err == null ? '' : String(err));
+  const cleaned = String(redactSensitive(raw))
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= EXECUTION_ERROR_DETAIL_MAX) return cleaned;
+  return `${cleaned.slice(0, EXECUTION_ERROR_DETAIL_MAX)}…`;
 }
 
 // ─── Allowlisted Plain-Code Reducers (ZERO LLM, source-bound digests) ───
@@ -400,10 +433,19 @@ export function validateLoopDAG(manifest, registries = {}) {
     }
   }
 
-  if (manifest.evidence?.mode === 'pr') {
+  if (manifest.evidence?.checkerNodeId !== undefined) {
     const checker = nodeMap.get(manifest.evidence.checkerNodeId);
     if (!checker || (checker.kind !== 'check' && checker.kind !== 'verify')) {
       throw new LoopError('INVALID_EVIDENCE_CONFIG', `evidence.checkerNodeId "${manifest.evidence.checkerNodeId}" must reference a check/verify node`);
+    }
+  }
+  for (const spec of manifest.anchors || []) {
+    // An anchor that binds to a receipt reruns against the EXACT committed stdout of an upstream effect node.
+    if (spec.receiptNodeId === undefined) continue;
+    const anchorNode = nodeMap.get(manifest.nodes.find(n => n.anchorId === spec.anchorId)?.nodeId);
+    const bound = nodeMap.get(spec.receiptNodeId);
+    if (!bound || !['http', 'webhook', 'shell'].includes(bound.kind) || !anchorNode?.dependsOn?.includes(spec.receiptNodeId)) {
+      throw new LoopError('INVALID_MANIFEST_ANCHOR', `anchor "${spec.anchorId}" receiptNodeId "${spec.receiptNodeId}" must be an effect node the anchor node depends on`);
     }
   }
 
@@ -880,6 +922,39 @@ function runStagingRef(runId) {
 
 // ─── Exercised Anchor Subprocess Runner ────────────────────────────────
 
+/**
+ * Durable receipt state of a node's upstream effect attempts: what the engine hands a checker and an anchor
+ * so both can bind to the EXACT committed report (`stdoutSha256`) instead of trusting a later re-read.
+ */
+function collectUpstreamReceipts(store, run, upstreamAttempts) {
+  return upstreamAttempts.map((u) => {
+    const att = (run?.nodeAttempts?.[u.nodeId] || []).find(a => a.attemptId === u.attemptId) || null;
+    const receipt = att?.sideEffectKey ? store.getEffectReceipt(att.sideEffectKey) : null;
+    const response = receipt?.status === 'committed' ? receipt.response : null;
+    return {
+      nodeId: u.nodeId,
+      attemptId: u.attemptId,
+      sideEffectKey: att?.sideEffectKey ?? null,
+      status: receipt?.status ?? null,
+      requestDigest: receipt?.requestDigest ?? null,
+      stdoutSha256: typeof response?.stdout === 'string' ? sha256Hex(response.stdout) : null,
+    };
+  });
+}
+
+
+/**
+ * The selected upstream attempts' committed artifacts, aligned with collectUpstreamReceipts: what the check
+ * dispatcher loads and verifies against each receipt's `stdoutSha256` before delivering any report bytes.
+ */
+function collectUpstreamArtifacts(loopStore, run, upstreamAttempts) {
+  return upstreamAttempts.map((u) => {
+    const att = (run?.nodeAttempts?.[u.nodeId] || []).find(a => a.attemptId === u.attemptId) || null;
+    const ref = att?.outputs?.[0] || null;
+    return { nodeId: u.nodeId, attemptId: u.attemptId, path: ref?.path ?? null, ref };
+  });
+}
+
 export async function runAnchor(spec, {
   nodeId,
   attemptId,
@@ -896,14 +971,22 @@ export async function runAnchor(spec, {
   if (!runnerPath || !existsSync(runnerPath)) {
     throw new LoopError('ANCHOR_RUNNER_MISSING', `Anchor runner not found: ${runnerPath}`);
   }
-  const runnerBytes = readFileSync(runnerPath);
-  const actualDigest = sha256Buffer(runnerBytes);
-  if (actualDigest !== spec.implementationDigest) {
-    throw new LoopError(
-      'ANCHOR_DIGEST_MISMATCH',
-      `Anchor "${spec.anchorId}" runner digest ${actualDigest} != pinned ${spec.implementationDigest}`
-    );
+  // The runner is read ONCE as verified bytes (regular file, no symlink, bounded) and the engine executes a
+  // private read-only copy of exactly those bytes — the original path is never reopened for execution.
+  let runnerBytes;
+  try {
+    runnerBytes = readVerifiedBytes(runnerPath, { digest: spec.implementationDigest, label: 'anchor runner' });
+  } catch (err) {
+    if (!(err instanceof VerifiedExecError)) throw err;
+    if (err.code === 'EXEC_DIGEST_MISMATCH') {
+      throw new LoopError('ANCHOR_DIGEST_MISMATCH', `Anchor "${spec.anchorId}" runner digest mismatch: ${err.message}`);
+    }
+    throw new LoopError('ANCHOR_RUNNER_INVALID', `Anchor "${spec.anchorId}" runner is not a verifiable regular file: ${err.message}`);
   }
+  const runnerDir = mkdtempSync(join(tmpdir(), 'synapse-anchor-runner-'));
+  const runnerCopy = join(runnerDir, 'runner.mjs');
+  writeFileSync(runnerCopy, runnerBytes, { mode: 0o500 });
+  chmodSync(runnerCopy, 0o500);
 
   const inputSha256 = sha256Hex(canonicalJson({
     anchorId: spec.anchorId,
@@ -915,10 +998,10 @@ export async function runAnchor(spec, {
     // PR2: on POSIX the runner leads its own session/process group so an abort or timeout tears down the
     // WHOLE subtree — runners that spawn build tools or test runners cannot leak them past the engine.
     const processGroup = process.platform !== 'win32';
-    const child = spawn(process.execPath, [runnerPath, ...(args || []).map(String)], {
+    const child = spawn(process.execPath, [runnerCopy, ...(args || []).map(String)], {
       cwd: subjectDir,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: process.env.PATH, NODE_ENV: process.env.NODE_ENV || 'production' },
+      env: { ...FIXED_CHILD_ENV },
       detached: processGroup,
     });
 
@@ -1021,6 +1104,8 @@ export async function runAnchor(spec, {
     });
   });
 
+  rmSync(runnerDir, { recursive: true, force: true });
+
   const endedAt = new Date().toISOString();
   const stdoutRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stdout`, execRes.stdoutBuf);
   const stderrRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stderr`, execRes.stderrBuf);
@@ -1067,7 +1152,7 @@ export async function runAnchor(spec, {
     attemptId,
     subjectSha,
     inputSha256,
-    runnerDigest: actualDigest,
+    runnerDigest: spec.implementationDigest,
     startedAt,
     endedAt,
     exitCode: execRes.exitCode,
@@ -1201,6 +1286,8 @@ export function createLoopEngine({
   anchorRunners = {},
   reducers = {},
   resolveRunContext = null,
+  // Awaited once when an execution parks a run in awaiting_approval. Errors are contained by the engine.
+  onRunAwaitingApproval = null,
   engineBuild = 'synapse-phase2a',
 } = {}) {
   if (!loopStore) throw new Error('createLoopEngine requires loopStore');
@@ -1962,6 +2049,9 @@ export function createLoopEngine({
               // Per-attempt timeout source; the adapter signal forks it together with both run-level hubs.
               const attemptTimeout = new AbortController();
               const attemptSignal = forkAttemptSignal([cancelHub, batchFailHub], [attemptTimeout.signal]);
+              // Attempt-fenced CAS token: the repo-bound commit handle only works while THIS attempt is live.
+              // Revoked in the attempt's `finally` — settlement, timeout, abort or supersession all pass through it.
+              let casActive = true;
               const runAttempt = (start) => raceAttemptTimeout(start, {
                 timeoutMs: node.timeoutMs, attemptTimeout, nodeId, attemptId, signal: attemptSignal.signal,
               });
@@ -2023,7 +2113,22 @@ export function createLoopEngine({
                     sessionId = randomUUID();
                     priorSessionIds.add(sessionId);
                   } else {
-                    const checker = resolveRunChecker(runSnap, node, compiled, priorSessionIds);
+                    let checker;
+                    try {
+                      checker = resolveRunChecker(runSnap, node, compiled, priorSessionIds);
+                    } catch (err) {
+                      if (err?.code === 'INDEPENDENCE_UNAVAILABLE') {
+                        log.warn('Loop check failed: INDEPENDENCE_UNAVAILABLE', {
+                          errorCode: 'INDEPENDENCE_UNAVAILABLE',
+                          loopId: manifest.loopId,
+                          runId,
+                          nodeId,
+                          attemptId,
+                          detail: err.message,
+                        });
+                      }
+                      throw err;
+                    }
                     assignment = checker;
                     sessionId = checker.sessionId;
                     priorSessionIds.add(sessionId);
@@ -2158,6 +2263,7 @@ export function createLoopEngine({
                         projectId,
                         runId,
                         nodeId,
+                        nodeKind: node.kind,
                         attemptId,
                         ordinal,
                         assignment,
@@ -2169,6 +2275,8 @@ export function createLoopEngine({
                         timeoutMs: node.timeoutMs,
                         signal,
                         inputs: upstreamAttempts,
+                        upstreamReceipts: collectUpstreamReceipts(loopStore, loopStore.getRun(runId), upstreamAttempts),
+                        upstreamArtifacts: collectUpstreamArtifacts(loopStore, loopStore.getRun(runId), upstreamAttempts),
                         sourceSha: currentSourceSha,
                       }));
                     }
@@ -2311,6 +2419,15 @@ export function createLoopEngine({
                     const disposition = reportObj?.disposition;
                     const reviewedSourceSha = reportObj?.reviewedSourceSha;
                     if (disposition !== 'approve') {
+                      log.warn('Loop check failed: CHECKER_REJECTED', {
+                        errorCode: 'CHECKER_REJECTED',
+                        loopId: manifest.loopId,
+                        runId,
+                        nodeId,
+                        attemptId,
+                        agentId: assignment?.agentId ?? null,
+                        disposition: disposition ?? null,
+                      });
                       finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'CHECKER_REJECTED', checkerVerdict: 'rejected' });
                       throw new LoopError('CHECKER_REJECTED', `Checker "${nodeId}" returned disposition="${disposition}"`, { statusCode: 409 });
                     }
@@ -2321,8 +2438,23 @@ export function createLoopEngine({
                         throw new LoopError('REVIEW_SHA_MISMATCH', `Checker "${nodeId}" reviewedSourceSha "${reviewedSourceSha}" != "${currentSourceSha}"`);
                       }
                     }
+                    // The designated evidence checker reviews the EXACT committed report of every upstream effect
+                    // node: its review must carry the SHA-256 of that report's decoded stdout, read from the
+                    // durable receipt — never a copy the checker (or dispatch) produced on its own.
+                    const boundReport = nodeId === manifest.evidence?.checkerNodeId
+                      ? collectUpstreamReceipts(loopStore, loopStore.getRun(runId), upstreamAttempts)
+                        .filter(r => ['http', 'webhook', 'shell'].includes(manifest.nodes.find(n => n.nodeId === r.nodeId)?.kind))
+                      : [];
+                    if (boundReport.length > 0) {
+                      const mismatch = boundReport.filter(r => r.status !== 'committed' || !r.stdoutSha256 || reportObj.reportSha256 !== r.stdoutSha256);
+                      if (mismatch.length > 0) {
+                        const detail = mismatch.map(r => `${r.nodeId}: receipt ${r.status}, report ${r.stdoutSha256 || 'n/a'}, checker ${reportObj.reportSha256 ?? 'n/a'}`).join('; ');
+                        finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'CHECKER_REPORT_MISMATCH', checkerVerdict: 'report_mismatch' });
+                        throw new LoopError('CHECKER_REPORT_MISMATCH', `Checker "${nodeId}" did not review the committed upstream report (${detail})`, { statusCode: 409 });
+                      }
+                    }
                     updateAttempt({ checkerVerdict: 'approve' });
-                    if (manifest.evidence?.mode === 'pr' && nodeId === manifest.evidence.checkerNodeId) {
+                    if (nodeId === manifest.evidence?.checkerNodeId) {
                       if (!checkerReportRef) {
                         checkerReportRef = loopStore.writeArtifactBytes(
                           declaredOuts[0]?.path || `${nodeId}-report.json`,
@@ -2340,6 +2472,8 @@ export function createLoopEngine({
                           provider: assignment.provider,
                           model: assignment.model,
                           reviewedSourceSha,
+                          reportSha256: boundReport.map(r => r.stdoutSha256),
+                          receiptSideEffectKeys: boundReport.map(r => r.sideEffectKey),
                           disposition: 'approve',
                           report: checkerReportRef,
                         };
@@ -2389,10 +2523,20 @@ export function createLoopEngine({
                     anchorSubjectDir = isolatedAnchorDir;
                   }
 
+                  // An anchor bound to a receipt (spec.receiptNodeId) reruns against that receipt's exact committed
+                  // stdout: the digest is handed to the runner and the proof must carry it back unchanged.
+                  const upstreamReceipts = collectUpstreamReceipts(loopStore, loopStore.getRun(runId), upstreamAttempts);
+                  const boundReceipt = spec.receiptNodeId ? upstreamReceipts.find(r => r.nodeId === spec.receiptNodeId) : null;
+                  if (spec.receiptNodeId && !(boundReceipt?.status === 'committed' && boundReceipt.stdoutSha256)) {
+                    const detail = `Anchor "${spec.anchorId}" requires a committed receipt with report stdout for "${spec.receiptNodeId}" (found ${boundReceipt?.status || 'nothing'})`;
+                    finishAttempt('failed', { errorCode: 'ANCHOR_RECEIPT_MISSING' });
+                    throw new LoopError('ANCHOR_RECEIPT_MISSING', detail, { statusCode: 409 });
+                  }
+
                   let anchorRes;
                   try {
                     const anchorArgs = typeof anchorArgsBuilder === 'function'
-                      ? anchorArgsBuilder({ spec, node, run: loopStore.getRun(runId), projectDir: anchorSubjectDir, subjectDir: anchorSubjectDir })
+                      ? anchorArgsBuilder({ spec, node, run: loopStore.getRun(runId), projectDir: anchorSubjectDir, subjectDir: anchorSubjectDir, upstreamReceipts })
                       : (reg.defaultArgs || []);
 
                     anchorRes = await runAnchor(spec, {
@@ -2411,6 +2555,15 @@ export function createLoopEngine({
                       try { runGit(projectDir, ['worktree', 'remove', '--force', isolatedAnchorDir]); } catch {}
                       try { rmSync(isolatedAnchorDir, { recursive: true, force: true }); } catch {}
                     }
+                  }
+
+                  if (boundReceipt) {
+                    const unbound = anchorRes.outcome === 'passed' && anchorRes.proof?.reportSha256 !== boundReceipt.stdoutSha256;
+                    anchorRes = {
+                      ...anchorRes,
+                      receipt: { nodeId: boundReceipt.nodeId, sideEffectKey: boundReceipt.sideEffectKey, requestDigest: boundReceipt.requestDigest, reportSha256: boundReceipt.stdoutSha256 },
+                      ...(unbound ? { outcome: 'failed', errorCode: 'ANCHOR_RECEIPT_UNBOUND' } : {}),
+                    };
                   }
 
                   loopStore.updateRunAtomic(runId, (r) => {
@@ -2451,8 +2604,11 @@ export function createLoopEngine({
                     return;
                   }
                   if (anchorRes.outcome === 'failed') {
-                    finishAttempt('failed', { outputs: [anchorRes.stdout, anchorRes.stderr], errorCode: 'ANCHOR_ASSERTION_FAILED' });
+                    finishAttempt('failed', { outputs: [anchorRes.stdout, anchorRes.stderr], errorCode: anchorRes.errorCode || 'ANCHOR_ASSERTION_FAILED' });
                     emitCouncilLoopAnchor('fail');
+                    if (anchorRes.errorCode === 'ANCHOR_RECEIPT_UNBOUND') {
+                      throw new LoopError('ANCHOR_RECEIPT_UNBOUND', `Anchor "${spec.anchorId}" proof did not bind to the committed report digest of "${spec.receiptNodeId}"`);
+                    }
                     throw new LoopError('ANCHOR_ASSERTION_FAILED', `Anchor "${spec.anchorId}" failed assertions (exit=${anchorRes.exitCode})`);
                   }
                   finishAttempt('failed', { outputs: [anchorRes.stdout, anchorRes.stderr], errorCode: 'ANCHOR_INDETERMINATE' });
@@ -2466,11 +2622,22 @@ export function createLoopEngine({
                   if (effectRegistry[node.operationId]?.digest && effectRegistry[node.operationId].digest !== node.implementationDigest) {
                     throw new LoopError('DIGEST_MISMATCH', `Effect "${node.operationId}" digest mismatch`);
                   }
+                  // ── Observation-Bound Action (Control 2): any effect that is not read-only must bind the Git state it
+                  // was approved against — (repoDir, targetRef, expectedHeadSha) — and that triple is part of the
+                  // requestDigest, hence of the stable sideEffectKey and the durable receipt. The key is derived from
+                  // the LOGICAL request only (never from a freshly probed directory identity), so every attempt and
+                  // every recovery of the same logical effect resolves to the same key and the same receipt.
+                  // Read-only effects are untouched (their digest is byte-identical to before). ──
+                  let repoPrecondition = null;
+                  if (node.effect !== 'read-only') {
+                    repoPrecondition = normalizeRepoPrecondition(node.config?.repoPrecondition);
+                  }
                   const requestDigest = sha256Hex(canonicalJson({
                     operationId: node.operationId,
                     config: node.config || {},
                     params: runSnap.pin.params,
                     inputs: upstreamAttempts.map(u => ({ nodeId: u.nodeId, attemptId: u.attemptId })),
+                    ...(repoPrecondition ? { repoPrecondition } : {}),
                   }));
                   const sideEffectKey = sha256Hex(canonicalJson({
                     runId,
@@ -2478,42 +2645,175 @@ export function createLoopEngine({
                     operationId: node.operationId,
                     requestDigest,
                   }));
-
-                  const { existed, receipt } = loopStore.reserveEffectReceipt({
-                    sideEffectKey,
-                    runId,
-                    nodeId,
-                    operationId: node.operationId,
-                    requestDigest,
-                  });
-
-                  loopStore.updateRunAtomic(runId, (r) => {
-                    const att = (r.nodeAttempts[nodeId] || []).find(a => a.attemptId === attemptId);
-                    if (att) att.sideEffectKey = sideEffectKey;
-                    return r;
-                  });
-
-                  if (existed && receipt.status === 'committed') {
-                    const outRef = loopStore.writeArtifactBytes(
-                      (node.outputs?.[0]?.path) || `${nodeId}-result.json`,
-                      Buffer.from(JSON.stringify(receipt.response ?? { ok: true }), 'utf8')
-                    );
-                    finishAttempt('succeeded', { sideEffectKey, outputs: [outRef] });
-                    selectAttemptFenced(runId, nodeId, attemptId, claimGen);
-                    return;
+                  const owner = { sideEffectKey, runId, nodeId, operationId: node.operationId, requestDigest };
+                  const attemptRef = { sideEffectKey };
+                  const failClaim = (errorCode, message, receiptStatus) => {
+                    if (receiptStatus) {
+                      loopStore.updateEffectReceipt(sideEffectKey, receiptStatus, { error: message }, { ...owner, status: 'reserved' });
+                    }
+                    finishAttempt('failed', { ...attemptRef, errorCode });
+                    throw new LoopError(errorCode, message, { statusCode: 409 });
+                  };
+                  const failPrecondition = (err) => {
+                    finishAttempt('failed', { errorCode: err.code });
+                    throw new LoopError(err.code, err.message, { statusCode: 409, details: err.details || null });
+                  };
+                  let repoIdentity = null;
+                  if (repoPrecondition) {
+                    // ── Persisted repository binding (Control 2, round 3). The receipt of THIS logical effect — if it
+                    // exists — carries the identity the repository was FIRST verified as. It is retrieved by the
+                    // stable key, before anything is probed, and it is the ONLY identity this effect may ever write
+                    // to: a retry or a fresh-store recovery never re-binds to whatever directory sits at `repoDir`
+                    // now. ──
+                    const prior = loopStore.getEffectReceipt(sideEffectKey);
+                    const own = !!prior && prior.runId === runId && prior.nodeId === nodeId
+                      && prior.operationId === node.operationId && prior.requestDigest === requestDigest;
+                    const unresolved = own && (prior.status === 'reserved' || prior.status === 'ambiguous');
+                    const binding = own ? prior.binding : null;
+                    // A `committed` receipt for exactly this request is replayed below from its durable response:
+                    // nothing is dispatched, so the repository is NOT probed — a workspace cleaned up or replaced
+                    // after the commit cannot break an idempotent replay.
+                    if (!(own && prior.status === 'committed')) {
+                      // The repository is PINNED: real work-tree root, real `.git` directory, `(dev, ino)` of both. A
+                      // symbolic-link alias or a subdirectory is refused here (0 dispatches, no receipt).
+                      let current;
+                      try {
+                        current = await runAttempt(() => resolveRepoIdentity(repoPrecondition.repoDir));
+                      } catch (idErr) {
+                        if (!(idErr instanceof RepoPreconditionError)) throw idErr;
+                        if (unresolved) {
+                          failClaim(
+                            'EFFECT_OUTCOME_UNKNOWN',
+                            `Effect "${nodeId}" has an unresolved prior reservation (${prior.status}) and its pinned repository is no longer resolvable (${idErr.message}) — blocking replay`,
+                            prior.status === 'reserved' ? 'ambiguous' : null,
+                          );
+                        }
+                        failPrecondition(idErr);
+                      }
+                      if (binding && !sameRepoIdentity(current, binding)) {
+                        const moved = new RepoPreconditionError(
+                          'REPO_IDENTITY_MISMATCH',
+                          `Effect "${nodeId}" is bound to repository ${binding.repoDir} (${binding.gitId}); "${repoPrecondition.repoDir}" is now another repository (${current.gitId})`,
+                          { pinned: binding, actual: current },
+                        );
+                        if (unresolved) {
+                          // An earlier attempt of this key may already have written the ORIGINAL repository: never
+                          // dispatch to the replacement, never re-key; reconcile the original claim.
+                          failClaim(
+                            'EFFECT_OUTCOME_UNKNOWN',
+                            `Effect "${nodeId}" has an unresolved prior reservation (${prior.status}) and ${moved.message} — blocking replay`,
+                            prior.status === 'reserved' ? 'ambiguous' : null,
+                          );
+                        }
+                        failPrecondition(moved);
+                      }
+                      repoIdentity = binding || current;
+                      if (!own) {
+                        // Nothing persisted yet: the binding is stored WITH the reservation, before any dispatch.
+                        // (`reserveEffectReceipt` below creates the row with it.)
+                      } else if (!binding) {
+                        // A reservation that predates the binding (or was pre-inserted): bind it exactly once.
+                        if (!loopStore.bindEffectReceipt(owner, current)) {
+                          failClaim('EFFECT_RECEIPT_CONFLICT', `Effect "${nodeId}" receipt ${sideEffectKey} could not be bound to its pinned repository`);
+                        }
+                      }
+                      // The ref is RE-READ under the per-(repo, ref) lock BEFORE a receipt is reserved or anything is
+                      // dispatched, against the persisted binding.
+                        try {
+                          await runAttempt(() => validateMutatingRepoPrecondition({
+                            repoDir: repoPrecondition.repoDir, targetRef: repoPrecondition.targetRef,
+                            expectedHeadSha: repoPrecondition.expectedHeadSha, repoIdentity,
+                          }));
+                        } catch (preErr) {
+                          if (!(preErr instanceof RepoPreconditionError)) throw preErr;
+                          if (!unresolved) failPrecondition(preErr);
+                          failClaim('EFFECT_OUTCOME_UNKNOWN',
+                            `Effect "${nodeId}" has an unresolved prior reservation (${prior.status}) and ${preErr.message} — blocking replay`,
+                            prior.status === 'reserved' ? 'ambiguous' : null);
+                      }
+                      }
                   }
 
-                  if (node.effect === 'single-send' && existed && (receipt.status === 'reserved' || receipt.status === 'ambiguous')) {
-                    loopStore.updateEffectReceipt(sideEffectKey, 'ambiguous', { error: 'Prior reservation unresolved (crash-safe replay block)' });
-                    finishAttempt('failed', { sideEffectKey, errorCode: 'EFFECT_OUTCOME_UNKNOWN' });
-                    throw new LoopError('EFFECT_OUTCOME_UNKNOWN', `Single-send effect "${nodeId}" has unresolved prior reservation (${receipt.status}) — blocking replay`);
+                  // ── Reconciliation Instead of Replay (Control 3): the durable receipt is consulted for EVERY
+                  // effect class before anything is dispatched, and no transition is unconditional. ──
+                  const { existed, receipt } = loopStore.reserveEffectReceipt({ ...owner, binding: repoIdentity });
+                  updateAttempt(attemptRef);
+                  // Defense in depth: the row the store just handed back is bound to the repository probed above —
+                  // no other process re-bound this key in between. A row bound elsewhere is never dispatched to.
+                  if (repoPrecondition && existed && repoIdentity && receipt.binding && !sameRepoIdentity(repoIdentity, receipt.binding)) {
+                    finishAttempt('failed', { errorCode: 'REPO_IDENTITY_MISMATCH' });
+                    throw new LoopError('REPO_IDENTITY_MISMATCH', `Effect "${nodeId}" receipt ${sideEffectKey} is bound to another repository (${receipt.binding.repoDir} ${receipt.binding.gitId}) than the pinned one`, { statusCode: 409 });
                   }
-                  if (node.effect === 'single-send' && existed && receipt.status === 'absent') {
-                    loopStore.updateEffectReceipt(sideEffectKey, 'reserved', null);
+                  // True only when this attempt itself created the reservation (brand-new row, or a row a proven
+                  // non-dispatch had released to `absent`). A row inherited from an earlier attempt is not ours to release.
+                  const freshReservation = !existed || receipt.status === 'absent';
+
+                  if (existed) {
+                    // A stored row must be THIS effect's row: same owner and same request digest, whatever its status.
+                    if (receipt.runId !== runId || receipt.nodeId !== nodeId || receipt.operationId !== node.operationId || receipt.requestDigest !== requestDigest) {
+                      loopStore.updateRunAtomic(runId, (r) => {
+                        const att = (r.nodeAttempts[nodeId] || []).find(a => a.attemptId === attemptId);
+                        if (att) delete att.sideEffectKey;
+                        return r;
+                      });
+                      const detail = `Effect "${nodeId}" receipt ${sideEffectKey} is owned by ${receipt.runId}/${receipt.nodeId}/${receipt.operationId} (request ${receipt.requestDigest}), not this request`;
+                      finishAttempt('failed', { errorCode: 'EFFECT_RECEIPT_MISMATCH' });
+                      throw new LoopError('EFFECT_RECEIPT_MISMATCH', detail, { statusCode: 409 });
+                    }
+                    if (receipt.status === 'committed') {
+                      // Committed work is never repeated: the durable response IS the node result.
+                      const replayed = receipt.response ?? { ok: true };
+                      const outRef = loopStore.writeArtifactBytes(
+                        (node.outputs?.[0]?.path) || `${nodeId}-result.json`,
+                        Buffer.from(JSON.stringify(replayed), 'utf8')
+                      );
+                      finishAttempt('succeeded', { ...attemptRef, outputs: [outRef] });
+                      selectAttemptFenced(runId, nodeId, attemptId, claimGen);
+                      return;
+                    }
+                    // An idempotency-key operation owns its stable key: a retry after a crash re-sends the SAME key and
+                    // the receiver dedups (the adapter is registered with documented deduplication), so its own
+                    // `reserved` claim is re-usable. Nothing else may dispatch over an unresolved claim. For a
+                    // repo-bound effect this is NOT a blind replay: the ref was re-observed above and an unresolved
+                    // claim whose ref already moved is refused there.
+                    const replayWithKey = node.effect === 'idempotency-key' && receipt.status === 'reserved';
+                    if (!replayWithKey && (receipt.status === 'reserved' || receipt.status === 'ambiguous')) {
+                      // A prior reservation this process cannot prove ended without effect (crash, kill, unknown
+                      // outcome): never dispatch again — the claim stays for reconciliation.
+                      failClaim(
+                        'EFFECT_OUTCOME_UNKNOWN',
+                        `Effect "${nodeId}" has an unresolved prior reservation (${receipt.status}) — blocking replay`,
+                        receipt.status === 'reserved' ? 'ambiguous' : null,
+                      );
+                    }
+                    if (!replayWithKey && !loopStore.reserveReleasedEffectReceipt(owner)) {
+                      // `absent`: a proven non-dispatch released it. Re-reserve atomically; another owner moving the
+                      // row first means nothing is dispatched here.
+                      failClaim('EFFECT_RECEIPT_CONFLICT', `Effect "${nodeId}" receipt ${sideEffectKey} changed before it could be re-reserved`);
+                    }
                   }
 
+                  // Fence checked INSIDE the ref lock immediately before `update-ref`: the attempt token is live,
+                  // neither the attempt signal nor the run is aborted, the run is still running, and the receipt
+                  // is still THIS request's `reserved` row. Anything else → CAS_HANDLE_REVOKED, 0 ref writes.
+                  const authorizeCas = () => {
+                    const liveRun = loopStore.getRun(runId);
+                    const receipt = loopStore.getEffectReceipt(sideEffectKey);
+                    const ownsReceipt = receipt?.status === 'reserved' && receipt.runId === runId && receipt.nodeId === nodeId
+                      && receipt.operationId === node.operationId && receipt.requestDigest === requestDigest;
+                    // The stored claim generation must still be THIS attempt's: a superseded generation revokes the
+                    // handle even while the run and the reservation are live.
+                    const generationLive = (liveRun?._claimGenerations?.[nodeId] || 0) === claimGen;
+                    if (!casActive || attemptSignal.signal.aborted || cancelHub.aborted || liveRun?.phase !== 'running' || !ownsReceipt || !generationLive) {
+                      throw new RepoPreconditionError(
+                        'CAS_HANDLE_REVOKED',
+                        `CAS handle for effect "${nodeId}" attempt "${attemptId}" is no longer live (settled, timed out, cancelled or superseded): no ref was written`,
+                      );
+                    }
+                  };
+                  let effRes;
                   try {
-                    const effRes = await runAttempt(signal => executeEffect({
+                    effRes = await runAttempt(signal => executeEffect({
                       runId,
                       nodeId,
                       attemptId,
@@ -2523,35 +2823,80 @@ export function createLoopEngine({
                       sideEffectKey,
                       requestDigest,
                       config: node.config || {},
+                      timeoutMs: node.timeoutMs,
                       signal,
+                      // Control 2: the approved observation and a commit handle that can ONLY advance that exact ref
+                      // from that exact SHA (expected-old-value CAS); absent for read-only effects.
+                      ...(repoPrecondition ? {
+                        repoPrecondition: { repoDir: repoPrecondition.repoDir, targetRef: repoPrecondition.targetRef, expectedHeadSha: repoPrecondition.expectedHeadSha },
+                        // The handle is bound to the PERSISTED binding (the repository this effect was first pinned
+                        // to) and to this attempt: it pins `.git` by descriptor and re-checks the attempt fence,
+                        // the reservation and the claim generation inside the lock, immediately before writing.
+                        casUpdateRef: (newSha, reason) => casUpdateRef({
+                          repoDir: repoIdentity.repoDir, targetRef: repoPrecondition.targetRef,
+                          expectedOldSha: repoPrecondition.expectedHeadSha, newSha, reason: reason ?? null,
+                          repoIdentity, authorize: authorizeCas,
+                        }),
+                      } : {}),
                     }));
-                    loopStore.updateEffectReceipt(sideEffectKey, 'committed', effRes ?? { ok: true });
-                    const outRef = loopStore.writeArtifactBytes(
-                      (node.outputs?.[0]?.path) || `${nodeId}-result.json`,
-                      Buffer.from(JSON.stringify(effRes ?? { ok: true }), 'utf8')
-                    );
-                    finishAttempt('succeeded', { sideEffectKey, outputs: [outRef] });
-                    selectAttemptFenced(runId, nodeId, attemptId, claimGen);
-                    return;
                   } catch (effErr) {
-                    const provenAbsent = effErr?.dispatchProvenAbsent === true;
-                    if (node.effect === 'single-send') {
-                      if (provenAbsent) {
-                        loopStore.updateEffectReceipt(sideEffectKey, 'absent', { error: effErr.message });
-                        finishAttempt('failed', { sideEffectKey, errorCode: 'EFFECT_ABSENT' });
-                        throw effErr;
-                      }
-                      loopStore.updateEffectReceipt(sideEffectKey, 'ambiguous', { error: effErr.message });
-                      finishAttempt('failed', { sideEffectKey, errorCode: 'EFFECT_OUTCOME_UNKNOWN' });
-                      throw new LoopError('EFFECT_OUTCOME_UNKNOWN', `Single-send effect "${nodeId}" outcome unknown: ${effErr.message}`);
-                    }
-                    if (node.effect === 'idempotency-key' && effErr?.simulatedCrashBeforeReceipt) {
-                      finishAttempt('failed', { sideEffectKey, errorCode: 'CRASH_BEFORE_RECEIPT' });
+                    // A simulated process death between dispatch and commit: nothing is reconciled, the claim stays
+                    // exactly as a real crash would leave it (`reserved`), and the failure is not classified.
+                    if (effErr?.simulatedCrash === true) {
+                      finishAttempt('failed', { ...attemptRef, errorCode: 'SIMULATED_CRASH' });
                       throw effErr;
                     }
-                    finishAttempt('failed', { sideEffectKey, errorCode: effErr.code || 'EFFECT_FAILED' });
-                    throw effErr;
+                    const provenAbsent = effErr?.dispatchProvenAbsent === true;
+                    if (provenAbsent && !freshReservation) {
+                      // Refused before any child existed — but THIS attempt dispatched over an unresolved claim an
+                      // EARLIER attempt left behind. A refusal on attempt two proves nothing about attempt one:
+                      // the prior claim is preserved untouched for reconciliation and nothing is downgraded.
+                      finishAttempt('failed', { ...attemptRef, errorCode: 'EFFECT_OUTCOME_UNKNOWN' });
+                      throw new LoopError(
+                        'EFFECT_OUTCOME_UNKNOWN',
+                        `Effect "${nodeId}" retry was refused before dispatch (${effErr.message}) but an earlier attempt of this key has an unresolved ${loopStore.getEffectReceipt(sideEffectKey)?.status} claim`,
+                        { statusCode: 409 },
+                      );
+                    }
+                    if (provenAbsent) {
+                      // Refused before any child existed, for any effect class: release the claim (only while it is
+                      // still this request's `reserved` row) so a corrected retry is admitted.
+                      loopStore.updateEffectReceipt(sideEffectKey, 'absent', { error: effErr.message }, { ...owner, status: 'reserved' });
+                      finishAttempt('failed', { ...attemptRef, errorCode: node.effect === 'single-send' ? 'EFFECT_ABSENT' : (effErr.code || 'EFFECT_ABSENT') });
+                      throw effErr;
+                    }
+                    if (node.effect === 'idempotency-key') {
+                      // The stable key carries the retry: whatever happened, the claim stays `reserved` for the
+                      // same-key replay and the adapter's receiver-side deduplication.
+                      finishAttempt('failed', { ...attemptRef, errorCode: effErr?.simulatedCrashBeforeReceipt ? 'CRASH_BEFORE_RECEIPT' : (effErr.code || 'EFFECT_FAILED') });
+                      throw effErr;
+                    }
+                    // Anything else happened AFTER a process existed (or cannot be proven not to have): a child killed by
+                    // a signal, a node timeout, an abort, a spawn the adapter could not confirm — or the engine losing
+                    // the timeout race before the adapter reported at all. `absent` is reserved for the proven
+                    // pre-spawn refusal above; a read-only child that started is no more provably effect-free than
+                    // any other, so its claim becomes `ambiguous` (only while it is still this request's `reserved`
+                    // row), retries stop, and the scheduler stays blocked until an operator reconciles it.
+                    failClaim(
+                      'EFFECT_OUTCOME_UNKNOWN',
+                      `${node.effect === 'single-send' ? 'Single-send' : node.effect} effect "${nodeId}" outcome unknown: ${effErr.message}`,
+                      'ambiguous',
+                    );
                   }
+
+                  // The effect returned: commit the response ONCE, only while the row is still this request's
+                  // `reserved` one. Everything after a successful commit is durable replay — no later failure
+                  // (artifact write, attempt completion, selection) may touch the committed receipt.
+                  if (!loopStore.updateEffectReceipt(sideEffectKey, 'committed', effRes ?? { ok: true }, { ...owner, status: 'reserved' })) {
+                    failClaim('EFFECT_RECEIPT_CONFLICT', `Effect "${nodeId}" receipt ${sideEffectKey} was no longer reserved by this request at commit`);
+                  }
+                  const outRef = loopStore.writeArtifactBytes(
+                    (node.outputs?.[0]?.path) || `${nodeId}-result.json`,
+                    Buffer.from(JSON.stringify(effRes ?? { ok: true }), 'utf8')
+                  );
+                  finishAttempt('succeeded', { ...attemptRef, outputs: [outRef] });
+                  selectAttemptFenced(runId, nodeId, attemptId, claimGen);
+                  return;
                 }
               } catch (attemptErr) {
                 // PR2 hoisted cleanup: this attempt did NOT hand its worktree to integration, so discard it
@@ -2574,18 +2919,43 @@ export function createLoopEngine({
                   const errorCode = attemptErr.code || 'EXECUTION_ERROR';
                   const evictionReason = errorCode === 'POOL_EVICTED' || errorCode === 'pool_eviction_tripped'
                     ? errorCode : classifyExitSignal(attemptErr).isExit143 ? 'exit_143' : null;
-                  finishAttempt((errorCode === 'RUN_CANCELLED' || cancelHub.aborted || postSnap.phase !== 'running') ? 'fenced' : 'failed', { errorCode, ...(evictionReason ? { evictionReason } : {}) });
+                  const terminal = (errorCode === 'RUN_CANCELLED' || cancelHub.aborted || postSnap.phase !== 'running') ? 'fenced' : 'failed';
+                  if (terminal === 'failed' && errorCode === 'EXECUTION_ERROR' && (node.kind === 'agent' || node.kind === 'check' || node.kind === 'verify')) {
+                    log.warn('Loop attempt failed: EXECUTION_ERROR', {
+                      errorCode,
+                      loopId: manifest.loopId,
+                      runId,
+                      nodeId,
+                      attemptId,
+                      kind: node.kind,
+                      agentId: att.assignment?.agentId ?? postSnap.pin?.modelQuantRecord?.[nodeId]?.agentId ?? null,
+                      exitCode: boundedProcessExitCode(attemptErr),
+                      detail: sanitizedAttemptDetail(attemptErr),
+                    });
+                  }
+                  finishAttempt(terminal, { errorCode, ...(evictionReason ? { evictionReason } : {}) });
                 }
 
                 const nonRetryable = new Set([
                   'FAN_IN_SHORTFALL',
                   'INDEPENDENCE_UNAVAILABLE',
                   'CHECKER_REJECTED',
+                  'PERSONA_TAMPERED',
                   'REVIEW_SHA_MISMATCH',
                   'ANCHOR_ASSERTION_FAILED',
                   'ANCHOR_INDETERMINATE',
                   'ANCHOR_DIGEST_MISMATCH',
+                  'ANCHOR_RUNNER_INVALID',
+                  'ANCHOR_RECEIPT_MISSING',
+                  'ANCHOR_RECEIPT_UNBOUND',
+                  'CHECKER_REPORT_MISMATCH',
                   'EFFECT_OUTCOME_UNKNOWN',
+                  'EFFECT_RECEIPT_MISMATCH',
+                  'REPO_PRECONDITION_MISSING',
+                  'REPO_PRECONDITION_INVALID',
+                  'REPO_HEAD_DRIFT',
+                  'REPO_IDENTITY_MISMATCH',
+                  'SIMULATED_CRASH',
                   'UNDECLARED_WRITE',
                   'SYMLINK_ESCAPE',
                   'PATH_ESCAPE',
@@ -2601,6 +2971,7 @@ export function createLoopEngine({
                 }
               } finally {
                 attemptSignal.dispose();
+                casActive = false;
               }
             }
             throw lastErr;
@@ -2689,9 +3060,20 @@ export function createLoopEngine({
           }));
         }
 
+        // Non-PR evidence still needs its mandatory independent check: the designated checker's durable review
+        // must be bound to the SELECTED, succeeded checker attempt in a recorded session.
+        const evidenceCheckerId = manifest.evidence?.checkerNodeId ?? null;
+        if (evidenceCheckerId) {
+          const review = finalSnap._checkerReview;
+          const selected = (finalSnap.nodeAttempts?.[evidenceCheckerId] || []).find(a => a.attemptId === finalSnap.selectedAttempts?.[evidenceCheckerId]) || null;
+          const bound = review && review.nodeId === evidenceCheckerId && review.attemptId === selected?.attemptId
+            && typeof review.sessionId === 'string' && review.sessionId.trim().length > 0 && selected.terminalStatus === 'succeeded';
+          if (!bound) return terminalize('flagged', 'EVIDENCE_INCOMPLETE');
+        }
+
         return terminalize('passed', null);
       } catch (err) {
-        if (err.code === 'SIMULATED_CRASH_POST_MERGE') {
+        if (err.code === 'SIMULATED_CRASH_POST_MERGE' || err.code === 'SIMULATED_CRASH') {
           throw err;
         }
         const routeDeferred = err instanceof LoopRouteDeferredError;
@@ -2727,11 +3109,22 @@ export function createLoopEngine({
         activeCancelHubs.delete(runId);
         activeRunPromises.delete(runId);
         try { loopStore.releaseRunExecution(runId, executionOwnerToken); } catch {}
+        // The run is durably parked before the hook runs, so an interrupted hook is recoverable by a rescan.
+        if (typeof onRunAwaitingApproval === 'function') {
+          try {
+            const parked = loopStore.getRun(runId);
+            if (parked?.phase === 'awaiting_approval') await onRunAwaitingApproval(parked);
+          } catch {}
+        }
       }
     })();
 
     activeRunPromises.set(runId, runPromise);
-    return runPromise;
+    // The awaiting-approval hook may finalize the run (policy grant) after this promise's value was chosen:
+    // an awaited caller gets the settled run, exactly as storage now holds it.
+    const settled = await runPromise;
+    const stored = loopStore.getRun(runId);
+    return stored && settled && stored.phase !== settled.phase ? stored : settled;
   }
 
   /**

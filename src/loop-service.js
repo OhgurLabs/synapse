@@ -17,11 +17,15 @@
 import { join, resolve, sep } from 'path';
 import { randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
-import { LoopError, assertSubdirGitConfinement, normalizeSafeRelativePath } from './loops.js';
+import { validateId } from './state.js';
+import { LoopError, assertSubdirGitConfinement, normalizeSafeRelativePath, selectRunAnchors } from './loops.js';
+import { AUTO_APPROVAL_POLICY_ID, AUTO_APPROVAL_PRINCIPAL, evaluateAutoApprovalPolicy } from './auto-approval-policy.js';
+import { PrStore } from './pr-store.js';
 import { canonicalJson, GIT_SHA_RE, LOOP_ID_RE, SHA256_RE, resolveLoopParams, sha256Buffer, sha256Hex } from './loop-store.js';
 import {
   approveLoopRun, buildEvidenceArchive, captureArtifactPacketSnapshot, captureEvidencePacketSnapshot,
-  verifyEvidencePacketSnapshot, computeRunAnchorSetSha256, resolveEvidencePrivatePaths, formatEvidenceVerifyCommand,
+  verifyEvidencePacketSnapshot, deriveApprovalDigests, projectRunApprovalEvidence, assertApprovalDigestsMatch,
+  resolveEvidencePrivatePaths, formatEvidenceVerifyCommand,
 } from './loop-evidence.js';
 import {
   cadenceToCron, instanceTimezone, isValidTimezone, nextLoopFires,
@@ -31,8 +35,39 @@ import {
   collectRosterAgentIds,
   resolveDescendantVisibility,
 } from './roster.js';
+import { principalAllowsProject, principalIsUnscoped, projectScopeOf } from './orchestrator/policy.js';
 
 const log = createLogger('loop-service');
+
+/**
+ * Principal of the INTERNAL policy trigger: a project-scoped service identity, never an operator. It may only
+ * ask the policy to verify evidence; every refusal falls through to the operator check unchanged.
+ */
+export const POLICY_TRIGGER_PRINCIPAL = 'service:loop-policy-trigger';
+
+/** The trigger identity for one run's project. */
+export function policyTriggerIdentity(projectId) {
+  return { principalId: POLICY_TRIGGER_PRINCIPAL, role: 'service', scopedProjectId: projectId };
+}
+
+/**
+ * Service-level opt-in from the environment. DEFAULT OFF. ONLY the exact string `true` enables every project —
+ * no padding, no trailing newline, no other casing or type. `projects:<id>[,<id>…]` enables exactly the listed
+ * projects: whitespace is allowed only around the commas, and every item must pass the canonical project ID
+ * rules (StateManager.validateId); ONE malformed item rejects the entire value. Anything else enables nothing.
+ */
+const PROJECT_ALLOWLIST_RE = /^projects:([A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)$/;
+export function resolvePolicyAutoApproveOption(raw) {
+  if (raw === 'true') return true;
+  const listed = typeof raw === 'string' ? PROJECT_ALLOWLIST_RE.exec(raw) : null;
+  if (!listed) return false;
+  const isProjectId = (id) => {
+    try { validateId(id, 'project ID'); return true; } catch { return false; }
+  };
+  const projectIds = listed[1].split(/\s*,\s*/);
+  if (projectIds.some(id => !isProjectId(id))) return false;
+  return (run) => projectIds.includes(run?.provenance?.scope?.projectId);
+}
 
 function isOperatorIdentity(identity) {
   const role = String(identity?.role || '').toLowerCase();
@@ -45,11 +80,16 @@ function assertOperator(identity, action = 'loop_action') {
   }
 }
 
+function isNonEmptyId(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value.trim() === value;
+}
+
 function normalizeIdentity(raw) {
   return {
     principalId: String(raw?.principalId || raw?.userId || raw?.name || 'operator'),
     role: String(raw?.role || 'viewer'),
     scopedProjectId: raw?.scopedProjectId || null,
+    allowedProjects: Array.isArray(raw?.allowedProjects) ? raw.allowedProjects : null,
   };
 }
 
@@ -85,15 +125,26 @@ function validateIsoTimestamp(raw, label = 'effectiveFrom') {
 
 function attachApprovalSummary(run) {
   if (!run || run.phase !== 'awaiting_approval') return run;
-  return {
-    ...run,
-    approvalSummary: {
-      approvedSourceSha: run.provenance?.source?.postIntegrationHeadSha || null,
-      reviewSha256: run._checkerReview?.report?.sha256 || null,
-      // PR2: hashed over the SAME selected-anchor set approveLoopRun verifies (never "all anchors" here).
-      anchorSetSha256: computeRunAnchorSetSha256(run),
-    },
-  };
+  return { ...run, approvalSummary: deriveApprovalDigests(run) };
+}
+
+/**
+ * A protected PR target needs a human: a live/deployment branch, an operator-pinned or always-protected project,
+ * an unknown target, or a PR that is not eligible for a grant — absent, closed or merged, filed outside the
+ * run's authorized execution scope, or not the run's own source branch.
+ */
+function isProtectedTarget(prStore, run, project) {
+  const prId = run?.provenance?.source?.prId;
+  if (!prId) return true;
+  const projectId = run.provenance?.scope?.projectId || null;
+  const pr = prStore?.getPR(projectId, prId);
+  if (!pr?.targetBranch) return true;
+  if (['merged', 'closed'].includes(pr.status)) return true;
+  if (pr.sourceBranch !== run.provenance?.source?.sourceRef) return true;
+  if (pr.requiresOperatorApproval === true || ['main', 'master'].includes(pr.targetBranch)) return true;
+  return PrStore.computeRequiresOperatorApproval({
+    projectId, targetBranch: pr.targetBranch, repoConfig: project?.repoConfig, operatorPinned: false,
+  });
 }
 
 /** Project the durable attempt history, including older records with optional fields. */
@@ -293,23 +344,85 @@ export function createLoopService({
   prStore = null,
   agentsMap = {},
   projectDir = null,
+  // DEFAULT OFF. `true` enables the internal policy trigger for every project; a predicate `(run) => boolean`
+  // enables it per run (see resolvePolicyAutoApproveOption). Anything else is refused at construction.
+  enablePolicyAutoApprove = false,
 } = {}) {
   if (!loopStore) throw new Error('createLoopService requires loopStore');
   if (!loopEngine) throw new Error('createLoopService requires loopEngine');
+  if (enablePolicyAutoApprove !== true && enablePolicyAutoApprove !== false && typeof enablePolicyAutoApprove !== 'function') {
+    throw new Error('createLoopService: enablePolicyAutoApprove must be a boolean or a (run) => boolean predicate');
+  }
 
   const getProj = (id) => (id && stateManager ? stateManager.getProject(id) : null);
 
+  /** One in-flight trigger per run: duplicate and concurrent deliveries share a single decision. */
+  const policyTriggerInFlight = new Map();
+
+  function policyAutoApproveEnabled(run) {
+    if (enablePolicyAutoApprove === true) return true;
+    if (typeof enablePolicyAutoApprove === 'function') return enablePolicyAutoApprove(run) === true;
+    return false;
+  }
+
+  /** A run the trigger may still decide: parked for a decision, or mid-finalization of an interrupted policy grant. */
+  function isAwaitingPolicyDecision(run) {
+    if (run?.phase === 'awaiting_approval') return true;
+    return run?.phase === 'finalizing' && run._approvalPolicy?.policy === AUTO_APPROVAL_POLICY_ID;
+  }
+
+  /**
+   * Ask the evidence policy to approve a parked run as a project-scoped service identity. Never throws: a
+   * refusal (high blast, protected target, stale or missing evidence, storage error) is reported, the run
+   * stays exactly as it was, and an explicit operator still owns the decision.
+   */
+  function maybeAutoApproveRun(runId) {
+    const inFlight = policyTriggerInFlight.get(runId);
+    if (inFlight) return inFlight;
+    const attempt = (async () => {
+      try {
+        const run = loopStore.getRun(runId);
+        if (!run || !isAwaitingPolicyDecision(run)) return { attempted: false, approved: false, code: 'RUN_NOT_AWAITING_APPROVAL' };
+        if (!policyAutoApproveEnabled(run)) return { attempted: false, approved: false, code: 'POLICY_AUTO_APPROVE_DISABLED' };
+        const projectId = run.provenance?.scope?.projectId || null;
+        if (!projectId) return { attempted: true, approved: false, code: 'RUN_SCOPE_MISSING' };
+        // Everything the policy needs — opt-in flag, blast class, PR target, durable approvedSourceSha,
+        // reviewSha256 and anchorSetSha256 — is re-derived and rechecked under the repository lock in approveRun.
+        const out = await approveRun(policyTriggerIdentity(projectId), { runId, autoApprove: true });
+        return { attempted: true, approved: true, run: out.run, approval: out.approval };
+      } catch (err) {
+        const code = err?.details?.policyHold || err?.code || 'POLICY_TRIGGER_ERROR';
+        log.warn('Loop policy trigger held run for operator approval', { runId, code, error: err?.message });
+        return { attempted: true, approved: false, code };
+      }
+    })().finally(() => policyTriggerInFlight.delete(runId));
+    policyTriggerInFlight.set(runId, attempt);
+    return attempt;
+  }
+
+  /**
+   * Startup/restart recovery: decide every run still parked (or interrupted mid-policy-finalization) once.
+   * A trigger that is off outright performs no scan at all — startup never loads a run for it.
+   */
+  async function recoverPolicyAutoApprovals() {
+    if (enablePolicyAutoApprove === false) return [];
+    const results = [];
+    for (const run of loopStore.listRuns()) {
+      if (!isAwaitingPolicyDecision(run)) continue;
+      results.push([run.runId, await maybeAutoApproveRun(run.runId)]);
+    }
+    return results;
+  }
+
   function getAuthorizedProjectIds(identity) {
     if (!stateManager) return null;
-    if (identity.scopedProjectId) {
-      return new Set([identity.scopedProjectId]);
-    }
-    return null;
+    if (principalIsUnscoped(identity)) return null;
+    return new Set(projectScopeOf(identity) || []);
   }
 
   function isProjectScopeAuthorized(identity, projId) {
-    if (!identity.scopedProjectId) return true;
-    return Boolean(projId) && projId === identity.scopedProjectId;
+    if (!identity) return false;
+    return principalAllowsProject(identity, projId);
   }
 
   function isRunAuthorized(identity, run) {
@@ -328,13 +441,13 @@ export function createLoopService({
       if (!allowNull) {
         throw new LoopError('PROJECT_REQUIRED', 'projectId is required', { statusCode: 400 });
       }
-      if (identity.scopedProjectId) {
-        throw new LoopError('FORBIDDEN', `Scoped token for "${identity.scopedProjectId}" cannot access global scope`, { statusCode: 403 });
+      if (!principalIsUnscoped(identity)) {
+        throw new LoopError('FORBIDDEN', 'Scoped token cannot access global scope', { statusCode: 403 });
       }
       return null;
     }
-    if (identity.scopedProjectId && identity.scopedProjectId !== projectId) {
-      throw new LoopError('FORBIDDEN', `Token scoped to "${identity.scopedProjectId}" cannot access project "${projectId}"`, { statusCode: 403 });
+    if (!principalAllowsProject(identity, projectId)) {
+      throw new LoopError('FORBIDDEN', `Token cannot access project "${projectId}"`, { statusCode: 403 });
     }
     const proj = getProj(projectId);
     if (stateManager && !proj) {
@@ -386,8 +499,18 @@ export function createLoopService({
     }
   }
 
+  // The store speaks loopVersion/createdAt. List and detail summaries speak
+  // currentVersion/updatedAt. Map once so a published v1 is never a bare "v".
+  function loopSummaryFields(ptr) {
+    return {
+      currentVersion: ptr?.currentVersion ?? ptr?.loopVersion,
+      updatedAt: ptr?.updatedAt ?? ptr?.createdAt ?? null,
+    };
+  }
+
   function enrichLoopPointer(ptr, identity, nowDate = new Date()) {
-    const latest = loopStore.getLoopVersion(ptr.loopId, ptr.currentVersion);
+    const summaryFields = loopSummaryFields(ptr);
+    const latest = loopStore.getLoopVersion(ptr.loopId, summaryFields.currentVersion ?? null);
     const schedule = loopStore.getLoopSchedule(ptr.loopId);
     // P1 #1: Filter runs by EACH run's persisted execution scope BEFORE building summary/lastRun/runCount!
     const visibleRuns = loopStore.listRuns(ptr.loopId).filter(r => isRunAuthorized(identity, r));
@@ -419,8 +542,8 @@ export function createLoopService({
       projectId: scopeProjectId,
       parentProjectId: boundProj?.parentProjectId || null,
       scopeLabel: scopeProjectId ? (boundProj?.displayName || scopeProjectId) : 'Global',
-      currentVersion: ptr.currentVersion,
-      updatedAt: ptr.updatedAt,
+      currentVersion: summaryFields.currentVersion,
+      updatedAt: summaryFields.updatedAt,
       title: latest?.manifest?.title || ptr.loopId,
       description: latest?.manifest?.description || '',
       manifestHash: latest?.manifestHash || null,
@@ -436,7 +559,7 @@ export function createLoopService({
       } : (!schedule && latest?.manifest?.schedule ? {
         scheduleId: `lsched_${ptr.loopId}`,
         loopId: ptr.loopId,
-        loopVersion: ptr.currentVersion,
+        loopVersion: summaryFields.currentVersion,
         enabled: false,
         cron: schedulePreview.cron,
         timezone: schedulePreview.timezone,
@@ -464,11 +587,16 @@ export function createLoopService({
     let filterProjectId = projectId;
     if (scope === 'global') filterProjectId = null;
 
-    if (identity.scopedProjectId) {
-      if (filterProjectId !== undefined && filterProjectId !== identity.scopedProjectId) {
-        throw new LoopError('FORBIDDEN', `Token scoped to "${identity.scopedProjectId}" cannot query loops for "${filterProjectId ?? 'global'}"`, { statusCode: 403 });
+    if (!principalIsUnscoped(identity)) {
+      const allowed = projectScopeOf(identity) || [];
+      if (filterProjectId !== undefined && !allowed.includes(filterProjectId)) {
+        throw new LoopError('FORBIDDEN', `Scoped token cannot query loops for "${filterProjectId ?? 'global'}"`, { statusCode: 403 });
       }
-      filterProjectId = identity.scopedProjectId;
+      if (filterProjectId == null) {
+        if (allowed.length === 1) filterProjectId = allowed[0];
+        else if (allowed.length === 0) return [];
+        else return allowed.flatMap(id => loopStore.listLoops({ projectId: id }).map(p => enrichLoopPointer(p, identity, nowDate)));
+      }
     } else if (filterProjectId) {
       assertProjectAccess(identity, filterProjectId, { allowNull: false });
     }
@@ -987,6 +1115,23 @@ export function createLoopService({
     return loopEngine.cancelRun(run.runId);
   }
 
+  /**
+   * The policy path may only be invoked by an authenticated, named principal that is either an operator or
+   * holds a capability scoped to the run's own project. A missing identity, an unscoped viewer, or a scope
+   * that does not match the run is refused before the policy is evaluated at all.
+   */
+  function assertAutoApproveCaller(rawIdentity, run) {
+    const explicit = isNonEmptyId(rawIdentity?.principalId);
+    const runProjectId = run?.provenance?.scope?.projectId || null;
+    // A viewer never triggers the policy, whatever it is scoped to: only an operator, or a named agent/service
+    // capability scoped to exactly the run's project, may.
+    const scoped = Boolean(runProjectId) && rawIdentity?.scopedProjectId === runProjectId &&
+      ['agent', 'service'].includes(String(rawIdentity?.role || '').toLowerCase());
+    if (!explicit || !(isOperatorIdentity(rawIdentity) || scoped)) {
+      throw new LoopError('FORBIDDEN', 'Forbidden: auto-approval requires an authenticated operator or a capability scoped to the run project', { statusCode: 403 });
+    }
+  }
+
   async function approveRun(rawIdentity, {
     runId,
     expectedLoopId = null,
@@ -994,15 +1139,92 @@ export function createLoopService({
     reviewSha256,
     anchorSetSha256,
     approvalEventId = null,
+    autoApprove = false,
   } = {}) {
     const identity = normalizeIdentity(rawIdentity);
-    assertOperator(identity, 'loop_approve');
     const run = getRun(identity, runId, { expectedLoopId });
-    if (!approvedSourceSha || !reviewSha256 || !anchorSetSha256) {
-      throw new LoopError('INVALID_APPROVAL_PAYLOAD', 'approvedSourceSha, reviewSha256, and anchorSetSha256 are required', { statusCode: 400 });
-    }
+    const manifest = loopStore.getLoopVersion(run.pin.loopId, run.pin.loopVersion)?.manifest ?? null;
     const scopeProjId = run.provenance?.scope?.projectId || null;
+
+    // Fail closed: the policy may only REMOVE the operator requirement. Every denied request —
+    // including every high-blast class and every protected target — falls through to assertOperator below.
+    let principalId = identity.principalId;
+    let principalKind = 'operator';
+    let policyAudit = null;
+    let hold = null;
+    if (autoApprove === true) {
+      assertAutoApproveCaller(rawIdentity, run);
+      const priorAudit = run._approvalPolicy?.policy === AUTO_APPROVAL_POLICY_ID ? run._approvalPolicy : null;
+      const decision = evaluateAutoApprovalPolicy({
+        autoApproveRequested: manifest?.approval?.autoApproveOnEvidence === true,
+        blastClass: manifest?.approval?.blastClass,
+        protectedTarget: isProtectedTarget(prStore, run, getProj(scopeProjId)),
+        evidence: projectRunApprovalEvidence(run, manifest),
+        // A retry of an interrupted policy approval re-decides at the ORIGINAL decidedAt, so the audit it
+        // re-carries is the one the durable approval already holds.
+        ...(priorAudit && Number.isFinite(Date.parse(priorAudit.decidedAt)) ? { now: new Date(priorAudit.decidedAt) } : {}),
+      });
+      if (decision.autoApproved) {
+        ({ approvedSourceSha, reviewSha256, anchorSetSha256 } = deriveApprovalDigests(run));
+        principalId = AUTO_APPROVAL_PRINCIPAL;
+        principalKind = 'policy';
+        policyAudit = decision.audit;
+        approvalEventId = null;
+      } else {
+        hold = { autoApproved: false, code: decision.code, detail: decision.detail, decidedAt: decision.decidedAt };
+      }
+    }
+    /**
+     * Re-decides the grant INSIDE the already-held repository mutex, immediately before the finalizer claims
+     * the run: the run, its pinned manifest, the project's current write permission and repo configuration
+     * and the PR's current record are all re-read from storage. State an operator changed while this grant
+     * waited for the lock holds it here, with nothing written.
+     */
+    const revalidateUnderLock = autoApprove === true ? (lockedRun) => {
+      const lockedProjectId = lockedRun.provenance?.scope?.projectId || null;
+      assertWritable(lockedProjectId);
+      const lockedManifest = loopStore.getLoopVersion(lockedRun.pin.loopId, lockedRun.pin.loopVersion)?.manifest ?? null;
+      return evaluateAutoApprovalPolicy({
+        autoApproveRequested: lockedManifest?.approval?.autoApproveOnEvidence === true,
+        blastClass: lockedManifest?.approval?.blastClass,
+        protectedTarget: isProtectedTarget(prStore, lockedRun, getProj(lockedProjectId)),
+        evidence: projectRunApprovalEvidence(lockedRun, lockedManifest),
+        ...(policyAudit && Number.isFinite(Date.parse(policyAudit.decidedAt)) ? { now: new Date(policyAudit.decidedAt) } : {}),
+      });
+    } : null;
+    // Authorization first: a request that is refused here persists nothing — no hold audit, no event.
+    if (!policyAudit && !isOperatorIdentity(identity)) {
+      // The policy's reason rides on the refusal so the internal trigger can record WHY it held.
+      throw new LoopError('FORBIDDEN', `Forbidden: operator role required for loop_approve`, { statusCode: 403, details: hold ? { policyHold: hold.code } : null });
+    }
+    // A NEW operator approval carries all three digests explicitly. Only the replay of an interrupted or
+    // completed finalization may omit them: approveLoopRun then derives each from the matching durable
+    // approval event and refuses a supplied digest that conflicts with it — before any write.
+    const digests = [['approvedSourceSha', approvedSourceSha, GIT_SHA_RE], ['reviewSha256', reviewSha256, SHA256_RE], ['anchorSetSha256', anchorSetSha256, SHA256_RE]];
+    for (const [label, value, re] of digests) {
+      if (value == null) {
+        if (['finalizing', 'terminal'].includes(run.phase)) continue;
+        throw new LoopError('INVALID_APPROVAL_PAYLOAD', `A new approval requires explicit ${label} (approvedSourceSha 40-hex, reviewSha256 and anchorSetSha256 64-hex)`, { statusCode: 400 });
+      }
+      if (typeof value !== 'string' || !re.test(value)) {
+        throw new LoopError('INVALID_APPROVAL_PAYLOAD', `${label} is not a valid hex digest`, { statusCode: 400 });
+      }
+    }
     assertWritable(scopeProjId);
+    if (!policyAudit) {
+      // Locked digests are validated BEFORE anything is persisted: a refused operator request (hold included)
+      // leaves no hold audit, no phase change and no approval event.
+      assertApprovalDigestsMatch(run, { reviewSha256, anchorSetSha256 });
+    }
+    if (hold) {
+      if (approvedSourceSha != null && approvedSourceSha !== deriveApprovalDigests(run).approvedSourceSha) {
+        throw new LoopError('SOURCE_SHA_CHANGED', 'approvedSourceSha does not match the run\'s final source SHA', { statusCode: 409 });
+      }
+      // A hold is only ever recorded on a run still awaiting a decision; a finalizing run keeps its durable audit.
+      if (run.phase === 'awaiting_approval') {
+        loopStore.updateRunAtomic(runId, (r) => { r._approvalPolicy = hold; return r; });
+      }
+    }
     const runProjectDir = resolveGitRepoDirForProject(scopeProjId);
     return approveLoopRun({
       loopStore,
@@ -1010,11 +1232,14 @@ export function createLoopService({
       projectDir: runProjectDir,
       archivePrivatePaths: resolveEvidencePrivatePaths(stateManager, scopeProjId, runProjectDir),
       runId: run.runId,
-      principalId: identity.principalId, // Strictly server/token derived!
+      principalId, // Strictly server/token derived; the policy principal only when it approved
       approvedSourceSha,
       reviewSha256,
       anchorSetSha256,
       approvalEventId,
+      principalKind,
+      policyAudit, // persisted on the run together with the approval event inside the finalizing claim
+      revalidateUnderLock,
     });
   }
 
@@ -1189,6 +1414,8 @@ export function createLoopService({
     compareRuns,
     cancelRun,
     approveRun,
+    maybeAutoApproveRun,
+    recoverPolicyAutoApprovals,
     getRunEvidence,
     getRunEvidenceArchive,
     listSubprojects,

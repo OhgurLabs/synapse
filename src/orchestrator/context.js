@@ -8,6 +8,7 @@
 // Re-export context utilities so consumers can import from either location
 export { parseMentions, parseDirectedSegments, escapeRegExp } from '../context.js';
 import { createLogger } from '../logger.js';
+import { observePromptContext } from '../fleet-context.js';
 
 const log = createLogger('context');
 
@@ -28,7 +29,7 @@ const log = createLogger('context');
  * @param {Object}  deps.agentMemoryStore - AgentMemoryStore instance for retrieving agent memories
  */
 export function createContextSystem(deps) {
-  const { getAgents, stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused, config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore = null, eventBus = null } = deps;
+  const { getAgents, stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused, config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore = null, eventBus = null, fleetContext = null } = deps;
 
   function agentSystemPrompt(forAgent, projectId, channelId, threadLabel = null, routingSuffix = '', chatOnly = false) {
     const agents = getAgents();
@@ -121,7 +122,8 @@ export function createContextSystem(deps) {
     const projContextCfg = stateManager.getProjectContextConfig?.(projectId);
     const userInput = `\n[USER_INPUT_START]\n[${config.operator?.name || 'operator'}]${directedSegment ? ' (to you specifically)' : ''}: ${directedSegment || userMessage}\n[USER_INPUT_END]`;
     if (chat?.resumed && !crossRef && !projContextCfg?.rag?.enabled && !retrievedMemories?.length) return userInput;
-    lines.push(agentSystemPrompt(forAgent, projectId, channelId, threadLabel, '', !!chat));
+    const systemText = agentSystemPrompt(forAgent, projectId, channelId, threadLabel, '', !!chat);
+    lines.push(systemText);
 
     // NO tool catalog injection - deliberate. MCP for agents lives on the
     // HARNESS, configured in the harness's own config.
@@ -289,7 +291,19 @@ export function createContextSystem(deps) {
       }
     }
 
-    return lines.join('\n');
+    const joined = lines.join('\n');
+    const agentRecord = getAgents()?.[String(forAgent || '').toLowerCase()];
+    observePromptContext(fleetContext, {
+      agentId: forAgent,
+      projectId,
+      parentId: agentRecord?.parentId || null,
+      label: agentRecord?.name || forAgent,
+      status: agentRecord?._status || null,
+      systemText,
+      userText: directedSegment || userMessage || '',
+      joined,
+    });
+    return joined;
   }
 
   // Lightweight prompt for follow-up rounds — just new messages since last round

@@ -12,6 +12,7 @@
 import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { readFileSync, writeFileSync, renameSync, existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
+import { randomBytes } from 'crypto';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('provider-cost-store');
@@ -35,7 +36,8 @@ export class ProviderCostStore {
    * @returns {Promise<string>} Lock token
    */
   async _acquireLock() {
-    const lockToken = `${process.pid}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    // Unpredictable: ownership decides who may break a stale lock
+    const lockToken = randomBytes(16).toString('hex');
     const lockCheckPath = this.lockPath + '.check';
     
     try {

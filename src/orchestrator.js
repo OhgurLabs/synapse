@@ -21,12 +21,13 @@ import { agents, EXECUTION_CAPABLE, PROVIDERS, initAgents, loadAgentsConfig, set
 import { canBypassPermissions, filterByPermission, hasPermission, auditDispatch, verifyPersonaIntegrity, registerPersonaHash } from './orchestrator/permissions.js';
 import { createApiServer, broadcast, broadcastToChannel, sendThinkingState, clientSubs, thinkingAgents, getWss } from './orchestrator/api.js';
 import { StateManager, DEFAULT_STARTER_CHANNEL } from './state.js';
-import { CompactionManager } from './compaction.js';
+import { CompactionManager, RECENT_MESSAGES_KEEP } from './compaction.js';
+import { createFleetContextStore, heuristicTokens } from './fleet-context.js';
 import { generateThreadId, updateThreadKeywords, resolveThread, parseThreadCommand, setAgentStopWords } from './threading.js';
 import { EventBus } from './events.js';
 import { loadPlugins } from './plugins.js';
 import config from './config.js';
-import { loadSettingsOverrides, applyConfigOverrides, applyPaceOverrides } from './orchestrator/settings-overrides-store.js';
+import { loadSettingsOverrides, applyConfigOverrides, applyPaceOverrides, resolveSettingsStateDir } from './orchestrator/settings-overrides-store.js';
 import { initTracing, shutdownTracing } from './tracing.js';
 import { createAuth } from './auth.js';
 import { createRateLimiter } from './rate-limiter.js';
@@ -61,6 +62,8 @@ import { ScheduledReportStore } from './orchestrator/scheduled-report-store.js';
 import { createRAGOrchestration } from './orchestrator/rag-orchestration.js';
 import { createDispatchSystem, createTurnQueue } from './orchestrator/dispatch.js';
 import { createShutdownHandler } from './orchestrator/shutdown.js';
+import { createDrainController } from './orchestrator/drain.js';
+import { createExportJobQueue } from './orchestrator/export-job-queue.js';
 import { closeStateDbs } from './orchestrator/state-db.js';
 import { createGovernanceWorkflow } from './orchestrator/governance-workflow.js';
 import { CircuitBreaker } from './orchestrator/circuit-breaker.js';
@@ -71,11 +74,13 @@ import { TriggerManager, createTriggerLoop, parseTriggerCommand } from './trigge
 import { WorkflowManager, createWorkflowLoop, parseWorkflowCommand } from './workflows.js';
 import { createLoopStore } from './loop-store.js';
 import { createLoopEngine } from './loops.js';
-import { createLoopService } from './loop-service.js';
+import { createEffectExecutor, HYGIENE_AUDIT_ANCHOR, HYGIENE_AUDIT_EFFECT } from './effect-executor.js';
+import { createLoopService, resolvePolicyAutoApproveOption } from './loop-service.js';
 import { createCouncilStore } from './orchestrator/council-store.js';
 import { createCouncilService } from './orchestrator/council.js';
 import { createGitHubBridge, createFileGitHubBridgeStore, buildActiveProofForPr, resolveConfiguredGitHubHook } from './orchestrator/github-bridge.js';
 import { createTemplateRegistries, createSqliteTemplateIdempotencyStore } from './templates/loop-templates.js';
+import { TemplateStore } from './project-templates.js';
 import { resolveEvidencePrivatePaths } from './loop-evidence.js';
 import { createDefaultNativeProcessRunner, createDefaultVerifiedRuntimeResolver } from './orchestrator/native-delegation.js';
 import { ProcessSandbox } from './sandbox.js';
@@ -160,7 +165,9 @@ const SERVER_START_TIME = Date.now();
 // .synapse/settings-overrides.json; re-apply them over config defaults
 // before any factory captures config values. Pace overrides need
 // lifecycle.setPaceOverride and are applied after lifecycle creation.
-const settingsOverrides = loadSettingsOverrides(join(PROJECT_DIR, '.synapse'));
+const settingsOverrides = loadSettingsOverrides(
+  resolveSettingsStateDir({ rootDir: PROJECT_DIR }) || join(PROJECT_DIR, '.synapse'),
+);
 applyConfigOverrides(config, settingsOverrides);
 
 // ─── Tracing ─────────────────────────────────────────────────────
@@ -327,6 +334,16 @@ const errorPatternDetector = new ErrorPatternDetector({
 });
 
 const events = new EventBus();
+const fleetContext = createFleetContextStore({
+  dir: join(stateManager.baseDir, 'fleet-context'),
+  eventBus: events,
+  defaultMaxTokens: Math.round((config.compaction?.contextLimits?.claude || (200000 * 4)) / 4),
+});
+try {
+  fleetContext.load();
+} catch (err) {
+  log.error('Fleet context resume failed', { error: err.message });
+}
 setCircuitBreakerListeners(events);
 setAlertListeners(events);
 setRateLimitListeners(events);
@@ -417,6 +434,11 @@ const scheduledReportStore = new ScheduledReportStore({
   reportsDir: join(PROJECT_DIR, '.synapse', 'reports'),
 });
 log.info('Scheduled report store initialized', { dbPath: scheduledReportStore.dbPath, reportsDir: scheduledReportStore.reportsDir });
+
+const exportJobQueue = createExportJobQueue({
+  dbPath: join(PROJECT_DIR, '.synapse', 'export-jobs.sqlite'),
+  outputDir: join(PROJECT_DIR, '.synapse', 'exports'),
+});
 
 // Backfill performance store from existing closeout summaries on boot
 stateManager.listProjects().forEach(p => {
@@ -667,6 +689,9 @@ const WS_EVENT_MAP = {
   // Before this they had ZERO consumers — a log line was the only output.
   'task_queue:role_paused':        'role_paused',
   'task_queue:role_resumed':       'role_resumed',
+  'compaction:start':              'compaction_start',
+  'compaction:summary':            'compaction_summary',
+  'compaction:end':                'compaction_end',
 };
 
 // ─── EventBus → Telemetry Persistence ─────────────────────────
@@ -757,10 +782,15 @@ function timeSince(date) {
 
 function runCompaction(name, agent, projectId, channelId, threadId = null) {
   const threadLabel = threadId ? ` thread:${threadId.replace(/^thread_\d+_/, '')}` : '';
+  const agentId = agent?.name || name;
   log.info('Compaction triggered', { agent: name, projectId, channelId, threadId });
   broadcastToChannel(projectId, channelId, { type: 'status', speaker: name, status: 'thinking' });
+  fleetContext.beginCompaction({ agentId, projectId, channelId, threadId, reason: 'threshold', parentId: agent?.parentId || null });
   const prompt = compactionManager.buildCompactionPrompt(agent.name, projectId, channelId, threadId);
-  if (!prompt) return;
+  if (!prompt) {
+    fleetContext.finishCompaction({ agentId, projectId, admitted: false, reason: 'below-minimum' });
+    return;
+  }
   return (async () => {
     try {
       const workingDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
@@ -773,13 +803,29 @@ function runCompaction(name, agent, projectId, channelId, threadId = null) {
       const summary = typeof rawSummary === 'string' ? rawSummary
         : (rawSummary?.text != null ? String(rawSummary.text) : String(rawSummary ?? ''));
       if (summary && summary.length > 100) {
+        const messages = threadId
+          ? stateManager.getThreadMessages(projectId, channelId, threadId, 200)
+          : stateManager.getMessages(projectId, channelId, 200);
+        const older = messages.slice(0, Math.max(0, messages.length - RECENT_MESSAGES_KEEP));
+        const shadowedTokenCount = heuristicTokens(older.map(m => m?.content || '').join('\n'));
+        fleetContext.recordCompactionSummary({
+          agentId, projectId, channelId, threadId,
+          shadowedTokenCount,
+          replacementTokens: heuristicTokens(summary),
+          summary,
+          reason: 'threshold',
+        });
         compactionManager.saveSummary(projectId, agent.name, summary, threadId);
+        fleetContext.finishCompaction({ agentId, projectId, admitted: true, reason: 'threshold' });
         log.info('Compaction saved', { agent: name, projectId, threadId, chars: summary.length });
         addMessage(projectId, channelId, 'System',
           `Context compacted for ${agent.name}${threadLabel} (${summary.length} chars summarized)`, 'system');
+      } else {
+        fleetContext.finishCompaction({ agentId, projectId, admitted: false, reason: 'empty-summary' });
       }
     } catch (err) {
       log.error('Compaction error', { agent: name, error: err.message });
+      fleetContext.failCompaction({ agentId, projectId, reason: err.message });
     }
   })();
 }
@@ -789,6 +835,7 @@ const { agentSystemPrompt, formatContext, formatFollowUp } = createContextSystem
   getAgents: () => agents,
   stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused,
   config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore, eventBus: events,
+  fleetContext,
 });
 
 // ─── Shared Execution Contract & Pool Arbiter (Phase 1A) ─────────
@@ -854,6 +901,19 @@ for (const p of stateManager.listProjects()) {
     try { councilStore.repairOutboxOnStartup(p.id); } catch {}
   }
 }
+const drainController = createDrainController({
+  gitCwd: process.cwd(),
+  getActiveExecutions: () => sandbox.getActiveProcesses?.() ?? [],
+  getActiveLoopRuns: () => {
+    if (typeof loopStore.countActiveLoopRuns !== 'function') {
+      throw new Error('loop store cannot count active runs');
+    }
+    return loopStore.countActiveLoopRuns();
+  },
+  broadcast,
+  log,
+});
+
 const councilService = createCouncilService({
   councilStore,
   stateManager,
@@ -909,6 +969,7 @@ const strategist = createStrategistSystem({
   isAgentCoolingDown, circuitBreaker, setAgentCooldown, MODEL_NOT_FOUND_RE, RATE_LIMIT_RE,
   vaultWriter,
   councilService,
+  drainController,
 });
 const {
   strategistEvaluate, strategistDecompose, strategistDecomposeCampaign,
@@ -919,6 +980,10 @@ const {
 // Campaign → milestones: when a campaign becomes active with no milestones
 events.on('campaign:status_changed', ({ projectId, campaignId, status }) => {
   if (status !== 'active') return;
+  if (drainController.isDraining()) {
+    log.info('Drain mode: skipping new campaign decomposition', { projectId, campaignId });
+    return;
+  }
   const campaign = campaignManager.getCampaign(projectId, campaignId);
   if (campaign && campaign.milestones.length === 0) {
     strategistDecomposeCampaign(projectId, campaignId).catch(err => {
@@ -927,6 +992,10 @@ events.on('campaign:status_changed', ({ projectId, campaignId, status }) => {
   }
 });
 events.on('campaign:created', ({ projectId, campaignId }) => {
+  if (drainController.isDraining()) {
+    log.info('Drain mode: skipping new campaign decomposition', { projectId, campaignId });
+    return;
+  }
   const campaign = campaignManager.getCampaign(projectId, campaignId);
   if (campaign?.status === 'active' && campaign.milestones.length === 0) {
     strategistDecomposeCampaign(projectId, campaignId).catch(err => {
@@ -936,6 +1005,10 @@ events.on('campaign:created', ({ projectId, campaignId }) => {
 });
 // Milestone → tasks: when a milestone becomes active with no tasks
 events.on('campaign:milestone_activated', ({ projectId, campaignId, milestoneId }) => {
+  if (drainController.isDraining()) {
+    log.info('Drain mode: skipping new milestone decomposition', { projectId, campaignId, milestoneId });
+    return;
+  }
   const campaign = campaignManager.getCampaign(projectId, campaignId);
   const milestone = campaign?.milestones?.find(m => m.id === milestoneId);
   if (milestone && (!milestone.tasks || milestone.tasks.length === 0)) {
@@ -1177,6 +1250,13 @@ const defaultTemplateRegistries = createTemplateRegistries({
   },
 });
 Object.assign(loopAnchorRunners, defaultTemplateRegistries.anchors);
+// Step 2A: the pinned Synapse hygiene audit. Its shell node runs only through the fail-closed allowlisted
+// executor (pinned bytes, fixed args, stripped env); its anchor runner is digest-pinned by the engine.
+// The runner is the committed fixture file (same convention as checkout-boundaries@1); a missing or altered
+// file fails startup loudly instead of silently leaving the hygiene loop without its anchor.
+const hygieneAnchorPath = join(PROJECT_DIR, ...HYGIENE_AUDIT_ANCHOR.runnerFile.split('/'));
+loopAnchorRunners[HYGIENE_AUDIT_ANCHOR.runnerId] = { runnerPath: hygieneAnchorPath, digest: HYGIENE_AUDIT_ANCHOR.digest };
+const loopEffectExecutor = createEffectExecutor({ [HYGIENE_AUDIT_EFFECT.operationId]: HYGIENE_AUDIT_EFFECT });
 const loopEngine = createLoopEngine({
   loopStore,
   agentsMap: agents,
@@ -1187,18 +1267,28 @@ const loopEngine = createLoopEngine({
   spawnNativeProcess: defaultNativeProcessRunner,
   resolveVerifiedRuntime: defaultVerifiedRuntimeResolver,
   anchorRunners: loopAnchorRunners,
-  effectRegistry: defaultTemplateRegistries.operations,
+  executeEffect: loopEffectExecutor,
+  effectRegistry: { ...defaultTemplateRegistries.operations, [HYGIENE_AUDIT_EFFECT.operationId]: HYGIENE_AUDIT_EFFECT },
   reducers: defaultTemplateRegistries.reducers,
   providerRouteAllowed,
-  dispatchVerbatim: createLoopVerbatimDispatch({ agents, stateManager, setAgentCooldown }),
+  dispatchVerbatim: createLoopVerbatimDispatch({ agents, stateManager, setAgentCooldown, loopStore, verifyPersonaIntegrity }),
+  // Internal policy trigger (Phase 2B.1): fires when a run parks in awaiting_approval. It does nothing unless
+  // SYNAPSE_LOOP_POLICY_AUTO_APPROVE opts in (`true`, or a comma-separated project allowlist); default OFF.
+  onRunAwaitingApproval: (run) => loopService.maybeAutoApproveRun(run.runId),
   resolveRunContext: (run) => {
     const scopeProjId = run?.provenance?.scope?.projectId || null;
     const projDir = (scopeProjId && stateManager.resolveGitRepoRoot(scopeProjId)) || PROJECT_DIR;
     return {
       projectDir: projDir,
-      anchorArgsBuilder: ({ spec, run: r, subjectDir }) => {
+      anchorArgsBuilder: ({ spec, run: r, subjectDir, upstreamReceipts }) => {
         if (spec?.runnerId === 'checkout-boundaries@1') {
           return [join(subjectDir, 'checkout.mjs'), String(r?.pin?.params?.flatShippingCents ?? 299)];
+        }
+        if (spec?.runnerId === HYGIENE_AUDIT_ANCHOR.runnerId) {
+          // The anchor reruns ONLY the pinned installed audit, and must reproduce the exact stdout digest of the
+          // committed hygiene-shell receipt that the engine hands over with the upstream receipts.
+          const bound = (upstreamReceipts || []).find(r => r.nodeId === spec.receiptNodeId) || null;
+          return [HYGIENE_AUDIT_EFFECT.executablePath, HYGIENE_AUDIT_EFFECT.digest, bound?.stdoutSha256 || '', 'live'];
         }
         return [];
       },
@@ -1212,10 +1302,17 @@ const loopService = createLoopService({
   prStore,
   agentsMap: agents,
   projectDir: PROJECT_DIR,
+  enablePolicyAutoApprove: resolvePolicyAutoApproveOption(process.env.SYNAPSE_LOOP_POLICY_AUTO_APPROVE),
+});
+// Restart recovery: re-decide runs parked (or interrupted mid-policy-finalization) before this process started.
+// A no-op unless the opt-in above enabled the trigger.
+loopService.recoverPolicyAutoApprovals().catch(error => {
+  log.error('Loop policy trigger recovery failed', { error: error.message });
 });
 const schedulerLoop = createSchedulerLoop({
   loopStore,
   loopEngine,
+  drainController,
   scheduleManager, addMessage, broadcastToChannel, taskManager, events, config, workflowManager,
 });
 
@@ -1327,9 +1424,12 @@ const githubWebhookDrainTimer = process.env.SYNAPSE_SMOKE_IMPORT === '1'
     }, 30_000);
 if (githubWebhookDrainTimer) githubWebhookDrainTimer.unref();
 
+const projectTemplateStore = new TemplateStore(join(PROJECT_DIR, '.synapse'));
+
 const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = createApiServer({
   dispatchReplayService,
   stateManager, agents, config, PORT, auth, webhookDispatcher, slaMonitor,
+  projectTemplateStore,
   handleUserMessage, queueTurn,
   parseMentions, classifyMessage, ROUTING_MATRIX,
   recoverTasks, startHeartbeat, startWatchdog, startStrategist, reindexEmbeddings, startRateLimitProbe,
@@ -1344,6 +1444,8 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   workflowManager, workflowLoop,
   loopStore, loopEngine, loopService,
   councilStore, councilService,
+  drainController,
+  exportJobQueue,
   githubBridge, templateIdempotencyStore, templateRegistries: defaultTemplateRegistries, poolArbiter: sharedPoolArbiter,
   prefsManager, agendaManager, getSessionMessageCount,
   strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
@@ -1351,7 +1453,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   getPaceGateStatus: lifecycle.getPaceGateStatus,
   wakePacedAgents: lifecycle.wakePacedAgents,
   setPaceOverride: lifecycle.setPaceOverride,
-  sandbox, rateLimiter, credentialVault, events, telemetryStore, WS_EVENT_MAP,
+  sandbox, rateLimiter, credentialVault, events, telemetryStore, fleetContext, WS_EVENT_MAP,
   circuitBreaker, circuitBreakerHistoryStore: cbTransitionStore, snapshotManager, checkpointManager, alertMonitor, anomalyDetector, performanceStore, dispatchLog, operatorAuditStore,
    agentConfigStore, agentConfigSchema, errorRegistry,
    weightOverrides, providerCostStore, categoryCostConfigStore,
@@ -1519,6 +1621,9 @@ const shutdown = createShutdownHandler({
   websocketDeltaServer: () => websocketDeltaServer, // Provide getter to access delta server
   closeApiServer,
   closeables: [
+    { label: 'loop store', resource: loopStore },
+    { label: 'council store', resource: councilStore },
+    { label: 'export job store', resource: exportJobQueue },
     { label: 'scheduled report store', resource: scheduledReportStore },
     { label: 'tool registry', resource: toolRegistry },
     { label: 'dispatch log', resource: sharedDispatchLog },

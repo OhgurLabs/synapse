@@ -41,7 +41,14 @@ const CHAT_CONFLICTING_FLAGS = {
  *
  * Order: [subcommand?, outputFormatArgs..., modelFlag model, maxTurnsFlag N,
  *         optionalFlags..., bypassPermissionsFlag?, chromeFlag?,
- *         cliArgs..., promptFlag message OR positional-last(message)]
+ *         cliArgs..., promptFlag message OR positional-last([--] message)]
+ *
+ * A positional-last message that starts with '-' is an option to clap-style
+ * CLIs (omp exits 2 on `----- BEGIN AGENT PERSONA`). `--` ends option parsing
+ * immediately before that message. Descriptors that pin a raw positional set
+ * positionalSeparator: false and still get the separator for a leading dash.
+ * A `--` already in argv (codex resume) has ended options; a second one would
+ * be a literal positional.
  *
  * Heredoc/stdin promptMode produces argv with NO message; the runner
  * supplies the message via stdin.
@@ -154,6 +161,10 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
   if (desc.promptMode === 'flag') {
     args.push(desc.promptFlag, message);
   } else if (desc.promptMode === 'positional-last') {
+    const dashLeading = typeof message === 'string' && message.startsWith('-');
+    if ((desc.positionalSeparator !== false || dashLeading) && !args.includes('--')) {
+      args.push('--');
+    }
     args.push(message);
   } else if (desc.promptMode === 'stdin-heredoc') {
     // No message in argv — supplied via stdin/heredoc by the spawner

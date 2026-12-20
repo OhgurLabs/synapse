@@ -1,0 +1,23 @@
+packages:
+  - '.'
+onlyBuiltDependencies:
+  - better-sqlite3
+strictDepBuilds: true
+minimumReleaseAge: 10080
+# Exact pins reviewed in pnpm-lock.yaml that were published inside the
+# 7-day window. Version-scoped so a newer release of the same name still waits.
+# Do not set ignore-scripts: on pnpm 10, lifecycle_() returns before
+# onlyBuiltDependencies, so ignore-scripts also skips the approved build.
+minimumReleaseAgeExclude:
+  - "@modelcontextprotocol/sdk@1.32.3"
+  - "ws@8.23.4"
+  - "brace-expansion@5.1.6"
+  - "@hono/node-server@2.1.13"
+  - "hono@4.13.27"
+# package.json overrides are the npm CVE pins. pnpm 10 reads overrides here.
+# SDK zod matches the production lock (1.32.3 resolved zod 4.6.7, not 3.x).
+overrides:
+  "serialize-javascript": "^7.0.7"
+  "diff": "^8.0.2"
+  "fast-uri": "^3.1.9"
+  "@modelcontextprotocol/sdk>zod": "4.6.7"

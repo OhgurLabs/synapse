@@ -1,5 +1,10 @@
-// Approval timeout watcher — scans for milestones pending approval > 24h and auto-resumes them.
-// Implements circuit breaker pattern to prevent system overload during timeout events.
+// Approval timeout watcher — scans for milestones pending approval > timeout and resolves them in ONE
+// atomic CampaignManager write, bound to the exact approval request:
+//   - an explicitly LOW-blast gate is resumed by the clock,
+//   - a high-blast or unclassified gate is ESCALATED and stays held for an operator,
+//   - a request that changed since the scan is skipped and nothing is announced.
+// The watcher only announces an outcome the manager confirmed from persisted state; it never splits
+// the decision across two writes. Implements a circuit breaker against timeout storms.
 
 import { createLogger } from '../logger.js';
 
@@ -113,78 +118,59 @@ export function createApprovalTimeoutWatcher({
         return false;
       }
 
-      // Auto-resume the milestone
-      const reason = `Auto-resumed after approval timeout (${Math.round(timeoutMs / 3600000)}h)`;
-      
-      // Update approvalState to timeout before transitioning to active
-      if (campaignManager && typeof campaignManager._saveWithRetryScoped === 'function') {
-        campaignManager._saveWithRetryScoped(projectId, 'system',
-          (d) => d.campaigns.find(c => c.id === campaignId),
-          (d) => {
-            const campaign = d.campaigns.find(c => c.id === campaignId);
-            if (!campaign) return d;
-            const ms = campaign.milestones.find(m => m.id === milestoneId);
-            if (ms) {
-              ms.approvalState = 'timeout';
-              ms.updatedAt = new Date().toISOString();
-            }
-            campaign.updatedAt = new Date().toISOString();
-            return d;
-          }
-        );
-      }
-      
-      if (campaignManager && typeof campaignManager.updateMilestoneStatus === 'function') {
-        await campaignManager.updateMilestoneStatus(
-          projectId,
-          campaignId,
-          milestoneId,
-          'active',
-          reason,
-          'system'
-        );
-      } else {
-        log.error('CampaignManager not available for updateMilestoneStatus', {
-          projectId,
-          campaignId,
-          milestoneId,
+      // One atomic, request-specific write. The manager re-checks the persisted status, pending state and
+      // timestamp, decides resume vs escalation, and returns the persisted milestone plus its outcome.
+      const hours = Math.round(timeoutMs / 3600000);
+      const result = campaignManager && typeof campaignManager.updateMilestoneStatus === 'function'
+        ? await campaignManager.updateMilestoneStatus(projectId, campaignId, milestoneId, 'active',
+          `Auto-resumed after approval timeout (${hours}h)`, 'system', {
+            approvalTimeout: { timeoutMs, requestedAt: milestone.approvalRequestedAt, now: Date.now() },
+          })
+        : null;
+      const outcome = result?.approvalTimeoutResult;
+      if (outcome !== 'resumed' && outcome !== 'escalated') {
+        log.error('Approval timeout could not be resolved: no confirmed outcome', {
+          projectId, campaignId, milestoneId, outcome: outcome ?? 'manager_unavailable',
         });
         return false;
       }
+      const reason = outcome === 'resumed'
+        ? `Auto-resumed after approval timeout (${hours}h)`
+        : `Approval timed out after ${hours}h and is held for operator disposition (blast class: ${result.approvalTimeout?.blastClass ?? 'unclassified'})`;
 
-      // Emit notification event
+      // Emit notification events for exactly the outcome that was persisted
       if (events) {
-        events.emit('approval:timeout_autoresume', {
-          projectId,
-          campaignId,
-          milestoneId,
-          reason,
-          timeoutMs,
-        });
-
-        // Also emit to chat if available
-        if (typeof events.emitMessage === 'function') {
-          events.emitMessage({
-            role: 'system',
-            content: `⏰ **Approval Timeout Auto-Resume**\n\nMilestone "${milestone.title}" in campaign ${campaignId} has been automatically resumed after ${Math.round(timeoutMs / 3600000)}h of pending approval.\n\n**Action**: The milestone has transitioned from \`waiting_approval\` → \`active\`\n**Reason**: No operator approval received within timeout window`,
-            metadata: {
-              type: 'approval_timeout',
-              projectId,
-              campaignId,
-              milestoneId,
-            },
+        if (outcome === 'escalated') {
+          events.emit('approval:timeout_escalated', {
+            projectId, campaignId, milestoneId, reason, timeoutMs,
+            blastClass: result.approvalTimeout?.blastClass ?? null,
           });
+          if (typeof events.emitMessage === 'function') {
+            events.emitMessage({
+              role: 'system',
+              content: `⏰ **Approval Timeout — Escalated**\n\nMilestone "${milestone.title}" in campaign ${campaignId} has waited ${hours}h for approval. Its blast class is high or unclassified, so it was NOT resumed: it stays held until an operator approves or rejects it.\n\n**State**: still \`waiting_approval\` / \`pending\``,
+              metadata: { type: 'approval_timeout', projectId, campaignId, milestoneId, resolution: 'escalated' },
+            });
+          }
+        } else {
+          events.emit('approval:timeout_autoresume', {
+            projectId, campaignId, milestoneId, reason, timeoutMs,
+          });
+          if (typeof events.emitMessage === 'function') {
+            events.emitMessage({
+              role: 'system',
+              content: `⏰ **Approval Timeout Auto-Resume**\n\nMilestone "${milestone.title}" in campaign ${campaignId} has been automatically resumed after ${hours}h of pending approval.\n\n**Action**: The milestone has transitioned from \`waiting_approval\` → \`active\`\n**Reason**: Explicitly low-blast gate; no operator approval received within timeout window`,
+              metadata: { type: 'approval_timeout', projectId, campaignId, milestoneId },
+            });
+          }
         }
       }
 
-      log.info('Milestone auto-resumed successfully', {
-        projectId,
-        campaignId,
-        milestoneId,
-        reason,
+      log.info(outcome === 'resumed' ? 'Milestone auto-resumed (persisted)' : 'Approval timeout escalated (held)', {
+        projectId, campaignId, milestoneId, reason,
       });
 
-      return true;
+      return outcome === 'resumed';
     } catch (err) {
       log.error('Failed to handle approval timeout', {
         projectId,
@@ -213,7 +199,14 @@ export function createApprovalTimeoutWatcher({
     for (const proj of projects) {
       const pid = proj.id || proj;
       try {
-        const campaigns = campaignManager.listCampaigns(pid, 'active');
+        // The approval auto-pause moves the campaign to `awaiting_approval`, so the gate's
+        // milestone only ever lives there (or back on `active` after an operator resume).
+        const gateStatuses = ['awaiting_approval', 'active'];
+        const campaignsById = new Map();
+        for (const status of gateStatuses) {
+          for (const campaign of campaignManager.listCampaigns(pid, status)) campaignsById.set(campaign.id, campaign);
+        }
+        const campaigns = [...campaignsById.values()];
         
         for (const campaign of campaigns) {
           // Skip if circuit breaker is open for this campaign
@@ -226,6 +219,8 @@ export function createApprovalTimeoutWatcher({
             if (milestone.status !== 'waiting_approval' || !milestone.approvalRequestedAt) {
               continue;
             }
+            // An escalated request stays pending for the operator; it is resolved once, not on every scan.
+            if (milestone.approvalTimeout?.requestedAt === milestone.approvalRequestedAt) continue;
 
             const elapsed = now - new Date(milestone.approvalRequestedAt).getTime();
             if (elapsed > timeoutMs) {

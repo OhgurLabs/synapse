@@ -15,6 +15,7 @@
 
 import { aggregateDashboardState, computeStateDelta, hasChanges } from './dashboard-state-aggregator.js';
 import { createLogger } from '../logger.js';
+import { principalIsUnscoped } from './policy.js';
 
 const log = createLogger('websocket-delta-server');
 
@@ -363,7 +364,7 @@ export function createWebSocketDeltaServer(deps, options = {}) {
         return;
       }
       // The dashboard snapshot and deltas aggregate all projects.
-      if (authResult.scopedProjectId) {
+      if (!principalIsUnscoped(authResult)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;

@@ -3,11 +3,154 @@ import { createLogger } from '../logger.js';
 import http from 'http';
 import https from 'https';
 import { EventEmitter } from 'events';
+import path from 'path';
 import { AuthHandler } from './auth.js';
 import { toolCache } from './cache/toolCache.js';
 import { retry } from './utils/retry.js';
 import { TimeoutError, MalformedResponseError, ResponseValidator } from './errors.js';
 import { guardedFetch } from '../guarded-fetch.js';
+
+/** Upper bound on distinct tools/list failure classes tracked per client. */
+const MAX_FETCH_FAILURE_CLASSES = 32;
+
+/**
+ * Marks an Error this module built itself, so its text is known to be static
+ * and it is passed through the discovery sanitizer untouched.
+ */
+const SAFE_DISCOVERY_FAILURE = Symbol('safeDiscoveryFailure');
+
+const TIMEOUT_CODES = new Set([
+  'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ABORT_ERR',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+]);
+
+const MALFORMATION_TYPES = new Set([
+  'BOTH_RESULT_AND_ERROR', 'MISSING_RESULT_AND_ERROR', 'INVALID_JSON_RPC_VERSION', 'INVALID_ID_TYPE', 'MISSING_FIELD', 'INVALID_ENVELOPE_TYPE',
+  'INVALID_JSON',
+]);
+
+/**
+ * Node network/system errno codes a real transport Error may contribute as a
+ * discovery failure class. Anything else (peer text, custom codes) is dropped.
+ */
+const NODE_ERRNO_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH',
+  'EPIPE', 'EPROTO', 'ECONNABORTED', 'EADDRNOTAVAIL', 'ESOCKETTIMEDOUT',
+]);
+const isNodeErrno = code => NODE_ERRNO_CODES.has(code) || /^ERR_[A-Z0-9_]{1,62}$/.test(code);
+
+/**
+ * Parse a JSON-RPC response body. A non-JSON body (proxy/WAF error pages and
+ * the like) becomes a static MalformedResponseError: the parse error and the
+ * body itself never leave this module, so they cannot reach auth-retry logs.
+ */
+function parseJsonBody(text, method) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new MalformedResponseError('MCP response body is not valid JSON', {
+      method: typeof method === 'string' ? method : null,
+      expected: 'JSON',
+      malformationType: 'INVALID_JSON',
+    });
+  }
+}
+
+/** Type-only description of a peer value; key names and values never appear. */
+function shapeOf(value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return `array(${value.length})`;
+  if (typeof value === 'object') return `object(${Object.keys(value).length} keys)`;
+  return typeof value;
+}
+
+/**
+ * Stable failure class for a tools/list failure. Peer-controlled text is
+ * never copied: the class is an allowlisted label plus, at most, a validated
+ * numeric HTTP status, numeric JSON-RPC code, or Node error code from a real
+ * Error. Distinct causes stay distinct (HTTP_429 vs HTTP_503, JSONRPC_-32603
+ * vs JSONRPC_-1) without carrying messages, URLs, queries or stacks.
+ */
+export function classifyDiscoveryFailure(err) {
+  if (err?.[SAFE_DISCOVERY_FAILURE]) return err.failureClass;
+  const message = typeof err?.message === 'string' ? err.message : '';
+  if (err instanceof MalformedResponseError || err instanceof SyntaxError || /^Failed to parse response\b/.test(message)) {
+    return 'MALFORMED_RESPONSE';
+  }
+  // Node's own connect errors carry the code in the message, not on `err.code`.
+  // Real Errors only: a peer JSON-RPC error is a plain object and must never
+  // contribute text, whatever its message starts with.
+  const http = err instanceof Error && /^HTTP (\d{3})\b/.exec(message);
+  if (http && http[1] >= '100' && http[1] <= '599') return `HTTP_${http[1]}`;
+  if (Number.isInteger(err?.status) && err.status >= 100 && err.status <= 599) return `HTTP_${err.status}`;
+  if (Number.isInteger(err?.code)) return `JSONRPC_${err.code}`;
+  if (err?.name === 'TimeoutError' || TIMEOUT_CODES.has(err?.code) || /\btimed? ?out\b/i.test(message)) return 'TIMEOUT';
+  // Real Errors only: a peer JSON-RPC error is a plain object and must never
+  // contribute text, whatever its message starts with or carries as `code`.
+  if (err instanceof Error) {
+    // Node's own connect errors carry the code in the message, not on `err.code`.
+    const connect = /^connect ([A-Z0-9_]{1,63})\b/.exec(message);
+    if (connect && isNodeErrno(connect[1])) return connect[1];
+    if (isNodeErrno(err.code)) return err.code;
+  }
+  return 'UNKNOWN_ERROR';
+}
+
+/**
+ * Allowlisted envelope violation type, from the raw envelope's shape only
+ * (never its text). `hasResult`/`hasError` come from the raw response, not
+ * from validator details, which may omit them.
+ */
+function envelopeFlags(err) {
+  const raw = err.rawResponse;
+  const isObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+  return {
+    isObject,
+    hasResult: isObject && raw.result !== undefined,
+    hasError: isObject && raw.error !== undefined,
+  };
+}
+
+function envelopeViolation(err) {
+  if (err.malformationType === 'INVALID_JSON') return 'INVALID_JSON';
+  const { isObject, hasResult, hasError } = envelopeFlags(err);
+  if (!isObject) return 'INVALID_ENVELOPE_TYPE';
+  if (hasResult && hasError) return 'BOTH_RESULT_AND_ERROR';
+  const violations = Array.isArray(err.validationDetails?.errors) ? err.validationDetails.errors : [];
+  const idField = code => violations.some(v => v?.code === code && v?.field === 'id');
+  if (idField('INVALID_TYPE')) return 'INVALID_ID_TYPE';
+  if (idField('MISSING_FIELD')) return 'MISSING_FIELD';
+  if (!hasResult && !hasError) return 'MISSING_RESULT_AND_ERROR';
+  return MALFORMATION_TYPES.has(err.malformationType) ? err.malformationType : 'UNKNOWN';
+}
+/**
+ * Replace a discovery failure with one that carries nothing but its class.
+ * A MalformedResponseError keeps its type, but every field (message, actual,
+ * rawResponse, details, stack) is rebuilt from static text and type shapes.
+ */
+function toSafeDiscoveryFailure(err) {
+  if (err?.[SAFE_DISCOVERY_FAILURE]) return err;
+  const failureClass = classifyDiscoveryFailure(err);
+  let safe;
+  if (err instanceof MalformedResponseError) {
+    safe = new MalformedResponseError('MCP response is not a valid JSON-RPC envelope', {
+      method: typeof err.method === 'string' ? err.method : null,
+      expected: 'object with a result or an error member',
+      actual: shapeOf(err.rawResponse),
+      malformationType: envelopeViolation(err),
+      recoverable: err.recoverable === true,
+    });
+    const { isObject, ...flags } = envelopeFlags(err);
+    safe.validationDetails = flags;
+  } else {
+    safe = new Error(failureClass);
+    safe.name = 'DiscoveryFailureError';
+  }
+  safe.code = failureClass;
+  safe.failureClass = failureClass;
+  safe[SAFE_DISCOVERY_FAILURE] = true;
+  return safe;
+}
 
 const log = createLogger('mcp-client');
 
@@ -95,6 +238,11 @@ export class MCPClient {
     this._reconnectTimer = null;
     this._lastPing = null;
     this._tools = []; // This will now be primarily managed by _toolCache
+
+    // "Failed to fetch tools" warning coalescing: errorClass -> state.
+    this.name = options.name || null;
+    this.warnCooldownMs = options.warnCooldownMs ?? 60_000;
+    this._fetchFailures = new Map();
 
     // Initialize auth handler
     this._authHandler = new AuthHandler({
@@ -743,11 +891,13 @@ res.on('end', () => {
           body: JSON.stringify(requestBody)
         }, { allowPrivateRanges: true });
 
+        // No reason phrase: a peer may echo the request URL or query in it.
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+          throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
         }
 
-        return response.json();
+        const text = await response.text();
+        return parseJsonBody(text, requestBody.method);
       }
 
       // Use https module for mTLS requests
@@ -780,15 +930,14 @@ res.on('end', () => {
 
           res.on('end', () => {
             if (res.statusCode !== 200) {
-              reject(new Error(`HTTP ${res.statusCode}: ${res.statusMessage}`));
+              reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { status: res.statusCode }));
               return;
             }
 
             try {
-              const result = JSON.parse(data);
-              resolve(result);
+              resolve(parseJsonBody(data, requestBody.method));
             } catch (err) {
-              reject(new Error(`Failed to parse response: ${err.message}`));
+              reject(err);
             }
           });
         });
@@ -1044,6 +1193,96 @@ res.on('end', () => {
   }
 
   /**
+   * Log-safe peer identity. Never the raw URL or command line: credentials
+   * ride in userinfo, query strings and args. Prefers the configured name;
+   * otherwise the URL origin (protocol//host only) or the command basename.
+   * @private
+   */
+  _peerId() {
+    if (this.name) return this.name;
+    if (this.url) {
+      try {
+        const { origin } = new URL(this.url);
+        return origin && origin !== 'null' ? origin : 'unknown-peer';
+      } catch {
+        return 'unknown-peer';
+      }
+    }
+    if (this.command) return path.basename(String(this.command));
+    return 'unknown-peer';
+  }
+
+  /**
+   * Stable, allowlisted class for a tools/list failure.
+   * @private
+   */
+  _fetchErrorClass(err) {
+    return classifyDiscoveryFailure(err);
+  }
+
+  /**
+   * Copy of a failure that is safe to serialize: class label only — no peer
+   * text, no stack.
+   * @private
+   */
+  _safeError(err) {
+    const failureClass = classifyDiscoveryFailure(err);
+    return {
+      name: err instanceof MalformedResponseError ? 'MalformedResponseError' : 'DiscoveryFailureError',
+      code: failureClass,
+      message: failureClass,
+    };
+  }
+
+  /**
+   * Record a tools/list failure. Emits at most one warning per errorClass per
+   * cooldown window and counts every failure suppressed after it.
+   * @private
+   * @param {*} err - The failure
+   * @returns {boolean} true when a warning was emitted
+   */
+  _reportFetchFailure(err) {
+    let errorClass = this._fetchErrorClass(err);
+    // Bounded: beyond MAX_FETCH_FAILURE_CLASSES every new class collapses
+    // into one 'other' bucket so the map (and the recovery line) cannot grow
+    // without limit.
+    if (!this._fetchFailures.has(errorClass) && this._fetchFailures.size >= MAX_FETCH_FAILURE_CLASSES) {
+      errorClass = 'other';
+    }
+    const state = this._fetchFailures.get(errorClass);
+    const now = Date.now();
+    if (state && (now - state.lastEmittedAt) < this.warnCooldownMs) {
+      state.suppressedCount++;
+      return false;
+    }
+    log.warn({
+      server: this._peerId(),
+      errorClass,
+      suppressedCount: state?.suppressedCount ?? 0,
+      err: this._safeError(err),
+    }, 'Failed to fetch tools from server, attempting to use cached tools.');
+    this._fetchFailures.set(errorClass, { lastEmittedAt: now, suppressedCount: 0 });
+    return true;
+  }
+
+  /**
+   * After a successful fetch: one recovery line if failures had been seen,
+   * then forget them so the next failure warns immediately.
+   * @private
+   */
+  _clearFetchFailures() {
+    if (this._fetchFailures.size === 0) return;
+    const suppressedCount = [...this._fetchFailures.values()]
+      .reduce((sum, state) => sum + state.suppressedCount, 0);
+    log.info({
+      server: this._peerId(),
+      errorClasses: [...this._fetchFailures.keys()],
+      suppressedCount,
+    }, 'Tool fetch recovered');
+    this._fetchFailures.clear();
+  }
+
+  /**
    * List available tools from the MCP server.
    * @returns {Promise<Array<Object>} Array of tool definitions
    */
@@ -1054,40 +1293,49 @@ res.on('end', () => {
 
     let result;
     try {
-      result = await retry(() => this._request('tools/list'), this._retryOptions);
-      // Clear existing tools in cache and populate with fresh data
+      // Sanitize inside the retried thunk so the retry helper's warnings, the
+      // failure WARN, recovery INFO and the rejection below only ever see the
+      // allowlisted failure class — never peer text, URLs, queries or stacks.
+      result = await retry(
+        () => this._request('tools/list').then(undefined, err => { throw toSafeDiscoveryFailure(err); }),
+        this._retryOptions);
+      // Validate before touching the cache: a malformed result must not
+      // wipe known-good tools or count as a recovery.
+      if (!Array.isArray(result?.tools)) {
+        const error = new MalformedResponseError('tools/list result.tools must be an array', {
+          method: 'tools/list',
+          expected: 'Array',
+          actual: shapeOf(result?.tools),
+        });
+        error[SAFE_DISCOVERY_FAILURE] = true;
+        error.failureClass = 'MALFORMED_RESPONSE';
+        throw error;
+      }
       this._toolCache.clear();
-      
-      const tools = Array.isArray(result?.tools) ? result.tools : [];
+      const tools = result.tools;
       tools.forEach(tool => {
         if (tool && tool.name) {
           this._toolCache.set(tool.name, tool);
         }
       });
       this._tools = tools;
-      
-      if (!Array.isArray(result?.tools) && result?.tools !== undefined) {
-        log.warn({ actual: typeof result.tools }, 'Server returned non-array tools list');
-        // If it was supposed to be tools but isn't an array, we might want to throw if in strict mode,
-        // but for now we'll just treat it as empty tools and log a warning.
-        // Actually, let's throw if it's not an array to be consistent with MalformedResponseError.
-        throw new MalformedResponseError('tools/list result.tools must be an array', {
-          method: 'tools/list',
-          expected: 'Array',
-          actual: typeof result.tools
-        });
-      }
     } catch (err) {
-      log.warn({ err }, 'Failed to fetch tools from server, attempting to use cached tools.');
+      const warned = this._reportFetchFailure(err);
       // If server request fails, attempt to load from cache (offline mode)
       this._tools = this._toolCache.getAllTools();
       if (this._tools.length === 0) {
-        const message = err.message || (typeof err === 'object' ? JSON.stringify(err) : String(err));
-        throw new Error(`No tools available from server or cache. Discovery failed with: ${message}`);
+        // A protocol violation keeps its typed error; transport failures
+        // keep the descriptive wrap.
+        if (err instanceof MalformedResponseError) throw err;
+        throw new Error(`No tools available from server or cache. Discovery failed with: ${classifyDiscoveryFailure(err)}`);
       }
-      log.info({ count: this._tools.length }, 'Tools loaded from cache (offline mode).');
+      // Only the emitted warning is paired with an INFO line; suppressed
+      // fallbacks stay visible at debug level.
+      (warned ? log.info : log.debug).call(log, { count: this._tools.length }, 'Tools loaded from cache (offline mode).');
       return this._tools; // Return cached tools directly
     }
+
+    this._clearFetchFailures();
 
     // Block #5: this method is called on every reconnect cycle (~5s). Logging
     // the full 14-tool array each time floods the operator's log with

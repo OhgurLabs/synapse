@@ -2416,10 +2416,12 @@ export function createLifecycleSystem(deps) {
         if (!t.campaignId) return false;
         if (!_pausedCache.has(t.campaignId)) {
           const c = campaignManager?.getCampaign(proj.id, t.campaignId);
-          // Paused blocks; so does a MISSING campaign — deleting a campaign
+          // Paused blocks — and so does `awaiting_approval`, the status the approval
+          // auto-pause sets to halt further task processing (campaigns.js); it was never
+          // enforced here. So does a MISSING campaign — deleting a campaign
           // orphaned its tasks and agents kept executing them (the orphans
           // sailed straight past the paused check).
-          _pausedCache.set(t.campaignId, !c || c.status === 'paused');
+          _pausedCache.set(t.campaignId, !c || c.status === 'paused' || c.status === 'awaiting_approval');
         }
         return _pausedCache.get(t.campaignId);
       };

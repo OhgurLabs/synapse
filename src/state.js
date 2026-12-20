@@ -13,6 +13,7 @@ import { ExecutionWindows } from './orchestrator/execution-windows.js';
 import { ProviderQuotaStore } from './orchestrator/provider-quota-store.js';
 import { controlPlaneError } from './orchestrator/atomic-json-store.js';
 import { normalizeProjectOverride } from './orchestrator/escalation-policy.js';
+import { isSafeBranchRef } from './orchestrator/git-remotes.js';
 
 const log = createLogger('state');
 
@@ -100,8 +101,31 @@ export const DEFAULT_STARTER_CHANNEL = 'general';
 //                    commit locally on subtask completion, no push
 //   mode: 'github' — same as local + (when SYNAPSE_ENABLE_GITHUB_PUSH=true)
 //                    push branches/tags to repoConfig.remote via `gh` CLI
+//   mode: 'git'    — same as local + fetch/push via git (no gh). Push is
+//                    gated by SYNAPSE_ENABLE_GIT_PUSH=true (default off).
+//                    remote is validated by validateGitRemote; optional
+//                    workingDir must sit inside SYNAPSE_ALLOWED_WORKSPACE_ROOTS.
 // Defaults to 'local' so existing projects keep current behavior unchanged.
-export const REPO_MODES = Object.freeze(['none', 'local', 'github']);
+export const REPO_MODES = Object.freeze(['none', 'local', 'github', 'git']);
+const REMOTE_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+// Load-path coerce only. Invalid names become 'origin' so a hand-edited
+// config cannot persist a traversal or option-injection remote name.
+// PATCH rejects invalid names before this runs (validateRemoteName).
+function coerceRemoteName(name) {
+  if (typeof name !== 'string') return 'origin';
+  const n = name.trim();
+  if (!REMOTE_NAME_RE.test(n) || n.startsWith('-') || n.includes('..') || n === '.' || n === '..') return 'origin';
+  return n;
+}
+function coerceBranchRef(value, fallback) {
+  if (typeof value !== 'string' || !isSafeBranchRef(value)) return fallback;
+  return value;
+}
+function coerceWorkingDir(value) {
+  if (typeof value !== 'string' || value.includes('\0') || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
 // AUTO_MERGE_POLICIES — what the auto-merge dispatcher does on `pr:approved`:
 //   'operator'      — never auto-merge; operator merges via POST /api/.../merge (DEFAULT)
 //   'external'      — Synapse reviews internally, but auto-merge never fires;
@@ -116,7 +140,7 @@ export function normalizeRepoConfig(input) {
   const mode = REPO_MODES.includes(c.mode) ? c.mode : 'local';
   const out = {
     mode,
-    branch: typeof c.branch === 'string' && c.branch.trim() ? c.branch.trim() : 'main',
+    branch: coerceBranchRef(c.branch, 'main'),
     autoInit: c.autoInit !== false, // default true
     // ─── PR workflow fields (Phase 1, BYOH PR plan) ──────────────────────
     // enforcePRForAllWrites: Universal-PR-gate invariant (Codex R1). When
@@ -129,12 +153,11 @@ export function normalizeRepoConfig(input) {
     // INTO. Distinct from `branch` (the protected/live branch). E.g. for
     // the synapse project: branch='main' (protected, live deploy),
     // defaultBranch='beta' (PR target, agent work integrates here).
-    defaultBranch: typeof c.defaultBranch === 'string' && c.defaultBranch.trim() ? c.defaultBranch.trim() : null,
+    defaultBranch: coerceBranchRef(c.defaultBranch, null),
     // liveDeploymentBranch: branch name PrStore.computeRequiresOperatorApproval
     // uses to auto-set requiresOperatorApproval=true. Default matches `branch`
     // (so the protected branch IS the live branch by default).
-    liveDeploymentBranch: typeof c.liveDeploymentBranch === 'string' && c.liveDeploymentBranch.trim()
-      ? c.liveDeploymentBranch.trim() : null,
+    liveDeploymentBranch: coerceBranchRef(c.liveDeploymentBranch, null),
     // autoMergePolicy: see AUTO_MERGE_POLICIES enum above for valid values.
     // requiresOperatorApproval=true PRs ignore this and always require
     // operator action (Grok R1). blockAutoMerge=true also overrides this.
@@ -170,11 +193,19 @@ export function normalizeRepoConfig(input) {
     // Retain the explicit flag so callers can identify self-modifying projects.
     selfModifying: c.selfModifying === true,
   };
-  if (mode === 'github') {
-    // remote is required for github mode; if missing, runtime will downgrade
+  if (mode === 'github' || mode === 'git') {
+    // remote is required for github/git mode; if missing, runtime will downgrade
     // to local with a warning. We persist whatever the operator entered so the
-    // UI can show it next time.
+    // UI can show it next time. Validation (no ext::, no credentials, allowlisted
+    // local paths) happens at the PATCH gate and again before any git exec.
     out.remote = typeof c.remote === 'string' ? c.remote.trim() : '';
+    out.remoteName = coerceRemoteName(c.remoteName);
+  }
+  // workingDir is an optional external override (null = the project workspace).
+  // Omitted entirely for none/local/github unless the caller set it, so those
+  // modes keep their previous shape. git always records the field.
+  if (mode === 'git' || Object.prototype.hasOwnProperty.call(c, 'workingDir')) {
+    out.workingDir = coerceWorkingDir(c.workingDir);
   }
   return out;
 }
@@ -1147,6 +1178,14 @@ export class StateManager {
     if (!cfg) throw new Error(`Project not found: ${id}`);
     if (patch && patch.mode && !REPO_MODES.includes(patch.mode)) {
       throw new Error(`repoConfig.mode must be one of ${REPO_MODES.join(', ')} — got "${patch.mode}"`);
+    }
+    if (patch && typeof patch === 'object') {
+      if (Object.prototype.hasOwnProperty.call(patch, 'branch') && patch.branch != null && patch.branch !== '' && !isSafeBranchRef(patch.branch)) {
+        throw new Error('repoConfig.branch must be a safe git ref and must not start with "-"');
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'defaultBranch') && patch.defaultBranch != null && patch.defaultBranch !== '' && !isSafeBranchRef(patch.defaultBranch)) {
+        throw new Error('repoConfig.defaultBranch must be a safe git ref and must not start with "-"');
+      }
     }
     cfg.repoConfig = normalizeRepoConfig({ ...(cfg.repoConfig || {}), ...(patch || {}) });
     this._saveProjectConfig(id);

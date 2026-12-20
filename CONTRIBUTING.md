@@ -13,7 +13,7 @@
 ```bash
 git clone https://github.com/ohgurlabs/synapse.git
 cd synapse
-npm install
+pnpm install
 ```
 
 ### Run

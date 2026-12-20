@@ -6,6 +6,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.26] — 2026-12-20
+
+### Added
+
+- **Graph-Engineered Swarm DAG primitives** (`src/orchestrator/swarm-service.js`, `src/orchestrator/swarm-mcp.js`, `src/orchestrator/api.js`, `docs/openapi.json`) —
+  optional slice `dependsOn` with fail-closed cycle detection, claim-time dependency gates, blind write-only board visibility, immutable completion verdicts, deterministic quorum gates, 16384-character board posts, reusable `diagnostic-dag` and `build-verify-dag` templates, and authenticated `GET /api/swarm-templates`. Existing CAS fencing, hop budgets, RBAC, opLog idempotency, and fsync persistence are unchanged.
+- **Multi-user RBAC and access-control UI** (`src/orchestrator/access-routes.js`, `src/orchestrator/user-store.js`, `src/ui/public/js/access-control.js`) —
+  admin-only user and API-key management. Project scope, deny-lists, and expiry fail closed. Narrowing a principal's project scope bumps the token version so a previously issued credential cannot keep the wider scope.
+- **Generic git remotes** (`src/orchestrator/git-remotes.js`) —
+  fail-closed validation for git URLs, scp-style remotes, and allowlisted local paths. Rejected values are never echoed. `ext`, `fd`, and `http` transport helpers, and any other non-allowlisted scheme, are refused.
+- **Secret-safe project templates v1** (`src/project-templates.js`) —
+  template material is scanned for credential shapes, private keys, home paths, and local addresses before it can be applied. Findings are bounded and fail closed.
+- **Graceful shutdown and admin drain mode** (`src/orchestrator/drain.js`, `src/ui/public/js/drain-banner.js`) —
+  shutdown checkpoints SQLite. Drain mode requires an unscoped admin, honors action deny-lists, and fails closed when active-run counts are unknown.
+- **Fleet context DAG and compaction lifecycle** (`src/fleet-context.js`, `src/ui/public/js/fleet-context.js`) —
+  occupancy is a heuristic projection, not a billing total and not a loop gate. The durable log is append-only; resume reads the head and index only. Compaction start, summary, and end are explicit events, and the context DAG plus resume heads stay scoped across restart.
+- **Native zero-dependency vault filesystem MCP server** (`src/mcp/native-vault-fs.mjs`) —
+  replaces the previous filesystem bridge with a stdio JSON-RPC server that imports only Node built-ins. Roots are the realpath of startup arguments. Writes are denied. A path is accepted only when realpath stays inside a root, which blocks prefix siblings, `..`, and symlinks that leave the jail.
+- **Loop engine Step 2A, allowlisted effect executor, exact-call frozen consent, and policy auto-approval**
+  (`src/effect-executor.js`, `src/verified-exec.js`, `src/repo-precondition.js`, `src/exact-call-consent.js`, `src/auto-approval-policy.js`) —
+  a Loop may run only registered operations from pinned file bytes, with fixed arguments and a fixed environment. Mutating effects require an observation-bound repo precondition and an expected-old-value ref update. A dangerous call is approved for one exact descriptor, by one operator, until one expiry, and may be consumed once; drift under review fails closed, including on retry. Auto-approval stays off unless a gate opts in, and only low-blast evidence that passes every check can skip the operator.
+- **Standalone non-root harness updater** —
+  check or apply pinned CLI harness updates into `~/.local/bin` without root and without a global package install. The default mode is read-only. Apply is explicit, refuses unknown tool names, records a SHA-256 before replacing bytes, and restores the previous binary if the post-update version check fails.
+
+### Fixed
+
+- **First-run experience** — Pacing and Settings persist in the configured state directory, Alerts align with the workspace, Loops show version details and preserve edits during live polling on smaller screens, and Onboarding reports actual connection status.
+
+- **`cli-runner` dash-prompt** (`src/agents/cli-runner.js`) —
+  a positional prompt that starts with `-` is passed after `--`, so the harness does not parse it as a flag.
+- **Loop checker contract and hygiene reports** —
+  checker prose fails closed, timestamp-free hygiene reports are stable, and the hygiene audit script is executable.
+- **Logger file-transport shutdown** —
+  file-transport writes are serialized so shutdown drains in-flight log records.
+- **MCP discovery leaks** —
+  tool-list discovery no longer returns peer text or response bodies on failure. Failure classes are allowlisted.
+
+### Security
+
+- **CVE, auth, and crypto hardening** —
+  dependency CVE floors, auth expiry and entropy checks, lock tokens, and shell-free git. Environment tokens with surrounding whitespace are rejected, the WebSocket protocol floor is enforced, and password login still works after a bearer token expires.
+
+### Changed
+
+- **pnpm 10.34.10, approved-build allowlist, and Node.js 24 LTS** —
+  source installs use `pnpm-lock.yaml` with pnpm 10.34.10 and an approved-build allowlist. **Breaking for source checkouts:** `package-lock.json` is no longer shipped, so `npm ci` fails. Use `corepack enable && pnpm install --frozen-lockfile`. Installing a published tarball with `npm install -g` is unchanged. Node.js 22+ is recommended; Node.js 24 LTS is tested.
+
 ## [0.1.0-beta.25] — 2026-12-02
 
 ### Added

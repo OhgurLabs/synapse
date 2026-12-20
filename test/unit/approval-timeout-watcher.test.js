@@ -49,8 +49,10 @@ function createMockCampaignManager(campaigns = [], updateFn = null) {
   const updates = [];
   return {
     listCampaigns: (projectId, status) => campaigns,
+    // Mirrors the real manager contract: the resolved call returns the persisted milestone plus its outcome.
     updateMilestoneStatus: updateFn || async function(projectId, campaignId, milestoneId, newStatus, reason, actor) {
       updates.push({ projectId, campaignId, milestoneId, newStatus, reason, actor });
+      return { id: milestoneId, status: newStatus, approvalTimeoutResult: 'resumed' };
     },
     getUpdates: () => updates,
   };
@@ -309,6 +311,7 @@ test('scan detects timeouts across multiple projects', async () => {
       }],
       updateMilestoneStatus: async function(projectId, campaignId, milestoneId, newStatus, reason, actor) {
         updates.push({ projectId, campaignId, milestoneId, newStatus, reason, actor });
+        return { id: milestoneId, status: newStatus, approvalTimeoutResult: 'resumed' };
       },
       getUpdates: () => updates,
     };
@@ -839,6 +842,199 @@ test('handleTimeout updates milestone status to active', async () => {
   assert.equal(updates[0].newStatus, 'active', 'update should set status to active');
   assert.ok(updates[0].reason.includes('Auto-resumed'), 'update should include auto-resume reason');
   assert.equal(updates[0].actor, 'system', 'update should be from system actor');
+});
+
+// ─── Tests: awaiting_approval campaigns are scanned ──────────────
+// Regression: the approval auto-pause moves the campaign to `awaiting_approval`
+// (campaigns.js), so a scan that only listed `active` campaigns never met the
+// expired `waiting_approval` milestone it was looking for and never fired.
+
+function createStatusAwareCampaignManager(campaigns) {
+  const updates = [];
+  return {
+    listCampaigns: (projectId, status) => campaigns.filter(c => !status || c.status === status),
+    updateMilestoneStatus: async function(projectId, campaignId, milestoneId, newStatus, reason, actor) {
+      updates.push({ projectId, campaignId, milestoneId, newStatus, reason, actor });
+      return { id: milestoneId, status: newStatus, approvalTimeoutResult: 'resumed' };
+    },
+    getUpdates: () => updates,
+  };
+}
+
+const expiredApproval = (id, timeoutMs) => ({
+  id, status: 'waiting_approval', title: `Milestone ${id}`,
+  approvalRequestedAt: new Date(Date.now() - timeoutMs - 60_000).toISOString(),
+});
+
+test('scan picks up an expired waiting_approval milestone on an awaiting_approval campaign', async () => {
+  const timeoutMs = 3600000;
+  const campaignManager = createStatusAwareCampaignManager([
+    { id: 'camp-gate', status: 'awaiting_approval', milestones: [expiredApproval('m1', timeoutMs)] },
+  ]);
+
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager,
+    stateManager: createMockStateManager([{ id: 'proj1' }]),
+    events: createMockEvents(),
+    config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  const updates = campaignManager.getUpdates();
+  assert.equal(updates.length, 1, 'the expired milestone on the awaiting_approval campaign must be auto-resumed');
+  assert.equal(updates[0].campaignId, 'camp-gate');
+  assert.equal(updates[0].milestoneId, 'm1');
+  assert.equal(updates[0].newStatus, 'active');
+  assert.equal(updates[0].actor, 'system');
+});
+
+test('scan processes a milestone once when the same campaign is listed under both gate statuses', async () => {
+  const timeoutMs = 3600000;
+  // A mock that ignores the status filter (as the pre-regression mocks did) must not double-process.
+  const campaignManager = createMockCampaignManager([
+    { id: 'camp-dup', status: 'awaiting_approval', milestones: [expiredApproval('m1', timeoutMs)] },
+  ]);
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager,
+    stateManager: createMockStateManager([{ id: 'proj1' }]),
+    events: createMockEvents(),
+    config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  assert.equal(campaignManager.getUpdates().length, 1, 'one expired milestone must yield exactly one auto-resume');
+});
+
+test('scan leaves awaiting_approval campaigns whose approval is not expired alone', async () => {
+  const timeoutMs = 3600000;
+  const campaignManager = createStatusAwareCampaignManager([
+    { id: 'camp-fresh', status: 'awaiting_approval', milestones: [{
+      id: 'm1', status: 'waiting_approval', title: 'Fresh',
+      approvalRequestedAt: new Date(Date.now() - timeoutMs / 2).toISOString(),
+    }] },
+  ]);
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager,
+    stateManager: createMockStateManager([{ id: 'proj1' }]),
+    events: createMockEvents(),
+    config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  assert.equal(campaignManager.getUpdates().length, 0, 'a pending approval inside the timeout window must not be touched');
+});
+
+test('scan skips an expired awaiting_approval campaign when its circuit breaker is open', async () => {
+  const timeoutMs = 3600000;
+  const campaignManager = createStatusAwareCampaignManager([
+    { id: 'camp-tripped', status: 'awaiting_approval', milestones: [expiredApproval('m1', timeoutMs)] },
+  ]);
+  const circuitBreaker = createMockCircuitBreaker();
+  for (let i = 0; i < 3; i++) circuitBreaker.recordApprovalTimeout('camp-tripped', { milestoneId: 'm1' });
+  const events = createMockEvents();
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager,
+    stateManager: createMockStateManager([{ id: 'proj1' }]),
+    events,
+    config: createMockConfig(),
+    circuitBreaker,
+  });
+
+  await watcher.scan();
+
+  assert.equal(campaignManager.getUpdates().length, 0, 'an open breaker must block the auto-resume');
+  assert.equal(circuitBreaker.getCampaignApprovalStatus('camp-tripped').open, true, 'breaker is open for the campaign');
+  const emitted = events.getEmitted();
+  const autoResumed = emitted.filter(e => e.event === 'approval:timeout_autoresume');
+  assert.equal(autoResumed.length, 0, 'no auto-resume event may be emitted');
+});
+
+// ─── Honest outcome reporting (P0 #2) ──────────────────────────
+// The watcher announces only what the manager confirmed. An escalated (high/unknown-blast) timeout is
+// never reported as a resume, and a manager that cannot confirm an outcome produces no success event.
+
+test('an escalated (held) timeout is announced as a escalation, never as an auto-resume', async () => {
+  const timeoutMs = 3600000;
+  const calls = [];
+  const deployGate = { ...expiredApproval('m1', timeoutMs), blastClass: 'production_deploy' };
+  const campaignManager = createMockCampaignManager(
+    [{ id: 'camp-deploy', status: 'awaiting_approval', milestones: [deployGate] }],
+    async function(projectId, campaignId, milestoneId, newStatus, reason, actor, options) {
+      calls.push({ projectId, campaignId, milestoneId, newStatus, actor, options });
+      // The real manager keeps a deploy gate held: one write, state unchanged except the escalation record.
+      return { id: milestoneId, status: 'waiting_approval', approvalState: 'pending',
+        approvalTimeout: { resolution: 'escalated', blastClass: 'production_deploy' }, approvalTimeoutResult: 'escalated' };
+    },
+  );
+  const events = createMockEvents();
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager, stateManager: createMockStateManager([{ id: 'proj1' }]), events, config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  const emitted = events.getEmitted();
+  assert.equal(emitted.filter(e => e.event === 'approval:timeout_autoresume').length, 0, 'a held gate is never announced as resumed');
+  const escalated = emitted.filter(e => e.event === 'approval:timeout_escalated');
+  assert.equal(escalated.length, 1, 'the escalation is announced');
+  assert.equal(escalated[0].data.blastClass, 'production_deploy');
+  const message = emitted.find(e => e.type === 'message');
+  assert.ok(message.msg.content.includes('NOT resumed'), 'the operator message says the gate is still held');
+  assert.ok(!message.msg.content.includes('Auto-Resume'));
+  // Exactly ONE manager call carrying the request identity: no split timeout-then-active writes.
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].actor, 'system');
+  assert.equal(calls[0].options.approvalTimeout.requestedAt, deployGate.approvalRequestedAt);
+  assert.equal(calls[0].options.approvalTimeout.timeoutMs, 3600000);
+});
+
+test('a manager that cannot confirm an outcome (stale candidate) yields no success event at all', async () => {
+  const timeoutMs = 3600000;
+  const campaignManager = createMockCampaignManager([], async () => ({ id: 'm1', status: 'active', approvalTimeoutResult: 'skipped' }));
+  campaignManager.listCampaigns = () => [{ id: 'camp-race', status: 'awaiting_approval', milestones: [expiredApproval('m1', timeoutMs)] }];
+  const events = createMockEvents();
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager, stateManager: createMockStateManager([{ id: 'proj1' }]), events, config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  const emitted = events.getEmitted();
+  assert.equal(emitted.filter(e => e.event === 'approval:timeout_autoresume').length, 0);
+  assert.equal(emitted.filter(e => e.event === 'approval:timeout_escalated').length, 0);
+  assert.equal(emitted.filter(e => e.type === 'message').length, 0, 'no phantom resume message');
+});
+
+test('a campaign manager without the resolving method announces nothing', async () => {
+  const timeoutMs = 3600000;
+  const campaignManager = { listCampaigns: () => [{ id: 'camp-legacy', status: 'awaiting_approval', milestones: [expiredApproval('m1', timeoutMs)] }] };
+  const events = createMockEvents();
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager, stateManager: createMockStateManager([{ id: 'proj1' }]), events, config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  assert.equal(events.getEmitted().filter(e => e.event === 'approval:timeout_autoresume').length, 0);
+  assert.equal(events.getEmitted().filter(e => e.type === 'message').length, 0);
+});
+
+test('scan ignores a request that was already resolved for the same approval request', async () => {
+  const timeoutMs = 3600000;
+  const resolved = { ...expiredApproval('m1', timeoutMs), approvalTimeout: { requestedAt: new Date(Date.now() - timeoutMs - 60_000).toISOString(), resolution: 'escalated' } };
+  // Keep requestedAt equal to approvalRequestedAt (the scan compares both).
+  resolved.approvalTimeout.requestedAt = resolved.approvalRequestedAt;
+  const campaignManager = createStatusAwareCampaignManager([{ id: 'camp-done', status: 'awaiting_approval', milestones: [resolved] }]);
+  const watcher = createApprovalTimeoutWatcher({
+    campaignManager, stateManager: createMockStateManager([{ id: 'proj1' }]), events: createMockEvents(), config: createMockConfig(),
+  });
+
+  await watcher.scan();
+
+  assert.equal(campaignManager.getUpdates().length, 0, 'an already-escalated request is not re-processed');
 });
 
 // ─── Summary ────────────────────────────────────────────────────

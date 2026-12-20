@@ -27,6 +27,146 @@
   let proofSummary = null;
   let runRequest = 0;
   let statusNotice = '';
+  let stickyNotice = '';
+  let scheduleDraft = null;
+  let runsPollTimer = null;
+  const RUN_POLL_MS = 3000;
+
+  function isLivePhase(phase) {
+    return typeof phase === 'string' && phase.length > 0 && phase !== 'terminal';
+  }
+
+  function setStickyNotice(message) {
+    stickyNotice = message || '';
+    statusNotice = stickyNotice;
+  }
+
+  function clearStickyNotice() {
+    stickyNotice = '';
+    statusNotice = '';
+    scheduleDraft = null;
+  }
+
+  async function readApiError(res) {
+    if (!res) return 'network error';
+    const text = await res.text();
+    try {
+      const body = JSON.parse(text);
+      const code = body.code || '';
+      const message = body.error || body.message || '';
+      const head = [res.status, code].filter(Boolean).join(' ');
+      if (message && message !== code) return `${head}: ${message}`.trim();
+      return head || text || `HTTP ${res.status}`;
+    } catch {
+      return text || `HTTP ${res.status}`;
+    }
+  }
+
+  function hasLiveRuns() {
+    const runs = selectedLoopDetail?.runs || [];
+    if (selectedRun && isLivePhase(selectedRun.phase)) return true;
+    return runs.some(run => isLivePhase(run.phase));
+  }
+
+  function loopsViewVisible() {
+    const el = document.getElementById('loops-view');
+    if (!el || !el.isConnected || el.hidden || el.offsetParent === null) return false;
+    return getComputedStyle(el).display !== 'none';
+  }
+
+  function shouldPollRuns() {
+    return activeView === 'loops' && !document.hidden && loopsViewVisible() && !!selectedLoopId && hasLiveRuns();
+  }
+
+  function stopRunsPoll() {
+    if (runsPollTimer) {
+      clearTimeout(runsPollTimer);
+      runsPollTimer = null;
+    }
+  }
+
+  function armRunsPoll() {
+    stopRunsPoll();
+    if (!shouldPollRuns()) return;
+    runsPollTimer = setTimeout(() => { pollDisplayedRuns(); }, RUN_POLL_MS);
+  }
+
+  function controlSnapshotKey(el) {
+    return el.getAttribute('data-param-key') || el.getAttribute('name') || el.id || '';
+  }
+
+  function snapshotLoopsForm() {
+    const container = document.getElementById('loops-view');
+    if (!container) return null;
+    const data = {};
+    container.querySelectorAll('input, select, textarea').forEach(el => {
+      const key = controlSnapshotKey(el);
+      if (!key) return;
+      data[key] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
+    });
+    return data;
+  }
+
+  function restoreLoopsForm(data) {
+    const container = document.getElementById('loops-view');
+    if (!container || !data) return;
+    container.querySelectorAll('input, select, textarea').forEach(el => {
+      const key = controlSnapshotKey(el);
+      if (!key || !Object.prototype.hasOwnProperty.call(data, key)) return;
+      if (el.type === 'checkbox' || el.type === 'radio') el.checked = Boolean(data[key]);
+      else el.value = data[key];
+    });
+  }
+
+  async function pollDisplayedRuns() {
+    runsPollTimer = null;
+    if (!shouldPollRuns()) {
+      stopRunsPoll();
+      return;
+    }
+    const loopId = selectedLoopId;
+    try {
+      const res = await apiFetch(`/api/loops/${encodeURIComponent(loopId)}/runs`);
+      if (!shouldPollRuns() || !res?.ok || loopId !== selectedLoopId) {
+        if (!shouldPollRuns()) stopRunsPoll();
+        else armRunsPoll();
+        return;
+      }
+      const data = await res.json();
+      const runs = (Array.isArray(data?.runs) ? data.runs : []).slice(0, 25);
+      if (!shouldPollRuns() || loopId !== selectedLoopId || !selectedLoopDetail) {
+        if (!shouldPollRuns()) stopRunsPoll();
+        else armRunsPoll();
+        return;
+      }
+      const prev = new Map((selectedLoopDetail.runs || []).map(run => [run.runId, `${run.phase}|${run.verdict || ''}`]));
+      const changed = runs.length !== (selectedLoopDetail.runs || []).length
+        || runs.some(run => prev.get(run.runId) !== `${run.phase}|${run.verdict || ''}`);
+      selectedLoopDetail.runs = runs;
+      const listItem = loopsList.find(loop => loop.loopId === loopId);
+      if (listItem) {
+        listItem.lastRun = runs.find(run => isLivePhase(run.phase)) || runs[0] || listItem.lastRun;
+      }
+      if (changed) {
+        // Do not snapshot here. loadRunDetail awaits evidence and renders
+        // again; a pre-await snapshot would clobber edits made during that gap.
+        // render() snapshots the live form immediately before every redraw.
+        const updatedSelected = runs.find(run => run.runId === selectedRunId);
+        const selectedChanged = updatedSelected && selectedRun && (
+          updatedSelected.phase !== selectedRun.phase || updatedSelected.verdict !== selectedRun.verdict
+        );
+        if (selectedChanged) await loadRunDetail(selectedRunId);
+        else render();
+      }
+    } catch {
+      // A transient poll failure must not wipe the operator's notice.
+    }
+    if (!shouldPollRuns()) {
+      stopRunsPoll();
+      return;
+    }
+    armRunsPoll();
+  }
 
   function esc(str) {
     if (window.SynapseHealth && typeof window.SynapseHealth.escapeHtml === 'function') {
@@ -91,6 +231,13 @@
       tabPrs.classList.remove('active');
       tabPrs.setAttribute('aria-selected', 'false');
     }
+    const tabFleet = document.getElementById('nav-tab-fleet');
+    const fleetView = document.getElementById('fleet-view');
+    if (tabFleet) {
+      tabFleet.classList.remove('active');
+      tabFleet.setAttribute('aria-selected', 'false');
+    }
+    if (fleetView) fleetView.style.display = 'none';
     if (prsView) prsView.style.display = 'none';
     if (window.SynapsePrs && typeof window.SynapsePrs.close === 'function') window.SynapsePrs.close();
     if (loopsView) loopsView.style.display = activeView === 'loops' ? 'flex' : 'none';
@@ -102,11 +249,15 @@
 
     if (activeView === 'loops') {
       refreshAll();
+    } else {
+      stopRunsPoll();
     }
   }
 
-  async function refreshAll() {
-    statusNotice = '';
+  async function refreshAll(opts = {}) {
+    if (opts.clearNotice) clearStickyNotice();
+    const preserved = stickyNotice;
+    if (preserved) statusNotice = preserved;
     try {
       const [projRes, loopsRes] = await Promise.all([
         apiFetch('/api/projects'),
@@ -119,7 +270,7 @@
       if (loopsRes && loopsRes.ok) {
         const lData = await loopsRes.json();
         loopsList = Array.isArray(lData?.loops) ? lData.loops : [];
-      } else {
+      } else if (!preserved) {
         const errText = loopsRes ? await loopsRes.text() : 'request failed';
         statusNotice = `Failed to load loops: ${errText}`;
       }
@@ -135,8 +286,9 @@
         selectedLoopDetail = null;
       }
     } catch (err) {
-      statusNotice = `Error loading loops: ${err.message}`;
+      if (!preserved) statusNotice = `Error loading loops: ${err.message}`;
     }
+    if (preserved) statusNotice = preserved;
     render();
   }
 
@@ -162,11 +314,12 @@
       render();
       if (!run.proofAvailable) return;
       const proof = await apiFetch(runUrl(runId) + '/evidence');
-      if (!proof?.ok) return;
+      if (request !== runRequest || !proof?.ok) return;
       const data = await proof.json();
       if (request === runRequest && data.verified &&
           (!run._evidence?.evidencePacketSha256 || data.evidencePacketSha256 === run._evidence.evidencePacketSha256)) {
         proofSummary = data.proofSummary;
+        render();
       }
     } catch {
       if (request === runRequest && !selectedRun) statusNotice = 'Run detail unavailable.';
@@ -217,8 +370,8 @@
       ${run.proofAvailable ? `<button class="loops-btn" data-download-proof="${esc(run.runId)}">Download Proof Bundle</button>` : ''}
       <h4>Attempt Lineage</h4>
       ${checker ? `<p class="loop-list-meta">Independent checker ${esc([checker.agentId, checker.provider, checker.verdict].filter(Boolean).join(' · '))}</p>` : ''}
-      ${rows ? `<table class="loops-table"><thead><tr><th>Node</th><th>Attempt</th><th>Agent / harness</th>
-        <th>Worktree</th><th>Status</th><th>Fence</th></tr></thead><tbody>${rows}</tbody></table>` :
+      ${rows ? `<div class="loops-table-scroll"><table class="loops-table"><thead><tr><th>Node</th><th>Attempt</th><th>Agent / harness</th>
+        <th>Worktree</th><th>Status</th><th>Fence</th></tr></thead><tbody>${rows}</tbody></table></div>` :
         '<p class="loop-list-meta">No attempts recorded.</p>'}
     </div>`;
   }
@@ -284,7 +437,14 @@
     ];
     const diffTable = diffRows.length ? comparisonTable('Output digest changes', diffRows, { digestCells: true })
       : comparisonElement('p', 'No output digest changes.');
-    panel.replaceChildren(context, summary, delta, diffTable);
+    const summaryScroll = document.createElement('div');
+    summaryScroll.className = 'loops-table-scroll';
+    summaryScroll.append(summary);
+    const diffNode = diffTable.tagName === 'TABLE'
+      ? Object.assign(document.createElement('div'), { className: 'loops-table-scroll' })
+      : null;
+    if (diffNode) diffNode.append(diffTable);
+    panel.replaceChildren(context, summaryScroll, delta, diffNode || diffTable);
   }
 
   function mountRunComparison(parent, runs) {
@@ -360,7 +520,7 @@
   function renderDetailPane() {
     const d = selectedLoopDetail;
     if (!d) {
-      return `<div class="loops-card"><p style="margin:0;color:var(--text-secondary,#9aa4b2)">Select a Loop to inspect its frozen DAG, schedule, runs, and evidence packets.</p></div>`;
+      return `<div class="loops-card"><p style="margin:0;color:var(--text-muted)">Select a Loop to inspect its frozen DAG, schedule, runs, and evidence packets.</p></div>`;
     }
 
     const manifest = d.manifest || {};
@@ -376,13 +536,13 @@
 
     // Build typed parameter form inputs
     const paramInputsHtml = Object.entries(paramsSpec).length === 0
-      ? '<div style="font-size:12px;color:var(--text-secondary,#9aa4b2);margin-bottom:8px">No typed parameters declared on this Loop.</div>'
+      ? '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">No typed parameters declared on this Loop.</div>'
       : `<div class="loops-form-grid">${Object.entries(paramsSpec).map(([k, spec]) => {
           const rawDef = manifest.defaults?.[k] !== undefined ? manifest.defaults[k] : spec?.default;
           const defHint = rawDef !== undefined ? `default: ${String(rawDef)}` : (spec?.description || 'override');
           const typeLabel = spec?.type || 'string';
           return `<label>${esc(k)} (${esc(typeLabel)}${(spec?.required || requiredParams.has(k)) ? ', required' : ''})
-            <input type="text" data-loop-param="${esc(k)}" data-loop-param-type="${esc(typeLabel)}" value="" placeholder="${esc(defHint)}">
+            <input type="text" data-param-key="${esc(k)}" name="${esc(k)}" data-loop-param="${esc(k)}" data-loop-param-type="${esc(typeLabel)}" value="" placeholder="${esc(defHint)}">
           </label>`;
         }).join('')}</div>`;
 
@@ -408,7 +568,7 @@
     </tr>`).join('');
 
     const anchorRows = anchors.length === 0
-      ? '<tr><td colspan="4" style="color:var(--text-secondary,#9aa4b2)">No Anchors declared (clean runs conclude as <code>completed_unverified</code>).</td></tr>'
+      ? '<tr><td colspan="4" style="color:var(--text-muted)">No Anchors declared (clean runs conclude as <code>completed_unverified</code>).</td></tr>'
       : anchors.map(a => `<tr>
           <td><code>${esc(a.anchorId)}</code></td>
           <td><code>${esc(a.runnerId)}</code></td>
@@ -417,7 +577,7 @@
         </tr>`).join('');
 
     const runRows = runs.length === 0
-      ? '<tr><td colspan="7" style="color:var(--text-secondary,#9aa4b2)">No runs recorded yet.</td></tr>'
+      ? '<tr><td colspan="7" style="color:var(--text-muted)">No runs recorded yet.</td></tr>'
       : runs.map(r => {
           const srcSha = r.provenance?.source?.postIntegrationHeadSha || r.provenance?.source?.baseSha || null;
           const evSha = r._evidence?.evidencePacketSha256 || null;
@@ -426,7 +586,7 @@
           return `<tr>
             <td><button class="loops-btn" aria-pressed="${r.runId === selectedRunId}" data-select-run="${esc(r.runId)}"><code>${esc(r.runId)}</code></button></td>
             <td>v${esc(r.pin?.loopVersion ?? '?')}</td>
-            <td>${verdictBadge(r.verdict, r.phase)}${r.reasonCode ? `<div style="font-size:10px;color:#f85149">${esc(r.reasonCode)}</div>` : ''}</td>
+            <td>${verdictBadge(r.verdict, r.phase)}${r.reasonCode ? `<div class="loop-reason">${esc(r.reasonCode)}</div>` : ''}</td>
             <td>${esc(formatAnchorSummary(r.anchors))}</td>
             <td><code>${esc(shortSha(srcSha))}</code></td>
             <td>${r.verdict === 'passed' ? `${evSha ? `<code>${esc(shortSha(evSha))}</code> ` : ''}<button class="loops-btn" data-inspect-evidence="${esc(r.runId)}">Inspect</button>` : '—'}</td>
@@ -444,7 +604,7 @@
           <button class="loops-btn" id="btn-close-evidence">Close</button>
         </div>
         <div class="loop-list-meta" style="margin-bottom:8px">
-          <span>Verified: <strong style="color:#3fb950">${inspectedEvidence.verified ? 'YES' : 'NO'}</strong></span>
+          <span>Verified: <strong class="${inspectedEvidence.verified ? 'loop-verified-yes' : 'loop-verified-no'}">${inspectedEvidence.verified ? 'YES' : 'NO'}</strong></span>
           <span>Packet SHA-256: <code>${esc(inspectedEvidence.evidencePacketSha256)}</code></span>
           <span>SHA256SUMS: <code>${esc(inspectedEvidence.checksumManifestSha256)}</code></span>
         </div>
@@ -452,8 +612,12 @@
         <pre class="loops-pre">${esc(JSON.stringify(inspectedEvidence.evidencePacket || {}, null, 2))}</pre>
       </div>` : '';
 
+    const tzShown = scheduleDraft && scheduleDraft.loopId === d.loopId
+      ? scheduleDraft.timezone
+      : (sched.timezone || manifest.schedule?.timezone || 'UTC');
+
     return `
-      <div style="display:flex;flex-direction:column;gap:12px">
+      <div class="loops-detail">
         <div class="loops-card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div>
@@ -466,7 +630,7 @@
               </div>
             </div>
           </div>
-          ${d.description ? `<p style="margin:8px 0 0;font-size:12px;color:var(--text-secondary,#9aa4b2)">${esc(d.description)}</p>` : ''}
+          ${d.description ? `<p style="margin:8px 0 0;font-size:12px;color:var(--text-muted)">${esc(d.description)}</p>` : ''}
         </div>
 
         <div class="loops-card">
@@ -501,7 +665,7 @@
               <input id="sched-cron" type="text" value="${esc(schedCadence.cron || sched.cron || '')}" placeholder="0 9 * * 1-5">
             </label>
             <label>Timezone (IANA)
-              <input id="sched-tz" type="text" value="${esc(sched.timezone || manifest.schedule?.timezone || 'UTC')}">
+              <input id="sched-tz" type="text" value="${esc(tzShown)}">
             </label>
             <label>Overlap policy
               <select id="sched-overlap">
@@ -517,26 +681,30 @@
               </select>
             </label>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <div class="loops-actions">
             <button class="loops-btn loops-btn-primary" id="btn-sched-save">Save &amp; Arm Schedule</button>
             ${sched.enabled ? `<button class="loops-btn" id="btn-sched-disarm">Disarm</button>` : ''}
-            ${sched.cron ? `<span style="font-size:11px;color:var(--text-secondary,#9aa4b2)">Compiled cron: <code>${esc(sched.cron)}</code> (${esc(sched.timezone || 'UTC')})</span>` : ''}
+            ${sched.cron ? `<span style="font-size:11px;color:var(--text-muted)">Compiled cron: <code>${esc(sched.cron)}</code> (${esc(sched.timezone || 'UTC')})</span>` : ''}
           </div>
-          ${nextFires.length > 0 ? `<div style="margin-top:8px;font-size:11px;color:var(--text-secondary,#9aa4b2)">
+          ${nextFires.length > 0 ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted)">
             <strong>Next 3 fire slots (UTC):</strong> ${nextFires.map(s => `<code>${esc(s)}</code>`).join(' · ')}
           </div>` : ''}
         </div>
 
         <div class="loops-card">
           <h3>Frozen DAG — Nodes (${nodes.length}) &amp; Anchors (${anchors.length})</h3>
+          <div class="loops-table-scroll">
           <table class="loops-table">
             <thead><tr><th>Node</th><th>Kind</th><th>Workspace</th><th>Depends On</th><th>Outputs</th></tr></thead>
             <tbody>${nodesRows}</tbody>
           </table>
+          </div>
+          <div class="loops-table-scroll">
           <table class="loops-table" style="margin-top:10px">
             <thead><tr><th>Anchor</th><th>Runner</th><th>Required Assertions</th><th>Digest</th></tr></thead>
             <tbody>${anchorRows}</tbody>
           </table>
+          </div>
         </div>
 
         ${renderRunDetail()}
@@ -544,10 +712,12 @@
 
         <div class="loops-card">
           <h3>Recent LoopRuns (${runs.length})</h3>
+          <div class="loops-table-scroll">
           <table class="loops-table">
             <thead><tr><th>Run ID</th><th>Ver</th><th>Verdict</th><th>Anchors</th><th>Source SHA</th><th>Evidence</th><th>Actions</th></tr></thead>
             <tbody>${runRows}</tbody>
           </table>
+          </div>
         </div>
       </div>
     `;
@@ -557,11 +727,18 @@
     const container = document.getElementById('loops-view');
     if (!container) return;
 
+    // Snapshot the latest DOM inputs immediately before this redraw, including
+    // the async proof-settled one. Only restore onto the same loop — a loop
+    // switch must not smear the previous form onto the new detail.
+    const formLoop = container.dataset.formLoop || '';
+    const form = snapshotLoopsForm();
+    const sameLoop = formLoop === (selectedLoopId || '');
+
     const listHtml = loopsList.length === 0
-      ? '<div class="loops-card"><p style="margin:0;font-size:12px;color:var(--text-secondary,#9aa4b2)">No Loops published for this scope yet. Publish via <code>POST /api/loops</code> or MCP <code>loop.publish</code>.</p></div>'
+      ? '<div class="loops-card"><p style="margin:0;font-size:12px;color:var(--text-muted)">No Loops published for this scope yet. Publish via <code>POST /api/loops</code> or MCP <code>loop.publish</code>.</p></div>'
       : loopsList.map(lp => `
           <div class="loop-list-item ${lp.loopId === selectedLoopId ? 'selected' : ''}" data-select-loop="${esc(lp.loopId)}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <div class="loop-list-head">
               <strong>${esc(lp.title || lp.loopId)}</strong>
               <span class="loop-badge">v${esc(lp.currentVersion)}</span>
             </div>
@@ -581,16 +758,20 @@
           <button class="loops-btn" id="btn-loops-refresh">↻ Refresh</button>
         </div>
       </div>
-      ${statusNotice ? `<div class="loops-card" style="border-color:#d29922;color:#e3b341;font-size:12px">${esc(statusNotice)}</div>` : ''}
+      ${statusNotice ? `<div class="loops-card loops-notice" role="alert"><p>${esc(statusNotice)}</p><button type="button" class="loops-btn" id="btn-dismiss-notice">Dismiss</button></div>` : ''}
       <div class="loops-layout">
         <div>${listHtml}</div>
         <div>${renderDetailPane()}</div>
       </div>
     `;
 
+    container.dataset.formLoop = selectedLoopId || '';
+    if (sameLoop) restoreLoopsForm(form);
+
     const detail = container.querySelector('.loops-layout > div:last-child > div');
     if (detail && selectedLoopDetail) mountRunComparison(detail, selectedLoopDetail.runs || []);
     bindEvents(container);
+    armRunsPoll();
   }
 
   function bindEvents(container) {
@@ -598,11 +779,19 @@
     if (scopeSel) {
       scopeSel.addEventListener('change', () => {
         scopeFilter = scopeSel.value;
-        refreshAll();
+        refreshAll({ clearNotice: true });
       });
     }
     const refBtn = container.querySelector('#btn-loops-refresh');
-    if (refBtn) refBtn.addEventListener('click', () => refreshAll());
+    if (refBtn) refBtn.addEventListener('click', () => refreshAll({ clearNotice: true }));
+    const dismissNotice = container.querySelector('#btn-dismiss-notice');
+    if (dismissNotice) {
+      dismissNotice.addEventListener('click', () => {
+        stickyNotice = '';
+        statusNotice = '';
+        render();
+      });
+    }
 
     container.querySelectorAll('[data-select-loop]').forEach(el => {
       el.addEventListener('click', async () => {
@@ -635,9 +824,9 @@
         });
         if (res && res.ok) {
           const out = await res.json();
-          statusNotice = `Queued run ${out.runId} at v${out.resolvedVersion}`;
+          setStickyNotice(`Queued run ${out.runId} at v${out.resolvedVersion}`);
         } else {
-          statusNotice = `Run failed: ${res ? await res.text() : 'network error'}`;
+          setStickyNotice(`Run failed: ${await readApiError(res)}`);
         }
         await refreshAll();
       });
@@ -674,9 +863,11 @@
         });
         if (res && res.ok) {
           const out = await res.json();
-          statusNotice = `Armed schedule v${out.loopVersion} (${out.cron} ${out.timezone})`;
+          scheduleDraft = null;
+          setStickyNotice(`Armed schedule v${out.loopVersion} (${out.cron} ${out.timezone})`);
         } else {
-          statusNotice = `Schedule update failed: ${res ? await res.text() : 'network error'}`;
+          scheduleDraft = { loopId: selectedLoopDetail.loopId, timezone: payload.timezone };
+          setStickyNotice(`Schedule update failed: ${await readApiError(res)}`);
         }
         await refreshAll();
       });
@@ -688,7 +879,7 @@
         const res = await apiFetch(`/api/loops/schedules/${encodeURIComponent(selectedLoopDetail.schedule.scheduleId)}`, {
           method: 'DELETE',
         });
-        statusNotice = res && res.ok ? 'Schedule disarmed.' : `Disarm failed: ${res ? await res.text() : 'error'}`;
+        setStickyNotice(res && res.ok ? 'Schedule disarmed.' : `Disarm failed: ${await readApiError(res)}`);
         await refreshAll();
       });
     }
@@ -714,7 +905,7 @@
           link.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch (err) {
-          statusNotice = err.message;
+          setStickyNotice(err.message);
           render();
         } finally {
           btn.disabled = false;
@@ -732,7 +923,7 @@
         if (res && res.ok) {
           inspectedEvidence = await res.json();
         } else {
-          statusNotice = `Evidence unavailable: ${res ? await res.text() : 'error'}`;
+          setStickyNotice(`Evidence unavailable: ${await readApiError(res)}`);
         }
         render();
       });
@@ -750,7 +941,7 @@
       btn.addEventListener('click', async () => {
         const runId = btn.getAttribute('data-cancel-run');
         const res = await apiFetch(`/api/loops/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
-        statusNotice = res && res.ok ? `Cancellation requested for ${runId}` : `Cancel failed: ${res ? await res.text() : 'error'}`;
+        setStickyNotice(res && res.ok ? `Cancellation requested for ${runId}` : `Cancel failed: ${await readApiError(res)}`);
         await refreshAll();
       });
     });
@@ -771,7 +962,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        statusNotice = res && res.ok ? `Approved ${runId}` : `Approval failed: ${res ? await res.text() : 'error'}`;
+        setStickyNotice(res && res.ok ? `Approved ${runId}` : `Approval failed: ${await readApiError(res)}`);
         await refreshAll();
       });
     });
@@ -793,6 +984,10 @@
     });
     window.addEventListener('synapse:open-projects', () => {
       setActiveView('projects');
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopRunsPoll();
+      else pollDisplayedRuns();
     });
   }
 

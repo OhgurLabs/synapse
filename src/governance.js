@@ -523,7 +523,7 @@ export class GovernanceManager {
    * Create a governance proposal.
    * @returns {{ id: string, proposal: Object }}
    */
-  createProposal(projectId, { proposer, file, diff, justification, taskContext, currentContent }) {
+  createProposal(projectId, { proposer, file, diff, justification, taskContext, currentContent, exactCall = null }) {
     const id = `gov_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const proposal = {
       id,
@@ -534,6 +534,10 @@ export class GovernanceManager {
       justification,
       taskContext: taskContext || null,
       currentContent: currentContent || null,
+      // The frozen exact call under review (`{ exactCallHash, descriptor }`): what an approval consents to.
+      exactCall: exactCall
+        ? { exactCallHash: exactCall.exactCallHash, descriptor: exactCall.descriptor }
+        : null,
       status: 'pending',
       votes: [],
       createdAt: new Date().toISOString(),

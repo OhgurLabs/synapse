@@ -54,13 +54,14 @@ function createMockCampaignManager(campaigns = [], updateFn = null) {
     listCampaigns: (projectId, status) => campaigns,
     getCampaign: (projectId, campaignId) => campaigns.find(c => c.id === campaignId),
     updateMilestoneStatus: updateFn || async function(projectId, campaignId, milestoneId, newStatus, reason, actor) {
-      updateTracker.push({ projectId, campaignId, milestoneId, newStatus, reason, actor });
+      updateTracker.push({ projectId, campaignId, milestoneId, newStatus, reason, actor, ...arguments[6] });
       const campaign = campaigns.find(c => c.id === campaignId);
       if (campaign) {
         const milestone = campaign.milestones.find(m => m.id === milestoneId);
         if (milestone) {
           milestone.status = newStatus;
           milestone.updatedAt = new Date().toISOString();
+          return { ...milestone, approvalTimeoutResult: 'resumed' };
         }
       }
     },
@@ -667,11 +668,11 @@ test('timeout auto-resume transitions milestone from waiting_approval to active'
   }
 });
 
-test('timeout auto-resume sets approvalState to timeout before transition', async () => {
+test('timeout resolution is ONE atomic manager write — no separate approvalState pre-write', async () => {
   const fixedNow = 1712800000000;
   const timeoutMs = 24 * 60 * 60 * 1000;
   const approvalTime = new Date(fixedNow - timeoutMs - 1000).toISOString();
-  
+
   const milestones = [{
     id: 'm1',
     status: 'waiting_approval',
@@ -679,16 +680,19 @@ test('timeout auto-resume sets approvalState to timeout before transition', asyn
     approvalRequestedAt: approvalTime,
     approvalState: 'pending',
   }];
-  
+
   const campaigns = [{ id: 'campaign1', milestones }];
-  
+
   const stateManager = createMockStateManager([{ id: 'proj1' }]);
   const events = createMockEvents();
+  let preWrites = 0;
   const campaignManager = createMockCampaignManager(campaigns);
-  
+  // Any direct state write outside the resolving manager call is the old non-atomic split.
+  campaignManager._saveWithRetryScoped = async () => { preWrites++; };
+
   const originalDateNow = Date.now;
   Date.now = () => fixedNow;
-  
+
   try {
     const watcher = createApprovalTimeoutWatcher({
       campaignManager,
@@ -696,13 +700,18 @@ test('timeout auto-resume sets approvalState to timeout before transition', asyn
       events,
       config: createMockConfig(),
     });
-    
+
     await watcher.scan();
-    
-    // Verify approvalState was set to timeout
+
+    assert.equal(preWrites, 0, 'the watcher must not write approvalState in a separate, earlier write');
+    const calls = campaignManager.getUpdateTracker();
+    assert.equal(calls.length, 1, 'exactly one resolving call, bound to the scanned request');
+    assert.equal(calls[0].approvalTimeout.requestedAt, approvalTime);
+    assert.equal(calls[0].approvalTimeout.timeoutMs, timeoutMs);
+    // The manager owns the decision: this mock leaves the milestone untouched, as a held gate would be.
     const milestone = campaigns[0].milestones.find(m => m.id === 'm1');
-    assert.equal(milestone.approvalState, 'timeout',
-      'approvalState should be set to timeout');
+    assert.equal(milestone.approvalState, 'pending',
+      'approvalState is changed only inside the manager\'s atomic resolution, never by the watcher');
   } finally {
     Date.now = originalDateNow;
   }

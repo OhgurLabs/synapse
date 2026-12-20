@@ -250,7 +250,8 @@ export class LoopStore {
         request_digest TEXT NOT NULL,
         status TEXT NOT NULL,
         response_json TEXT,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        binding_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS integration_intents (
@@ -292,9 +293,17 @@ export class LoopStore {
     if (!cols.includes('execution_owner')) {
       this.db.exec('ALTER TABLE loop_runs ADD COLUMN execution_owner TEXT');
     }
+    // Phase 4.1 round 3: the repository identity a repo-bound effect was FIRST pinned to. It is persisted before
+    // the first dispatch and retrieved by the stable key across retries and fresh-store recovery, so a retry
+    // never re-keys on whatever directory currently sits at `repoDir`.
+    const receiptCols = this.db.prepare("PRAGMA table_info(effect_receipts)").all().map(c => c.name);
+    if (!receiptCols.includes('binding_json')) {
+      this.db.exec('ALTER TABLE effect_receipts ADD COLUMN binding_json TEXT');
+    }
   }
 
   close() {
+    try { this.db?.pragma?.('wal_checkpoint(TRUNCATE)'); } catch {}
     try { this.db.close(); } catch {}
   }
 
@@ -753,36 +762,44 @@ export class LoopStore {
     return rows.map(r => JSON.parse(r.run_json));
   }
 
+  /**
+   * Drain readiness count. Reads the phase column only — never run_json —
+   * so one unreadable row cannot zero the count. Throws if phase is missing.
+   */
+  countActiveLoopRuns() {
+    const cols = this.db.prepare('PRAGMA table_info(loop_runs)').all().map(c => c.name);
+    if (!cols.includes('phase')) {
+      throw new Error('loop_runs.phase column missing');
+    }
+    const row = this.db.prepare(
+      "SELECT count(*) AS n FROM loop_runs WHERE phase NOT IN ('terminal', 'queued')"
+    ).get();
+    const n = Number(row?.n);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error('loop_runs active count unavailable');
+    }
+    return n;
+  }
+
   // ─── External Side-Effect Receipts ─────────────────────────────────
 
-  reserveEffectReceipt({ sideEffectKey, runId, nodeId, operationId, requestDigest }) {
+  /**
+   * Reserves the durable receipt of a logical effect. `binding` (the pinned repository identity of a repo-bound
+   * effect) is stored ONCE, with the row's creation, and is immutable afterwards: an existing row always reports
+   * ITS binding, whatever the caller passes now.
+   */
+  reserveEffectReceipt({ sideEffectKey, runId, nodeId, operationId, requestDigest, binding = null }) {
     const tx = this.db.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM effect_receipts WHERE side_effect_key = ?').get(sideEffectKey);
-      if (existing) {
-        return {
-          existed: true,
-          receipt: {
-            sideEffectKey: existing.side_effect_key,
-            runId: existing.run_id,
-            nodeId: existing.node_id,
-            operationId: existing.operation_id,
-            requestDigest: existing.request_digest,
-            status: existing.status,
-            response: existing.response_json ? JSON.parse(existing.response_json) : null,
-            updatedAt: existing.updated_at,
-          },
-        };
-      }
+      if (existing) return { existed: true, receipt: rowToReceipt(existing) };
       const now = new Date().toISOString();
       this.db.prepare(`
-        INSERT INTO effect_receipts (side_effect_key, run_id, node_id, operation_id, request_digest, status, response_json, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'reserved', NULL, ?)
-      `).run(sideEffectKey, runId, nodeId, operationId, requestDigest, now);
+        INSERT INTO effect_receipts (side_effect_key, run_id, node_id, operation_id, request_digest, status, response_json, updated_at, binding_json)
+        VALUES (?, ?, ?, ?, ?, 'reserved', NULL, ?, ?)
+      `).run(sideEffectKey, runId, nodeId, operationId, requestDigest, now, binding ? JSON.stringify(binding) : null);
       return {
         existed: false,
-        receipt: {
-          sideEffectKey, runId, nodeId, operationId, requestDigest, status: 'reserved', response: null, updatedAt: now,
-        },
+        receipt: { sideEffectKey, runId, nodeId, operationId, requestDigest, status: 'reserved', response: null, updatedAt: now, binding },
       };
     });
     return tx.immediate();
@@ -790,24 +807,67 @@ export class LoopStore {
 
   getEffectReceipt(sideEffectKey) {
     const existing = this.db.prepare('SELECT * FROM effect_receipts WHERE side_effect_key = ?').get(sideEffectKey);
-    if (!existing) return null;
-    return {
-      sideEffectKey: existing.side_effect_key,
-      runId: existing.run_id,
-      nodeId: existing.node_id,
-      operationId: existing.operation_id,
-      requestDigest: existing.request_digest,
-      status: existing.status,
-      response: existing.response_json ? JSON.parse(existing.response_json) : null,
-      updatedAt: existing.updated_at,
-    };
+    return existing ? rowToReceipt(existing) : null;
   }
 
-  updateEffectReceipt(sideEffectKey, status, response = null) {
+  /**
+   * Persists the repository binding on a row that exists without one (a reservation that predates the binding, or
+   * one that was pre-inserted), atomically and exactly once. Returns the updated receipt, or null when the row is
+   * gone, already carries a binding, or is not this request's.
+   */
+  bindEffectReceipt({ sideEffectKey, runId, nodeId, operationId, requestDigest }, binding) {
+    const tx = this.db.transaction(() => {
+      const res = this.db.prepare(`
+        UPDATE effect_receipts SET binding_json = ?
+        WHERE side_effect_key = ? AND binding_json IS NULL AND run_id = ? AND node_id = ? AND operation_id = ? AND request_digest = ?
+      `).run(JSON.stringify(binding), sideEffectKey, runId, nodeId, operationId, requestDigest);
+      return res.changes === 1 ? this.getEffectReceipt(sideEffectKey) : null;
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Re-reserves a receipt that a proven non-dispatch released (status `absent`), atomically: the row must
+   * still be `absent` and owned by exactly this run/node/operation/request. Returns the fresh `reserved`
+   * receipt, or null when another owner already moved the row — the caller must NOT dispatch then.
+   */
+  reserveReleasedEffectReceipt({ sideEffectKey, runId, nodeId, operationId, requestDigest }) {
     const now = new Date().toISOString();
-    const res = this.db.prepare(`
-      UPDATE effect_receipts SET status = ?, response_json = ?, updated_at = ? WHERE side_effect_key = ?
-    `).run(status, response != null ? JSON.stringify(response) : null, now, sideEffectKey);
+    const tx = this.db.transaction(() => {
+      const res = this.db.prepare(`
+        UPDATE effect_receipts SET status = 'reserved', response_json = NULL, updated_at = ?
+        WHERE side_effect_key = ? AND status = 'absent' AND run_id = ? AND node_id = ? AND operation_id = ? AND request_digest = ?
+      `).run(now, sideEffectKey, runId, nodeId, operationId, requestDigest);
+      return res.changes === 1 ? this.getEffectReceipt(sideEffectKey) : null;
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * Transitions a receipt. With `expect`, the row is touched ONLY while it still has that status AND the
+   * given ownership — a committed receipt can never be downgraded by a later failure, and a row another
+   * owner moved is left alone. Returns the updated receipt, or null when nothing matched.
+   */
+  updateEffectReceipt(sideEffectKey, status, response = null, expect = null) {
+    const now = new Date().toISOString();
+    let res;
+    if (!expect) {
+      res = this.db.prepare(`
+        UPDATE effect_receipts SET status = ?, response_json = ?, updated_at = ? WHERE side_effect_key = ?
+      `).run(status, response != null ? JSON.stringify(response) : null, now, sideEffectKey);
+    } else {
+      const same = (column, value) => (value === undefined ? '' : ` AND ${column} = ?`);
+      const values = [status, response != null ? JSON.stringify(response) : null, now, sideEffectKey];
+      if (expect.status !== undefined) values.push(expect.status);
+      if (expect.runId !== undefined) values.push(expect.runId);
+      if (expect.nodeId !== undefined) values.push(expect.nodeId);
+      if (expect.operationId !== undefined) values.push(expect.operationId);
+      if (expect.requestDigest !== undefined) values.push(expect.requestDigest);
+      res = this.db.prepare(`
+        UPDATE effect_receipts SET status = ?, response_json = ?, updated_at = ?
+        WHERE side_effect_key = ?${same('status', expect.status)}${same('run_id', expect.runId)}${same('node_id', expect.nodeId)}${same('operation_id', expect.operationId)}${same('request_digest', expect.requestDigest)}
+      `).run(...values);
+    }
     if (res.changes !== 1) return null;
     return this.getEffectReceipt(sideEffectKey);
   }
@@ -1005,4 +1065,18 @@ export class LoopStore {
 
 export function createLoopStore(synapseDir) {
   return new LoopStore(synapseDir);
+}
+
+function rowToReceipt(row) {
+  return {
+    sideEffectKey: row.side_effect_key,
+    runId: row.run_id,
+    nodeId: row.node_id,
+    operationId: row.operation_id,
+    requestDigest: row.request_digest,
+    status: row.status,
+    response: row.response_json ? JSON.parse(row.response_json) : null,
+    updatedAt: row.updated_at,
+    binding: row.binding_json ? JSON.parse(row.binding_json) : null,
+  };
 }

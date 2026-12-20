@@ -1,8 +1,17 @@
 import { execFileSync } from 'child_process';
 import { existsSync, writeFileSync, realpathSync } from 'fs';
-import { join, dirname, resolve as pathResolve } from 'path';
+import { join, dirname, resolve as pathResolve, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { createLogger } from '../logger.js';
+import {
+  validateGitRemote,
+  validateRemoteName,
+  validateAllowedWorkingDir,
+  rootsFromEnv,
+  GitRemoteError,
+  isSafeBranchRef,
+  assertSafeBranchRef,
+} from './git-remotes.js';
 
 const log = createLogger('git-branches');
 
@@ -41,13 +50,16 @@ const DEFAULT_REPO_CONFIG = Object.freeze({ mode: 'local', autoInit: false, bran
 // then the runtime stays quiet.
 const noneModeNoticed = new Set();
 
-function runGit(cwd, args, timeoutMs = 10000) {
+const HARDENED_GIT_CONFIG = ['-c', 'protocol.ext.allow=never', '-c', 'protocol.fd.allow=never', '-c', 'core.fsmonitor='];
+
+function runGit(cwd, args, timeoutMs = 10000, env = undefined) {
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: timeoutMs,
+      ...(env ? { env } : {}),
     }).trim();
   } catch (err) {
     // execFileSync throws an Error whose .message is just the command string
@@ -60,6 +72,23 @@ function runGit(cwd, args, timeoutMs = 10000) {
     if (stderr) err.message = `${err.message}\nstderr: ${stderr}`;
     throw err;
   }
+}
+
+// Remote configure/fetch/push. Never shell:true. `-c` flags and `--` stop
+// ext:: transport helpers and option injection even if a caller bypasses
+// validateGitRemote. stderr is scrubbed so a credential URL cannot leak.
+function runGitHardened(cwd, args, timeoutMs = 10000) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  try {
+    return runGit(cwd, [...HARDENED_GIT_CONFIG, ...args], timeoutMs, env);
+  } catch (err) {
+    err.message = String(err.message || '').replace(/\/\/[^/\s]*:[^@\s]*@/g, '//***@');
+    throw err;
+  }
+}
+
+function publicGitError(err) {
+  return String(err?.message || 'git command failed').replace(/\/\/[^/\s]*:[^@\s]*@/g, '//***@').split('\n').slice(-3).join(' | ');
 }
 
 // Like runGit but returns the process exit code instead of throwing — for
@@ -166,9 +195,14 @@ function resolveRepoConfig(repoConfig) {
   return {
     mode: repoConfig.mode || DEFAULT_REPO_CONFIG.mode,
     autoInit: repoConfig.autoInit !== false ? !!repoConfig.autoInit : false,
-    branch: repoConfig.branch || DEFAULT_REPO_CONFIG.branch,
+    branch: isSafeBranchRef(repoConfig.branch) ? repoConfig.branch : DEFAULT_REPO_CONFIG.branch,
     remote: repoConfig.remote || null,
+    remoteName: repoConfig.remoteName || 'origin',
     syncFromOrigin: repoConfig.syncFromOrigin !== false,
+    workingDir: typeof repoConfig.workingDir === 'string' && repoConfig.workingDir.trim()
+      ? repoConfig.workingDir.trim()
+      : null,
+    selfModifying: repoConfig.selfModifying === true,
   };
 }
 
@@ -196,6 +230,10 @@ export function isGitRepo(projectDir) {
  */
 export function ensureRepoInitialized(projectDir, { branch = 'main' } = {}) {
   if (!projectDir) return false;
+  if (!isSafeBranchRef(branch)) {
+    log.error('Refusing auto-init: branch ref is not allowed', { projectDir });
+    return false;
+  }
   if (isGitRepo(projectDir)) return true;
   try {
     runGit(projectDir, ['init', '-b', branch]);
@@ -295,6 +333,8 @@ export function branchExists(projectDir, branchName) {
  *                   repo first if projectDir isn't a git repo yet.
  *   mode='github' — same as local. Push happens elsewhere, behind the
  *                   SYNAPSE_ENABLE_GITHUB_PUSH flag.
+ *   mode='git'    — same as local, plus ensure the validated remote and
+ *                   sync from it. Push is behind SYNAPSE_ENABLE_GIT_PUSH.
  *
  * Returns the branch name on success, null on skip/failure.
  */
@@ -311,7 +351,14 @@ export function createCampaignBranch(projectDir, campaignId, repoConfig) {
     return null;
   }
 
-  assertNotRuntimeTree(projectDir, 'create a campaign branch');
+  try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'create a campaign branch');
+  } catch (err) {
+    log.error('Refusing campaign branch: working directory rejected', {
+      code: err.code || 'WORKING_DIR_NOT_ALLOWED', error: err.message,
+    });
+    return null;
+  }
 
   // Auto-init when configured. Without this, mode=local on a non-git
   // projectDir falls through to "Cannot create branch — not a git repo"
@@ -368,7 +415,12 @@ export function createCampaignBranch(projectDir, campaignId, repoConfig) {
     // Sync-in (2026-08-15): fast-forward the base branch from origin so the
     // campaign forks from CURRENT code. Only when the tree is clean and the
     // update is a pure fast-forward; anything else is logged, never forced.
-    if (cfg.syncFromOrigin) syncBaseFromOrigin(projectDir, baseBranch);
+    // mode=git configures <remoteName> first and fetches that remote; a
+    // rejected remote skips sync rather than fetching a stale origin.
+    if (cfg.syncFromOrigin) {
+      const syncRemote = prepareGitModeRemote(projectDir, cfg);
+      if (syncRemote) syncBaseFromOrigin(projectDir, baseBranch, syncRemote);
+    }
     runGit(projectDir, ['checkout', '-b', branchName]);
     log.info('Created campaign branch', { branchName, fromBranch: baseBranch });
     return branchName;
@@ -487,8 +539,165 @@ export function isPathCommittedClean(projectDir, filePath) {
  * @param {string} projectDir
  * @returns {string|null} origin URL or null
  */
+export function getRemoteUrl(projectDir, remoteName = 'origin') {
+  try { return runGit(projectDir, ['remote', 'get-url', '--', remoteName]).trim() || null; } catch { return null; }
+}
+
 export function getOriginUrl(projectDir) {
-  try { return runGit(projectDir, ['remote', 'get-url', 'origin']).trim() || null; } catch { return null; }
+  return getRemoteUrl(projectDir, 'origin');
+}
+
+function isLiveRuntimePath(dir) {
+  let real;
+  try { real = realpathSync(dir); } catch { return false; }
+  const roots = [];
+  if (RUNTIME_ROOT) roots.push(RUNTIME_ROOT);
+  for (const candidate of ['/path/to/synapse']) {
+    try { roots.push(realpathSync(candidate)); } catch { roots.push(candidate); }
+  }
+  return roots.some(root => {
+    if (!root) return false;
+    const base = root.length > 1 && root.endsWith(sep) ? root.slice(0, -1) : root;
+    return real === base || real.startsWith(base + sep);
+  });
+}
+
+/**
+ * One working directory for every git op. An external repoConfig.workingDir
+ * replaces projectDir only after the allowlist, directory, and runtime-tree
+ * checks. selfModifying bypasses the runtime-tree refusal for that external
+ * directory only — projectDir itself stays under assertNotRuntimeTree.
+ */
+export function resolveGitWorkDir(projectDir, cfg, op = 'run git') {
+  const resolved = cfg && Object.prototype.hasOwnProperty.call(cfg, 'workingDir')
+    ? cfg
+    : resolveRepoConfig(cfg);
+  if (!resolved.workingDir) {
+    assertNotRuntimeTree(projectDir, op);
+    return projectDir;
+  }
+  const dir = validateAllowedWorkingDir(resolved.workingDir, {
+    allowedWorkspaceRoots: rootsFromEnv('SYNAPSE_ALLOWED_WORKSPACE_ROOTS'),
+  });
+  if (resolved.selfModifying !== true) {
+    assertNotRuntimeTree(dir, op);
+    if (isLiveRuntimePath(dir)) {
+      throw new GitRemoteError(
+        'RUNTIME_TREE_FORBIDDEN',
+        'external workingDir must not be the orchestrator runtime tree unless repoConfig.selfModifying is true',
+        403,
+      );
+    }
+  }
+  return dir;
+}
+
+function remoteUrlsMatch(current, desired, kind) {
+  if (current === desired) return true;
+  if (kind !== 'local') return false;
+  try { return realpathSync(current) === realpathSync(desired); } catch { return false; }
+}
+
+/**
+ * Point <remoteName> at a validated repoConfig.remote. mode must be 'git'.
+ * Local bare paths are installed only after the allowlist realpath check.
+ * GitHub owner/repo shorthand is not a filesystem path and is refused here.
+ */
+export function ensureGitRemote(projectDir, repoConfig) {
+  const cfg = resolveRepoConfig(repoConfig);
+  if (cfg.mode !== 'git') {
+    throw new GitRemoteError('NOT_GIT_MODE', 'ensureGitRemote requires repoConfig.mode "git"');
+  }
+  const dir = resolveGitWorkDir(projectDir, cfg);
+  const validated = validateGitRemote(cfg.remote, {
+    allowedLocalRoots: rootsFromEnv('SYNAPSE_ALLOWED_GIT_ROOTS'),
+  });
+  if (validated.kind === 'github_shorthand') {
+    throw new GitRemoteError('INVALID_GIT_REMOTE', 'git mode requires an https URL, ssh URL, SCP remote, or allowlisted local path');
+  }
+  const remoteName = validateRemoteName(cfg.remoteName, { defaultIfEmpty: true });
+  const url = validated.remote;
+  const current = getRemoteUrl(dir, remoteName);
+  if (current == null) {
+    runGitHardened(dir, ['remote', 'add', remoteName, '--', url]);
+  } else if (!remoteUrlsMatch(current, url, validated.kind)) {
+    runGitHardened(dir, ['remote', 'set-url', remoteName, '--', url]);
+  }
+  return { configured: true, remoteName, remote: url, kind: validated.kind, projectDir: dir };
+}
+
+function prepareGitModeRemote(projectDir, cfg) {
+  if (cfg.mode !== 'git') return 'origin';
+  if (!cfg.remote) return null;
+  try {
+    const installed = ensureGitRemote(projectDir, cfg);
+    return installed.remoteName;
+  } catch (err) {
+    log.warn('Refusing git sync: remote failed validation', { projectDir, code: err.code || 'INVALID_GIT_REMOTE' });
+    return null;
+  }
+}
+
+function assertSafeRef(ref) {
+  if (!isSafeBranchRef(ref)) {
+    throw new GitRemoteError('INVALID_REF', 'ref is not allowed');
+  }
+  return assertSafeBranchRef(ref);
+}
+
+/**
+ * Push the configured branch (and tags) for mode=git.
+ * SYNAPSE_ENABLE_GIT_PUSH must be the string 'true'. Anything else skips
+ * with structured info and does not invoke git. Mirrors the GitHub flag.
+ */
+export function pushGitRemote(projectDir, repoConfig, { refs = null, tags = true } = {}) {
+  const cfg = resolveRepoConfig(repoConfig);
+  if (cfg.mode !== 'git') {
+    return { pushed: false, skipped: true, reason: 'not_git_mode' };
+  }
+  if (process.env.SYNAPSE_ENABLE_GIT_PUSH !== 'true') {
+    return {
+      pushed: false,
+      skipped: true,
+      reason: 'git_push_disabled',
+      detail: 'SYNAPSE_ENABLE_GIT_PUSH is not true',
+    };
+  }
+  try {
+    const dir = resolveGitWorkDir(projectDir, cfg, 'push');
+    const installed = ensureGitRemote(projectDir, cfg);
+    if (installed.projectDir !== dir) {
+      throw new GitRemoteError('WORKING_DIR_MISMATCH', 'push directory does not match the resolved working directory');
+    }
+    const remoteName = installed.remoteName;
+    const requested = Array.isArray(refs) && refs.length > 0 ? refs : [cfg.branch || 'main'];
+    const refspecs = requested.map(ref => {
+      const safe = assertSafeRef(ref);
+      return safe.includes(':') ? safe : `${safe}:${safe}`;
+    });
+    runGitHardened(dir, ['push', '--', remoteName, ...refspecs], 60000);
+    if (tags) runGitHardened(dir, ['push', '--tags', '--', remoteName], 60000);
+    return { pushed: true, skipped: false, reason: 'pushed', remoteName };
+  } catch (err) {
+    return { pushed: false, skipped: false, reason: 'push_failed', error: publicGitError(err), code: err.code || 'PUSH_FAILED' };
+  }
+}
+
+/**
+ * Fetch and fast-forward the base branch from the validated git remote.
+ * Non-git modes keep the origin sync path unchanged.
+ */
+export function syncGitRemote(projectDir, repoConfig) {
+  const cfg = resolveRepoConfig(repoConfig);
+  const dir = resolveGitWorkDir(projectDir, cfg, 'sync from origin');
+  if (cfg.mode !== 'git') {
+    return syncBaseFromOrigin(dir, cfg.branch || 'main', 'origin');
+  }
+  const installed = ensureGitRemote(projectDir, cfg);
+  if (installed.projectDir !== dir) {
+    throw new GitRemoteError('WORKING_DIR_MISMATCH', 'sync directory does not match the resolved working directory');
+  }
+  return syncBaseFromOrigin(dir, cfg.branch || 'main', installed.remoteName);
 }
 
 /**
@@ -501,22 +710,33 @@ export function getOriginUrl(projectDir) {
  * @param {string} baseBranch
  * @returns {{ synced: boolean, reason: string, before?: string, after?: string }}
  */
-export function syncBaseFromOrigin(projectDir, baseBranch) {
-  if (!getOriginUrl(projectDir)) return { synced: false, reason: 'no_origin' };
+export function syncBaseFromOrigin(projectDir, baseBranch, remoteName = 'origin') {
+  let name;
+  let branch;
+  try {
+    name = validateRemoteName(remoteName || 'origin', { defaultIfEmpty: true });
+    branch = assertSafeRef(baseBranch);
+  } catch (err) {
+    log.warn('Sync-in skipped: unsafe ref', { code: err.code || 'INVALID_REF' });
+    return { synced: false, reason: 'invalid_ref' };
+  }
+  if (!getRemoteUrl(projectDir, name)) {
+    return { synced: false, reason: name === 'origin' ? 'no_origin' : 'no_remote' };
+  }
   const status = runGit(projectDir, ['status', '--porcelain']);
   if (status && status.trim().length > 0) {
     log.warn('Sync-in skipped: working tree dirty', { projectDir, baseBranch });
     return { synced: false, reason: 'dirty_tree' };
   }
   try {
-    runGit(projectDir, ['fetch', '--quiet', 'origin', baseBranch], 30000);
+    runGitHardened(projectDir, ['fetch', '--quiet', '--', name, branch], 30000);
   } catch (err) {
     log.warn('Sync-in skipped: fetch failed', { projectDir, error: err.message });
     return { synced: false, reason: 'fetch_failed' };
   }
   const before = runGit(projectDir, ['rev-parse', '--short', 'HEAD']).trim();
   try {
-    runGit(projectDir, ['merge', '--ff-only', `origin/${baseBranch}`]);
+    runGitHardened(projectDir, ['merge', '--ff-only', '--', `${name}/${branch}`]);
   } catch (err) {
     // Not fast-forwardable: the workspace has commits origin lacks (or vice
     // versa with divergence). That is exactly the drift promote/reconcile is
@@ -545,9 +765,14 @@ export function syncBaseFromOrigin(projectDir, baseBranch) {
 export function promoteToOrigin(projectDir, repoConfig) {
   const cfg = resolveRepoConfig(repoConfig);
   const branch = cfg.branch || 'main';
-  assertNotRuntimeTree(projectDir, 'promote');
+  try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'promote');
+  } catch (err) {
+    return { ok: false, reason: 'working_dir_rejected', branch, error: err.message };
+  }
+  if (!isSafeBranchRef(branch)) return { ok: false, reason: 'invalid_ref', branch: 'main' };
   if (!getOriginUrl(projectDir)) return { ok: false, reason: 'no_origin', branch };
-  try { runGit(projectDir, ['fetch', '--quiet', 'origin', branch], 30000); }
+  try { runGitHardened(projectDir, ['fetch', '--quiet', '--', 'origin', branch], 30000); }
   catch (err) { return { ok: false, reason: 'fetch_failed', branch, error: err.message }; }
   const local = runGit(projectDir, ['rev-parse', branch]).trim();
   const remote = runGit(projectDir, ['rev-parse', `origin/${branch}`]).trim();
@@ -562,7 +787,7 @@ export function promoteToOrigin(projectDir, repoConfig) {
         : `origin/${branch} and ${branch} have diverged; reconcile the workspace first (never forced)` };
   }
   try {
-    runGit(projectDir, ['push', 'origin', `${branch}:${branch}`], 60000);
+    runGitHardened(projectDir, ['push', '--', 'origin', `${branch}:${branch}`], 60000);
   } catch (err) {
     // Typical: origin's checked-out tree is dirty (updateInstead refuses).
     return { ok: false, reason: 'push_failed', branch, from: remote.slice(0, 8), to: local.slice(0, 8), error: err.message.split('\n').slice(-3).join(' | ') };
@@ -580,6 +805,7 @@ export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoC
   }
 
   try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'merge a campaign branch');
     // Report tracked modifications before checkout so callers know which
     // paths to clean up. Leave untracked file conflicts to Git's checkout.
     const dirty = String(runGit(projectDir, ['status', '--porcelain', '--untracked-files=no']) || '').trim();
@@ -630,6 +856,29 @@ export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoC
         return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushErr.message };
       }
     }
+    if (cfg.mode === 'git') {
+      const pushResult = pushGitRemote(projectDir, repoConfig, {
+        refs: [cfg.branch || 'main', branchName],
+        tags: true,
+      });
+      if (pushResult.skipped) {
+        log.info('Git push skipped', { branchName, reason: pushResult.reason });
+        return {
+          success: true,
+          mergeCommit,
+          currentSourceSha,
+          pushSkipped: true,
+          pushSkipReason: pushResult.reason,
+          push: pushResult,
+        };
+      }
+      if (!pushResult.pushed) {
+        log.error('Git push failed (merge already committed locally)', {
+          branchName, error: pushResult.error,
+        });
+        return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushResult.error };
+      }
+    }
     return { success: true, mergeCommit, currentSourceSha };
   } catch (err) {
     log.error('Failed to merge campaign branch', { branchName, error: err.message });
@@ -653,6 +902,7 @@ export function deleteCampaignBranch(projectDir, campaignId, repoConfig) {
   if (cfg.mode === 'none') return true;
   const branchName = campaignBranchName(campaignId);
   try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'delete a campaign branch');
     const current = getCurrentBranch(projectDir);
     if (current === branchName) {
       runGit(projectDir, ['checkout', cfg.branch || 'main']);
@@ -696,6 +946,11 @@ export function archiveCampaignBranch(projectDir, campaignId, repoConfig, stamp 
 
   if (cfg.mode === 'none') {
     return { success: true, skipped: true, reason: 'repoConfig.mode is "none"' };
+  }
+  try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'archive a campaign branch');
+  } catch (err) {
+    return { success: false, error: err.message };
   }
   if (!branchExists(projectDir, branchName)) {
     return { success: true, skipped: true, reason: `Branch ${branchName} does not exist` };
@@ -744,6 +999,11 @@ export function restoreCampaignBranch(projectDir, campaignId, archivedRef, repoC
 
   if (cfg.mode === 'none') {
     return { success: true, skipped: true, reason: 'repoConfig.mode is "none"' };
+  }
+  try {
+    projectDir = resolveGitWorkDir(projectDir, cfg, 'restore a campaign branch');
+  } catch (err) {
+    return { success: false, error: err.message };
   }
   if (!archivedRef) {
     return { success: false, error: 'No archived ref recorded for this campaign' };

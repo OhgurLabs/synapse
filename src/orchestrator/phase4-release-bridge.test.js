@@ -894,13 +894,11 @@ async function releaseFixture(t) {
   await fs.mkdir(target);
   await fs.writeFile(policyPath, JSON.stringify(testPolicy));
   const packageJson = { name: 'phase-four-gate-fixture', version: '1.0.0', type: 'module', private: true };
-  const lock = { name: packageJson.name, version: packageJson.version, lockfileVersion: 3, requires: true,
-    packages: { '': { name: packageJson.name, version: packageJson.version } } };
   const namedTests = 'import { test } from "node:test";\n' +
     RELEASE_TEST_NAMES.map((name) => 'test(' + JSON.stringify(name) + ', () => {});\n').join('');
   const fixtureContents = new Map([
     ['package.json', JSON.stringify(packageJson, null, 2) + '\n'],
-    ['package-lock.json', JSON.stringify(lock, null, 2) + '\n'],
+    ['pnpm-lock.yaml', "lockfileVersion: '9.0'\n"],
     [RELEASE_TEST_FILES[0], namedTests],
     [RELEASE_TEST_FILES[1], 'import { test } from "node:test";\ntest("Task scope", () => {});\n'],
     ['src/orchestrator.js', 'if (process.env.SYNAPSE_SMOKE_IMPORT !== "1" || !process.env.SYNAPSE_PROJECT_DIR) process.exit(1);\n'],
@@ -1104,15 +1102,15 @@ function makeVerifiedPacket(loopStore, destDir, runId, sha, opts = {}) {
   const prMode = Boolean(opts.projectId && opts.prId);
   const nodes = [{ nodeId: 'n_anchor', kind: 'anchor', anchorId: 'a1' }];
   const selectedAttempts = { n_anchor: 'att-1' };
-  const attempts = {};
+  const nodeAttempts = {};
   if (opts.extraArtifact) {
     const binRef = loopStore.writeArtifactBytes(opts.extraArtifact.path, opts.extraArtifact.bytes);
     nodes.push({ nodeId: 'n_bin', kind: 'agent', outputs: [{ path: opts.extraArtifact.path, storage: 'artifact' }] });
     selectedAttempts.n_bin = 'att-bin';
-    attempts['att-bin'] = {
-      attemptId: 'att-bin', nodeId: 'n_bin', status: 'succeeded',
+    nodeAttempts.n_bin = [{
+      attemptId: 'att-bin', nodeId: 'n_bin', status: 'succeeded', terminalStatus: 'succeeded', sessionId: 'sess-bin',
       outputs: [{ path: opts.extraArtifact.path, sha256: binRef.sha256, bytes: binRef.bytes }],
-    };
+    }];
   }
   const manifest = {
     loopId: 'loop-1',
@@ -1141,10 +1139,15 @@ function makeVerifiedPacket(loopStore, destDir, runId, sha, opts = {}) {
     checkerReview = {
       nodeId: 'n_check', attemptId: 'att-chk', disposition: 'approve',
       reviewedSourceSha: sha,
+      sessionId: 'sess-chk', agentInstanceId: 'inst-chk',
       agentId: opts.reviewerAgentId || 'rev-b',
       provider: opts.reviewerProvider || 'provider-b',
       report: { path: 'review.json', sha256: reviewRef.sha256, bytes: reviewRef.bytes },
     };
+    nodeAttempts.n_check = [{
+      attemptId: 'att-chk', nodeId: 'n_check', status: 'succeeded', terminalStatus: 'succeeded',
+      sessionId: 'sess-chk', agentId: opts.reviewerAgentId || 'rev-b', agentInstanceId: 'inst-chk',
+    }];
     approvalEvent = {
       eventId: opts.approvalEventId || ('appr_' + runId),
       runId,
@@ -1167,7 +1170,7 @@ function makeVerifiedPacket(loopStore, destDir, runId, sha, opts = {}) {
       verdict: 'passed',
       pin: { loopId: 'loop-1', loopVersion: 1, manifestHash, params: {} },
       selectedAttempts,
-      attempts,
+      nodeAttempts,
       provenance: {
         scope: opts.projectId ? { projectId: opts.projectId } : null,
         source: { postIntegrationHeadSha: sha, prId: opts.prId || null },
@@ -2635,7 +2638,14 @@ test('R6-3 (P1 #3 + P2 #5 + P2 #6): Snapshot verifier rejects missing selected-a
     provenance: { source: { postIntegrationHeadSha: headSha } },
     selectedAttempts: { builder: 'att-b1', anchor_n: 'att-a1', checker: 'att-c1' },
     // Deliberately omit outputs on att-b1 so attOut for 'out.txt' is MISSING!
-    nodeAttempts: { builder: [{ attemptId: 'att-b1', outputs: [] }] },
+    nodeAttempts: {
+      builder: [{ attemptId: 'att-b1', outputs: [] }],
+      checker: [{ attemptId: 'att-c1', sessionId: 'sess-c1', agentId: 'rev-r6', agentInstanceId: 'inst-c1' }],
+    },
+    _checkerReview: {
+      nodeId: 'checker', attemptId: 'att-c1', sessionId: 'sess-c1', agentId: 'rev-r6',
+      agentInstanceId: 'inst-c1', reviewedSourceSha: headSha, disposition: 'approve',
+    },
   };
   const manifestBuf = Buffer.from(JSON.stringify(manifestObj));
   const runBuf = Buffer.from(JSON.stringify(runObj));
@@ -2651,7 +2661,7 @@ test('R6-3 (P1 #3 + P2 #5 + P2 #6): Snapshot verifier rejects missing selected-a
     pr: {
       postIntegrationHeadSha: headSha, approvedSourceSha: headSha,
       review: {
-        nodeId: 'checker', attemptId: 'att-c1', reviewedSourceSha: headSha, disposition: 'approve',
+        nodeId: 'checker', attemptId: 'att-c1', sessionId: 'sess-c1', agentId: 'rev-r6', agentInstanceId: 'inst-c1', reviewedSourceSha: headSha, disposition: 'approve',
         report: { path: 'review.json', sha256: sha256Buffer(reviewBuf), bytes: reviewBuf.length },
       },
       approval: {

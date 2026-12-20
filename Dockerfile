@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:20-slim AS builder
+FROM node:24-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ \
@@ -8,21 +8,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN corepack enable && corepack prepare pnpm@10.34.10 --activate \
+    && pnpm install --frozen-lockfile --prod
 
 COPY src/ ./src/
 COPY docs/openapi.json ./docs/openapi.json
 COPY scripts/kill-orphans.sh ./scripts/kill-orphans.sh
 RUN find ./src -type f \( -name '*.test.js' -o -name '*.test.mjs' -o -name '*.test.cjs' -o -name '*.spec.js' \) -delete
 
-FROM node:20-slim AS runtime
+FROM node:24-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git tini \
     && rm -rf /var/lib/apt/lists/*
 
-# Rename node:20-slim's built-in UID/GID 1000 user so host bind mounts (1000:1000) match cleanly
+# Rename node:24-slim's built-in UID/GID 1000 user so host bind mounts (1000:1000) match cleanly
 RUN usermod -l synapse -d /home/synapse -m node \
     && groupmod -n synapse node \
     && mkdir -p /app /data /workspaces \

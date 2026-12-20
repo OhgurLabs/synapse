@@ -745,19 +745,22 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
 
     const toast = document.createElement('div');
     toast.className = `toast ${variant}`;
+    toast.setAttribute('role', 'status');
 
-    // Support HTML content if explicitly allowed
-    if (options.allowHtml) {
-      toast.innerHTML = message;
-    } else {
-      toast.textContent = message;
-    }
+    const text = document.createElement('span');
+    text.className = 'toast-text';
+    if (options.allowHtml) text.innerHTML = message;
+    else text.textContent = message;
 
-    // Click dismisses — stacked error toasts could previously only be
-    // waited out.
-    toast.style.cursor = 'pointer';
-    toast.title = 'Dismiss';
-    toast.addEventListener('click', () => toast.remove());
+    // Only the dismiss control is clickable. The toast body must not
+    // intercept taps on tabs and buttons underneath.
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'toast-dismiss';
+    dismiss.textContent = 'Dismiss';
+    dismiss.title = 'Dismiss';
+    dismiss.addEventListener('click', () => toast.remove());
+    toast.append(text, dismiss);
 
     toastContainer.appendChild(toast);
 

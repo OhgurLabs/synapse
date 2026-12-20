@@ -1,5 +1,8 @@
 // Project-local snapshot envelopes for campaign, task, and channel state.
-import { readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync,
+  openSync, readSync, closeSync,
+} from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertSafeProjectId } from './safe-id.js';
@@ -14,6 +17,12 @@ const STATE_FILES = [
 const PROJECT_METADATA = ['displayName', 'description', 'channels', 'defaultChannel', 'vision', 'visionHistory'];
 const SNAPSHOT_ID = /^snap_\d+_[a-f0-9]{8}$/;
 const TRANSCRIPT = /^channels\/[a-zA-Z0-9_-]{1,100}\/transcript\.jsonl$/;
+// Listing and pruning read only the envelope header (and, for legacy files, the keys that follow
+// `data`): a full snapshot is 170–200 MB in production and parsing every stored body to read four
+// header fields exhausted the V8 heap during a campaign resume.
+const EDGE_READ_BYTES = 1024 * 1024;
+const DATA_KEY_MARKER = '\n  "data": ';
+const DATA_END_MARKER = '\n  ]';
 
 function recoveryError(code, message, statusCode = 409) {
   return Object.assign(new Error(message), { code, statusCode });
@@ -93,6 +102,21 @@ function readText(path) {
   return assertRecoveryFile(path) ? readFileSync(path, 'utf8') : null;
 }
 
+/** The first (offset 0) or last (offset null) `bytes` of a regular project file, as UTF-8 text. */
+function readEdge(path, bytes, { tail = false } = {}) {
+  if (!assertRecoveryFile(path)) return null;
+  const size = lstatSync(path).size;
+  const length = Math.min(size, bytes);
+  const buf = Buffer.alloc(length);
+  const fd = openSync(path, 'r');
+  try {
+    readSync(fd, buf, 0, length, tail ? size - length : 0);
+    return buf.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function atomicWrite(path, content) {
   const tmp = path + '.tmp.' + randomUUID();
   try {
@@ -104,6 +128,30 @@ function atomicWrite(path, content) {
     }
     throw err;
   }
+}
+
+/** Sidecar holding the SHA-256 of a snapshot file's exact bytes, written with the snapshot. */
+const digestSidecar = (path) => `${path}.sha256`;
+
+/**
+ * Whether a snapshot file is intact, without parsing its body: the sidecar digest is compared against a
+ * streaming hash of the file (bounded memory). A file without a readable, matching sidecar is UNVERIFIED —
+ * legacy files and damaged files alike — and never enters a destructive retention decision.
+ */
+function fileDigestMatches(path, expected) {
+  if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) return false;
+  const hash = createHash('sha256');
+  const chunk = Buffer.alloc(1024 * 1024);
+  let fd;
+  try { fd = openSync(path, 'r'); } catch { return false; }
+  try {
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) break;
+      hash.update(chunk.subarray(0, n));
+    }
+  } catch { return false; } finally { closeSync(fd); }
+  return hash.digest('hex') === expected;
 }
 
 function parseObject(content) {
@@ -156,7 +204,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
         if (current?._loadFailed || !Array.isArray(current?.[entry.key])) {
           throw recoveryError('RECOVERY_BACKUP_FAILED', 'Project state could not be captured');
         }
-        content = JSON.stringify(current, null, 2);
+        content = JSON.stringify(current);
       } else {
         content = readText(join(projDir, path));
       }
@@ -177,9 +225,12 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
       snapshotId, projectId, createdAt: new Date().toISOString(), reason: reason || null, files: data.map(f => f.path),
     };
     if (evidence) metadata.pinned = true;
-    const envelope = { ...metadata, data, ...(absentFiles?.length ? { absentFiles } : {}), ...(evidence ? { evidence } : {}) };
+    // `data` is written last so that header-only readers never need the body.
+    const envelope = { ...metadata, ...(absentFiles?.length ? { absentFiles } : {}), ...(evidence ? { evidence } : {}), data };
     const path = join(snapDir, `${snapshotId}.json`);
     const serialized = JSON.stringify(envelope, null, 2) + '\n';
+    // The digest sidecar is written first: a snapshot is only ever accompanied by a digest of its exact bytes.
+    atomicWrite(digestSidecar(path), createHash('sha256').update(serialized).digest('hex') + '\n');
     atomicWrite(path, serialized);
     if (verify && readText(path) !== serialized) {
       throw recoveryError('RECOVERY_BACKUP_FAILED', 'Pre-restore snapshot failed read-back verification');
@@ -285,15 +336,48 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     return sha256 === evidenceHash(snapshot.data, snapshot.absentFiles ?? [], evidence);
   }
 
+  function assertEnvelopeIdentity(envelope, projectId, snapshotId) {
+    // `Date.parse` coerces arrays and numbers to a date: only a real ISO string is a usable creation time
+    // (the listing sorts on it).
+    if (envelope.projectId !== projectId || envelope.snapshotId !== snapshotId ||
+        typeof envelope.createdAt !== 'string' || !Number.isFinite(Date.parse(envelope.createdAt))) throw unsafeSnapshot();
+    return envelope;
+  }
+
   function readEnvelope(projectId, snapshotId) {
     if (typeof snapshotId !== 'string' || !SNAPSHOT_ID.test(snapshotId)) throw unsafeSnapshot();
     const raw = readText(join(snapshotsDir(projectId), `${snapshotId}.json`));
     if (raw === null) return null;
-    const envelope = parseObject(raw);
-    if (envelope.projectId !== projectId || envelope.snapshotId !== snapshotId ||
-        !Number.isFinite(Date.parse(envelope.createdAt))) throw unsafeSnapshot();
-    return envelope;
+    return assertEnvelopeIdentity(parseObject(raw), projectId, snapshotId);
   }
+
+  /**
+   * The envelope without its `data` body: metadata keys that precede `data`, merged with any keys
+   * that follow it (`absentFiles`, `evidence` in the pre-reorder layout). Never parses the body.
+   */
+  function readEnvelopeHeader(projectId, snapshotId) {
+    if (typeof snapshotId !== 'string' || !SNAPSHOT_ID.test(snapshotId)) throw unsafeSnapshot();
+    const path = join(snapshotsDir(projectId), `${snapshotId}.json`);
+    const head = readEdge(path, EDGE_READ_BYTES);
+    if (head === null) return null;
+    const cut = head.indexOf(DATA_KEY_MARKER);
+    // Header longer than the read window: fall back to the full read rather than guess.
+    if (cut === -1) return readEnvelope(projectId, snapshotId);
+    const header = parseObject(head.slice(0, cut).trimEnd().replace(/,$/, '') + '\n}');
+    const tail = readEdge(path, EDGE_READ_BYTES, { tail: true });
+    const afterData = tail.slice(tail.lastIndexOf(DATA_END_MARKER) + DATA_END_MARKER.length);
+    if (afterData.trim() !== '}' && !afterData.startsWith(',')) throw unsafeSnapshot();
+    const trailing = afterData.startsWith(',') ? parseObject('{' + afterData.slice(1)) : {};
+    if (trailing.data !== undefined) throw unsafeSnapshot();
+    return assertEnvelopeIdentity({ ...trailing, ...header }, projectId, snapshotId);
+  }
+
+  function readEnvelopeHeaderOrNull(projectId, snapshotId) {
+    try { return readEnvelopeHeader(projectId, snapshotId); } catch { return null; }
+  }
+
+  const snapshotSummary = ({ snapshotId, projectId, createdAt, reason, files, pinned }) =>
+    ({ snapshotId, projectId, createdAt, reason, files, ...(pinned ? { pinned } : {}) });
 
   function getSnapshot(projectId, snapshotId) {
     try {
@@ -308,9 +392,17 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     if (!directoryExists(snapDir)) return [];
     return readdirSync(snapDir)
       .filter(filename => filename.endsWith('.json'))
-      .map(filename => getSnapshot(projectId, filename.slice(0, -5)))
+      .map(filename => {
+        const snapshotId = filename.slice(0, -5);
+        // Per-file isolation: one damaged file (even a pinned one) is skipped, never aborts the listing.
+        try {
+          const header = readEnvelopeHeaderOrNull(projectId, snapshotId);
+          // Pinned evidence is only listed when its full body still verifies.
+          if (!header || (header.pinned && !hasVerifiedEvidence(readEnvelope(projectId, snapshotId)))) return null;
+          return snapshotSummary(header);
+        } catch { return null; }
+      })
       .filter(Boolean)
-      .map(({ snapshotId, projectId, createdAt, reason, files, pinned }) => ({ snapshotId, projectId, createdAt, reason, files, ...(pinned ? { pinned } : {}) }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
@@ -322,7 +414,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     const entries = new Map();
     if (snapshot) {
       const { files, data, createdAt, absentFiles = [] } = snapshot;
-      if (!Number.isFinite(Date.parse(createdAt)) || !Array.isArray(data) || !Array.isArray(absentFiles) ||
+      if (typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt)) || !Array.isArray(data) || !Array.isArray(absentFiles) ||
           !Array.isArray(files) || files.length !== data.length) throw unsafeSnapshot();
       for (const [i, entry] of data.entries()) {
         const { path, content } = entry ?? {};
@@ -428,15 +520,48 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
   }
 
   function deleteSnapshot(projectId, snapshotId) {
-    const snapshot = getSnapshot(projectId, snapshotId);
-    if (!snapshot || snapshot.pinned) return false;
-    try { unlinkSync(join(snapshotsDir(projectId), `${snapshotId}.json`)); return true; }
-    catch { return false; }
+    let header;
+    try { header = readEnvelopeHeaderOrNull(projectId, snapshotId); } catch { return false; }
+    if (!header || header.pinned) return false;
+    const path = join(snapshotsDir(projectId), `${snapshotId}.json`);
+    try { unlinkSync(path); } catch { return false; }
+    try { unlinkSync(digestSidecar(path)); } catch { /* no sidecar to remove */ }
+    return true;
   }
 
+  /**
+   * Intact (digest-verified) or not. `cache` is owned by ONE prune, keyed by file identity (size, mtime,
+   * inode), so a prune hashes each file at most once and never trusts a verdict from an earlier prune: a
+   * body or sidecar rewritten in place with the same size, inode and mtime is re-hashed on the next prune.
+   */
+  function isSnapshotIntact(projectId, snapshotId, cache) {
+    const path = join(snapshotsDir(projectId), `${snapshotId}.json`);
+    let stat;
+    try { stat = lstatSync(path); } catch { return false; }
+    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+    const identity = `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+    const cached = cache.get(path);
+    if (cached && cached.identity === identity) return cached.intact;
+    let intact = false;
+    try {
+      intact = fileDigestMatches(path, readText(digestSidecar(path))?.trim());
+    } catch { intact = false; }
+    cache.set(path, { identity, intact });
+    return intact;
+  }
+
+  /**
+   * Retention counts only intact, unpinned snapshots. An unverified or damaged file is neither a recovery
+   * point nor a retention slot: it is left in place (an operator decides) and can never evict a readable
+   * older backup. Never parses a snapshot body.
+   */
   function pruneSnapshots(projectId, maxCount = 10) {
     let deleted = 0;
-    for (const { snapshotId } of listSnapshots(projectId).filter(snapshot => !snapshot.pinned).slice(maxCount)) {
+    const intactCache = new Map();
+    const eligible = listSnapshots(projectId)
+      .filter(snapshot => !snapshot.pinned && isSnapshotIntact(projectId, snapshot.snapshotId, intactCache))
+      .slice(maxCount);
+    for (const { snapshotId } of eligible) {
       if (deleteSnapshot(projectId, snapshotId)) deleted++;
     }
     return deleted;

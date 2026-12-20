@@ -13,6 +13,9 @@ import {
   GIT_SHA_RE, SHA256_RE, canonicalJson, sha256Buffer, sha256Hex,
 } from './loop-store.js';
 import { LoopError, normalizeSafeRelativePath, selectRunAnchors, validateFinalProofBinding } from './loops.js';
+import {
+  AUTO_APPROVAL_POLICY_ID, AUTO_APPROVAL_PRINCIPAL, evaluateAutoApprovalPolicy,
+} from './auto-approval-policy.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 
@@ -98,6 +101,145 @@ export function computeAnchorSetSha256(anchors = []) {
  */
 export function computeRunAnchorSetSha256(run) {
   return computeAnchorSetSha256(selectRunAnchors(run));
+}
+
+/** The three digests an approval must carry, derived from the durable run in ANY phase (never from the UI summary). */
+export function deriveApprovalDigests(run) {
+  return {
+    approvedSourceSha: run?.provenance?.source?.postIntegrationHeadSha || null,
+    reviewSha256: run?._checkerReview?.report?.sha256 || null,
+    anchorSetSha256: run ? computeRunAnchorSetSha256(run) : null,
+  };
+}
+
+/**
+ * Project a durable run into the evidence bundle the auto-approval policy evaluates. Everything is
+ * read from the run record the engine wrote — nothing is caller-supplied. Used by the service at
+ * decision time and by the offline packet verifier to recompute eligibility.
+ */
+const recordedSession = (value) => typeof value === 'string' && value.length > 0 && value.trim() === value;
+
+/**
+ * Session-less failures that provably never reached a provider. The engine allocates an agent session and
+ * records the assignment right after the pinned-assignment check (loops.js agent dispatch), so exactly these
+ * failures are recorded WITHOUT a session and WITHOUT an assignment, by construction. They excuse an
+ * UNSUCCESSFUL, unselected attempt only: a selected attempt must have succeeded in a recorded session.
+ */
+const PRE_DISPATCH_ERROR_CODES = new Set(['NO_DISPATCH_ADAPTER', 'PIN_MISSING', 'PIN_VIOLATED']);
+
+/** True when an attempt is a documented pre-dispatch failure with consistent provenance (no session, no assignment, failed). */
+const isPreDispatchFailure = (attempt) => attempt?.terminalStatus === 'failed'
+  && !recordedSession(attempt.sessionId)
+  && attempt.assignment === undefined
+  && attempt.agentId === undefined
+  && PRE_DISPATCH_ERROR_CODES.has(attempt.errorCode);
+
+/**
+ * Hard invariant for every PR-mode approval (operator or policy) and every exported packet: the durable
+ * checker review is bound to its selected attempt (one recorded session, one instance); every implementing
+ * worker node has EXACTLY ONE selected attempt that SUCCEEDED in a recorded session; and no attempt of any
+ * worker node — selected or not — that RECORDED a session shares the checker's. Returns null when bound,
+ * else the code of the first defect found.
+ */
+export function validateCheckerSessionBinding(run, manifest) {
+  const review = run?._checkerReview;
+  const checkerNodeId = manifest?.evidence?.checkerNodeId;
+  const checkerAttemptId = run?.selectedAttempts?.[checkerNodeId];
+  const checkerAttempt = (run?.nodeAttempts?.[checkerNodeId] || []).find(a => a.attemptId === checkerAttemptId) || null;
+  const session = review?.sessionId;
+  if (!recordedSession(session)) return 'CHECKER_SESSION_MISSING';
+  if (!recordedSession(review.agentId)) return 'CHECKER_AGENT_ID_MISSING';
+  const instanceId = checkerAttempt?.assignment?.agentInstanceId ?? checkerAttempt?.agentInstanceId ?? null;
+  const checkerAgentId = checkerAttempt?.assignment?.agentId ?? checkerAttempt?.agentId ?? null;
+  if (
+    checkerAttempt?.sessionId !== session || !recordedSession(review.agentInstanceId) || instanceId !== review.agentInstanceId
+    || checkerAgentId !== review.agentId
+  ) {
+    return 'CHECKER_ATTEMPT_MISMATCH';
+  }
+  for (const node of (manifest?.nodes || []).filter(n => n.kind === 'agent')) {
+    const attempts = run?.nodeAttempts?.[node.nodeId] || [];
+    // The worker the run is presented as must exist, be the one and only selected attempt, and have SUCCEEDED:
+    // a failed selected worker, a missing one, or one that never recorded a status can never be approved by any
+    // principal, and no packet carrying it verifies — whatever error code its history carries.
+    const selectedId = run?.selectedAttempts?.[node.nodeId];
+    const selected = attempts.filter(a => a.attemptId === selectedId);
+    if (!recordedSession(selectedId) || selected.length !== 1) return 'WORKER_NOT_SELECTED';
+    if (selected[0].terminalStatus !== 'succeeded') return 'WORKER_NOT_SUCCEEDED';
+    // A worker that SUCCEEDED without a recorded session has unprovable provenance: no principal, operator
+    // included, may approve it, and no packet carrying it verifies.
+    if (!recordedSession(selected[0].sessionId)) return 'WORKER_SESSION_MISSING';
+    for (const attempt of attempts) {
+      if (attempt.terminalStatus === 'succeeded' && !recordedSession(attempt.sessionId)) return 'WORKER_SESSION_MISSING';
+      if (attempt.sessionId === session) return 'CHECKER_NOT_FRESH';
+    }
+  }
+  return null;
+}
+
+/**
+ * The complete history the POLICY needs on top of the binding: every attempt of every implementing worker
+ * node recorded a session. Only an UNSUCCESSFUL, unselected attempt that is a documented pre-dispatch
+ * failure with consistent provenance may lack one: any other attempt without a session cannot prove it did
+ * not share the checker's context, so the policy holds (a human operator may still decide — the selected
+ * worker itself is refused for everyone above).
+ */
+function validateWorkerSessionHistory(run, manifest) {
+  for (const node of (manifest?.nodes || []).filter(n => n.kind === 'agent')) {
+    for (const attempt of (run?.nodeAttempts?.[node.nodeId] || [])) {
+      if (recordedSession(attempt.sessionId) || isPreDispatchFailure(attempt)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The locked digests of a run: any supplied approval digest must equal the run's, or nothing is written. */
+export function assertApprovalDigestsMatch(run, { approvedSourceSha = null, reviewSha256 = null, anchorSetSha256 = null }) {
+  const locked = deriveApprovalDigests(run);
+  if (reviewSha256 != null && (!locked.reviewSha256 || reviewSha256 !== locked.reviewSha256)) {
+    throw new LoopError('REVIEW_DIGEST_MISMATCH', 'Approval reviewSha256 does not match checker review report digest', { statusCode: 409 });
+  }
+  if (anchorSetSha256 != null && anchorSetSha256 !== locked.anchorSetSha256) {
+    throw new LoopError('ANCHOR_DIGEST_MISMATCH', 'Approval anchorSetSha256 does not match run anchor set digest', { statusCode: 409 });
+  }
+}
+
+export function projectRunApprovalEvidence(run, manifest) {
+  const review = run?._checkerReview || null;
+  const anchors = selectRunAnchors(run);
+  const agentNodes = (manifest?.nodes ?? []).filter(node => node.kind === 'agent');
+  const sessionBinding = validateCheckerSessionBinding(run, manifest)
+    ?? (validateWorkerSessionHistory(run, manifest) ? null : 'WORKER_SESSION_MISSING');
+  const workerAttempts = agentNodes.map(node => {
+    const attemptId = run?.selectedAttempts?.[node.nodeId];
+    return run?.nodeAttempts?.[node.nodeId]?.find(a => a.attemptId === attemptId) || null;
+  });
+  const id = (attempt, key) => attempt?.assignment?.[key] ?? attempt?.[key] ?? null;
+  return {
+    // The engine's verification verdict: every selected anchor passed. The checker is a separate precondition.
+    verdict: anchors.length > 0 && anchors.every(a => a.outcome === 'passed') ? 'passed' : 'failed',
+    finalSha: run?.provenance?.source?.postIntegrationHeadSha || null,
+    requiredAnchors: (manifest?.anchors ?? []).map(a => a.anchorId),
+    anchors: anchors.map(a => ({ anchorId: a.anchorId, outcome: a.outcome, boundSha: a.subjectSha })),
+    // The canonical digest over the same selected anchors; the packet verifier recomputes it.
+    anchorSetSha256: run ? computeAnchorSetSha256(anchors) : null,
+    checker: review && {
+      agentId: review.agentId ?? null,
+      instanceId: review.agentInstanceId ?? null,
+      verdict: review.disposition === 'approve' ? 'passed' : 'failed',
+      boundSha: review.reviewedSourceSha ?? null,
+      reportSha256: review.report?.sha256 ?? null,
+      // Fresh = bound to the selected checker attempt, in a recorded session no worker attempt shares.
+      freshContext: sessionBinding === null,
+    },
+    // null when the checker/worker session history is complete; otherwise the defect code (holds the policy).
+    sessionBinding,
+    workerAgentIds: workerAttempts.map(a => id(a, 'agentId')),
+    workerInstanceIds: workerAttempts.map(a => id(a, 'agentInstanceId')),
+    // Workerless is proven only by the pinned manifest declaring zero implementing (agent) nodes.
+    workerlessGraph: agentNodes.length === 0,
+  };
 }
 
 function collectFilesStrictNoSymlinks(rootDir) {
@@ -317,7 +459,8 @@ function assembleEvidencePacket({ run, manifest, approvalEvent, writeFile, readA
       approval: {
         eventId: approvalEvent.eventId,
         principalId: approvalEvent.principalId,
-        principalKind: 'operator',
+        principalKind: approvalEvent.principalKind || 'operator',
+        ...(approvalEvent.policy ? { policy: approvalEvent.policy } : {}),
         approvedAt: approvalEvent.approvedAt,
         approvedSourceSha: approvalEvent.approvedSourceSha,
         reviewSha256: approvalEvent.reviewSha256,
@@ -382,9 +525,20 @@ export async function approveLoopRun({
   reviewSha256,
   anchorSetSha256,
   approvalEventId = null,
+  // Policy approvals (auto-approval-policy.js) are recorded as principalKind 'policy' with their audit.
+  principalKind = 'operator',
+  policyAudit = null,
+  // Policy only: re-decides the grant on current state inside the already-held repository lock, before any write.
+  revalidateUnderLock = null,
 }) {
   if (!principalId || typeof principalId !== 'string') {
     throw new LoopError('OPERATOR_REQUIRED', 'Authenticated operator principalId is required', { statusCode: 403 });
+  }
+  // Policy verification and operator consent are different principals. The policy principal is valid only
+  // with a policy audit and kind; an operator approval may never be recorded under it.
+  const isPolicyApproval = principalKind === 'policy';
+  if (isPolicyApproval ? (principalId !== AUTO_APPROVAL_PRINCIPAL || !policyAudit) : (principalId === AUTO_APPROVAL_PRINCIPAL || policyAudit)) {
+    throw new LoopError('PRINCIPAL_MISMATCH', 'Approval principal and principalKind disagree', { statusCode: 403 });
   }
   const initialRun = loopStore.getRun(runId);
   if (!initialRun) throw new LoopError('RUN_NOT_FOUND', `Run "${runId}" not found`, { statusCode: 404 });
@@ -408,50 +562,102 @@ export async function approveLoopRun({
     const run = loopStore.getRun(runId);
     const source = run.provenance?.source;
     const review = run._checkerReview;
-    const projectId = manifest.scope?.projectId || 'default';
+    // PR reads and writes are bound to the AUTHORIZED EXECUTION scope (the project the run executes in), which
+    // is where the engine filed the PR — for a parent Loop executed in a sub-project that is the sub-project.
+    const scope = run.provenance?.scope;
+    const projectId = (scope !== undefined && scope !== null ? scope?.projectId : manifest.scope?.projectId) || 'default';
 
-    // Validate digests up front against run's selected checker & anchors
+    const prMode = manifest.evidence?.mode === 'pr';
     const designatedCheckerId = manifest.evidence?.checkerNodeId;
-    if (
-      manifest.evidence?.mode === 'pr'
-      && (!review || review.nodeId !== designatedCheckerId || review.attemptId !== run.selectedAttempts?.[designatedCheckerId])
-    ) {
+    if (prMode && (!review || review.nodeId !== designatedCheckerId || review.attemptId !== run.selectedAttempts?.[designatedCheckerId])) {
       throw new LoopError('PR_EVIDENCE_INCOMPLETE', 'Designated checker review missing or mismatched', { statusCode: 409 });
     }
-    const expectedReviewSha = review?.report?.sha256 || null;
-    // PR2: identical selected-anchor set (and digest) to the one shown in the UI approval summary.
-    const expectedAnchorSetSha = computeRunAnchorSetSha256(run);
-
-    if (!expectedReviewSha || reviewSha256 !== expectedReviewSha) {
-      throw new LoopError('REVIEW_DIGEST_MISMATCH', 'Approval reviewSha256 does not match checker review report digest', { statusCode: 409 });
+    // The checker review must be bound to its selected attempt in a session no worker attempt shares.
+    const sessionBinding = prMode ? validateCheckerSessionBinding(run, manifest) : null;
+    if (sessionBinding) {
+      throw new LoopError(sessionBinding, `Checker review is not bound to a recorded fresh session (${sessionBinding})`, { statusCode: 409 });
     }
-    if (anchorSetSha256 !== expectedAnchorSetSha) {
-      throw new LoopError('ANCHOR_DIGEST_MISMATCH', 'Approval anchorSetSha256 does not match run anchor set digest', { statusCode: 409 });
+    // The P1 #11 comment above overstates what the caller checked: protection, write permission, PR eligibility
+    // and the policy were all evaluated BEFORE this lock was taken. A new grant (no durable event yet) is
+    // re-decided here on current state; a grant that already holds its durable event only resumes, and its
+    // digests are re-verified below.
+    if (isPolicyApproval && typeof revalidateUnderLock === 'function' && !loopStore.getLatestApprovalForRun(runId)) {
+      const decision = revalidateUnderLock(run);
+      if (!decision?.autoApproved) {
+        throw new LoopError(
+          decision?.code || 'POLICY_TRIGGER_ERROR', `Policy approval held under lock: ${decision?.detail || 'the grant is no longer permitted'}`,
+          { statusCode: 409, details: { policyHold: decision?.code || 'POLICY_TRIGGER_ERROR' } },
+        );
+      }
+      policyAudit = decision.audit;
+    }
+
+    // The durable approval this request may replay: the exact event it names, or (in finalizing or after a
+    // completed finalization) the run's latest event. A new approval has none — in awaiting_approval, or in
+    // finalizing when the crash struck before the event was recorded (a client-chosen eventId then names the
+    // event this request creates, with every digest explicit).
+    const finalized = run.phase === 'terminal' && run.verdict === 'passed';
+    const replayMismatch = (detail) => new LoopError(
+      'APPROVAL_REPLAY_MISMATCH', `Approval replay conflict: ${detail}`, { statusCode: 409 },
+    );
+    let replay = null;
+    if (run.phase === 'finalizing' || finalized) {
+      // The run's own durable approval is resolved independently of the requested ID: once an event exists it
+      // is the ONLY approval this run can replay, whoever asks and whatever ID they name.
+      replay = loopStore.getLatestApprovalForRun(runId);
+      if (approvalEventId && replay && approvalEventId !== replay.eventId) {
+        throw replayMismatch(`approval event "${approvalEventId}" is not the durable approval event "${replay.eventId}" of this run`);
+      }
+    }
+    if (!replay && approvalEventId) {
+      const named = loopStore.getApprovalEvent(approvalEventId);
+      if (named) replay = named;
+      else if (finalized) throw replayMismatch(`approval event "${approvalEventId}" does not exist`);
+    }
+    if (replay && (
+      replay.runId !== runId || replay.principalId !== principalId || replay.principalKind !== principalKind
+      || (approvalEventId !== null && replay.eventId !== approvalEventId)
+    )) {
+      throw replayMismatch(`approval event "${replay.eventId}" belongs to a different run, principal or principal kind`);
+    }
+
+    // A NEW approval carries all three digests explicitly. Omitted digests are derived only from a durable
+    // approval this request matches; any supplied digest that disagrees with it is refused before any write.
+    const resolveDigest = (label, value, syntax) => {
+      if (value == null) {
+        if (replay) return replay[label];
+        throw new LoopError('INVALID_APPROVAL_PAYLOAD', `A new approval requires explicit ${label}`, { statusCode: 400 });
+      }
+      if (typeof value !== 'string' || !syntax.test(value)) {
+        throw new LoopError('INVALID_APPROVAL_PAYLOAD', `${label} is not a valid hex digest`, { statusCode: 400 });
+      }
+      if (replay && replay[label] !== value) throw replayMismatch(`supplied ${label} differs from durable approval event "${replay.eventId}"`);
+      return value;
+    };
+    approvedSourceSha = resolveDigest('approvedSourceSha', approvedSourceSha, GIT_SHA_RE);
+    reviewSha256 = resolveDigest('reviewSha256', reviewSha256, SHA256_RE);
+    anchorSetSha256 = resolveDigest('anchorSetSha256', anchorSetSha256, SHA256_RE);
+
+    // Locked digests: the approval must carry exactly the run's selected checker review and anchor set.
+    assertApprovalDigestsMatch(run, { approvedSourceSha, reviewSha256, anchorSetSha256 });
+    if (!review?.report?.sha256) {
+      throw new LoopError('REVIEW_DIGEST_MISMATCH', 'Approval reviewSha256 does not match checker review report digest', { statusCode: 409 });
     }
 
     // Idempotent replay when already finalized
-    if (run.phase === 'terminal' && run.verdict === 'passed') {
-      const existingApproval = loopStore.getLatestApprovalForRun(runId);
-      if (
-        existingApproval
-        && existingApproval.runId === runId
-        && existingApproval.approvedSourceSha === approvedSourceSha
-        && existingApproval.reviewSha256 === reviewSha256
-        && existingApproval.anchorSetSha256 === anchorSetSha256
-      ) {
-        const intent = loopStore.getFinalizationIntent(runId, existingApproval.eventId);
-        if (intent && intent.status === 'completed') {
-          return {
-            alreadyFinalized: true,
-            run,
-            approval: existingApproval,
-            packetDir: intent.packetDir,
-            evidencePacketSha256: intent.evidencePacketSha256,
-            checksumManifestSha256: intent.checksumManifestSha256,
-          };
-        }
+    if (finalized) {
+      const intent = replay && loopStore.getFinalizationIntent(runId, replay.eventId);
+      if (intent && intent.status === 'completed') {
+        return {
+          alreadyFinalized: true,
+          run,
+          approval: replay,
+          packetDir: intent.packetDir,
+          evidencePacketSha256: intent.evidencePacketSha256,
+          checksumManifestSha256: intent.checksumManifestSha256,
+        };
       }
-      throw new LoopError('APPROVAL_REPLAY_MISMATCH', 'Run already finalized with different approval parameters', { statusCode: 409 });
+      throw replayMismatch('run already finalized with different approval parameters');
     }
 
     // P1 #11: Allow resuming cleanly from BOTH 'awaiting_approval' AND interrupted 'finalizing'!
@@ -459,10 +665,27 @@ export async function approveLoopRun({
       throw new LoopError('RUN_NOT_AWAITING_APPROVAL', `Run "${runId}" is in phase "${run.phase}", not "awaiting_approval" or "finalizing"`, { statusCode: 409 });
     }
 
-    // Live Git HEAD re-read under lock
+    // An operator approval may never follow a successful policy grant (the packet verifier refuses it). When
+    // a crash struck after the run's audit was saved but before any event was recorded, refuse the operator
+    // BEFORE any mutation (run state, PR, event): that event could never export, and it would block the
+    // policy's own recovery. Checked ahead of the live-ref check so a conflicting principal with a bad base
+    // SHA gets its 409 without turning a finalizing policy run terminal.
+    if (!isPolicyApproval && !replay && run._approvalPolicy?.policy === AUTO_APPROVAL_POLICY_ID) {
+      throw replayMismatch('an operator approval cannot follow the successful policy grant recorded on the run; the policy principal must recover it');
+    }
+
+    // Live Git HEAD re-read under lock. Only ACTUAL ref movement mutates the run: a supplied digest that
+    // merely disagrees with an unmoved ref is a bad request and changes nothing.
     if (projectDir && source?.sourceRef) {
       const liveHead = runGit(projectDir, ['rev-parse', source.sourceRef]);
-      if (liveHead !== source.postIntegrationHeadSha || liveHead !== approvedSourceSha) {
+      if (liveHead === source.postIntegrationHeadSha && approvedSourceSha !== liveHead) {
+        throw new LoopError(
+          'APPROVED_SHA_MISMATCH',
+          `approvedSourceSha "${approvedSourceSha}" is not the run's source ref "${source.sourceRef}" at ${liveHead}`,
+          { statusCode: 409 }
+        );
+      }
+      if (liveHead !== source.postIntegrationHeadSha) {
         if (prStore && source.prId) {
           try { prStore.invalidateApprovalOnShaChange(projectId, source.prId, liveHead); } catch {}
         }
@@ -486,43 +709,21 @@ export async function approveLoopRun({
     // (With a live repo the check above already proved liveHead === postIntegrationHeadSha === approvedSourceSha.)
     validateFinalProofBinding(run, { finalSha: source?.postIntegrationHeadSha ?? null, manifest });
 
-    // P1 #11: Validate approvalEventId reuse matches exact (runId, principalId, approvedSourceSha, reviewSha256, anchorSetSha256)!
-    let approval = null;
-    if (approvalEventId) {
-      const existing = loopStore.getApprovalEvent(approvalEventId);
-      if (existing) {
-        if (
-          existing.runId !== runId
-          || existing.principalId !== principalId
-          || existing.approvedSourceSha !== approvedSourceSha
-          || existing.reviewSha256 !== reviewSha256
-          || existing.anchorSetSha256 !== anchorSetSha256
-        ) {
-          throw new LoopError('APPROVAL_REPLAY_MISMATCH', `Approval event "${approvalEventId}" belongs to a different run/principal/SHA/digest`, { statusCode: 409 });
-        }
-        approval = existing;
-      }
-    } else if (run.phase === 'finalizing') {
-      // Resume interrupted finalization using existing recorded approval for this run if it matches
-      const prior = loopStore.getLatestApprovalForRun(runId);
-      if (
-        prior
-        && prior.runId === runId
-        && prior.principalId === principalId
-        && prior.approvedSourceSha === approvedSourceSha
-        && prior.reviewSha256 === reviewSha256
-        && prior.anchorSetSha256 === anchorSetSha256
-      ) {
-        approval = prior;
-      }
+    // A replayed policy approval must re-carry the audit the run already durably holds (same decidedAt):
+    // the run audit and the exported packet can never disagree about when the policy decided.
+    if (replay && isPolicyApproval && canonicalJson(run._approvalPolicy) !== canonicalJson(policyAudit)) {
+      throw replayMismatch('the policy decision differs from the durable approval audit');
     }
+    let approval = replay;
 
     // Atomically claim 'finalizing' BEFORE writing approval/PR events so a concurrent cancelRun fails closed.
+    //   A replay keeps the durable audit untouched.
     loopStore.updateRunAtomic(runId, (r) => {
       if (r.phase !== 'awaiting_approval' && r.phase !== 'finalizing') {
         throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be approved/finalized from phase "${r.phase}"`, { statusCode: 409 });
       }
       r.phase = 'finalizing';
+      if (policyAudit && !replay) r._approvalPolicy = policyAudit;
       return r;
     });
 
@@ -531,7 +732,7 @@ export async function approveLoopRun({
         ...(approvalEventId ? { eventId: approvalEventId } : {}),
         runId,
         principalId,
-        principalKind: 'operator',
+        principalKind,
         approvedSourceSha,
         reviewSha256,
         anchorSetSha256,
@@ -549,7 +750,7 @@ export async function approveLoopRun({
       loopStore,
       run: loopStore.getRun(runId),
       manifest,
-      approvalEvent: approval,
+      approvalEvent: policyAudit && !approval.policy ? { ...approval, policy: policyAudit } : approval,
       projectDir,
       archivePrivatePaths,
     });
@@ -605,6 +806,44 @@ export async function approveLoopRun({
       const packetTag = `packet=${exported.evidencePacketSha256}`;
       const approvalTag = `approval=${approval.eventId}`;
 
+      // A policy decision verifies evidence; it is NOT operator consent. It never writes a review, an
+      // operator action, or an approval on the PR: a human still has to approve before any merge quorum.
+      if (isPolicyApproval) {
+        loopStore.upsertFinalizationIntent({
+          runId,
+          approvalEventId: approval.eventId,
+          approvedSourceSha,
+          evidencePacketSha256: exported.evidencePacketSha256,
+          checksumManifestSha256: exported.checksumManifestSha256,
+          packetDir: exported.packetDir,
+          status: 'completed',
+        });
+        const finalRun = loopStore.updateRunAtomic(runId, (r) => {
+          if (r.phase !== 'finalizing') {
+            throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be finalized from phase "${r.phase}"`, { statusCode: 409 });
+          }
+          r.phase = 'terminal';
+          r.verdict = 'passed';
+          r.reasonCode = null;
+          r.provenance.endedAt = new Date().toISOString();
+          r._evidence = {
+            packetDir: exported.packetDir,
+            evidencePacketSha256: exported.evidencePacketSha256,
+            checksumManifestSha256: exported.checksumManifestSha256,
+            approvalEventId: approval.eventId,
+          };
+          return r;
+        });
+        return {
+          alreadyFinalized: false,
+          run: finalRun,
+          approval,
+          packetDir: exported.packetDir,
+          evidencePacketSha256: exported.evidencePacketSha256,
+          checksumManifestSha256: exported.checksumManifestSha256,
+        };
+      }
+
       const prAfterProof = prStore.getPR(projectId, source.prId);
       const hasReview = Array.isArray(prAfterProof?.reviews) && prAfterProof.reviews.some(
         r => r.reviewer === principalId
@@ -619,7 +858,7 @@ export async function approveLoopRun({
         prStore.addReview(projectId, source.prId, {
           reviewer: principalId,
           status: 'approved',
-          summary: `Operator approved Loop ${run.pin.loopId}@v${run.pin.loopVersion} (${runId}) at ${approvedSourceSha} ${packetTag} ${approvalTag}`,
+          summary: `Operator ${principalId} approved Loop ${run.pin.loopId}@v${run.pin.loopVersion} (${runId}) at ${approvedSourceSha} ${packetTag} ${approvalTag}`,
           approvedSourceSha,
           loopRunId: runId,
           evidencePacketSha256: exported.evidencePacketSha256,
@@ -881,6 +1120,16 @@ export function verifyEvidencePacketSnapshot({ memberBuffers, sumsBytes }, { arc
       if (runRecord.selectedAttempts?.[manifest.evidence.checkerNodeId] !== pr.review?.attemptId) {
         errors.push(`PR review attemptId "${pr.review?.attemptId}" != selected attempt for "${manifest.evidence.checkerNodeId}"`);
       }
+      // The packet review IS the durable review, which is bound to the selected checker attempt in a session
+      // no worker attempt (selected or not) shares.
+      const sessionBinding = validateCheckerSessionBinding(runRecord, manifest);
+      if (sessionBinding) errors.push(`Checker review is not bound to a recorded fresh session (${sessionBinding})`);
+      const durableReview = runRecord._checkerReview || {};
+      for (const field of ['sessionId', 'agentId', 'agentInstanceId', 'reviewedSourceSha', 'disposition']) {
+        if (pr.review?.[field] !== durableReview[field]) {
+          errors.push(`PR review ${field} ("${pr.review?.[field]}") differs from the durable checker review ("${durableReview[field]}")`);
+        }
+      }
       const shas = [
         ['postIntegrationHeadSha', pr.postIntegrationHeadSha],
         ['approvedSourceSha', pr.approvedSourceSha],
@@ -899,7 +1148,52 @@ export function verifyEvidencePacketSnapshot({ memberBuffers, sumsBytes }, { arc
         if (a.subjectSha !== refSha) errors.push(`Anchor "${a.anchorId}" subjectSha (${a.subjectSha}) != approvedSourceSha (${refSha})`);
       }
       if (pr.review?.disposition !== 'approve') errors.push(`Checker disposition must be "approve", got "${pr.review?.disposition}"`);
-      if (pr.approval?.principalKind !== 'operator') errors.push(`Approval principalKind must be "operator", got "${pr.approval?.principalKind}"`);
+      if (!['operator', 'policy'].includes(pr.approval?.principalKind)) errors.push(`Approval principalKind must be "operator" or "policy", got "${pr.approval?.principalKind}"`);
+      // Identity is validated in BOTH directions: an operator approval never rides on the reserved policy
+      // principal or carries a policy audit, and a policy approval never hides behind an operator identity.
+      if (pr.approval?.principalKind === 'operator') {
+        if (pr.approval.principalId === AUTO_APPROVAL_PRINCIPAL) errors.push('Operator approval must not be recorded under the reserved policy principal');
+        if (pr.approval.policy !== undefined && pr.approval.policy !== null) errors.push('Operator approval must not carry a policy audit');
+      }
+      // The approval is reconciled with the run's own policy record: an operator approval may follow a
+      // recorded policy HOLD, but never a successful policy grant, and a policy approval must BE the run's audit.
+      const runPolicy = runRecord._approvalPolicy || null;
+      if (pr.approval?.principalKind === 'operator' && runPolicy?.policy === AUTO_APPROVAL_POLICY_ID) {
+        errors.push('Operator approval contradicts the successful policy grant recorded on the run');
+      }
+      if (pr.approval?.principalKind === 'policy' && canonicalJson(runPolicy) !== canonicalJson(pr.approval.policy)) {
+        errors.push('Policy approval audit differs from the policy audit recorded on the run (loop-run.json _approvalPolicy)');
+      }
+      // A policy approval is only valid with its audit record, bound to the same final SHA.
+      if (pr.approval?.principalKind === 'policy') {
+        const policy = pr.approval.policy;
+        if (policy?.policy !== AUTO_APPROVAL_POLICY_ID) errors.push('Policy approval must carry its auto-approval policy audit record');
+        if (policy?.finalSha !== refSha) errors.push(`Policy audit finalSha (${policy?.finalSha}) != approvedSourceSha (${refSha})`);
+        if (policy?.checker?.agentId !== pr.review?.agentId) errors.push('Policy audit checker differs from the PR review checker');
+        if (pr.approval.principalId !== AUTO_APPROVAL_PRINCIPAL) errors.push('Policy approval must be recorded under the policy principal');
+        else if (policy?.policy === AUTO_APPROVAL_POLICY_ID) {
+          // Eligibility is recomputed here from the pinned manifest and the selected attempts — a consistent
+          // packet cannot claim a class, an opt-in, a report, a worker set or an anchor set it does not carry.
+          // The decision time is trusted only through the canonical equality with the run's audit above.
+          const decidedAt = new Date(policy.decidedAt);
+          const decision = evaluateAutoApprovalPolicy({
+            autoApproveRequested: manifest.approval?.autoApproveOnEvidence === true,
+            blastClass: manifest.approval?.blastClass,
+            evidence: projectRunApprovalEvidence(runRecord, manifest),
+            ...(Number.isFinite(decidedAt.getTime()) ? { now: decidedAt } : {}),
+          });
+          if (!decision.autoApproved) {
+            errors.push(`Policy approval is not eligible under the pinned manifest and selected attempts (${decision.code}: ${decision.detail})`);
+          } else if (canonicalJson(decision.audit) !== canonicalJson(policy)) {
+            errors.push('Policy audit does not match the eligibility recomputed from the packet (report, workers or anchors differ)');
+          }
+          if (policy.checker?.reportSha256 !== pr.review?.report?.sha256) errors.push('Policy audit report digest differs from the PR review report');
+          if (policy.anchorSetSha256 !== pr.approval?.anchorSetSha256) errors.push('Policy audit anchorSetSha256 differs from the approval anchorSetSha256');
+        }
+      }
+      for (const digest of [pr.approval?.reviewSha256, pr.approval?.anchorSetSha256]) {
+        if (!SHA256_RE.test(String(digest || ''))) errors.push(`Approval digest is not a SHA-256 hex string: "${digest}"`);
+      }
       const reportOk = checkFileRef(pr.review?.report, 'pr.review.report');
       if (pr.review?.report?.sha256 !== pr.approval?.reviewSha256) {
         errors.push(`Approval reviewSha256 (${pr.approval?.reviewSha256}) != review report sha256 (${pr.review?.report?.sha256})`);

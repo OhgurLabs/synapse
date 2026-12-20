@@ -342,6 +342,7 @@ export class ExportJobQueue {
    */
   close() {
     if (this.db) {
+      try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
       this.db.close();
       log.info('ExportJobQueue closed');
     }

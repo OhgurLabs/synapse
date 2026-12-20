@@ -288,7 +288,12 @@ export class McpConnectionManager {
       if (
         serverConfig.transport === 'stdio' &&
         Array.isArray(serverConfig.args) &&
-        serverConfig.args.some(a => typeof a === 'string' && a.includes('server-filesystem'))
+        (
+          serverConfig.id === 'filesystem' ||
+          serverConfig.args.some(a => typeof a === 'string' && (
+            a.includes('native-vault-fs.mjs') || a.includes('server-filesystem')
+          ))
+        )
       ) {
         const rootIdx = serverConfig.args.length - 1;
         const root = serverConfig.args[rootIdx];

@@ -89,7 +89,10 @@ function percentiles(values) {
 }
 
 export function summarizeChatLatency(projectId, now = Date.now()) {
-  const recent = samples.filter(sample => sample.at >= now - WINDOW_MS && (!projectId || sample.projectId === projectId));
+  const allow = Array.isArray(projectId) ? new Set(projectId) : null;
+  const recent = samples.filter(sample => sample.at >= now - WINDOW_MS && (
+    allow ? allow.has(sample.projectId) : (!projectId || sample.projectId === projectId)
+  ));
   const summarize = local => {
     const group = recent.filter(sample => sample.local === local);
     return {

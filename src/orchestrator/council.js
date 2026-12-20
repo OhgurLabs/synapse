@@ -24,6 +24,7 @@ import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { resolveAgentPoolKey } from './execution-contract.js';
 import { assertGeminiTransport, loadRoutingPolicy } from '../agents/routing-policy.js';
 import { sha256Text } from './council-store.js';
+import { principalAllowsProject } from './policy.js';
 
 const log = createLogger('council');
 
@@ -331,8 +332,8 @@ export function createCouncilService({
 
   function assertProjectScope(identity, projectId) {
     if (!projectId) throw new CouncilError('PROJECT_REQUIRED', 'projectId is required', { statusCode: 400 });
-    if (identity?.scopedProjectId && identity.scopedProjectId !== projectId) {
-      throw new CouncilError('FORBIDDEN', `Token scoped to "${identity.scopedProjectId}" cannot access project "${projectId}"`, { statusCode: 403 });
+    if (identity && !principalAllowsProject(identity, projectId)) {
+      throw new CouncilError('FORBIDDEN', `Token cannot access project "${projectId}"`, { statusCode: 403 });
     }
     if (stateManager && !stateManager.getProject(projectId)) {
       throw new CouncilError('PROJECT_NOT_FOUND', `Project "${projectId}" not found`, { statusCode: 404 });

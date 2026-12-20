@@ -44,8 +44,11 @@
   .pace-badge.pace-ok { background: color-mix(in srgb, var(--success) 15%, transparent); color: var(--success); }
   .pace-badge.pace-blocked { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
   .pace-badge.pace-unlimited { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
-  .settings-select { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); border-radius: 4px; padding: 4px 6px; font-size: 13px; }
+  .settings-select { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); border-radius: 4px; padding: 4px 6px; font-size: 13px; max-width: 100%; }
   .settings-select:focus { outline: none; border-color: var(--accent); }
+  .settings-tz-select { width: 100%; max-width: 28rem; }
+  .settings-inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; min-width: 0; max-width: 100%; }
+  .settings-inline-form .pace-input { flex: 1 1 10rem; min-width: 0; max-width: 100%; }
 
   /* Per-project Repository config sub-row in the Projects settings panel. */
   .repo-config-row td { background: var(--surface-2); border-bottom: 1px solid var(--surface-3); padding: 12px 14px; }
@@ -59,20 +62,57 @@
   .repo-field-label { font-size: 11px; color: var(--text-dim); display: inline-flex; align-items: center; gap: 6px; }
   .repo-input { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); border-radius: 4px; padding: 4px 8px; font-size: 13px; font-family: monospace; width: 200px; }
   .repo-input:focus { outline: none; border-color: var(--accent); }
+  .repo-remote-input,
+  .repo-working-dir-input {
+    width: 100%;
+    max-width: 520px;
+    min-width: 0;
+    box-sizing: border-box;
+    flex: 1 1 280px;
+  }
+  .repo-working-dir-hint {
+    display: block;
+    width: 100%;
+    flex-basis: 100%;
+    margin: 8px 0 0;
+    clear: both;
+  }
   .repo-save-btn { background: var(--surface-3); border: 1px solid var(--border); color: var(--text-soft); padding: 4px 12px; border-radius: 4px; font-size: 11px; cursor: pointer; margin-left: auto; }
   .repo-save-btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
   .repo-autoinit { margin: 0; }
 
+  @media (max-width: 768px) {
+    .repo-config-detail { align-items: stretch; }
+    .repo-remote-label,
+    .repo-remote-name-label,
+    .repo-working-dir-label { flex: 1 1 100%; }
+    .repo-remote-input,
+    .repo-working-dir-input {
+      width: 100%;
+      max-width: none;
+      min-width: 0;
+      box-sizing: border-box;
+      flex: 1 1 100%;
+    }
+  }
+
   .settings-tabs {
     display: flex;
     flex-wrap: nowrap;
+    justify-content: flex-start;
     gap: 2px;
     border-bottom: 1px solid var(--border);
     padding: 0 16px;
+    padding-inline: 12px;
+    scroll-padding-inline: 12px;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: thin;
     flex: 0 0 auto;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   .settings-tab {
     flex: 0 0 auto;
@@ -1100,6 +1140,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    max-width: min(400px, calc(100vw - 24px));
     pointer-events: none;
   }
   .toast {
@@ -1107,12 +1148,33 @@
     border: 1px solid var(--border-strong);
     border-radius: 6px;
     padding: 12px 16px;
-    min-width: 250px;
-    max-width: 400px;
+    min-width: 0;
+    max-width: min(400px, calc(100vw - 24px));
     font-size: 13px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-    pointer-events: auto;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    pointer-events: none;
     animation: toast-slide-in 0.3s ease-out;
+  }
+  .toast-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    pointer-events: none;
+  }
+  .toast-dismiss {
+    pointer-events: auto;
+    flex: 0 0 auto;
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--border-strong);
+    color: inherit;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
   }
   .toast.success {
     border-left: 3px solid var(--accent);
@@ -1526,36 +1588,75 @@
     margin: 0;
   }
   #modal-settings .settings-tabs {
+    justify-content: flex-start;
     overflow-x: auto;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    padding-inline: 12px;
+    scroll-padding-inline: 12px;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-x;
   }
-  #settings-panel-projects .settings-pace-table,
-  #settings-panel-providers .settings-pace-table,
-  #settings-panel-escalation .settings-pace-table {
+  #modal-settings #settings-panel,
+  #modal-settings .modal {
+    width: 100%;
+    max-width: 100%;
+  }
+  #modal-settings .settings-body,
+  #modal-settings .settings-tab-panel {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+  #modal-settings .settings-pace-table {
     display: block;
     width: 100%;
-    overflow-x: auto;
+    max-width: 100%;
   }
-  #settings-panel-projects .settings-pace-table thead,
-  #settings-panel-providers .settings-pace-table thead,
-  #settings-panel-escalation .settings-pace-table thead { display: none; }
-  #settings-panel-projects .settings-pace-table tbody,
-  #settings-panel-providers .settings-pace-table tbody,
-  #settings-panel-escalation .settings-pace-table tbody,
-  #settings-panel-projects .settings-pace-table tr,
-  #settings-panel-providers .settings-pace-table tr,
-  #settings-panel-escalation .settings-pace-table tr,
-  #settings-panel-projects .settings-pace-table td,
-  #settings-panel-providers .settings-pace-table td,
-  #settings-panel-escalation .settings-pace-table td {
+  #modal-settings .settings-pace-table thead { display: none; }
+  #modal-settings .settings-pace-table tbody,
+  #modal-settings .settings-pace-table tr,
+  #modal-settings .settings-pace-table td {
     display: block;
     width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
   }
-  #settings-panel-projects .settings-pace-table tr,
-  #settings-panel-providers .settings-pace-table tr,
-  #settings-panel-escalation .settings-pace-table tr {
+  #modal-settings .settings-pace-table tr {
     padding: 8px 0;
     border-bottom: 1px solid var(--border);
+  }
+  #modal-settings .settings-pace-table td .pace-save-btn,
+  #modal-settings .settings-pace-table td .pace-input,
+  #modal-settings .settings-pace-table td select,
+  #modal-settings .settings-tz-select {
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  #modal-settings .settings-pace-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    margin-bottom: 4px;
+    color: var(--text);
+  }
+  #modal-settings .settings-inline-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #modal-settings .settings-inline-form > * {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  #modal-settings .settings-inline-form > .pace-input,
+  #modal-settings .settings-inline-form > input,
+  #modal-settings .settings-inline-form > select,
+  #modal-settings #apikey-name {
+    flex: 0 0 auto;
+    height: auto;
   }
 }

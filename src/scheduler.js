@@ -434,16 +434,24 @@ export function createSchedulerLoop(deps) {
       stateManager?.providerQuotas?.tickAutoClaims?.();
       const isAdmitted = (id, now) => stateManager?.isProjectAdmittedForAutonomousWork?.(id, now) !== false;
       const due = scheduleManager.getDueSchedules();
-      for (const { projectId, schedule } of due) {
-        try {
-          if (isAdmitted(projectId)) await fireSchedule(projectId, schedule);
-        } catch (err) {
-          log.error('Schedule fire error', { projectId, scheduleId: schedule.id, error: err.message });
+      const draining = deps.drainController?.isDraining?.() === true;
+      if (draining) {
+        log.info('Drain mode: skipping new scheduled tasks, campaigns, and loop occurrences', {
+          dueSchedules: due.length,
+        });
+      } else {
+        for (const { projectId, schedule } of due) {
+          try {
+            if (isAdmitted(projectId)) await fireSchedule(projectId, schedule);
+          } catch (err) {
+            log.error('Schedule fire error', { projectId, scheduleId: schedule.id, error: err.message });
+          }
         }
       }
 
-      // Phase 2A (Sol P1 #12): Drain cancel-prior targets, claim occurrences, and dispatch FIFO queued runs
-      if (deps.loopStore) {
+      // Phase 2A (Sol P1 #12): Drain cancel-prior targets, claim occurrences, and dispatch FIFO queued runs.
+      // While draining, already-running loop runs finish on their own; do not claim new occurrences.
+      if (deps.loopStore && !draining) {
         try {
           sweepStrandedRunningRuns({ loopStore: deps.loopStore, loopEngine: deps.loopEngine || null, isAdmitted });
         } catch (sweepErr) {
