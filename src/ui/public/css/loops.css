@@ -1,26 +1,4 @@
-/* Top-level Projects / Loops peer tabs in sidebar (Phase 2B) */
-.sidebar-nav-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px 10px 6px;
-  border-bottom: 1px solid var(--border, #2a2f3a);
-}
-.sidebar-nav-tab {
-  flex: 1;
-  background: transparent;
-  color: var(--text-muted, #9aa4b2);
-  border: 1px solid var(--border, #2a2f3a);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.sidebar-nav-tab.active {
-  background: var(--accent-bg, rgba(88, 166, 255, 0.16));
-  color: var(--text-strong);
-  border-color: var(--accent, #58a6ff);
-}
+/* Sidebar nav tabs (.sidebar-nav-tabs / .sidebar-nav-tab) live in sidebar.css. */
 .sidebar-project-sub {
   padding-left: 16px;
   font-size: 12px;
@@ -135,6 +113,21 @@
   }
   .loops-toolbar h2 { font-size: 16px; }
   .loops-controls select { flex: 1 1 8rem; }
+  /* Cards reflow into full-width columns instead of clipping (audit P1-06):
+     every column can shrink, and each section starts at the same left edge. */
+  .loops-detail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    gap: 12px;
+    width: 100%;
+  }
+  .loops-detail > *,
+  .loops-form-grid,
+  .loops-form-grid label {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .loops-actions .loops-btn { min-height: 44px; }
 }
 .loops-card {
   background: var(--surface-1);
@@ -223,16 +216,32 @@
   background: rgba(139, 148, 158, 0.18);
   color: var(--text-strong);
 }
-.verdict-passed { background: rgba(46, 160, 67, 0.25); color: #3fb950; }
-body[data-theme='light'] .verdict-passed {
-  background: #dcfce7;
-  color: #14532d;
+.verdict-passed { background: var(--success-bg); color: var(--success); }
+.verdict-completed_unverified { background: var(--info-bg); color: var(--info); }
+.verdict-awaiting_approval { background: var(--warning-bg); color: var(--warning); }
+.verdict-flagged { background: var(--warning-bg); color: var(--warning); }
+.verdict-failed { background: var(--danger-bg); color: var(--danger-text); }
+.verdict-cancelled { background: var(--surface-3); color: var(--text-muted); }
+
+/* Empty state: title, one sentence, and the publish recipe behind a disclosure. */
+.loops-card--empty strong { color: var(--text-strong); font-size: 14px; }
+.loops-card--empty p { margin: 6px 0 0; font-size: 13px; color: var(--text-soft); }
+.loops-card-help { margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+.loops-card-help summary { cursor: pointer; color: var(--accent); font-weight: 600; min-height: 32px; display: flex; align-items: center; }
+.loops-card-help p { margin: 6px 0 0; }
+
+/* A rejected Save & Arm: rendered from state at the top of the detail card so
+   a list refresh cannot wipe it (audit P1-07). */
+.loop-notice {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border-left: 3px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
-.verdict-completed_unverified { background: rgba(88, 166, 255, 0.2); color: #58a6ff; }
-.verdict-awaiting_approval { background: rgba(210, 153, 34, 0.25); color: #d29922; }
-.verdict-flagged { background: rgba(210, 153, 34, 0.28); color: #e3b341; }
-.verdict-failed { background: rgba(248, 81, 73, 0.25); color: #f85149; }
-.verdict-cancelled { background: rgba(139, 148, 158, 0.22); color: #8b949e; }
 .loops-notice {
   display: flex;
   align-items: flex-start;
@@ -290,7 +299,7 @@ body[data-theme='light'] .verdict-passed {
 .loops-form-grid input, .loops-form-grid select, .loops-controls select {
   background: var(--surface-2);
   color: var(--text);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--outline);
   border-radius: 5px;
   padding: 5px 7px;
   font-size: 12px;
@@ -320,7 +329,7 @@ body[data-theme='light'] .verdict-passed {
 .loops-btn-primary {
   background: var(--primary);
   border-color: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
   font-weight: 600;
 }
 .loops-pre {
@@ -339,3 +348,47 @@ body[data-theme='light'] .verdict-passed {
 .loop-reason { font-size: 10px; color: var(--danger-text); }
 .loop-verified-yes { color: var(--success-text); }
 .loop-verified-no { color: var(--danger-text); }
+
+/* Loading shell: painted synchronously on view entry so #loops-view is never
+   a blank canvas while /api/loops resolves. */
+.loops-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.loops-skeleton-line {
+  display: block;
+  height: 12px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  min-width: 0;
+  max-width: 100%;
+}
+.loops-skeleton-line--title {
+  width: 55%;
+  height: 16px;
+  background: var(--surface-hover);
+}
+.loops-skeleton-line--short {
+  width: 35%;
+}
+
+/* Retryable load failure card. */
+.loops-card--error {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+.loops-card--error strong {
+  display: block;
+  font-size: 14px;
+  color: var(--danger-text);
+}
+.loops-card--error p {
+  margin: 6px 0 10px;
+  font-size: 13px;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}

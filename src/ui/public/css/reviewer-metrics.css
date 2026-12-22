@@ -82,17 +82,17 @@
 }
 
 .reviewer-overturned {
-  color: #f59e0b !important;
+  color: var(--warning) !important;
 }
 
 .reviewer-accuracy.excellent {
-  color: #22c55e !important;
+  color: var(--success) !important;
 }
 
 .reviewer-accuracy.good {
-  color: #eab308 !important;
+  color: var(--warning) !important;
 }
 
 .reviewer-accuracy.poor {
-  color: #ef4444 !important;
+  color: var(--danger) !important;
 }

@@ -313,6 +313,9 @@ export class PrStore {
       loopManaged = false,
       loopId = null,
       verificationProof = null,
+      headSha = null,
+      commits = null,
+      filesChanged = 0,
     } = input;
 
     if (!projectId || !sourceBranch || !targetBranch || !author) {
@@ -341,8 +344,9 @@ export class PrStore {
       ...(loopId ? { loopId } : {}),
       reviewers: [],
       reviews: [],
-      commits: [],
-      filesChanged: 0,
+      commits: Array.isArray(commits) ? [...commits] : [],
+      filesChanged: Number.isFinite(filesChanged) ? filesChanged : 0,
+      ...(headSha ? { headSha } : {}),
       guardrailResults: {
         commitGuard: 'not-run',
         runtimeGuardrails: 'not-run',
@@ -617,23 +621,38 @@ export class PrStore {
     const pr = this.getPR(projectId, prId);
     if (!pr) throw new Error(`invalidateApprovalOnShaChange: PR ${prId} not found`);
     if (pr.status === 'merged' || pr.status === 'closed') return pr;
-    pr.headSha = newHeadSha || pr.headSha || null;
-    const changed = this._applyShaApprovalInvalidation(pr, newHeadSha);
+    const prevHeadSha = pr.headSha || null;
+    const nextHeadSha = newHeadSha || prevHeadSha;
+    const headChanged = Boolean(nextHeadSha && nextHeadSha !== prevHeadSha);
+    pr.headSha = nextHeadSha;
+    const changed = this._applyShaApprovalInvalidation(pr, newHeadSha) || headChanged;
     if (changed) {
       pr.updatedAt = new Date().toISOString();
       const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
       if (!ok) throw new Error(`invalidateApprovalOnShaChange: atomic write failed for ${pr.id}`);
       this._upsertIndexEntry(projectId, pr);
+      if (headChanged) {
+        this._emit('pr:updated', { ...pr, prevHeadSha, newHeadSha: nextHeadSha, headChanged: true });
+      }
     }
     return pr;
   }
 
-  recordCommit(projectId, prId, commitSha) {
+  recordCommit(projectId, prId, commitSha, opts = {}) {
     const pr = this.getPR(projectId, prId);
     if (!pr) throw new Error(`recordCommit: PR ${prId} not found`);
     if (pr.status === 'merged' || pr.status === 'closed') return pr; // terminal — ignore
 
+    const prevHeadSha = pr.headSha || null;
     pr.commits.push(commitSha);
+    if (Number.isFinite(opts?.filesChanged)) {
+      pr.filesChanged = opts?.exactFilesChanged
+        ? opts.filesChanged
+        : Math.max(Number(pr.filesChanged) || 0, opts.filesChanged);
+    }
+    if (opts?.taskId && Array.isArray(pr.taskIds) && !pr.taskIds.includes(opts.taskId)) {
+      pr.taskIds.push(opts.taskId);
+    }
     pr.updatedAt = new Date().toISOString();
 
     pr.headSha = commitSha;
@@ -643,6 +662,8 @@ export class PrStore {
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
     if (!ok) throw new Error(`recordCommit: atomic write failed for ${pr.id}`);
     this._upsertIndexEntry(projectId, pr);
+    const headChanged = Boolean(commitSha && commitSha !== prevHeadSha);
+    this._emit('pr:updated', { ...pr, prevHeadSha, newHeadSha: commitSha, headChanged });
     return pr;
   }
 

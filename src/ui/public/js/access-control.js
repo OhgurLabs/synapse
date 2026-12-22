@@ -69,18 +69,40 @@ function fmtTime(value) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
+function forbiddenNotice(container) {
+  const notice = el('div', { class: 'settings-forbidden', role: 'status' });
+  notice.append(
+    el('strong', { text: 'Access Control is for administrators' }),
+    el('span', { text: 'Your role can view and run work, but cannot manage users, roles or API keys. Ask an administrator for a change.' }),
+  );
+  container.replaceChildren(notice);
+}
+
+// Same admin test the server applies: the master credential is user
+// 'default'; everyone else needs the admin role. Unknown → ask the server.
+const sessionIsNonAdmin = () => {
+  const auth = window.SynapseAuth;
+  return !!auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin';
+};
+
 export function renderAccessControl(container, revealed) {
   if (!container) return;
+  // A known non-admin gets one plain sentence and no request at all.
+  if (sessionIsNonAdmin()) { forbiddenNotice(container); return; }
   container.replaceChildren(el('div', { class: 'settings-loading', text: 'Loading access control…' }));
   load(container, revealed).catch(err => {
+    // An identity the server refuses gets the same sentence instead of a wall
+    // of "Forbidden" rows. /api/users is requested first so this is one 403.
+    if (err.status === 403) { forbiddenNotice(container); return; }
     container.replaceChildren(el('div', { class: 'ac-error', text: err.message || 'Failed to load access control' }));
   });
 }
 
 async function load(container, revealed) {
-  const [permRes, userRes, keyRes, projectRes] = await Promise.all([
+  const userRes = await authFetch('/api/users');
+  if (!userRes.ok) await readJson(userRes); // throws with .status (403 → forbidden notice)
+  const [permRes, keyRes, projectRes] = await Promise.all([
     authFetch('/api/access/permissions'),
-    authFetch('/api/users'),
     authFetch('/api/api-keys'),
     authFetch('/api/projects'),
   ]);

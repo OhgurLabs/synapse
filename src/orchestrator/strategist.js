@@ -3,6 +3,7 @@
  * Drives campaigns through: active → milestone decomposition → task creation → milestone completion.
  */
 import { createLogger } from '../logger.js';
+import { gateWaitsAfterWork } from '../campaigns.js';
 import { filterEligibleAgentEntries, isAgentEligibleNow } from './agent-availability.js';
 import { parseStructuredJson } from './structured-json.js';
 import { ingestCampaignPerformance } from '../closeout-pipeline.js';
@@ -38,6 +39,222 @@ export function persistStrategistCooldown(agentId, reason, phaseLabel, setAgentC
       error: err?.message || String(err),
     });
     return false;
+  }
+}
+
+/** Brain-tier planners outrank grok so Codex decomposes before a grok architect. */
+function strategistProvider(agent) {
+  return String(agent?.provider || '').toLowerCase();
+}
+
+/**
+ * Order strategist planner candidates. Architects first, and among them
+ * brain-tier providers (codex, claude/anthropic, glm, antigravity) before grok.
+ * Every architect of a tier is ranked before the next tier — not only the
+ * first match per provider — so a later Codex still precedes Grok after the
+ * first Codex is filtered off-roster. Role + provider only — never agent id.
+ * Pure and exported for direct testing.
+ */
+export function orderStrategistArchitects(entries, { isLocal = isLocalInference } = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const nonGov = list.filter(([, agent]) => agent?.role !== 'governor');
+  const pool = nonGov.length > 0 ? nonGov : list.slice();
+  const out = [];
+  const seen = new Set();
+  const pushFrom = (pred) => {
+    for (const entry of pool) {
+      const [id, agent] = entry;
+      if (seen.has(id) || !pred(id, agent)) continue;
+      seen.add(id);
+      out.push(entry);
+    }
+  };
+  const architectProvider = (provider) => (_id, agent) => agent?.role === 'architect' && strategistProvider(agent) === provider;
+  pushFrom(architectProvider('codex'));
+  pushFrom((_id, agent) => agent?.role === 'architect' && (strategistProvider(agent) === 'claude' || strategistProvider(agent) === 'anthropic'));
+  pushFrom(architectProvider('glm'));
+  pushFrom(architectProvider('antigravity'));
+  pushFrom(architectProvider('grok'));
+  pushFrom(architectProvider('gemini'));
+  pushFrom((_id, agent) => agent?.role === 'architect' && isLocal(agent));
+  pushFrom((_id, agent) => agent?.role === 'architect');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'codex');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'claude' || strategistProvider(agent) === 'anthropic');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'glm');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'antigravity');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'gemini');
+  pushFrom((_id, agent) => strategistProvider(agent) === 'grok');
+  pushFrom(() => true);
+  for (const entry of pool) {
+    const [id] = entry;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * A missing key is the legacy no-key task. An explicit null, or any other
+ * supplied non-string, is malformed and rejected — not treated as omitted.
+ */
+function milestoneTaskKey(def) {
+  if (!def || typeof def !== 'object' || !Object.prototype.hasOwnProperty.call(def, 'key')) {
+    return { key: null, invalid: false };
+  }
+  if (def.key == null || typeof def.key !== 'string' || !def.key.trim()) return { key: null, invalid: true };
+  return { key: def.key.trim(), invalid: false };
+}
+
+/**
+ * Validate sibling keys and dependsOn edges before any task is created.
+ * Self-references are stripped. Duplicate keys, unknown refs, a supplied
+ * non-string key, a supplied dependsOn that is not an array of non-empty
+ * strings, and cycles fail cleanly with no partial graph. Omitted key and
+ * omitted dependsOn stay the legacy no-edge case. Explicit null is malformed.
+ */
+export function validateMilestoneTaskGraph(taskDefs) {
+  const defs = (Array.isArray(taskDefs) ? taskDefs : []).map((def, index) => {
+    if (typeof def === 'string') {
+      return { title: def, description: def, key: null, dependsOn: [], index, strippedSelf: [], keyInvalid: false, depsSupplied: false };
+    }
+    const parsedKey = milestoneTaskKey(def);
+    const depsSupplied = Boolean(def && typeof def === 'object' && Object.prototype.hasOwnProperty.call(def, 'dependsOn'));
+    return {
+      ...(def && typeof def === 'object' ? def : {}),
+      title: def?.title,
+      description: def?.description || def?.title,
+      doneCriteria: def?.doneCriteria || null,
+      requireApproval: def?.requireApproval === true,
+      key: parsedKey.key,
+      keyInvalid: parsedKey.invalid,
+      dependsOn: depsSupplied ? def.dependsOn : [],
+      depsSupplied,
+      index,
+      strippedSelf: [],
+    };
+  });
+  const errors = [];
+  for (const def of defs) {
+    if (def.keyInvalid) {
+      errors.push({ type: 'invalid_key', key: def.key, index: def.index });
+    }
+    if (!def.depsSupplied) {
+      def.dependsOn = [];
+      continue;
+    }
+    if (!Array.isArray(def.dependsOn)) {
+      errors.push({ type: 'invalid_depends_on', key: def.key, index: def.index });
+      def.dependsOn = [];
+      continue;
+    }
+    const cleaned = [];
+    for (const dep of def.dependsOn) {
+      if (typeof dep !== 'string' || !dep.trim()) {
+        errors.push({ type: 'invalid_depends_on', key: def.key, index: def.index, ref: dep });
+        continue;
+      }
+      const ref = dep.trim();
+      if (def.key && ref === def.key) {
+        def.strippedSelf.push(ref);
+        continue;
+      }
+      if (!cleaned.includes(ref)) cleaned.push(ref);
+    }
+    def.dependsOn = cleaned;
+  }
+  const seen = new Map();
+  for (const def of defs) {
+    if (!def.key) continue;
+    if (seen.has(def.key)) errors.push({ type: 'duplicate_key', key: def.key, index: def.index });
+    else seen.set(def.key, def);
+  }
+  const keys = new Set(seen.keys());
+  for (const def of defs) {
+    for (const ref of def.dependsOn) {
+      if (!keys.has(ref)) errors.push({ type: 'unknown_ref', key: def.key, ref, index: def.index });
+    }
+  }
+  const hard = errors.filter(err => err.type !== 'self_ref');
+  if (hard.length > 0) return { ok: false, errors: hard, defs, order: [] };
+
+  const color = new Map();
+  let cyclePath = null;
+  const visit = (key, stack) => {
+    if (!key || !seen.has(key)) return;
+    const state = color.get(key) || 0;
+    if (state === 1) {
+      cyclePath = [...stack, key];
+      return;
+    }
+    if (state === 2) return;
+    color.set(key, 1);
+    for (const dep of seen.get(key).dependsOn) {
+      visit(dep, [...stack, key]);
+      if (cyclePath) return;
+    }
+    color.set(key, 2);
+  };
+  for (const key of keys) {
+    visit(key, []);
+    if (cyclePath) break;
+  }
+  if (cyclePath) {
+    return { ok: false, errors: [{ type: 'cycle', path: cyclePath }], defs, order: [] };
+  }
+
+  const indeg = new Map();
+  const dependents = new Map();
+  for (const def of defs) {
+    const id = def.key || `__anon_${def.index}`;
+    indeg.set(id, def.dependsOn.length);
+    for (const dep of def.dependsOn) {
+      if (!dependents.has(dep)) dependents.set(dep, []);
+      dependents.get(dep).push(id);
+    }
+  }
+  const byId = new Map(defs.map(def => [def.key || `__anon_${def.index}`, def]));
+  const ready = defs.filter(def => def.dependsOn.length === 0);
+  const order = [];
+  const queued = new Set(ready.map(def => def.key || `__anon_${def.index}`));
+  while (ready.length > 0) {
+    const def = ready.shift();
+    order.push(def);
+    const id = def.key || `__anon_${def.index}`;
+    for (const childId of dependents.get(id) || []) {
+      indeg.set(childId, indeg.get(childId) - 1);
+      if (indeg.get(childId) === 0 && !queued.has(childId)) {
+        queued.add(childId);
+        ready.push(byId.get(childId));
+      }
+    }
+  }
+  if (order.length !== defs.length) {
+    return { ok: false, errors: [{ type: 'cycle', path: [] }], defs, order: [] };
+  }
+  return {
+    ok: true,
+    errors: [],
+    defs,
+    order,
+    strippedSelf: defs.flatMap(def => def.strippedSelf.map(ref => ({ key: def.key, ref }))),
+  };
+}
+
+/**
+ * Cancel one planner request. Never calls agent.stop(): that SIGTERMs every
+ * active child and SIGKILLs the live set after grace, including siblings and
+ * children started during the grace window.
+ */
+export function abortPlannerRequest(controller, pending, reason, agent = null) {
+  try {
+    if (controller && !controller.signal.aborted) controller.abort(reason);
+  } catch (err) {
+    log.warn('Could not abort planner signal', { agent: agent?.name, error: err.message });
+  }
+  try { pending?.abort?.(); }
+  catch (err) {
+    log.warn('Could not abort planner promise', { agent: agent?.name, error: err.message });
   }
 }
 
@@ -182,51 +399,31 @@ export function createStrategistSystem(deps) {
   /** Ordered architect/planner candidates for strategist work. */
   function orderedArchitectEntries() {
     const entries = filterEligibleAgentEntries(agents, { isAgentCoolingDown, circuitBreaker });
-    const out = [];
-    const seen = new Set();
-    const pushFirst = (pred) => {
-      for (const entry of entries) {
-        const [id, a] = entry;
-        if (seen.has(id)) continue;
-        if (!pred(id, a)) continue;
-        seen.add(id);
-        out.push(entry);
-        return;
-      }
-    };
-    // Strategist preference: architect-role first (never governors), across active
-    // cloud providers (antigravity/claude/grok/codex/gemini), then local architects,
-    // then non-governor fallbacks. By role+provider only — never by agent id.
-    const nonGov = entries.filter(([, a]) => a.role !== 'governor');
-    const pool = nonGov.length > 0 ? nonGov : entries;
-    const pushFrom = (pred) => {
-      for (const entry of pool) {
-        const [id, a] = entry;
-        if (seen.has(id)) continue;
-        if (!pred(id, a)) continue;
-        seen.add(id);
-        out.push(entry);
-        return;
-      }
-    };
-    pushFrom((_id, a) => a.role === 'architect' && (a.provider === 'antigravity' || a.provider === 'claude'));
-    pushFrom((_id, a) => a.role === 'architect' && a.provider === 'grok');
-    pushFrom((_id, a) => a.role === 'architect' && a.provider === 'codex');
-    pushFrom((_id, a) => a.role === 'architect' && a.provider === 'gemini');
-    pushFrom((_id, a) => a.role === 'architect' && isLocalInference(a));
-    pushFrom((_id, a) => a.role === 'architect');
-    pushFrom((_id, a) => a.provider === 'antigravity' || a.provider === 'grok');
-    pushFrom((_id, a) => a.provider === 'gemini');
-    pushFrom((_id, a) => a.provider === 'codex');
-    pushFrom((_id, a) => a.provider === 'claude');
-    pushFrom(() => true);
-    for (const entry of pool) {
-      const [id] = entry;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out.push(entry);
-    }
-    return out;
+    return orderStrategistArchitects(entries);
+  }
+
+  /**
+   * Abort only the timed-out planner request. agent.stop() signals every
+   * live child and, after grace, the live set again — concurrent calls and
+   * a child started during grace must survive. The request AbortSignal and
+   * that promise's own abort handle are the only killers.
+   */
+  function abortPlannerChild(controller, pending, agent, reason) {
+    abortPlannerRequest(controller, pending, reason, agent);
+  }
+
+  function sendPlanner(agent, prompt, projectId) {
+    const controller = new AbortController();
+    const pending = agent.send(prompt, workingDir(projectId), {
+      maxTurns: config.campaigns.decomposeMaxTurns,
+      signal: controller.signal,
+    });
+    return withTimeout(
+      pending,
+      config.campaigns.decomposeTimeoutMs,
+      agent.name,
+      (error) => abortPlannerChild(controller, pending, agent, error),
+    );
   }
 
   /** Pick the current best architect (single-choice helper used by legacy call sites). */
@@ -345,11 +542,7 @@ export function createStrategistSystem(deps) {
         thinkingAgents.add(thinkingKey);
       }
       try {
-        const rawResponse = await withTimeout(
-          architect.send(prompt, workingDir(projectId), { maxTurns: config.campaigns.decomposeMaxTurns }),
-          config.campaigns.decomposeTimeoutMs,
-          architect.name
-        );
+        const rawResponse = await sendPlanner(architect, prompt, projectId);
         if (isProjectHeld(stateManager.getProject?.(projectId))) return null;
         // Normalize ResponseObject → string. handleStrategistRateLimit +
         // responseValidator below both expect string content; passing an
@@ -645,6 +838,18 @@ export function createStrategistSystem(deps) {
       }
 
       if (campaignManager.isMilestoneComplete(projectId, campaignId, activeMilestone.id, taskManager)) {
+        // An after-work gate is decided once its work is complete, not before it starts: it waits
+        // here for the operator (or the evidence policy) instead of completing the milestone.
+        if (gateWaitsAfterWork(activeMilestone, milestoneTasks)) {
+          const reapproval = activeMilestone.approvalState === 'approved';
+          const reason = reapproval
+            ? `Work changed after approval: "${activeMilestone.title}" awaits a fresh decision`
+            : `Work complete: "${activeMilestone.title}" awaits approval`;
+          campaignManager.requestApproval(projectId, campaignId, activeMilestone.id, reason, 'system');
+          addMessage(projectId, channelId, 'System', reason, 'system');
+          broadcastToChannel(projectId, channelId, { type: 'campaign_milestone_awaiting_approval', campaignId, milestoneId: activeMilestone.id });
+          continue;
+        }
         campaignManager.updateMilestoneStatus(projectId, campaignId, activeMilestone.id, 'completed',
           `All ${progress.total} tasks completed`);
         addMessage(projectId, channelId, 'System',
@@ -1206,6 +1411,8 @@ export function createStrategistSystem(deps) {
     if (!campaign) return;
     const milestone = campaign.milestones.find(m => m.id === milestoneId);
     if (!milestone) return;
+    // A milestone that ships with its tasks (a project template) is never decomposed.
+    if (milestone.tasksDeclared === true) return;
     decomposingMilestones.add(milestoneId);
     try {
 
@@ -1269,9 +1476,11 @@ export function createStrategistSystem(deps) {
       ...researchInstructions,
       ...bigPictureCheck,
       '',
-      'Return a JSON array:',
-      '[{ "title": "...", "description": "...", "doneCriteria": "...", "requireApproval": false }]',
+      'Return a JSON array. Optional "key" is a short sibling id unique within this array.',
+      'Optional "dependsOn" is an array of sibling keys that must complete before this task starts.',
+      '[{ "key": "a", "title": "...", "description": "...", "doneCriteria": "...", "requireApproval": false, "dependsOn": [] }]',
       '',
+      'Keys must be unique. dependsOn may only name sibling keys in this same array. Do not self-reference.',
       'Note: Set requireApproval: true for tasks involving production changes, data migrations, or security-critical operations.',
       'JSON array only, no other text.',
     ].filter(Boolean).join('\n');
@@ -1309,16 +1518,42 @@ export function createStrategistSystem(deps) {
       let taskDefs = sendResult.validated.parsed.value;
       const maxTasks = config.campaigns.maxTasksPerMilestone;
       if (taskDefs.length > maxTasks) taskDefs.length = maxTasks;
+      const graph = validateMilestoneTaskGraph(taskDefs);
+      if (!graph.ok) {
+        const detail = graph.errors.map(err => err.type === 'cycle'
+          ? `cycle ${err.path?.join('→') || ''}`.trim()
+          : err.type === 'unknown_ref'
+            ? `unknown reference ${err.ref}`
+            : err.type === 'duplicate_key'
+              ? `duplicate key ${err.key}`
+              : err.type === 'invalid_key'
+                ? `invalid key at index ${err.index}`
+                : err.type === 'invalid_depends_on'
+                  ? `invalid dependsOn at index ${err.index}`
+                  : err.type).join('; ');
+        addMessage(projectId, channelId, 'System',
+          `Milestone decomposition failed — invalid task dependencies (${detail}). No tasks created.`, 'system');
+        log.warn('Milestone task graph rejected before create', { projectId, campaignId, milestoneId, errors: graph.errors });
+        return;
+      }
+      if (graph.strippedSelf?.length) {
+        log.warn('Stripped invalid self-references from milestone task dependencies', {
+          projectId, milestoneId, strippedSelf: graph.strippedSelf,
+        });
+      }
 
       const createdTasks = [];
-       for (const def of taskDefs) {
-         const title = typeof def === 'string' ? def : def.title;
-         const description = typeof def === 'string' ? def : (def.description || def.title);
-         const doneCriteria = typeof def === 'string' ? null : (def.doneCriteria || null);
-         const requireApproval = typeof def === 'object' && def.requireApproval === true;
+      const keyToId = new Map();
+       for (const def of graph.order) {
+         const title = def.title;
+         const description = def.description || title;
+         const doneCriteria = def.doneCriteria || null;
+         const requireApproval = def.requireApproval === true;
+         const dependencies = (def.dependsOn || []).map(key => keyToId.get(key)).filter(Boolean);
          const task = taskManager.createTask(projectId, channelId, {
-           title, description, doneCriteria, campaignId, milestoneId, requireApproval,
+           title, description, doneCriteria, campaignId, milestoneId, requireApproval, dependencies,
          });
+         if (def.key) keyToId.set(def.key, task.id);
          campaignManager.linkTaskToMilestone(projectId, campaignId, milestoneId, task.id);
          createdTasks.push(task);
          if (councilService?.maybeEnqueueResearchAuto) {
@@ -1974,10 +2209,7 @@ export function createStrategistSystem(deps) {
         if (_paceGate) _paceGate.recordPaceDispatch(researcherProvider, researcher.model, researcher);
         addMessage(projectId, channelId, 'System',
           `Research phase: ${researcher.name} analyzing product state and landscape...`, 'system');
-        const rawResearchReport = await withTimeout(
-          researcher.send(researchPrompt, workingDir(projectId), { maxTurns: config.campaigns.decomposeMaxTurns }),
-          config.campaigns.decomposeTimeoutMs, researcher.name
-        );
+        const rawResearchReport = await sendPlanner(researcher, researchPrompt, projectId);
         if (!RATE_LIMIT_RE.test(String(rawResearchReport?.text ?? rawResearchReport))) recordProviderTurn(stateManager, researcher, rawResearchReport);
         // Normalize ResponseObject → string before researchReport feeds the
         // subsequent architect prompt (it gets concatenated into the next

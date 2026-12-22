@@ -1,7 +1,8 @@
 // Approval timeout watcher — scans for milestones pending approval > timeout and resolves them in ONE
 // atomic CampaignManager write, bound to the exact approval request:
-//   - an explicitly LOW-blast gate is resumed by the clock,
-//   - a high-blast or unclassified gate is ESCALATED and stays held for an operator,
+//   - an explicitly LOW-blast gate that did not opt into evidence approval is resumed by the clock,
+//   - a high-blast or unclassified gate, and any gate that opted into evidence approval, is ESCALATED
+//     and stays held for an operator,
 //   - a request that changed since the scan is skipped and nothing is announced.
 // The watcher only announces an outcome the manager confirmed from persisted state; it never splits
 // the decision across two writes. Implements a circuit breaker against timeout storms.
@@ -148,7 +149,7 @@ export function createApprovalTimeoutWatcher({
           if (typeof events.emitMessage === 'function') {
             events.emitMessage({
               role: 'system',
-              content: `⏰ **Approval Timeout — Escalated**\n\nMilestone "${milestone.title}" in campaign ${campaignId} has waited ${hours}h for approval. Its blast class is high or unclassified, so it was NOT resumed: it stays held until an operator approves or rejects it.\n\n**State**: still \`waiting_approval\` / \`pending\``,
+              content: `⏰ **Approval Timeout — Escalated**\n\nMilestone "${milestone.title}" in campaign ${campaignId} has waited ${hours}h for approval. It is high-blast, unclassified, or an evidence-approval gate, so it was NOT resumed: it stays held until an operator approves or rejects it.\n\n**State**: still \`waiting_approval\` / \`pending\``,
               metadata: { type: 'approval_timeout', projectId, campaignId, milestoneId, resolution: 'escalated' },
             });
           }

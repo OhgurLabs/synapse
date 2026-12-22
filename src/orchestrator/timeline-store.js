@@ -350,6 +350,27 @@ export class TimelineStore {
         root_correlation_id TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS context_channel_events (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
+        event_ts TEXT NOT NULL,
+        campaign_id TEXT,
+        dispatch_id TEXT,
+        trace_id TEXT,
+        milestone_id TEXT,
+        task_id TEXT,
+        subtask_id TEXT,
+        agent_id TEXT,
+        provider TEXT,
+        channel TEXT NOT NULL,
+        session_id TEXT,
+        tool_name TEXT,
+        event_data TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        parent_correlation_id TEXT,
+        root_correlation_id TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS sla_events (
         id TEXT PRIMARY KEY,
         idempotency_key TEXT UNIQUE,
@@ -519,6 +540,10 @@ export class TimelineStore {
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_server_source ON tool_invocations(server_source)',
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_agent_id ON tool_invocations(agent_id)',
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_status ON tool_invocations(status)',
+      'CREATE INDEX IF NOT EXISTS idx_context_channel_event_ts ON context_channel_events(event_ts)',
+      'CREATE INDEX IF NOT EXISTS idx_context_channel_agent_id ON context_channel_events(agent_id)',
+      'CREATE INDEX IF NOT EXISTS idx_context_channel_channel ON context_channel_events(channel)',
+      'CREATE INDEX IF NOT EXISTS idx_context_channel_task_id ON context_channel_events(task_id)',
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_dispatch_id ON tool_invocations(dispatch_id)',
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_parent_correlation_id ON tool_invocations(parent_correlation_id)',
       'CREATE INDEX IF NOT EXISTS idx_tool_invocations_root_correlation_id ON tool_invocations(root_correlation_id)',
@@ -1386,6 +1411,24 @@ export class TimelineStore {
         `),
         count: this.db.prepare('SELECT COUNT(*) as count FROM tool_invocations'),
       },
+      contextChannel: {
+        insert: this.db.prepare(`
+          INSERT OR IGNORE INTO context_channel_events (
+            id, idempotency_key, event_ts, campaign_id, dispatch_id, trace_id, milestone_id, task_id, subtask_id, agent_id, provider,
+            channel, session_id, tool_name, event_data, created_at, parent_correlation_id, root_correlation_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `),
+        selectById: this.db.prepare('SELECT * FROM context_channel_events WHERE id = ?'),
+        selectByIdempotency: this.db.prepare('SELECT * FROM context_channel_events WHERE idempotency_key = ?'),
+        query: this.db.prepare(`
+          SELECT * FROM context_channel_events
+          WHERE 1=1
+            ${this._buildWhereClause(['campaign_id', 'dispatch_id', 'trace_id', 'milestone_id', 'task_id', 'subtask_id', 'agent_id', 'provider', 'event_ts'])}
+          ORDER BY event_ts DESC
+          LIMIT ? OFFSET ?
+        `),
+        count: this.db.prepare('SELECT COUNT(*) as count FROM context_channel_events'),
+      },
     };
   }
 
@@ -1464,6 +1507,7 @@ export class TimelineStore {
        errorPropagation: 'error_propagation',
        weightSnapshot: 'weight_snapshot',
        toolInvocations: 'tool_invocation',
+       contextChannel: 'context_channel_used',
      };
      return mapping[kind] || kind;
    }
@@ -1484,6 +1528,7 @@ _getEventTypeColor(eventType) {
        tool_invocation_success: 'teal',
        tool_invocation_error: 'red',
        tool_invocation: 'teal',
+       context_channel_used: 'blue',
      };
      return colorMap[eventType] || 'gray';
    }
@@ -1527,7 +1572,10 @@ _getEventTypeColor(eventType) {
       
       case 'tool_invocation_error':
         return `Tool ${row.tool_name || 'unknown'} failed on ${row.server_source || 'unknown'}: ${row.error || 'unknown error'}`;
-      
+
+      case 'context_channel_used':
+        return `Context channel ${row.channel || 'unknown'} by ${row.agent_id || 'unknown'}${row.tool_name ? ` (${row.tool_name})` : ''}`;
+
       default:
         return `${eventType} event`;
     }
@@ -1705,6 +1753,15 @@ _getEventTypeColor(eventType) {
        base.elapsed_ms = row.elapsed_ms;
        base.elapsedMs = row.elapsed_ms;
        base.status = row.status;
+     }
+
+     // Add context channel specific fields
+     if (eventType === 'context_channel_used' || eventType === 'contextChannel') {
+       base.channel = row.channel;
+       base.session_id = row.session_id;
+       base.sessionId = row.session_id;
+       base.tool_name = row.tool_name;
+       base.toolName = row.tool_name;
      }
 
      return base;
@@ -2178,6 +2235,39 @@ _getEventTypeColor(eventType) {
    }
 
   /**
+   * Persist a context_channel_used record (which context channel a dispatch
+   * actually used: cold | memory | vault | resume).
+   * @param {Object} event - { channel, projectId, agentId, taskId, subtaskId, sessionId, tool?, timestamp, data? }
+   * @returns {Object|null} formatted event
+   */
+  appendContextChannelUsed(event = {}) {
+    const correlation = normalizeCorrelation(event);
+    const causal = this._inferCausalIds('contextChannel', event, correlation);
+    const channel = event.channel ?? event.data?.channel ?? 'cold';
+    const row = [
+      event.id || `context-channel-used-${channel}-${randomUUID()}`,
+      event.idempotencyKey ?? event.id ?? null,
+      toIsoTimestamp(event.eventTs || event.timestamp),
+      correlation.campaignId,
+      correlation.dispatchId,
+      correlation.traceId,
+      correlation.milestoneId,
+      correlation.taskId,
+      correlation.subtaskId,
+      correlation.agentId,
+      correlation.provider,
+      channel,
+      event.sessionId ?? event.session_id ?? event.data?.sessionId ?? null,
+      event.tool ?? event.toolName ?? event.data?.tool ?? null,
+      serializePayload({ ...(event.data ?? event), channel }),
+      new Date().toISOString(),
+      causal.parentCorrelationId,
+      causal.rootCorrelationId,
+    ];
+    return this._formatEvent(this._persist('contextChannel', row), 'context_channel_used');
+  }
+
+  /**
    * Snapshot an array of routing weight records into the routing_weight_snapshots table.
    *
    * @param {Array<Object>} weightRecords - Array of weight record objects, each containing:
@@ -2570,6 +2660,7 @@ getProposalById(proposalId) {
         routing_proposal: 'routingProposal',
         cost_dispatch: 'costDispatch',
         error_propagation: 'errorPropagation',
+        context_channel_used: 'contextChannel',
       };
 
       // Normalize type filters to handle both API types and internal types
@@ -2636,6 +2727,13 @@ getProposalById(proposalId) {
         events.push(...errorEvents.map(e => ({ ...e, type: 'error_propagation' })));
       }
 
+      // Observability-only kind: served on an explicit type filter, never in
+      // the general operator feed (one row per dispatch would swamp it).
+      if (typeFilters && typeFilters.includes('contextChannel')) {
+        const channelEvents = this._queryType('contextChannel', params, perKindLimit, 0);
+        events.push(...channelEvents.map(e => ({ ...e, type: 'context_channel_used' })));
+      }
+
     // Apply time range filters (since/until) in application code
     let filteredEvents = events;
     if (filters.since || filters.until) {
@@ -2696,6 +2794,7 @@ getProposalById(proposalId) {
       cost_dispatch: 'costDispatch',
       error_propagation: 'errorPropagation',
       weight_snapshot: 'weightSnapshot',
+      context_channel_used: 'contextChannel',
     };
 
     const kind = typeMap[type] || (type === 'weightSnapshot' ? 'weightSnapshot' : null);
@@ -3109,6 +3208,7 @@ getProposalById(proposalId) {
       ['cost_events', 'event_ts'],
       ['error_propagation_events', 'event_ts'],
       ['tool_invocations', 'event_ts'],
+      ['context_channel_events', 'event_ts'],
       ['routing_weight_snapshots', 'snapshot_ts'],
     ];
 
@@ -3184,6 +3284,7 @@ getProposalById(proposalId) {
         'routing_proposal_events',
         'cost_events',
         'error_propagation_events',
+        'context_channel_events',
       ];
       for (const table of tables) {
         this.db.prepare(`DELETE FROM ${table}`).run();

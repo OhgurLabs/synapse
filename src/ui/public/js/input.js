@@ -21,9 +21,11 @@
  *          window.SynapseMessages.clearMessages
  * @init init() — call after DOMContentLoaded
  */
-import { button, element, getLayout, LIFECYCLE_LABELS, newActionKey, locateTreeProject, projectRuntime, projectState,
-  refreshProjectTree, renderProjectTree, setProjectTreePrincipal, settingsRequest, openControlDialog } from './project-tree.js';
-import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
+import { attentionPill, button, element, focusBack, getLayout, LIFECYCLE_LABELS, newActionKey, locateTreeProject, projectRuntime, setExpanded, projectState,
+  put, refreshProjectTree, renderProjectTree, setProjectTreePrincipal, settingsRequest, openControlDialog } from './project-tree.js';
+import { bindPopover } from './popover.js';
+import { campaignRank, decisionText, groupSpec, projectWork } from './workspace-branch.js';
+import { countLabel } from './workspace-model.js';
 
 (function () {
   'use strict';
@@ -35,206 +37,231 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   let projects = [];
   let unreadCounts = {};
   let conversationProtocols = false;
+  let principal = null;
 
-  // --- Sidebar rendering ---
-  function renderSidebar() {
-    renderProjectTree({ projects, activeProject, activeChannel, renderProject: renderProjectNode, renderContext: updateContextLabel });
+  // --- Workspace tree ---
+  // The tree, the Work view and the counters all read this one store.
+  const workspace = () => window.SynapseWorkspaceModel?.store ?? null;
+  let scopedProjects = null;
+  let scopedLayout = null;
+  let renderQueued = false;
+  let subscribed = false;
+
+  /** Hand the visible projects to the shared store; whatever left the list is dropped there. */
+  function syncScope() {
+    const store = workspace();
+    if (!store) return null;
+    if (!subscribed) { subscribed = true; store.subscribe(queueRender); }
+    if (scopedProjects !== projects || scopedLayout !== getLayout()) {
+      scopedProjects = projects;
+      scopedLayout = getLayout();
+      store.setScope(projects, scopedLayout);
+    }
+    return store;
   }
 
-  function renderProjectNode({ project: proj, row, body, status, runtime, expanded, level, matchedPath, canEdit }) {
-    const authFetch = window.SynapseWebSocket?.authFetch;
-    const isSealed = proj.sealed === true;
-    const alloc = runtime?.lifecycle?.operationId ? 0 : proj.allocation ?? 100;
+  /** Bursts of store and socket updates paint once per frame. */
+  function queueRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; renderSidebar(); });
+  }
+
+  const openWork = (filter) => {
+    window.SynapseShellNav?.setWorkFilter(filter);
+    window.SynapseShellNav?.show('work');
+    closeDrawer();
+  };
+  const closeDrawer = () => { if (window.innerWidth <= 1024) window.SynapseSidebar?.closeMobileDrawer?.(); };
+  // The first campaign that needs a look opens by itself, once per project and session.
+  const openedCampaign = new Map();
+  let nodes = new Map();
+
+  const branchContext = {
+    projectLabel: projectId => projects.find(p => p.id === projectId)?.displayName || projectId,
+    detail: (projectId, taskId) => workspace().detail(projectId, taskId),
+    loadDetail: (projectId, taskId) => workspace().loadDetail(projectId, taskId),
+    openTask: (projectId, taskId) => window.SynapseTasks?.openTaskDetail(projectId, taskId),
+    openCampaign: (projectId, campaignId) => window.SynapseCampaigns?.openCampaignDetail(projectId, campaignId),
+    selectCampaign: (projectId, campaignId) => window.SynapseShellNav?.setWorkFilter({ project: projectId, campaign: campaignId }),
+    isSelected: (projectId, campaignId) => {
+      const nav = window.SynapseShellNav;
+      return nav?.current === 'work' && nav.workFilter.project === projectId && nav.workFilter.campaign === campaignId;
+    },
+    showWork: (projectId, campaignId) => openWork({ project: projectId, campaign: campaignId }),
+    campaignAction: (name, ...args) => window.SynapseCampaigns?.[name]?.(...args),
+    taskAction: (projectId, taskId, action) => window.SynapseTasks?.taskAction(projectId, taskId, action),
+    canRetire: status => window.SynapseCampaigns?.isRetirableStatus?.(status) === true,
+    reload: projectId => workspace().ensureCampaigns(projectId, { force: true, visible: true }),
+    defaultCampaign: projectId => {
+      if (projectId !== activeProject) return openedCampaign.get(projectId) ?? null;
+      const proj = projects.find(p => p.id === projectId);
+      if (proj && projectState(proj) !== 'active') return null;
+      if (!openedCampaign.has(projectId)) {
+        const node = nodes.get(projectId);
+        if (node?.campaignState.status !== 'ready') return null;
+        const first = [...node.campaigns].sort((a, b) => campaignRank(a) - campaignRank(b))[0];
+        openedCampaign.set(projectId, first?.id ?? null);
+      }
+      return openedCampaign.get(projectId);
+    },
+  };
+
+  function renderSidebar() {
+    const store = syncScope();
+    nodes = new Map((store?.model.tree().projects ?? []).map(node => [node.id, node]));
+    renderProjectTree({
+      projects, projectSpec, renderContext: updateContextLabel,
+      attentionOf: ids => ids.reduce((sum, id) => sum + (nodes.get(id)?.rollup.attention ?? 0), 0),
+    });
+  }
+
+  function projectSpec(proj) {
+    const node = nodes.get(proj.id);
+    const status = projectState(proj);
+    const runtime = projectRuntime(proj.id);
+    const canEdit = getLayout().capabilities?.canEdit === true;
+    const sealed = proj.sealed === true;
+    const rollup = node?.rollup;
+    const attention = rollup?.attention ?? 0;
+    const badge = projectBadge(proj, status, runtime);
+    const summary = sealed ? 'Chat only' : [
+      rollup?.openTasks ? `${countLabel(rollup.openTasks, rollup.openTasksLowerBound)} open` : node?.campaignState.status === 'empty' ? '' : 'No open tasks',
+      rollup && decisionText(rollup),
+    ].filter(Boolean).join(' · ');
+    const revivable = status === 'tabled' && canEdit;
+    return {
+      key: 'project:' + proj.id, kind: 'project', label: proj.displayName || proj.id, attention,
+      fp: [badge, summary, attention], loaded: node ? node.campaignState.status !== 'empty' : false,
+      dataset: { project: proj.id, attention: String(attention) },
+      expandable: true, focusable: true, open: proj.id === activeProject && status === 'active', selected: proj.id === activeProject,
+      paint: row => {
+        row.title = [proj.displayName || proj.id, badge?.title, summary].filter(Boolean).join(' · ');
+        put(row, element('span', { class: 'tree-line' },
+          element('span', { class: 'project-node-label', text: proj.displayName || proj.id }),
+          badge && element('span', { class: badge.className, text: badge.text, title: badge.title }),
+          attentionPill(attention)),
+        element('span', { class: 'tree-summary', text: summary }));
+      },
+      activate: sealed ? null : () => openWork({ project: proj.id, campaign: '' }),
+      actions: () => [
+        ...(sealed ? [] : [{ label: 'Show in Work', run: () => openWork({ project: proj.id, campaign: '' }) }]),
+        ...(revivable ? [{ label: 'Revive project', run: () => reviveProject(proj.id) }] : []),
+        ...(!sealed && status === 'active' ? [{ label: 'New channel…', run: () => openChannelModal(proj) }] : []),
+      ],
+      children: () => [channelsSpec(proj, status), ...(node ? projectWork(node, branchContext) : [])],
+    };
+  }
+
+  function projectBadge(proj, status, runtime) {
     const windowHeld = status === 'active' && ['outside_execution_window', 'provider_peak_window'].includes(runtime?.window?.admission?.code);
-    const badge = status !== 'active' ? LIFECYCLE_LABELS[status] :
-      runtime?.lifecycle?.operationId ? 'Draining' :
-      windowHeld ? 'Dormant' :
-      (!isSealed && alloc === 0) ? 'Off' :
-      isSealed ? 'chat' : null;
-    if (badge) {
-      const cls = badge === 'chat' ? 'proj-chat-tag'
-        : (badge === 'Off' ? 'proj-paused-badge alloc-pill is-off' : 'proj-paused-badge');
-      const attrs = { class: cls, text: badge };
-      if (windowHeld) attrs.title = dormantLabel(runtime.window);
-      else if (badge === 'Off') attrs.title = 'Allocation off (0%)';
-      row.append(element('span', attrs));
-    }
-    row.classList.toggle('is-selected', proj.id === activeProject);
-    if (matchedPath) row.append(element('span', { class: 'project-search-path', text: matchedPath }));
-    if (status === 'tabled' && canEdit) {
-      row.append(button('Revive', event => { event.stopPropagation(); reviveProject(proj.id); }));
-    }
-    if (!expanded) return;
-    const channels = body;
-      // Power allocation row — never for a sealed chat-only project.
-      if (authFetch && !isSealed && status === 'active' && proj.id === activeProject) {
-        const powerRow = document.createElement('div');
-        powerRow.className = 'sidebar-power-row';
-        powerRow.innerHTML = `<span class="power-icon">&#9889;</span><span class="power-label">${alloc}%</span>`;
-        for (const pct of [0, 25, 50, 75, 100]) {
-          const btn = document.createElement('button');
-          btn.className = 'power-btn' + (alloc === pct ? ' active' : '');
-          btn.textContent = pct === 0 ? 'Off' : pct + '%';
-          btn.title = pct === 0 ? 'Turn allocation off' : `Set allocation to ${pct}%`;
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            // Optimistic UI: flip active class immediately so the user
-            // sees their click landed; revert if the API rejects. Without
-            // this, slow networks gave no feedback for the round-trip
-            // duration and silent failures left the UI completely stale.
-            const prevAlloc = proj.allocation;
-            powerRow.querySelectorAll('.power-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            const labelEl = powerRow.querySelector('.power-label');
-            if (labelEl) labelEl.textContent = `${pct}%`;
-            authFetch(`/api/projects/${proj.id}`, {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ allocation: pct }),
-            }).then(res => {
-              if (!res || !res.ok) throw new Error('PATCH failed');
-              const idx = projects.findIndex(p => p.id === proj.id);
-              if (idx !== -1) projects[idx].allocation = pct;
-              renderSidebar();
-            }).catch(() => {
-              // Revert: restore previous active button + label
-              proj.allocation = prevAlloc;
-              renderSidebar();
-            });
-          });
-          powerRow.appendChild(btn);
-        }
-        // Per-project agent roster — RosterSpec: explicit agents AND/OR
-        // model-tier classes ("all opus-5 + all gpt-5.6-sol"), union
-        // semantics. null = all agents (default). A roles matrix set via
-        // the API is preserved untouched by this control.
-        const rosterBtn = document.createElement('button');
-        const spec = (proj.agents && typeof proj.agents === 'object' && !Array.isArray(proj.agents))
-          ? proj.agents
-          : (Array.isArray(proj.agents) && proj.agents.length ? { agents: proj.agents } : null);
-        const pinnedBits = spec ? [...(spec.agents || []), ...(spec.classes || []).map(c => `class:${c}`)] : [];
-        const pinned = !!spec;
-        rosterBtn.className = 'power-btn' + (pinned ? ' active' : '');
-        rosterBtn.textContent = 'Agents';
-        rosterBtn.title = pinned
-          ? `Pinned to: ${pinnedBits.join(', ') || '(role matrix only)'} — click to edit`
-          : 'All agents may work this project — click to pin agents or model classes';
-        rosterBtn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const existing = body.querySelector('.agent-roster-pop');
-          if (existing) { existing.remove(); return; }
-          const [all, classes] = await Promise.all([
-            authFetch('/api/agents').then(r => r.json()).catch(() => []),
-            authFetch('/api/agent-classes').then(r => r.json()).catch(() => []),
-          ]);
-          const pop = document.createElement('div');
-          pop.className = 'agent-roster-pop';
-          pop.style.cssText = 'margin:4px 0 4px 18px;padding:6px;border:1px solid var(--border,#333);border-radius:6px;background:var(--bg-elevated,#151515);font-size:12px';
-          const curAgents = spec?.agents || [];
-          const curClasses = spec?.classes || [];
-          const escA = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
-          const agentRows = (Array.isArray(all) ? all : []).map(a =>
-            `<label style="display:block;cursor:pointer"><input type="checkbox" data-kind="agent" value="${escA(a.id)}" ${curAgents.includes(a.id) ? 'checked' : ''}> ${escA(a.name || a.id)} <span style="opacity:.55">${escA(a.provider || '')}</span></label>`
-          ).join('');
-          const classRows = (Array.isArray(classes) ? classes : []).map(c =>
-            `<label style="display:block;cursor:pointer"><input type="checkbox" data-kind="class" value="${escA(c.class)}" ${curClasses.includes(c.class) ? 'checked' : ''}> All ${escA(c.class)} <span style="opacity:.55">(${c.agentIds.length} agent${c.agentIds.length === 1 ? '' : 's'})</span></label>`
-          ).join('');
-          pop.innerHTML = `<div style="opacity:.65;margin-bottom:2px">Agents</div>` + agentRows
-            + (classRows ? `<div style="opacity:.65;margin:6px 0 2px">Model classes</div>` + classRows : '')
-            + `<div style="margin-top:6px;display:flex;gap:6px">
-              <button class="power-btn roster-apply">Apply</button>
-              <button class="power-btn roster-all">All agents</button>
-            </div>`;
-          pop.addEventListener('click', ev => ev.stopPropagation());
-          const applyRoster = (newSpec) => authFetch(`/api/projects/${proj.id}`, {
-            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ agents: newSpec }),
-          }).then(res => {
-            if (!res || !res.ok) throw new Error('PATCH failed');
-            return res.json();
-          }).then(body => {
-            const idx = projects.findIndex(p => p.id === proj.id);
-            if (idx !== -1) projects[idx].agents = body.agents ?? null;
-            renderSidebar();
-          }).catch(() => pop.remove());
-          pop.querySelector('.roster-apply').addEventListener('click', () => {
-            const agentsSel = [...pop.querySelectorAll('input[data-kind="agent"]:checked')].map(i => i.value);
-            const classesSel = [...pop.querySelectorAll('input[data-kind="class"]:checked')].map(i => i.value);
-            const roles = spec?.roles || undefined; // preserve API-set role matrix
-            const next = (agentsSel.length || classesSel.length || roles)
-              ? { agents: agentsSel.length ? agentsSel : undefined,
-                  classes: classesSel.length ? classesSel : undefined,
-                  roles }
-              : null;
-            applyRoster(next);
-          });
-          pop.querySelector('.roster-all').addEventListener('click', () => applyRoster(null));
-          powerRow.after(pop);
-        });
-        powerRow.appendChild(rosterBtn);
-        body.appendChild(powerRow);
-      }
+    if (status !== 'active') return { text: LIFECYCLE_LABELS[status], className: 'proj-paused-badge' };
+    if (runtime?.lifecycle?.operationId) return { text: 'Draining', className: 'proj-paused-badge' };
+    if (windowHeld) return { text: 'Dormant', className: 'proj-paused-badge', title: dormantLabel(runtime.window) };
+    if (proj.sealed) return { text: 'chat', className: 'proj-chat-tag' };
+    if ((proj.allocation ?? 100) === 0) return { text: 'Off', className: 'proj-paused-badge alloc-pill is-off', title: 'Allocation off (0%)' };
+    return null;
+  }
 
-      const chList = Array.isArray(proj.channels) ? proj.channels : [];
-      for (const ch of chList) {
-        const chId = typeof ch === 'string' ? ch : ch.id;
-        const isActiveCh = proj.id === activeProject && chId === activeChannel;
-        const key = `${proj.id}/${chId}`;
-        const count = unreadCounts[key] || 0;
-        const chEl = document.createElement('div');
-        chEl.className = 'sidebar-channel' + (isActiveCh ? ' active' : '');
-        chEl.dataset.project = proj.id;
-        chEl.dataset.channel = chId;
-        chEl.setAttribute('role', 'treeitem');
-        chEl.setAttribute('aria-level', String(level + 1));
-        chEl.dataset.treeKey = 'channel:' + proj.id + ':' + chId;
-        chEl.tabIndex = -1;
-        if (isActiveCh) {
-          chEl.setAttribute('aria-current', 'page');
-        }
-        const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
-        chEl.innerHTML = `<span class="hash">#</span> ${esc(chId)}<span class="unread-badge ${count > 0 ? 'visible' : ''}" data-key="${key}">${count > 0 ? count : ''}</span>`;
-        if (chId !== 'general' && status === 'active') {
-          const delBtn = document.createElement('span');
-          delBtn.className = 'chan-delete';
-          delBtn.textContent = '\u00d7';
-          delBtn.title = 'Delete channel';
-          delBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (!confirm(`Delete #${chId}? This removes all messages.`)) return;
-            if (authFetch) authFetch(`/api/projects/${proj.id}/channels/${chId}`, { method: 'DELETE' })
-              .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); })
-              .catch(err => window.SynapseMessages?.showToast?.(`Failed to delete #${chId}: ${err.message}`, 'error'));
-          });
-          chEl.appendChild(delBtn);
-        }
-        chEl.addEventListener('click', () => switchChannel(proj.id, chId));
-        channels.appendChild(chEl);
-      }
-      // "+ channel" opener — the New Channel modal lost its only opener when
-      // the header buttons were deduplicated (Block #21), leaving channel
-      // creation unreachable in the UI.
-      if (!isSealed && status === 'active') {
-        const addCh = document.createElement('div');
-        addCh.className = 'sidebar-channel sidebar-add-channel';
-        addCh.setAttribute('role', 'treeitem');
-        addCh.setAttribute('aria-level', String(level + 1));
-        addCh.setAttribute('tabindex', '-1');
-        addCh.dataset.treeKey = 'add-channel:' + proj.id;
-        addCh.innerHTML = '<span class="hash">+</span> channel';
-        const openChannelModal = () => {
-          // Anchor the modal to this project: chan-create-btn reads
-          // activeProject, so switch context first.
-          if (proj.id !== activeProject) switchChannel(proj.id, 'general');
-          if (window.openModal) window.openModal('modal-channel');
-        };
-        addCh.addEventListener('click', (e) => { e.stopPropagation(); openChannelModal(); });
-        addCh.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openChannelModal(); }
-        });
-        channels.appendChild(addCh);
-      }
+  function openChannelModal(proj) {
+    // chan-create-btn reads activeProject, so switch context first.
+    if (proj.id !== activeProject) switchChannel(proj.id, 'general');
+    window.openModal?.('modal-channel');
+  }
 
+  function channelsSpec(proj, status) {
+    const list = (Array.isArray(proj.channels) ? proj.channels : []).map(ch => (typeof ch === 'string' ? ch : ch.id));
+    const writable = !proj.sealed && status === 'active';
+    const unread = list.reduce((sum, id) => sum + (unreadCounts[`${proj.id}/${id}`] || 0), 0);
+    // Collapsed, the row still answers "where am I" and "is anything new".
+    const meta = [proj.id === activeProject && list.includes(activeChannel) ? '#' + activeChannel : '', unread ? `${unread} unread` : ''].filter(Boolean).join(' · ');
+    return groupSpec('channels:' + encodeURIComponent(proj.id), 'Channels', list.length, () => [
+      ...list.map(id => channelSpec(proj, id, writable)),
+      ...(writable ? [{
+        key: 'add-channel:' + proj.id, kind: 'channel', label: 'New channel', fp: [], className: 'sidebar-channel sidebar-add-channel',
+        paint: row => row.append(element('span', { class: 'hash', 'aria-hidden': 'true', text: '+' }), element('span', { class: 'project-node-label', text: 'New channel' })),
+        activate: () => openChannelModal(proj),
+      }] : []),
+    ], { meta, open: proj.sealed === true });
+  }
+
+  function channelSpec(proj, chId, writable) {
+    const key = `${proj.id}/${chId}`;
+    const count = unreadCounts[key] || 0;
+    const active = proj.id === activeProject && chId === activeChannel;
+    return {
+      key: 'channel:' + proj.id + ':' + chId, kind: 'channel', label: '#' + chId, fp: [count],
+      className: 'sidebar-channel' + (active ? ' active' : ''), current: active, dataset: { project: proj.id, channel: chId },
+      paint: row => row.append(element('span', { class: 'hash', 'aria-hidden': 'true', text: '#' }), element('span', { class: 'project-node-label', text: chId }),
+        element('span', { class: 'unread-badge' + (count ? ' visible' : ''), 'data-key': key, text: count || '' })),
+      activate: () => {
+        window.SynapseShellNav?.show('projects');
+        switchChannel(proj.id, chId);
+      },
+      actions: chId !== 'general' && writable ? () => [{ label: 'Delete channel…', danger: true, run: () => deleteChannel(proj.id, chId) }] : null,
+    };
+  }
+
+  function deleteChannel(projectId, chId) {
+    if (!confirm(`Delete #${chId}? This removes all messages.`)) return;
+    window.SynapseWebSocket?.authFetch(`/api/projects/${projectId}/channels/${chId}`, { method: 'DELETE' })
+      .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); })
+      .catch(err => window.SynapseMessages?.showToast?.(`Failed to delete #${chId}: ${err.message}`, 'error'));
+  }
+
+  // --- Project menu: allocation and agent roster ---
+  function renderProjectControls(proj, status, runtime) {
+    const host = document.getElementById('project-controls');
+    if (!host) return;
+    host.replaceChildren();
+    const authFetch = window.SynapseWebSocket?.authFetch;
+    if (!authFetch || proj.sealed || status !== 'active') return;
+    const alloc = runtime?.lifecycle?.operationId ? 0 : proj.allocation ?? 100;
+    const patch = body => authFetch(`/api/projects/${proj.id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }).then(res => { if (!res?.ok) throw new Error('HTTP ' + res?.status); return res.json(); });
+    const update = change => { projects = projects.map(p => (p.id === proj.id ? { ...p, ...change } : p)); renderSidebar(); };
+
+    const buttons = [0, 25, 50, 75, 100].map(pct => button(pct === 0 ? 'Off' : pct + '%', () => {
+      // Optimistic: the click shows at once and is taken back if the server refuses.
+      update({ allocation: pct });
+      patch({ allocation: pct }).catch(err => {
+        update({ allocation: proj.allocation });
+        window.SynapseMessages?.showToast?.('Allocation not changed: ' + err.message, 'error');
+      });
+    }, { class: 'power-btn' + (alloc === pct ? ' active' : ''), 'aria-pressed': String(alloc === pct), title: pct === 0 ? 'Turn allocation off' : `Set allocation to ${pct}%` }));
+    host.append(element('div', { class: 'project-menu-label', id: 'project-allocation-label', text: 'Allocation' }),
+      element('div', { class: 'sidebar-power-row', role: 'group', 'aria-labelledby': 'project-allocation-label' }, ...buttons));
+
+    // RosterSpec: explicit agents AND/OR model-tier classes, union semantics.
+    // null = all agents. A roles matrix set via the API is preserved untouched.
+    const spec = (proj.agents && typeof proj.agents === 'object' && !Array.isArray(proj.agents)) ? proj.agents
+      : (Array.isArray(proj.agents) && proj.agents.length ? { agents: proj.agents } : null);
+    const pinned = spec ? [...(spec.agents || []), ...(spec.classes || []).map(c => `class:${c}`)] : [];
+    const roster = element('div', { class: 'agent-roster-pop', hidden: true });
+    const toggle = button(spec ? `Agents: ${pinned.length || 'by role'}…` : 'Agents: all…', async () => {
+      if (!roster.hidden) { roster.hidden = true; toggle.setAttribute('aria-expanded', 'false'); return; }
+      const [all, classes] = await Promise.all(['/api/agents', '/api/agent-classes'].map(path => authFetch(path).then(r => r.json()).catch(() => [])));
+      const check = (kind, value, label, note, on) => element('label', { class: 'roster-option' },
+        element('input', { type: 'checkbox', 'data-kind': kind, value, checked: on }), label, element('span', { class: 'field-hint', text: note }));
+      const picked = kind => [...roster.querySelectorAll(`input[data-kind="${kind}"]:checked`)].map(input => input.value);
+      const apply = agents => patch({ agents }).then(body => update({ agents: body.agents ?? null }))
+        .catch(err => window.SynapseMessages?.showToast?.('Agents not changed: ' + err.message, 'error'));
+      roster.replaceChildren(
+        element('div', { class: 'project-menu-label', text: 'Agents' }),
+        ...(Array.isArray(all) ? all : []).map(a => check('agent', a.id, a.name || a.id, a.provider || '', (spec?.agents || []).includes(a.id))),
+        ...(Array.isArray(classes) && classes.length ? [element('div', { class: 'project-menu-label', text: 'Model classes' })] : []),
+        ...(Array.isArray(classes) ? classes : []).map(c => check('class', c.class, 'All ' + c.class, `${c.agentIds.length} agent${c.agentIds.length === 1 ? '' : 's'}`, (spec?.classes || []).includes(c.class))),
+        element('div', { class: 'sidebar-power-row' },
+          button('Apply', () => {
+            const agents = picked('agent'), picks = picked('class'), roles = spec?.roles || undefined;
+            apply(agents.length || picks.length || roles ? { agents: agents.length ? agents : undefined, classes: picks.length ? picks : undefined, roles } : null);
+          }, { class: 'power-btn roster-apply' }),
+          button('All agents', () => apply(null), { class: 'power-btn roster-all' })));
+      roster.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+    }, { class: 'btn-icon-header', 'aria-expanded': 'false', title: spec ? `Pinned to: ${pinned.join(', ') || '(role matrix only)'}` : 'All agents may work this project' });
+    host.append(toggle, roster);
   }
 
   function dormantLabel(windowConfig) {
@@ -254,13 +281,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     } catch (error) { window.SynapseMessages?.showToast?.(error.message, 'error'); }
   }
 
-  function updateUnreadBadge(projectId, channelId) {
-    const key = `${projectId}/${channelId}`;
-    const badge = document.querySelector(`.unread-badge[data-key="${CSS.escape(key)}"]`);
-    if (!badge) return;
-    const count = unreadCounts[key] || 0;
-    badge.textContent = count || '';
-    badge.classList.toggle('visible', count > 0);
+  /** The row, and the count on a collapsed Channels branch, repaint together. */
+  function updateUnreadBadge() {
+    queueRender();
   }
 
   function draftKey(projectId = activeProject, channelId = activeChannel) {
@@ -289,11 +312,16 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     } catch { /* sessionStorage may be unavailable */ }
   }
 
-  function switchChannel(projectId, channelId) {
+  function switchChannel(projectId, channelId, { locate = true } = {}) {
     persistComposerDraft();
+    // A draft belongs to its channel: park it here instead of carrying it over.
+    if (inputEl && activeProject && (projectId !== activeProject || channelId !== activeChannel)) {
+      inputEl.value = '';
+      inputEl.style.height = '';
+    }
     activeProject = projectId;
     activeChannel = channelId;
-    locateTreeProject(projectId);
+    if (locate) locateTreeProject(projectId);
     // Persist for next page load — restored from websocket.js init handler.
     try {
       localStorage.setItem('synapse_last_channel', JSON.stringify({ project: projectId, channel: channelId }));
@@ -367,7 +395,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     title.textContent = project.displayName || project.id;
     const status = projectState(project);
     const runtime = projectRuntime(project.id);
-    life.hidden = false;
+    life.hidden = status === 'active'; // the normal state needs no badge
     life.textContent = LIFECYCLE_LABELS[status] || status;
     life.dataset.state = status;
     const dormant = runtime?.window && ['outside_execution_window', 'provider_peak_window'].includes(runtime.window.admission?.code);
@@ -378,14 +406,27 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       win.hidden = true;
       win.textContent = '';
     }
+    const canEdit = getLayout().capabilities?.canEdit === true;
+    const alloc = runtime?.lifecycle?.operationId ? 0 : project.allocation ?? 100;
+    const chip = document.getElementById('project-header-allocation');
+    if (chip) {
+      chip.hidden = Boolean(project.sealed) || status !== 'active';
+      chip.textContent = alloc === 0 ? 'Allocation off' : `Allocation ${alloc}%`;
+    }
+    // The tree repaints many times a minute: leave an open menu and its focus alone.
+    const fingerprint = JSON.stringify([project.id, project.sealed, status, alloc, project.agents, canEdit]);
+    if (actions.dataset.fingerprint === fingerprint) return;
+    actions.dataset.fingerprint = fingerprint;
     actions.replaceChildren();
+    renderProjectControls(project, status, runtime);
     if (project.sealed) return;
-    if (status === 'tabled' && getLayout().capabilities.canEdit) {
-      actions.append(button('Revive', () => reviveProject(project.id), { class: 'primary-action' }));
-    } else {
-      actions.append(button('Loops', () => window.dispatchEvent(new CustomEvent('synapse:open-loops',
-        { detail: { projectId: project.id } })), { class: 'primary-action proj-loops-link' }));
-      if (getLayout().capabilities.canEdit) actions.append(button('Subprojects', () => showSubprojects(project), { class: 'proj-loops-link' }));
+    const item = { class: 'btn-icon-header proj-loops-link', 'data-close-popover': '' };
+    if (status === 'tabled' && canEdit) actions.append(button('Revive', () => reviveProject(project.id), item));
+    else {
+      actions.append(
+        button('Show in Work', () => openWork({ project: project.id, campaign: '' }), item),
+        button('Loops', () => window.dispatchEvent(new CustomEvent('synapse:open-loops', { detail: { projectId: project.id } })), item));
+      if (canEdit) actions.append(button('Subprojects', () => showSubprojects(project), item));
     }
   }
 
@@ -423,7 +464,11 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
   function scrollSidebarTo(projectId, channelId) {
     if (!projectId) return;
-    locateTreeProject(projectId);
+    // "Locate" means in the whole workspace, whatever the tree is focused on.
+    if (window.innerWidth <= 1024) window.SynapseSidebar?.expandSidebar?.(false);
+    focusBack(0);
+    locateTreeProject(projectId, { force: true });
+    if (channelId) setExpanded('channels:' + encodeURIComponent(projectId), true);
     renderSidebar();
     const selector = channelId
       ? `[data-project="${CSS.escape(projectId)}"][data-channel="${CSS.escape(channelId)}"]`
@@ -642,7 +687,11 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   }
 
   function init() {
+    window.addEventListener('synapse:work-scope-changed', queueRender);
+    window.addEventListener('synapse:view-changed', queueRender);
     inputEl = document.getElementById('input');
+    bindPopover('btn-project-menu', 'project-menu');
+    bindPopover('btn-tree-add', 'tree-add-menu');
     initConversationControls();
     initComposerResize();
 
@@ -761,7 +810,12 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     setConversationProtocols,
     renderSidebar,
     refreshProjectTree,
-    setProjectTreePrincipal,
+    setProjectTreePrincipal(id) {
+      // Another account: nothing loaded for the last one may stay on screen.
+      if (principal !== null && principal !== id) { workspace()?.revokeScope(null); openedCampaign.clear(); }
+      principal = id;
+      setProjectTreePrincipal(id);
+    },
     switchChannel,
     updateContextLabel,
     updateUnreadBadge,
@@ -770,7 +824,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     get activeChannel() { return activeChannel; },
     set activeChannel(v) { activeChannel = v; },
     get projects() { return projects; },
-    set projects(v) { projects = v; },
+    set projects(v) { projects = v; syncScope(); },
     get unreadCounts() { return unreadCounts; },
     persistComposerDraft,
     restoreComposerDraft,

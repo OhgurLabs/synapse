@@ -20,6 +20,8 @@ import {
 import { basename, join } from 'node:path';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { validateId } from './state.js';
+import { HIGH_BLAST_CLASSES, LOW_BLAST_CLASSES } from './auto-approval-policy.js';
+import { INDEPENDENT_REVIEW_ANCHOR, MILESTONE_APPROVAL_POINTS } from './campaigns.js';
 import { principalIsUnscoped } from './orchestrator/policy.js';
 
 export const SCHEMA_VERSION = 1;
@@ -585,8 +587,9 @@ function assertTasks(tasks) {
       details: [finding('starterTasks', 'type')],
     });
   }
-  const allowed = new Set(['title', 'description', 'role', 'priority', 'acceptanceCriteria']);
-  return tasks.map((task, i) => {
+  const allowed = new Set(['title', 'description', 'role', 'priority', 'acceptanceCriteria', 'key', 'dependsOn']);
+  const seenKeys = new Set();
+  const normalized = tasks.map((task, i) => {
     const base = `starterTasks[${i}]`;
     if (!isRecord(task)) {
       fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
@@ -621,8 +624,211 @@ function assertTasks(tasks) {
     if (task.acceptanceCriteria !== undefined) {
       out.acceptanceCriteria = asString(task.acceptanceCriteria, `${base}.acceptanceCriteria`, { min: 0, max: 4000 });
     }
+    // key is a template-local sibling identifier, distinct from stored task
+    // IDs, and must match /^[a-z][a-z0-9_-]{0,31}$/. It is not a stored task id.
+    if (task.key !== undefined) {
+      if (typeof task.key !== 'string' || !ROLE_RE.test(task.key)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
+          details: [finding(`${base}.key`, 'invalid-key')],
+        });
+      }
+      if (seenKeys.has(task.key)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
+          details: [finding(`${base}.key`, 'duplicate')],
+        });
+      }
+      seenKeys.add(task.key);
+      out.key = task.key;
+    }
+    if (task.dependsOn !== undefined) {
+      if (!Array.isArray(task.dependsOn)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
+          details: [finding(`${base}.dependsOn`, 'type')],
+        });
+      }
+      out.dependsOn = [...task.dependsOn];
+    }
     return out;
   });
+  assertTaskDependencies(normalized, { allowPlaceholders: true });
+  return normalized;
+}
+
+function assertTaskDependencies(tasks, { allowPlaceholders = false } = {}) {
+  const byKey = new Map();
+  tasks.forEach((task, i) => {
+    if (task.key !== undefined) byKey.set(task.key, i);
+  });
+  const reject = (path, rule) => {
+    fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
+      details: [finding(path, rule)],
+    });
+  };
+  tasks.forEach((task, i) => {
+    const seen = new Set();
+    task.dependsOn?.forEach((key, j) => {
+      const path = `starterTasks[${i}].dependsOn[${j}]`;
+      if (typeof key !== 'string') reject(path, 'type');
+      if (!ROLE_RE.test(key) && !placeholderRe().test(key)) reject(path, 'invalid-key');
+      if (seen.has(key)) reject(path, 'duplicate');
+      seen.add(key);
+      if (key === task.key) reject(path, 'self-reference');
+      // Variable references are checked against sibling keys after the single
+      // rendering pass. Literal references must already name a sibling.
+      if (!byKey.has(key) && !(allowPlaceholders && placeholderRe().test(key))) {
+        reject(path, 'unknown-reference');
+      }
+    });
+  });
+  const visited = new Uint8Array(tasks.length);
+  function visit(i) {
+    if (visited[i] === 2) return;
+    visited[i] = 1;
+    tasks[i].dependsOn?.forEach((key, j) => {
+      const target = byKey.get(key);
+      if (target === undefined) return; // A deferred variable reference.
+      if (visited[target] === 1) reject(`starterTasks[${i}].dependsOn[${j}]`, 'cycle');
+      visit(target);
+    });
+    visited[i] = 2;
+  }
+  tasks.forEach((_, i) => visit(i));
+}
+
+/**
+ * Approval gates the template ships as campaign milestones. Each names the starter
+ * tasks (by `key`) it gates and the milestones it follows. Gate policy is explicit:
+ * `requireApproval` turns the milestone into a gate; `blastClass`,
+ * `autoApproveOnEvidence`, `protectedTarget` and `requiredAnchors` are the
+ * auto-approval contract CampaignManager.addMilestone validates again at
+ * instantiation (so a template can never smuggle an unclassified or
+ * self-approved release gate through).
+ */
+function assertMilestones(milestones, tasks) {
+  if (milestones === undefined) return [];
+  if (!Array.isArray(milestones) || milestones.length > 32) {
+    fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
+      details: [finding('starterMilestones', 'type')],
+    });
+  }
+  const allowed = new Set(['key', 'title', 'description', 'doneCriteria', 'blockedBy', 'tasks', 'requireApproval',
+    'blastClass', 'autoApproveOnEvidence', 'protectedTarget', 'requiredAnchors', 'approvalPoint']);
+  const taskKeys = new Set(tasks.map(t => t.key).filter(Boolean));
+  const seenKeys = new Set();
+  const normalized = milestones.map((ms, i) => {
+    const base = `starterMilestones[${i}]`;
+    if (!isRecord(ms)) {
+      fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(base, 'type')] });
+    }
+    rejectForbiddenKeys(ms, base);
+    if (Object.keys(ms).some(k => !allowed.has(k))) {
+      fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(base, 'unknown-field')] });
+    }
+    const out = { title: asString(ms.title, `${base}.title`, { min: 1, max: 200 }) };
+    if (ms.key !== undefined) {
+      if (typeof ms.key !== 'string' || !ROLE_RE.test(ms.key)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.key`, 'invalid-key')] });
+      }
+      if (seenKeys.has(ms.key)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.key`, 'duplicate')] });
+      }
+      seenKeys.add(ms.key);
+      out.key = ms.key;
+    }
+    if (ms.description !== undefined) out.description = asString(ms.description, `${base}.description`, { min: 0, max: 8000 });
+    if (ms.doneCriteria !== undefined) out.doneCriteria = asString(ms.doneCriteria, `${base}.doneCriteria`, { min: 0, max: 4000 });
+    if (ms.blockedBy !== undefined) {
+      if (!Array.isArray(ms.blockedBy)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.blockedBy`, 'type')] });
+      }
+      for (const dep of ms.blockedBy) {
+        if (typeof dep !== 'string' || !ROLE_RE.test(dep)) {
+          fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.blockedBy`, 'invalid-key')] });
+        }
+        if (dep === ms.key) {
+          fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.blockedBy`, 'self-reference')] });
+        }
+      }
+      // A milestone others must wait on needs a name others can point at.
+      if (ms.blockedBy.length && ms.key === undefined) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.key`, 'required')] });
+      }
+      out.blockedBy = [...ms.blockedBy];
+      delete out.blockBy;
+    }
+    if (ms.tasks !== undefined) {
+      if (!Array.isArray(ms.tasks)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.tasks`, 'type')] });
+      }
+      for (const taskKey of ms.tasks) {
+        if (!taskKeys.has(taskKey)) {
+          fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.tasks`, 'unknown-task')] });
+        }
+      }
+      out.tasks = [...ms.tasks];
+    }
+    if (ms.requireApproval === undefined || typeof ms.requireApproval !== 'boolean') {
+      fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.requireApproval`, 'type')] });
+    }
+    out.requireApproval = ms.requireApproval;
+    if (ms.approvalPoint !== undefined) {
+      if (!MILESTONE_APPROVAL_POINTS.includes(ms.approvalPoint) || (ms.approvalPoint === 'after_work' && ms.requireApproval !== true)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.approvalPoint`, 'invalid-enum')] });
+      }
+      out.approvalPoint = ms.approvalPoint;
+    }
+    if (ms.blastClass !== undefined) {
+      if (![...HIGH_BLAST_CLASSES, ...LOW_BLAST_CLASSES].includes(ms.blastClass)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.blastClass`, 'invalid-enum')] });
+      }
+      out.blastClass = ms.blastClass;
+    }
+    if (ms.autoApproveOnEvidence !== undefined) {
+      if (typeof ms.autoApproveOnEvidence !== 'boolean') {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.autoApproveOnEvidence`, 'type')] });
+      }
+      out.autoApproveOnEvidence = ms.autoApproveOnEvidence;
+    }
+    if (ms.protectedTarget !== undefined) {
+      if (typeof ms.protectedTarget !== 'boolean') {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.protectedTarget`, 'type')] });
+      }
+      out.protectedTarget = ms.protectedTarget;
+    }
+    if (ms.requiredAnchors !== undefined) {
+      if (!Array.isArray(ms.requiredAnchors) || ms.requiredAnchors.length === 0 ||
+          ms.requiredAnchors.some(a => typeof a !== 'string' || !a.trim() || a.trim() !== a || a === INDEPENDENT_REVIEW_ANCHOR)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.requiredAnchors`, 'invalid-enum')] });
+      }
+      out.requiredAnchors = [...ms.requiredAnchors];
+    }
+    // Policy sanity: only an explicitly low-blast, unprotected gate may opt into auto-approval.
+    if (out.autoApproveOnEvidence === true && (!LOW_BLAST_CLASSES.includes(out.blastClass) || out.protectedTarget === true)) {
+      fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding(`${base}.autoApproveOnEvidence`, 'not-low-blast')] });
+    }
+    return out;
+  });
+  // blockedBy refers to sibling milestone keys, and the graph must be acyclic.
+  const byKey = new Map(normalized.filter(ms => ms.key !== undefined).map(ms => [ms.key, ms]));
+  const done = new Set();
+  const visiting = new Set();
+  const visit = (key) => {
+    if (done.has(key)) return;
+    if (visiting.has(key)) {
+      fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding('starterMilestones', 'dependency-cycle')] });
+    }
+    visiting.add(key);
+    for (const dep of byKey.get(key).blockedBy || []) {
+      if (!byKey.has(dep)) {
+        fail('TEMPLATE_VALIDATION', 'Template failed schema validation', { details: [finding('starterMilestones', 'unknown-milestone')] });
+      }
+      visit(dep);
+    }
+    visiting.delete(key);
+    done.add(key);
+  };
+  for (const key of byKey.keys()) visit(key);
+  return normalized;
 }
 
 function assertLoops(loops, { disarm = true } = {}) {
@@ -714,6 +920,7 @@ export function normalizeTemplate(input, { now = new Date().toISOString(), exist
     'schemaVersion', 'id', 'name', 'description', 'category', 'tags', 'version',
     'author', 'license', 'createdAt', 'updatedAt', 'variables', 'projectConfig',
     'starterTasks', 'starterLoops', 'starterFiles',
+    'starterMilestones',
   ]);
   if (Object.keys(input).some(k => !allowed.has(k))) {
     fail('TEMPLATE_VALIDATION', 'Template failed schema validation', {
@@ -764,6 +971,7 @@ export function normalizeTemplate(input, { now = new Date().toISOString(), exist
   const starterTasks = assertTasks(input.starterTasks);
   const { loops } = assertLoops(input.starterLoops, { disarm: true });
   const starterFiles = assertStarterFiles(input.starterFiles);
+  const starterMilestones = assertMilestones(input.starterMilestones, starterTasks);
   const template = {
     schemaVersion: SCHEMA_VERSION,
     id,
@@ -781,6 +989,7 @@ export function normalizeTemplate(input, { now = new Date().toISOString(), exist
     starterTasks,
     starterLoops: loops,
     starterFiles,
+    starterMilestones,
   };
   assertDeclaredPlaceholders(template, variables);
   return template;
@@ -1164,6 +1373,7 @@ export class TemplateStore {
       starterTasks: tasks,
       starterLoops: loops,
       starterFiles: [],
+      starterMilestones: [],
     };
     for (const token of harvestAgentIds(project, options)) {
       if (containsToken(draft, token)) {
@@ -1257,9 +1467,12 @@ export class TemplateStore {
     const resolved = resolveVariables(template, options.variables);
     const renderedConfig = renderValue(template.projectConfig, resolved);
     const tasks = renderValue(template.starterTasks, resolved);
+    assertTaskDependencies(tasks);
     const loops = renderValue(template.starterLoops, resolved).map(loop => ({ ...loop, schedule: null }));
     const files = renderValue(template.starterFiles, resolved);
     assertStarterFiles(files);
+    const milestones = renderValue(template.starterMilestones ?? [], resolved);
+    assertMilestones(milestones, tasks);
     // descriptionTemplate was already rendered once. A second pass would expand
     // placeholders that arrived inside a variable value.
     const description = renderedConfig.descriptionTemplate;
@@ -1284,23 +1497,33 @@ export class TemplateStore {
       loops,
       files,
       variables: { ...resolved },
+      milestones,
     };
     if (options.dryRun === true) return preview;
 
     const stateManager = options.stateManager;
     const taskManager = options.taskManager;
+    const campaignManager = options.campaignManager;
     if (!stateManager || typeof stateManager.createProject !== 'function') {
       fail('TEMPLATE_VALIDATION', 'Template instantiation requires a project seam', {
         details: [finding('stateManager', 'required')],
       });
     }
-    if (tasks.length && (!taskManager || typeof taskManager.createTask !== 'function')) {
+    const hasDependencies = tasks.some(task => task.dependsOn?.length);
+    if (tasks.length && (!taskManager || typeof taskManager.createTask !== 'function' ||
+        (hasDependencies && typeof taskManager._saveWithRetry !== 'function'))) {
       fail('TEMPLATE_VALIDATION', 'Template instantiation requires a task seam', {
         details: [finding('taskManager', 'required')],
       });
     }
     if (typeof stateManager.getProject === 'function' && stateManager.getProject(projectId)) {
       fail('PROJECT_EXISTS', 'Project already exists', { statusCode: 409 });
+    }
+    if (milestones.length && (!campaignManager || typeof campaignManager.createCampaign !== 'function' ||
+        typeof campaignManager.addMilestone !== 'function' || typeof campaignManager.setMilestoneDependencies !== 'function')) {
+      fail('TEMPLATE_VALIDATION', 'Template instantiation requires a campaign seam', {
+        details: [finding('campaignManager', 'required')],
+      });
     }
     preflightStarterFiles(intendedProjectDir(stateManager, projectId), files);
     const created = stateManager.createProject(projectId, {
@@ -1316,13 +1539,46 @@ export class TemplateStore {
     if (typeof stateManager.saveProjectContext === 'function' && description) {
       stateManager.saveProjectContext(projectId, description);
     }
+    // The gate DAG ships PAUSED: nothing is dispatched until the operator resumes it. Every starter
+    // task is linked to its campaign and to the gate that owns it, so the dispatcher holds it while
+    // the campaign is paused / awaiting a decision and while its gate is not active.
+    let milestoneIds = [];
+    let campaign = null;
+    const gateIdByTaskKey = new Map();
+    if (milestones.length) {
+      campaign = campaignManager.createCampaign(projectId, {
+        title: projectName, description: description || template.name, priority: 'normal', initialStatus: 'paused',
+      });
+      const idByKey = new Map();
+      milestones.forEach((ms, order) => {
+        const added = campaignManager.addMilestone(projectId, campaign.id, {
+          title: ms.title, description: ms.description || ms.title, doneCriteria: ms.doneCriteria || null,
+          blockedBy: [], order, requireApproval: ms.requireApproval,
+          blastClass: ms.blastClass ?? null, autoApproveOnEvidence: ms.autoApproveOnEvidence === true,
+          protectedTarget: ms.protectedTarget === true, requiredAnchors: ms.requiredAnchors ?? null,
+          approvalPoint: ms.approvalPoint ?? 'before_work', tasksDeclared: true,
+        }, options.operatorId || 'system');
+        idByKey.set(ms.key, added.id);
+        milestoneIds.push(added.id);
+        for (const taskKey of ms.tasks || []) gateIdByTaskKey.set(taskKey, added.id);
+      });
+      // Dependencies are resolved to real ids now that every sibling exists (forward refs allowed).
+      for (const ms of milestones) {
+        if (!(ms.blockedBy || []).length) continue;
+        campaignManager.setMilestoneDependencies(projectId, campaign.id, idByKey.get(ms.key), ms.blockedBy.map(k => idByKey.get(k)));
+      }
+    }
     const taskIds = [];
+    const taskIdsByKey = new Map();
     for (const task of tasks) {
+      const milestoneId = gateIdByTaskKey.get(task.key) || null;
       const saved = taskManager.createTask(projectId, 'general', {
         title: task.title,
         description: task.description || task.title,
         doneCriteria: task.acceptanceCriteria || null,
         owner: 'system',
+        campaignId: campaign?.id || null,
+        milestoneId,
         metadata: {
           source: 'project-template',
           templateId: template.id,
@@ -1330,7 +1586,27 @@ export class TemplateStore {
           priority: task.priority || 'normal',
         },
       });
-      taskIds.push(saved?.id || null);
+      const taskId = saved?.id || null;
+      taskIds.push(taskId);
+      if (task.key !== undefined) taskIdsByKey.set(task.key, taskId);
+      if (taskId && milestoneId) campaignManager.linkTaskToMilestone(projectId, campaign.id, milestoneId, taskId);
+    }
+    if (hasDependencies) {
+      const dependenciesById = new Map();
+      tasks.forEach((task, i) => {
+        if (task.dependsOn?.length) {
+          dependenciesById.set(taskIds[i], task.dependsOn.map(key => taskIdsByKey.get(key)));
+        }
+      });
+      // All sibling IDs now exist, including forward references. Update only
+      // edges on a fresh CAS snapshot, not detached createTask return values.
+      taskManager._saveWithRetry(projectId, data => {
+        for (const task of data.tasks) {
+          const dependencies = dependenciesById.get(task.id);
+          if (dependencies) task.dependencies = dependencies;
+        }
+        return data;
+      });
     }
     const projectDir = created?.projectDir;
     const writtenFiles = [];
@@ -1373,7 +1649,7 @@ export class TemplateStore {
       ...preview,
       dryRun: false,
       wrote: true,
-      created: { project: true, taskIds, files: writtenFiles, loopDrafts },
+      created: { project: true, taskIds, files: writtenFiles, loopDrafts, milestoneIds },
     };
   }
 
@@ -1523,6 +1799,7 @@ export function handleProjectTemplateRequest(ctx) {
   const {
     req, res, path, url, json, handleBody,
     store, stateManager, taskManager, loopStore, agents, authResult,
+    campaignManager,
   } = ctx;
   if (!store) return false;
 
@@ -1593,6 +1870,7 @@ export function handleProjectTemplateRequest(ctx) {
           dryRun: parsed.dryRun === true,
           stateManager,
           taskManager,
+          campaignManager,
         });
         send(result, result.dryRun ? 200 : 201);
       } catch (err) {

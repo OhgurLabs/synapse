@@ -20,14 +20,12 @@
   // --- Constants ---
   const SIDEBAR_WIDTH_KEY = 'synapse-sidebar-width';
   const SIDEBAR_COLLAPSED_KEY = 'synapse-sidebar-collapsed';
-  const SIDEBAR_TASKS_HEIGHT_KEY = 'synapse:ui:sidebar-tasks-height';
-  const SIDEBAR_CAMPAIGNS_HEIGHT_KEY = 'synapse:ui:sidebar-campaigns-height';
-  const SIDEBAR_MIN_PX = 200;
-  const SIDEBAR_MAX_PX = 560;
+  const WORK_COLUMN_WIDTH_KEY = 'synapse:ui:work-campaigns-width';
+  const SIDEBAR_MIN_PX = 280;
+  const SIDEBAR_MAX_PX = 480;
   const SIDEBAR_COLLAPSED_WIDTH = 48;
   const RESPONSIVE_BREAKPOINT = 1024;
-  const SPLIT_MIN_PX = 72;
-  const SPLIT_MAX_PX = 480;
+  const WORK_COLUMN_MIN_PX = 300;
 
   function clamp(n, min, max) {
     return Math.max(min, Math.min(max, n));
@@ -40,22 +38,20 @@
     return clamped;
   }
 
-  function applySplitHeight(prop, px) {
-    const clamped = clamp(px, SPLIT_MIN_PX, SPLIT_MAX_PX);
-    document.documentElement.style.setProperty(prop, clamped + 'px');
+  function applyWorkColumn(px) {
+    const view = document.getElementById('work-view');
+    const max = Math.max(WORK_COLUMN_MIN_PX, (view?.offsetWidth || 960) - WORK_COLUMN_MIN_PX - 7);
+    const clamped = clamp(px, WORK_COLUMN_MIN_PX, max);
+    view?.style.setProperty('--work-campaigns-width', clamped + 'px');
     return clamped;
   }
 
-  function readCssPx(prop, fallback) {
-    const raw = parseInt(getComputedStyle(document.documentElement).getPropertyValue(prop), 10);
-    return Number.isFinite(raw) ? raw : fallback;
-  }
-
-  function restoreSplitHeights() {
-    const tasks = parseInt(localStorage.getItem(SIDEBAR_TASKS_HEIGHT_KEY), 10);
-    if (!isNaN(tasks)) applySplitHeight('--sidebar-tasks-height', tasks);
-    const campaigns = parseInt(localStorage.getItem(SIDEBAR_CAMPAIGNS_HEIGHT_KEY), 10);
-    if (!isNaN(campaigns)) applySplitHeight('--sidebar-campaigns-height', campaigns);
+  // The saved width needs the view on screen before it can be fitted to it.
+  function restoreWorkColumn() {
+    window.addEventListener('synapse:view-changed', (event) => {
+      const saved = parseInt(localStorage.getItem(WORK_COLUMN_WIDTH_KEY), 10);
+      if (event.detail.view === 'work' && !isNaN(saved)) applyWorkColumn(saved);
+    });
   }
 
   function initSidebarWidth() {
@@ -221,8 +217,8 @@
           break;
         case 'Enter':
         case ' ':
-          if (item.treeToggle) item.treeToggle();
-          else item.click();
+          if (event.key === ' ' && expanded !== null) item.treeToggle?.();
+          else item.treeActivate?.();
           break;
         default: return;
       }
@@ -265,10 +261,10 @@
     // Note: Expand-on-hover behavior is handled by CSS :hover pseudo-class
     // (see sidebar.css lines 135-185 for #sidebar.sidebar-collapsed:hover rules)
 
-    restoreSplitHeights();
     bindAxisResize(handle, {
       canStart: () => !sidebar.classList.contains('sidebar-collapsed') && window.innerWidth > 768,
-      readStart: () => sidebar.offsetWidth,
+      // The target width, not the box: the column may still be easing towards it.
+      readStart: () => parseInt(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width'), 10) || sidebar.offsetWidth,
       apply: (start, delta) => {
         document.body.classList.add('resizing-sidebar');
         return applySidebarWidth(start + delta);
@@ -282,8 +278,8 @@
         document.documentElement.style.removeProperty('--sidebar-width');
       },
     });
-    bindVerticalSplit('sidebar-tasks-resize', '--sidebar-tasks-height', SIDEBAR_TASKS_HEIGHT_KEY, 'tasks-panel');
-    bindVerticalSplit('sidebar-campaigns-resize', '--sidebar-campaigns-height', SIDEBAR_CAMPAIGNS_HEIGHT_KEY, 'campaigns-panel');
+    restoreWorkColumn();
+    bindWorkColumnResize();
 
     const backdrop = document.getElementById('mobile-drawer-backdrop');
     if (backdrop) {
@@ -316,22 +312,14 @@
     syncMobileBackdrop();
   }
 
-  function bindVerticalSplit(handleId, prop, storageKey, panelId) {
-    const handle = document.getElementById(handleId);
-    const panel = document.getElementById(panelId);
-    bindAxisResize(handle, {
-      readStart: () => panel ? panel.offsetHeight : readCssPx(prop, 140),
-      apply: (start, delta) => {
-        document.body.classList.add('resizing-sidebar');
-        return applySplitHeight(prop, start - delta);
-      },
-      persist: (value) => {
-        document.body.classList.remove('resizing-sidebar');
-        try { localStorage.setItem(storageKey, String(value)); } catch {}
-      },
+  function bindWorkColumnResize() {
+    bindAxisResize(document.getElementById('work-columns-resize'), {
+      readStart: () => document.querySelector('.work-col[data-work-col="campaigns"]').offsetWidth,
+      apply: (start, delta) => applyWorkColumn(start + delta),
+      persist: (value) => { try { localStorage.setItem(WORK_COLUMN_WIDTH_KEY, String(value)); } catch {} },
       reset: () => {
-        try { localStorage.removeItem(storageKey); } catch {}
-        document.documentElement.style.removeProperty(prop);
+        try { localStorage.removeItem(WORK_COLUMN_WIDTH_KEY); } catch {}
+        document.getElementById('work-view')?.style.removeProperty('--work-campaigns-width');
       },
     });
   }
@@ -356,7 +344,7 @@
       try { handle.setPointerCapture(e.pointerId); } catch {}
       handle.classList.add('dragging');
       const origin = e.clientY;
-      const axisX = handle.id === 'sidebar-resize-handle' || handle.id === 'system-column-resize';
+      const axisX = handle.getAttribute('aria-orientation') === 'vertical';
       const startCoord = axisX ? e.clientX : origin;
       const startSize = opts.readStart();
       let live = startSize;
@@ -378,6 +366,14 @@
     handle.addEventListener('dblclick', (e) => {
       e.preventDefault();
       opts.reset?.();
+    });
+    // The separator works without a pointer: arrows step, Enter resets.
+    handle.addEventListener('keydown', (e) => {
+      const step = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
+      if (!step && e.key !== 'Enter') return;
+      e.preventDefault();
+      if (!step) return opts.reset?.();
+      if (!opts.canStart || opts.canStart()) opts.persist?.(opts.apply(opts.readStart(), step));
     });
   }
 

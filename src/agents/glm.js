@@ -244,7 +244,7 @@ export class GlmAgent {
     }, {
       agent: this.name, agentId: options.chatAgentId, provider: 'glm',
       backend: backendKeyFor({ provider: 'glm', model: this.model, backend: this.backend }),
-      taskId: options.taskId, maxLifetimeMs: options.timeoutMs,
+      taskId: options.taskId, maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
     });
 
     const dispatchId = options.dispatchId || null;

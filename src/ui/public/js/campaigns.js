@@ -28,15 +28,20 @@
  *          window.SynapseTracing.getJaegerUrlSync
  * @init init() — call after DOMContentLoaded
  */
+import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspace-model.js';
+
 (function () {
   'use strict';
 
   // --- State ---
-  let campaignsCache = {};
+  // Campaign lists live in the store the workspace tree reads too.
+  const workspace = () => window.SynapseWorkspaceModel.store;
+  const cachedCampaigns = () => workspace().model.campaignsByProject();
   let openDispatchDecisionId = null;
   let openDispatchDetailRow = null;
   let dispatchDecisionFetchSeq = 0;
   let campaignOverlayListenersBound = false;
+  let detailReturnFocus = null;
 
   // ── Retirement ─────────────────────────────────────────────────────────
   // 'retired' means deliberately abandoned — NOT failed. It never takes error
@@ -79,7 +84,7 @@
       return '<span class="camp-status retired" style="' + RETIRED_CHIP_STYLE +
         '" title="Deliberately retired \u2014 not a failure">retired</span>';
     }
-    return '<span class="camp-status ' + esc(s) + '">' + esc(s) + '</span>';
+    return '<span class="camp-status ' + esc(s) + '">' + esc(s.replaceAll('_', ' ')) + '</span>';
   }
 
   // Neutral, low-weight card buttons: retirement is consequential and
@@ -264,7 +269,7 @@
   function normalizeMilestones(milestones, taskMap) {
     if (!Array.isArray(milestones)) return [];
     return milestones.map(function (m) {
-      const tasks = (m.taskIds || []).map(function (tid) {
+      const tasks = milestoneTaskIds(m).map(function (tid) {
         return (taskMap && taskMap[tid]) ? taskMap[tid] : { id: tid, status: 'unknown' };
       });
       return {
@@ -324,6 +329,11 @@
     const overlay = document.getElementById('campaign-detail-overlay');
     if (overlay) overlay.classList.remove('visible');
     clearOpenDispatchDetailRow();
+    // Focus returns to the card that opened the overlay — unless another
+    // detail overlay is still up (the Escape ladder closes one at a time).
+    const otherOpen = !!document.querySelector('#task-detail-overlay.visible');
+    if (!otherOpen && detailReturnFocus && detailReturnFocus.isConnected) detailReturnFocus.focus();
+    detailReturnFocus = null;
   }
 
   let campaignsRefreshPromise = null;
@@ -332,7 +342,7 @@
   function backfillCheckpointsForProject(projectId) {
     if (!projectId || !window.SynapseCheckpoints || !window.SynapseCheckpoints.loadCheckpoints) return;
     if (window.SynapseInput && window.SynapseInput.activeProject && projectId !== window.SynapseInput.activeProject) return;
-    var cps = campaignsCache[projectId] || [];
+    var cps = workspace().model.campaignsOf(projectId);
     var activeCps = cps.filter(function (c) {
       return c && c.id && !TERMINAL_CAMPAIGN_STATES[String(c.status || '').toLowerCase()];
     }).slice(0, 4);
@@ -345,82 +355,35 @@
     });
   }
 
+  // The store runs two requests at a time and honours Retry-After, so start-up
+  // stays under the per-token rate limit. Its updates repaint the list.
   function refreshCampaigns() {
     if (campaignsRefreshPromise) return campaignsRefreshPromise;
-    const projects = window.SynapseInput ? window.SynapseInput.projects : [];
-    if (!Array.isArray(projects) || projects.length === 0) return Promise.resolve();
-    const activeId = window.SynapseInput && window.SynapseInput.activeProject;
-    const eligible = projects
-      .filter(function (p) { return p && p.sealed !== true; })
-      .map(function (p) { return p.id || p; })
-      .filter(Boolean);
+    const projects = window.SynapseInput?.projects || [];
+    const activeId = window.SynapseInput?.activeProject;
+    const eligible = projects.filter(p => p?.id && p.sealed !== true).map(p => p.id)
+      .sort((a, b) => (b === activeId) - (a === activeId));
     if (eligible.length === 0) return Promise.resolve();
-
-    eligible.sort(function (a, b) {
-      if (a === activeId) return -1;
-      if (b === activeId) return 1;
-      return 0;
-    });
-
-    // Concurrency=2 with 60ms inter-batch stagger avoids startup HTTP 429 bursts.
-    let cursor = 0;
-    function runQueue() {
-      const batch = [];
-      for (let slot = 0; slot < 2 && cursor < eligible.length; slot++) {
-        const projId = eligible[cursor++];
-        batch.push(new Promise(function (resolve) { refreshCampaignList(projId, resolve); }));
-      }
-      if (batch.length === 0) return Promise.resolve();
-      return Promise.all(batch).then(function () {
-        if (cursor >= eligible.length) return;
-        return new Promise(function (r) { setTimeout(r, 60); }).then(runQueue);
-      });
-    }
-
-    campaignsRefreshPromise = runQueue().then(function () {
-      renderCampaigns();
-    }).finally(function () {
-      campaignsRefreshPromise = null;
-    });
+    campaignsRefreshPromise = Promise.all(eligible.map(id => workspace().ensureCampaigns(id, { force: true })
+      .then(() => backfillCheckpointsForProject(id))))
+      .finally(() => { campaignsRefreshPromise = null; });
     return campaignsRefreshPromise;
   }
 
-  function refreshCampaignList(projectId, callback, attempt) {
-    // Callers pass either a callback OR `true` meaning "re-render the
-    // sidebar when done" (the JSDoc's original shouldRender flag).
-    if (callback === true) callback = function () { renderCampaigns(); };
-    else if (typeof callback !== 'function') callback = null;
-    const retryAttempt = attempt || 0;
-    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
-    if (!authFetch || !projectId) { if (callback) callback(); return; }
-    authFetch('/api/projects/' + encodeURIComponent(projectId) + '/campaigns')
-      .then(function (r) {
-        if (r && r.status === 429 && retryAttempt < 2) {
-          const retryAfterSec = parseInt(r.headers?.get?.('Retry-After') || '0', 10);
-          const delayMs = Math.max(500, (retryAfterSec || (retryAttempt + 1)) * 1000);
-          return new Promise(function (resolve) {
-            setTimeout(function () {
-              refreshCampaignList(projectId, resolve, retryAttempt + 1);
-            }, delayMs);
-          }).then(function () { return null; });
-        }
-        if (r && !r.ok) return null;
-        return r.json();
-      })
-      .then(function (data) {
-        if (!data) { if (callback) callback(); return; }
-        if (Array.isArray(data)) {
-          campaignsCache[projectId] = data;
-        } else if (data && Array.isArray(data.campaigns)) {
-          campaignsCache[projectId] = data.campaigns;
-        }
+  // `callback` may be a function or `true` (older callers asked for a repaint;
+  // the store's update does that now).
+  function refreshCampaignList(projectId, callback) {
+    if (projectId) {
+      // The caller just changed something: a request already in flight may
+      // carry the state from before, so it is dropped, not joined.
+      workspace().invalidate(projectId);
+      return workspace().ensureCampaigns(projectId, { force: true, visible: true }).then(() => {
         backfillCheckpointsForProject(projectId);
-        if (callback) callback();
-      })
-      .catch(function (e) {
-        console.warn('[campaigns] refreshCampaignList failed for', projectId, ':', e.message);
-        if (callback) callback();
+        if (typeof callback === 'function') callback();
       });
+    }
+    if (typeof callback === 'function') callback();
+    return Promise.resolve();
   }
 
   // ─── Group-collapse state (persisted) ────────────────────────────────────
@@ -434,26 +397,156 @@
     try { localStorage.setItem(CAMPS_COLLAPSED_KEY, JSON.stringify([...set])); } catch (_) {}
   }
 
+  // Presence means the operator opened the disclosure, so a fresh store starts
+  // closed. Not __history__:open — that key belongs to History and must not
+  // open this group.
+  const ARCHIVED_PROJECTS_OPEN_KEY = '__archived_projects__:open';
+
+  // Class hook for the status-implied Work decision buttons; panels.css styles
+  // it only under .work-col with the accent tokens.
+  const WORK_PRIMARY_CLASS = 'work-primary-btn';
+
+  function isArchivedOrRetiredProject(projId) {
+    const state = workspace().model.projectState(projId);
+    if (state === 'archived' || state === 'abandoned') return true;
+    const proj = window.SynapseInput?.projects?.find(p => p.id === projId) || null;
+    return !!(proj && proj.retired);
+  }
+
+  function renderArchivedProjectsDisclosure(panel, campaignList, esc) {
+    const byProject = new Map();
+    for (const camp of campaignList) {
+      if (!isArchivedOrRetiredProject(camp._projId)) continue;
+      if (!byProject.has(camp._projId)) {
+        const proj = window.SynapseInput?.projects?.find(p => p.id === camp._projId) || null;
+        byProject.set(camp._projId, { displayName: proj?.displayName || camp._projId, campaigns: [] });
+      }
+      byProject.get(camp._projId).campaigns.push(camp);
+    }
+    const n = byProject.size;
+    if (n === 0) return;
+
+    const isOpen = loadCollapsedCampGroups().has(ARCHIVED_PROJECTS_OPEN_KEY);
+    const groupEl = document.createElement('div');
+    // Not camp-group / camp-group-retired: History matches any of those that
+    // contain .camp-item-past. Rows are not .camp-item — liveCampaigns() reads
+    // .camp-item:not(.camp-item-past), and allTextContents includes hidden nodes.
+    groupEl.className = 'camp-archived-disclosure';
+
+    const groupHeader = document.createElement('div');
+    groupHeader.className = 'camp-group-header' + (isOpen ? '' : ' collapsed');
+    groupHeader.title = 'Archived and retired projects';
+    groupHeader.setAttribute('role', 'button');
+    groupHeader.tabIndex = 0;
+    groupHeader.setAttribute('aria-expanded', String(isOpen));
+    const label = 'Archived & retired projects (' + n + ')';
+    groupHeader.innerHTML =
+      '<span class="camp-group-chevron">' + (isOpen ? '▼' : '▶') + '</span>' +
+      '<span class="camp-group-title">' + esc(label) + '</span>';
+
+    const groupBody = document.createElement('div');
+    groupBody.className = 'camp-archived-body';
+    if (!isOpen) groupBody.style.display = 'none';
+
+    const toggleDisclosure = () => {
+      const nowCollapsed = !groupHeader.classList.contains('collapsed');
+      groupHeader.classList.toggle('collapsed');
+      groupHeader.setAttribute('aria-expanded', String(!nowCollapsed));
+      groupBody.style.display = nowCollapsed ? 'none' : '';
+      const chev = groupHeader.querySelector('.camp-group-chevron');
+      if (chev) chev.textContent = nowCollapsed ? '▶' : '▼';
+      const s = loadCollapsedCampGroups();
+      if (nowCollapsed) s.delete(ARCHIVED_PROJECTS_OPEN_KEY); else s.add(ARCHIVED_PROJECTS_OPEN_KEY);
+      saveCollapsedCampGroups(s);
+    };
+    groupHeader.addEventListener('click', toggleDisclosure);
+    groupHeader.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      toggleDisclosure();
+    });
+
+    for (const [, group] of byProject) {
+      const projectEl = document.createElement('div');
+      projectEl.className = 'camp-archived-project';
+      const name = document.createElement('div');
+      name.className = 'camp-archived-project-name';
+      name.textContent = group.displayName;
+      projectEl.appendChild(name);
+      for (const camp of group.campaigns) {
+        const row = document.createElement('div');
+        row.className = 'camp-archived-campaign';
+        const head = document.createElement('div');
+        head.className = 'camp-archived-campaign-main';
+        head.setAttribute('role', 'button');
+        head.tabIndex = 0;
+        const title = document.createElement('span');
+        title.className = 'camp-archived-campaign-name';
+        title.textContent = camp.title || 'Untitled';
+        head.appendChild(title);
+        const badgeWrap = document.createElement('span');
+        badgeWrap.className = 'camp-archived-campaign-status';
+        badgeWrap.innerHTML = campStatusBadgeHtml(camp.status, esc);
+        head.appendChild(badgeWrap);
+        row.appendChild(head);
+        if (camp.status === 'retired') {
+          const actions = document.createElement('div');
+          actions.className = 'camp-actions';
+          actions.innerHTML = campRetireActionHtml('revive', camp._projId, camp.id, camp.title, esc);
+          row.appendChild(actions);
+        }
+        row.addEventListener('click', (e) => {
+          if (e.target.closest && e.target.closest('[data-camp-action]')) return;
+          openCampaignDetail(camp._projId, camp.id);
+        });
+        head.addEventListener('keydown', (e) => {
+          if (e.target !== head || (e.key !== 'Enter' && e.key !== ' ')) return;
+          e.preventDefault();
+          openCampaignDetail(camp._projId, camp.id);
+        });
+        projectEl.appendChild(row);
+      }
+      groupBody.appendChild(projectEl);
+    }
+
+    groupEl.appendChild(groupHeader);
+    groupEl.appendChild(groupBody);
+    panel.appendChild(groupEl);
+  }
+
   function renderCampaigns() {
     const panel = document.getElementById('campaigns-panel');
-    if (!panel) return;
+    if (panel) window.SynapseShellNav.repaint(panel, () => paintCampaigns(panel));
+  }
+
+  function paintCampaigns(panel) {
     panel.innerHTML = '';
 
     // Hardened esc (five-entity fallback) — same guarantee as the other
     // render paths in this file; identity fallbacks are an XSS footgun.
     const esc = getEscapeHtml();
 
-    const campaignList = [];
-    for (const [projId, camps] of Object.entries(campaignsCache)) {
+    const allCampaigns = [];
+    for (const [projId, camps] of Object.entries(cachedCampaigns())) {
       for (const c of camps) {
-        campaignList.push({ ...c, _projId: projId });
+        allCampaigns.push({ ...c, _projId: projId });
       }
     }
+    const nav = window.SynapseShellNav;
+    const campaignList = allCampaigns.filter(c => nav.campaignInScope(c._projId, c));
+    if (campaignList.length === 0) {
+      nav.renderWorkEmpty(panel, allCampaigns.length === 0
+        ? { title: 'No campaigns', sentence: 'Describe a goal in a project channel and Synapse plans one.', action: 'projects', label: 'Message the project' }
+        : { title: 'No campaigns here', action: 'clear-filter', label: 'Show all work', filtered: true });
+    }
+    const open = list => list.filter(c => !TERMINAL_CAMPAIGN_STATUSES.has(c.status)).length;
+    window.dispatchEvent(new CustomEvent('synapse:work-counts-changed', {
+      detail: { kind: 'campaigns', visible: open(campaignList), total: open(allCampaigns) },
+    }));
     if (campaignList.length === 0) return;
 
-    // 'retired' sorts last and is pulled out below — it must never land next
-    // to 'failed', which is what an operator scans for when something broke.
-    const statusOrder = { active: 0, paused: 1, failed: 2, completed: 3, retired: 4 };
+    // Most urgent first; finished work goes to History below.
+    const statusOrder = { failed: 0, awaiting_approval: 1, needs_review: 1, active: 2, paused: 3, completed: 4, retired: 5 };
     campaignList.sort((a, b) => {
       const oa = statusOrder[a.status] ?? 99;
       const ob = statusOrder[b.status] ?? 99;
@@ -461,17 +554,19 @@
       return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
     });
 
-    // Retired campaigns leave the live project groups entirely: they get
-    // their own collapsed-by-default group at the bottom of the panel.
-    const retiredCamps = campaignList.filter(c => c.status === 'retired');
-    const liveCamps = campaignList.filter(c => c.status !== 'retired');
+    // Completed and retired campaigns leave the live groups for History.
+    // Archived/abandoned projects, and projects flagged retired, leave the live
+    // groups for one collapsed disclosure. Tabled, active and completed stay live.
+    const isHistory = c => TERMINAL_CAMPAIGN_STATUSES.has(c.status);
+    const pastCamps = campaignList.filter(isHistory);
+    const liveCamps = campaignList.filter(c => !isHistory(c) && !isArchivedOrRetiredProject(c._projId));
 
     const header = document.createElement('div');
     header.className = 'campaigns-header';
     header.innerHTML = `Campaigns <span class="camp-count">(${campaignList.length})</span>`;
     panel.appendChild(header);
 
-    const multiProject = Object.keys(campaignsCache).length > 1;
+    const multiProject = new Set(campaignList.map(c => c._projId)).size > 1;
 
     // Group campaigns by project. Each project gets a collapsible sub-header.
     // The sort above already runs over the flat list; preserve that order
@@ -535,16 +630,14 @@
 
       for (const camp of group.campaigns) {
       const item = document.createElement('div');
-      item.className = 'camp-item';
+      const isScoped = nav.workFilter.campaign === camp.id && nav.workFilter.project === camp._projId;
+      item.className = 'camp-item' + (isScoped ? ' is-selected' : '');
 
       const ms = camp.milestones || [];
       const total = ms.length;
       const completedMs = ms.filter(m => m.status === 'completed').length;
       const activeMs = ms.find(m => m.status === 'active');
       const pct = total > 0 ? Math.round((completedMs / total) * 100) : (camp.percentComplete || 0);
-
-      const shortTitle = (camp.title || '').length > 28
-        ? camp.title.substring(0, 26) + '...' : (camp.title || 'Untitled');
 
       const projDisplay = multiProject
         ? (window.SynapseInput?.projects?.find(p => p.id === camp._projId)?.displayName || camp._projId)
@@ -561,7 +654,7 @@
         : '';
 
       let html = `<div class="camp-title">
-        <span class="camp-name" title="${esc(camp.title || '')}">${esc(shortTitle)}</span>
+        <span class="camp-name" title="${esc(camp.title || '')}">${esc(camp.title || 'Untitled')}</span>
         ${priorityBadge}${recoveryBadge}
         ${campStatusBadgeHtml(camp.status, esc)}
       </div>`;
@@ -576,20 +669,37 @@
       // worked by bubbling to the row click) and the detail overlay it lands
       // on already renders the Closeout section — a redundant faux control.
 
-      // Card action area. Retire is a deliberate, reversible, consequential
-      // action — neutral weight here, never the red of a failure and never
-      // the fill of the primary approve button.
-      if (isRetirableStatus(camp.status)) {
-        html += '<div class="camp-actions" style="display:flex;gap:6px;margin-top:6px">' +
-          campRetireActionHtml('retire', camp._projId, camp.id, camp.title, esc) +
-          '</div>';
-      }
+      // Actions share one row: the decision a status implies (primary), the
+      // switch that scopes the task list to this campaign, then Retire at
+      // neutral weight.
+      const action = (name, label, extra = '', cls = '') => `<button type="button" class="task-btn camp-btn${cls ? ' ' + cls : ''}" data-camp-action="${name}"` +
+        ` data-project="${esc(camp._projId)}" data-campaign="${esc(camp.id)}"${extra}>${label}</button>`;
+      const failedAcknowledged = camp.status === 'failed' && camp.failureAcknowledged?.status === 'failed';
+      const next = camp.recoveryStatus === 'needs_review' ? action('open', 'Review recovery', '', WORK_PRIMARY_CLASS)
+        : camp.status === 'paused' ? action('resume', 'Resume', '', WORK_PRIMARY_CLASS)
+          : camp.status === 'awaiting_approval' || (ms.some(isGate) && camp.status !== 'failed') ? action('open', 'Review approval', '', WORK_PRIMARY_CLASS) : '';
+      // A failed campaign stays a decision until acknowledged; Retire remains the deliberate close.
+      const ackPrimary = !next ? ' ' + WORK_PRIMARY_CLASS : '';
+      const acknowledge = camp.status === 'failed' && !failedAcknowledged
+        ? `<button type="button" class="task-btn camp-btn camp-ack-btn${ackPrimary}" data-camp-action="acknowledge" data-project="${esc(camp._projId)}" data-campaign="${esc(camp.id)}" aria-label="Acknowledge failed campaign: ${esc(camp.title || '')}" title="Acknowledge this failure (it no longer needs a decision)">Acknowledge</button>`
+        : '';
+      html += '<div class="camp-actions">' + next + acknowledge +
+        action('scope', isScoped ? 'Show all tasks' : 'Show tasks', ` aria-pressed="${isScoped}"`) +
+        (isRetirableStatus(camp.status) ? campRetireActionHtml('retire', camp._projId, camp.id, camp.title, esc) : '') + '</div>';
+      if (failedAcknowledged) html += '<div class="camp-acknowledged" title="Failure acknowledged — no longer needs a decision">acknowledged</div>';
 
       item.innerHTML = html;
       // The whole card is a click target, so action buttons inside it must be
       // excluded — otherwise Retire would also open the detail overlay.
+      item.dataset.focusKey = camp._projId + '/' + camp.id;
+      item.tabIndex = 0; // focusable so the detail overlay can return focus to the card
       item.addEventListener('click', (e) => {
         if (e.target.closest && e.target.closest('[data-camp-action]')) return;
+        openCampaignDetail(camp._projId, camp.id);
+      });
+      item.addEventListener('keydown', (e) => {
+        if (e.target !== item || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
         openCampaignDetail(camp._projId, camp.id);
       });
       groupBody.appendChild(item);
@@ -599,31 +709,29 @@
       panel.appendChild(groupEl);
     }  // end outer: for (const [projId, group] of groups)
 
-    renderRetiredCampGroup(panel, retiredCamps, esc, multiProject);
+    renderArchivedProjectsDisclosure(panel, campaignList, esc);
+    renderHistoryGroup(panel, pastCamps, esc, multiProject);
   }
 
-  // Retired campaigns get their own collapsed-by-default group, below the
-  // per-project groups and nowhere near the failed ones. Collapse state is
+  // History sits below the per-project groups. Collapse state is
   // INVERTED relative to the project groups: presence of the key means the
   // operator opened it, so a fresh session starts closed.
-  const RETIRED_GROUP_OPEN_KEY = '__retired__:open';
+  const HISTORY_OPEN_KEY = '__history__:open';
 
-  function renderRetiredCampGroup(panel, retired, esc, multiProject) {
-    if (!panel || !Array.isArray(retired) || retired.length === 0) return;
-    const isOpen = loadCollapsedCampGroups().has(RETIRED_GROUP_OPEN_KEY);
+  function renderHistoryGroup(panel, past, esc, multiProject) {
+    if (past.length === 0) return;
+    const isOpen = loadCollapsedCampGroups().has(HISTORY_OPEN_KEY);
 
     const groupEl = document.createElement('div');
     groupEl.className = 'camp-group camp-group-retired';
-    // Muted, never red: these were abandoned on purpose.
-    groupEl.style.opacity = '.78';
 
     const groupHeader = document.createElement('div');
     groupHeader.className = 'camp-group-header' + (isOpen ? '' : ' collapsed');
-    groupHeader.title = 'Retired campaigns \u2014 deliberately abandoned, reversible';
+    groupHeader.title = 'Completed and retired campaigns';
     groupHeader.innerHTML =
       `<span class="camp-group-chevron">${isOpen ? '▼' : '▶'}</span>` +
-      `<span class="camp-group-title">Retired</span>` +
-      `<span class="camp-group-count">${retired.length}</span>`;
+      `<span class="camp-group-title">History</span>` +
+      `<span class="camp-group-count">${past.length}</span>`;
 
     const groupBody = document.createElement('div');
     groupBody.className = 'camp-group-body';
@@ -636,13 +744,13 @@
       const chev = groupHeader.querySelector('.camp-group-chevron');
       if (chev) chev.textContent = nowCollapsed ? '▶' : '▼';
       const s = loadCollapsedCampGroups();
-      if (nowCollapsed) s.delete(RETIRED_GROUP_OPEN_KEY); else s.add(RETIRED_GROUP_OPEN_KEY);
+      if (nowCollapsed) s.delete(HISTORY_OPEN_KEY); else s.add(HISTORY_OPEN_KEY);
       saveCollapsedCampGroups(s);
     });
 
-    for (const camp of retired) {
-      const shortTitle = (camp.title || '').length > 28
-        ? camp.title.substring(0, 26) + '...' : (camp.title || 'Untitled');
+    for (const camp of past) {
+      const isRetired = camp.status === 'retired';
+      const ms = camp.milestones || [];
       const projDisplay = multiProject
         ? (window.SynapseInput?.projects?.find(p => p.id === camp._projId)?.displayName || camp._projId)
         : '';
@@ -652,14 +760,14 @@
       // noise. What matters is why it was dropped, when, and where the work
       // went.
       let html = '<div class="camp-title">' +
-        `<span class="camp-name" title="${esc(camp.title || '')}">${esc(shortTitle)}</span>` +
-        campStatusBadgeHtml('retired', esc) +
+        `<span class="camp-name" title="${esc(camp.title || '')}">${esc(camp.title || 'Untitled')}</span>` +
+        campStatusBadgeHtml(camp.status, esc) +
         '</div>';
       if (camp.retiredReason) {
         html += `<div class="camp-retired-reason" style="margin-top:4px;font-size:11px;line-height:1.45;color:${RETIRED_MUTED}">${esc(camp.retiredReason)}</div>`;
       }
       html += '<div class="camp-meta">' +
-        `<span>${when ? 'Retired ' + esc(when) : 'Retired'}</span>` +
+        `<span>${isRetired ? (when ? 'Retired ' + esc(when) : 'Retired') : `${ms.filter(m => m.status === 'completed').length}/${ms.length} milestones`}</span>` +
         (projDisplay ? `<span class="camp-proj-label">${esc(projDisplay)}</span>` : '') +
         '</div>';
       if (camp.archivedBranchRef) {
@@ -668,13 +776,20 @@
         html += `<div class="camp-archived-branch" title="${esc(camp.archivedBranchRef)}"` +
           ` style="${MONO_TRUNCATE_STYLE};margin-top:2px;font-size:10px;color:${RETIRED_MUTED}">${esc(camp.archivedBranchRef)}</div>`;
       }
-      html += '<div class="camp-actions" style="display:flex;gap:6px;margin-top:6px">' +
+      if (isRetired) html += '<div class="camp-actions" style="display:flex;gap:6px;margin-top:6px">' +
         campRetireActionHtml('revive', camp._projId, camp.id, camp.title, esc) +
         '</div>';
 
       const item = document.createElement('div');
-      item.className = 'camp-item camp-item-retired';
+      item.className = 'camp-item camp-item-past';
+      item.dataset.focusKey = camp._projId + '/' + camp.id;
+      item.tabIndex = 0;
       item.innerHTML = html;
+      item.addEventListener('keydown', (e) => {
+        if (e.target !== item || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        openCampaignDetail(camp._projId, camp.id);
+      });
       item.addEventListener('click', (e) => {
         if (e.target.closest && e.target.closest('[data-camp-action]')) return;
         openCampaignDetail(camp._projId, camp.id);
@@ -707,6 +822,24 @@
       })
       .catch(function (e) {
         console.warn('[campaigns] openCampaignDetail failed:', e.message);
+        window.SynapseMessages?.showToast?.('Could not open the campaign: ' + e.message, 'error');
+      });
+  }
+
+  // Acknowledge a failed campaign: the operator has seen the failure. The campaign
+  // stays `failed`; it simply stops counting as a pending decision.
+  function acknowledgeFailure(projectId, campaignId) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch) return;
+    authFetch('/api/projects/' + encodeURIComponent(projectId) + '/campaigns/' + encodeURIComponent(campaignId) + '/acknowledge',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        window.SynapseMessages?.showToast?.('Campaign failure acknowledged', 'success');
+        refreshAfterCampaignChange(projectId, campaignId);
+      })
+      .catch(function (e) {
+        window.SynapseMessages?.showToast?.('Acknowledge failed: ' + e.message, 'error');
       });
   }
 
@@ -1346,8 +1479,9 @@
     const status = (camp && camp.status) || 'unknown';
     const title = esc((camp && (camp.title || camp.name)) || 'Untitled Campaign');
 
+    if (!overlay.classList.contains('visible')) detailReturnFocus = document.activeElement;
     let html = '<div class="td-header">' +
-      '<div class="td-title">' + title + '</div>' +
+      '<div class="td-title" id="cd-title">' + title + '</div>' +
       '<button class="td-close" data-camp-action="close-detail">&#x00D7;</button>' +
       '</div>' +
       '<span class="td-status ' + esc(status) + '"' +
@@ -1631,6 +1765,15 @@
 
     panel.innerHTML = html;
     overlay.classList.add('visible');
+    // Focus lands in the overlay, is trapped inside it, and returns to the
+    // card that opened it (same trap the modals use).
+    overlay.setAttribute('aria-labelledby', 'cd-title');
+    overlay.onkeydown = function (ev) {
+      if (ev.key === 'Tab') window.SynapseModals?.focusTrap?.(ev, overlay);
+    };
+    if (document.activeElement !== overlay && !overlay.contains(document.activeElement)) {
+      (overlay.querySelector('.td-close') || overlay).focus();
+    }
     loadCampaignDispatches(projectId, (camp && camp.id) ? camp.id : null);
 
     // Wire campaign priority buttons
@@ -1685,8 +1828,11 @@
     switch (campAction) {
       case 'close-detail': closeCampaignDetail(); break;
       case 'ack-recovery': ackRecovery(project, campaign); break;
+      case 'open': openCampaignDetail(project, campaign); break;
+      case 'scope': window.SynapseShellNav.setWorkFilter({ project, campaign: btn.getAttribute('aria-pressed') === 'true' ? '' : campaign }); break;
       case 'pause': pauseCampaign(project, campaign); break;
       case 'resume': resumeCampaign(project, campaign); break;
+      case 'acknowledge': acknowledgeFailure(project, campaign); break;
       case 'retire': retireCampaign(project, campaign, campTitle); break;
       case 'revive': reviveCampaign(project, campaign, campTitle); break;
       case 'approve-milestone': approveMilestone(project, campaign, milestone); break;
@@ -1695,8 +1841,16 @@
     }
   }
 
+  let framePending = false;
+  function queueRender() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => { framePending = false; renderCampaigns(); });
+  }
+
   function init() {
     if (!campActionListenerBound) {
+      workspace().subscribe(queueRender);
       document.addEventListener('click', handleCampAction);
       window.addEventListener('synapse:project-changed', function (e) {
         const pid = e?.detail?.projectId;
@@ -1743,7 +1897,7 @@
     calculateCampaignProgress,
     aggregateTaskPipeline,
     createEmptyCampaignViewModel,
-    get campaignsCache() { return campaignsCache; },
+    get campaignsCache() { return cachedCampaigns(); },
     init,
   };
 })();

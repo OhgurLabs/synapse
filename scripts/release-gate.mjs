@@ -528,7 +528,9 @@ async function packageCheck({ cwd, scratch, env, snapshot, compiled, digest, sum
     for (const lockName of ['pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
       const entry = snapshot.entries.get(lockName);
       ensure(entry?.bytes, 'PNPM_LOCK_MISSING');
-      await fs.writeFile(join(extractedDir, lockName), entry.bytes, { flag: 'wx', mode: 0o644 });
+      if (!members.has(lockName)) {
+        await fs.writeFile(join(extractedDir, lockName), entry.bytes, { flag: 'wx', mode: 0o644 });
+      }
     }
     const extInstall = await runPnpmInstall(['--prod'], extractedDir);
     ensure(extInstall.status === 0, 'EXTRACTED_NPM_INSTALL_FAILED');

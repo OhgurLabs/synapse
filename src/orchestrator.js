@@ -100,6 +100,7 @@ import { ingestFromCloseouts } from './closeout-pipeline.js';
 import { createAlertMonitor } from './orchestrator/alert-monitor.js';
 import { createSLAMonitor } from './orchestrator/sla-monitor.js';
 import { createApprovalTimeoutWatcher } from './orchestrator/approval-timeout-watcher.js';
+import { createMilestoneAutoApprover } from './orchestrator/milestone-auto-approver.js';
 import { createCrossProjectScanner } from './cross-project-patterns.js';
 import { recoveryCheck } from './orchestrator/campaign-recovery.js';
 import { createAnomalyDetector } from './orchestrator/anomaly-detector.js';
@@ -857,6 +858,7 @@ const agentInteraction = createAgentInteraction({
   compactionManager, runCompaction, PROVIDERS, PROJECT_DIR, thinkingAgents,
   verifyPersonaIntegrity, registerPersonaHash, auditDispatch, resolvePermissions, circuitBreaker,
   errorRegistry, CATEGORIES, memoryWriteBackService, parseExplicitMemoryCommands,
+  fleetContext,
 });
 const { getAgentResponse, isAgentCoolingDown, setAgentCooldown,
   agentCooldowns, persistCooldowns, fallbackStates, getAgentTimeout, withTimeout, RATE_LIMIT_RE, MODEL_NOT_FOUND_RE,
@@ -1044,6 +1046,7 @@ const lifecycle = createLifecycleSystem({
   councilService,
   spawnNativeProcess: defaultNativeProcessRunner,
   resolveVerifiedRuntime: defaultVerifiedRuntimeResolver,
+  drainController,
 });
 lifecycle.setStrategistEvaluate(strategistEvaluate);
 strategist.setPaceGate?.({ isPaceAllowed: lifecycle.isPaceAllowed, recordPaceDispatch: lifecycle.recordPaceDispatch });
@@ -1078,6 +1081,26 @@ const approvalTimeoutWatcher = createApprovalTimeoutWatcher({
 });
 approvalTimeoutWatcher.start();
 
+// ─── Milestone Auto-Approver ─────────────────────────────────────
+// Gates that opted into evidence-based auto-approval are evaluated the
+// moment they enter waiting_approval, and again when evidence is recorded
+// while they wait. The policy (auto-approval-policy.js) decides; it fails
+// closed to operator approval. Startup scan catches gates left waiting.
+const milestoneAutoApprover = createMilestoneAutoApprover({
+  campaignManager,
+  taskManager,
+  stateManager,
+  events,
+  config,
+});
+events.on('campaign:approval_requested', ({ projectId, campaignId, milestoneId }) => {
+  milestoneAutoApprover.evaluate(projectId, campaignId, milestoneId);
+});
+events.on('campaign:milestone_evidence_recorded', ({ projectId, campaignId, milestoneId }) => {
+  milestoneAutoApprover.evaluate(projectId, campaignId, milestoneId);
+});
+milestoneAutoApprover.scan().catch(err => log.error('Milestone auto-approver startup scan failed', { error: err.message }));
+
 // ─── SLA Monitor ────────────────────────────────────────────────
 const slaMonitor = createSLAMonitor({
   events,
@@ -1091,6 +1114,7 @@ slaMonitor.start();
 // ─── Anomaly Detector ────────────────────────────────────────
 const anomalyDetector = createAnomalyDetector({
   events,
+  getAgents: () => agents,
   performanceStore,
   config,
   filePath: join(PROJECT_DIR, '.synapse/anomaly-alerts.jsonl'),
@@ -1127,7 +1151,7 @@ const { dispatchReview } = createPrReviewDispatcher({
   getAgents: () => agents, prStore, events, stateManager, addMessage,
   PROJECT_DIR,
   busyAgents: lifecycle.getAgentCookies(),  // alias to agentCookies; .has(id) works
-  isAgentCoolingDown, withTimeout, config,
+  isAgentCoolingDown, isAgentPaused, withTimeout, config,
   circuitBreaker,
   isPaceAllowed: lifecycle.isPaceAllowed,
   recordPaceDispatch: lifecycle.recordPaceDispatch,

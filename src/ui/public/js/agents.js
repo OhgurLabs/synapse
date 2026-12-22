@@ -104,7 +104,6 @@
     // iterable" — making every successful delete report as a failure.
     if (!Array.isArray(agentList)) agentList = agentsList || [];
     agentsList = agentList || [];
-    const escapeHtml = getEscapeHtml();
     const inferProviderFromAgent = getInferProvider();
 
     const BADGE_ORDER = ['ollama', 'claude', 'codex', 'gemini'];
@@ -129,32 +128,33 @@
     badgesEl.classList.toggle('dense', n > 66);
     badgesEl.classList.toggle('very-dense', n > 72);
 
-    badgesEl.innerHTML = '';
+    const focusedId = document.activeElement?.closest?.('.agent-badge')?.dataset.agentId ?? null;
+    badgesEl.replaceChildren();
 
     for (const a of agentList) {
-      const badge = document.createElement('div');
       const provider = (a.provider || inferProviderFromAgent(a.id, a.model)).toLowerCase();
-      const provClass = PROVIDER_COLORS[provider] || '';
-      // Initial-paint lifecycle classification — must match the cases in
-      // refreshAgentHealth() so the first paint and the next health tick agree.
-      // /api/agents.status is the runtime _status (api.js:1578).
-      let lifecycleCls, dotClass, titleStatus;
-      switch (a.status) {
-        case 'inactive':   lifecycleCls = 'unavailable'; dotClass = 'unavailable'; titleStatus = 'inactive'; break;
-        case 'failed':     lifecycleCls = 'failed';      dotClass = 'failed';      titleStatus = a.lastValidationError ? `failed: ${a.lastValidationError}` : 'failed'; break;
-        case 'paused':     lifecycleCls = 'paused';      dotClass = 'paused';      titleStatus = 'paused'; break;
-        case 'registered': lifecycleCls = 'registered';  dotClass = 'registered';  titleStatus = 'starting'; break;
-        default:           lifecycleCls = '';            dotClass = 'idle';        titleStatus = 'idle';
-      }
-      badge.className = `agent-badge ${provClass}${lifecycleCls ? ' ' + lifecycleCls : ''}`;
-      badge.innerHTML = `<div class="badge-text"><span class="badge-name">${escapeHtml(a.name)}</span><span class="status-bar ${dotClass}"></span><span class="badge-model">${shortModel(a.model, a.provider, a.displayModel)}</span></div>`;
+      const badge = document.createElement('button');
+      badge.type = 'button';
+      badge.className = `agent-badge ${PROVIDER_COLORS[provider] || ''}`.trim();
       badge.id = `badge-${a.id}`;
-      badge.title = `${a.name} — ${a.model} — ${titleStatus}`;
       badge.dataset.agentId = a.id;
+      badge.dataset.provider = provider;
+      badge.setAttribute('aria-haspopup', 'menu');
+      const text = badgePart('badge-text');
+      text.append(badgePart('badge-name', a.name), badgePart('status-bar'),
+        badgePart('badge-model', shortModel(a.model, a.provider, a.displayModel)));
+      badge.append(text);
+      // First paint: /api/agents.status is the lifecycle _status (api.js:1578).
+      // paintBadgeState() is the only classifier, so the next health tick agrees.
+      paintBadgeState(badge, a, { _status: a.status, status: 'idle', model: a.model, lastValidationError: a.lastValidationError });
 
-      badge.style.cursor = 'pointer';
       badge.addEventListener('click', () => openAgentSettings(a));
       badge.addEventListener('contextmenu', (e) => { e.preventDefault(); showBadgeMenu(e, a); });
+      badge.addEventListener('keydown', (e) => {
+        if (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10')) return;
+        e.preventDefault();
+        showBadgeMenu(e, a);
+      });
 
       badgesEl.appendChild(badge);
       agentBadges[a.name.toLowerCase()] = badge;
@@ -170,12 +170,112 @@
       agentColors[a.name] = a.color;
       agentColors[a.name.toLowerCase()] = a.color;
     }
+    // A roster refresh must not drop the operator's place in the strip.
+    if (focusedId) document.getElementById(`badge-${focusedId}`)?.focus({ preventScroll: true });
+    updateStripOverflow();
     updateAgentsSummaryPill(agentList);
     refreshAgentHealth();
   }
 
+  function badgePart(className, text = '') {
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    return span;
+  }
+
+  /**
+   * Classify one agent. Lifecycle (`_status`) wins over the runtime status: a
+   * failed agent is failed whatever its routine last did.
+   * bar = status-bar class, label = cue between the split bar halves (text, so
+   * state never depends on colour alone), card = card modifier, spoken = words.
+   */
+  function describeAgentState(info) {
+    const runtime = typeof info.status === 'string' ? info.status : 'idle';
+    switch (info._status) {
+      case 'inactive': return { bar: 'unavailable', card: 'unavailable', spoken: 'inactive' };
+      case 'failed': return { bar: 'failed', label: '✕', card: 'failed', spoken: info.lastValidationError ? `failed: ${info.lastValidationError}` : 'failed' };
+      case 'paused': return { bar: 'paused', label: '❚❚', card: 'paused', spoken: 'paused' };
+      case 'registered': return { bar: 'registered', card: 'registered', spoken: 'starting' };
+      default:
+    }
+    if (runtime === 'thinking') return { bar: 'thinking', card: 'thinking', spoken: 'thinking' };
+    if (runtime === 'executing') return { bar: 'executing', label: '▶', card: 'executing', spoken: 'executing' };
+    if (runtime.startsWith('rate_limited')) {
+      const soft = runtime.includes('(est.)');
+      const time = soft ? runtime.match(/~[^\s()]+/)?.[0] ?? '~?' : runtime.match(/\(([^)]+)\)/)?.[1] ?? 'RL';
+      return { bar: soft ? 'rate_limited_soft' : 'rate_limited', label: time, card: soft ? 'rate-limited-soft' : 'rate-limited', spoken: `rate limited (${time})${soft ? ', estimated' : ''}` };
+    }
+    if (runtime.startsWith('fallback')) {
+      const time = runtime.match(/\d+[mhds]/)?.[0] ?? '';
+      return { bar: 'fallback', label: time, card: 'rate-limited', spoken: time ? `on fallback (${time})` : 'on fallback' };
+    }
+    if (runtime === 'timeout') return { bar: 'failed', label: '!', card: 'timed-out', spoken: 'timed out' };
+    return { bar: 'idle', card: '', spoken: 'idle' };
+  }
+
+  const CARD_STATES = ['unavailable', 'failed', 'paused', 'registered', 'thinking', 'executing', 'active', 'rate-limited', 'rate-limited-soft', 'fallback', 'timed-out'];
+
+  function paintBadgeState(badge, agent, info) {
+    const state = describeAgentState(info);
+    badge.classList.remove(...CARD_STATES);
+    if (state.card) badge.classList.add(state.card);
+    badge.dataset.lifecycle = info._status || 'active';
+    const bar = badge.querySelector('.status-bar');
+    bar.className = `status-bar ${state.bar}${state.label ? ' has-label' : ''}`;
+    if (state.label) bar.replaceChildren(badgePart('bar-half'), badgePart('bar-label', state.label), badgePart('bar-half'));
+    else bar.replaceChildren();
+    badge.dataset.spoken = state.spoken;
+    badge.dataset.model = info.model ?? agent.model ?? '';
+    describeBadge(badge, agent.name || agent.id);
+  }
+
+  // Hover and assistive text carry everything the small tiers cannot show.
+  function describeBadge(badge, name) {
+    const { model = '', provider = '', spoken = '', lifecycle = 'active' } = badge.dataset;
+    const short = badge.querySelector('.badge-model')?.textContent || '';
+    badge.title = `${name} — ${model} — ${spoken}`;
+    badge.setAttribute('aria-label', [name, provider, short && short !== model ? `${short} (${model})` : model, spoken, `lifecycle ${lifecycle}`].filter(Boolean).join(', '));
+  }
+
+  // ── Strip overflow: visible controls and a count, never a silent clip ──
+  function updateStripOverflow() {
+    const host = document.querySelector('.header-agents');
+    const left = document.getElementById('agent-scroll-left');
+    const right = document.getElementById('agent-scroll-right');
+    const count = document.getElementById('agent-overflow-count');
+    if (!host || !left || !right || !count || !badgesEl || badgesEl.parentElement !== host) return;
+    // Compare with the host, not the strip: the controls take width from the
+    // strip, so they could otherwise be what causes the overflow.
+    const overflowing = badgesEl.childElementCount > 0 && badgesEl.scrollWidth > host.clientWidth + 1;
+    host.classList.toggle('is-overflowing', overflowing);
+    if (!overflowing) return;
+    const box = badgesEl.getBoundingClientRect();
+    let hidden = 0;
+    for (const badge of badgesEl.children) {
+      const r = badge.getBoundingClientRect();
+      if (r.left < box.left - 0.5 || r.right > box.right + 0.5) hidden++;
+    }
+    count.textContent = `+${hidden}`;
+    count.title = `${hidden} of ${badgesEl.children.length} agents out of view`;
+    left.disabled = badgesEl.scrollLeft <= 1;
+    right.disabled = badgesEl.scrollLeft >= badgesEl.scrollWidth - badgesEl.clientWidth - 1;
+  }
+
+  function initStripOverflow() {
+    for (const [id, direction] of [['agent-scroll-left', -1], ['agent-scroll-right', 1]]) {
+      document.getElementById(id)?.addEventListener('click', () => {
+        badgesEl.scrollBy({ left: direction * badgesEl.clientWidth * 0.8, behavior: 'auto' });
+      });
+    }
+    badgesEl?.addEventListener('scroll', updateStripOverflow, { passive: true });
+    window.addEventListener('resize', updateStripOverflow);
+  }
+
   let lastPillList = null;
   let lastPillBreaker = null;
+
+  const isGovernor = (id, a) => String(id || '').toLowerCase().startsWith('governor') || a?.role === 'governor';
 
   function updateAgentsSummaryPill(entriesOrList, circuitBreaker) {
     lastPillList = entriesOrList;
@@ -192,36 +292,48 @@
       }
       return;
     }
-    const paused = list.filter(a => (a._status || a.status) === 'paused' || (a._status || a.status) === 'inactive').length;
-    const failed = list.filter(a => (a._status || a.status) === 'failed').length;
-    const live = list.filter(a => a.status === 'thinking' || a.status === 'executing').length;
-    const rateLimited = list.filter(a => typeof a.status === 'string' && (a.status.startsWith('rate_limited') || a.status.startsWith('fallback'))).length;
+    // One denominator: the cards in the strip. Ready = active lifecycle and not
+    // waiting out a limit; every other state is named in the title.
+    const lifecycle = a => a._status || (['inactive', 'failed', 'paused', 'registered'].includes(a.status) ? a.status : 'active');
+    const count = state => list.filter(a => lifecycle(a) === state).length;
+    const paused = count('paused');
+    const inactive = count('inactive');
+    const failed = count('failed');
+    const starting = count('registered');
+    const limited = list.filter(a => lifecycle(a) === 'active' && /^(rate_limited|fallback)/.test(a.status || '')).length;
+    const busy = list.filter(a => lifecycle(a) === 'active' && (a.status === 'thinking' || a.status === 'executing')).length;
     const cbOpen = circuitBreaker ? Object.values(circuitBreaker).filter(cb => cb?.state === 'OPEN').length : 0;
-    const ready = Math.max(0, list.length - paused - failed);
-    const parts = [`${ready}/${list.length}`];
-    if (live) parts.push(`${live} live`);
-    else if (paused === list.length) parts.push('paused');
-    if (cbOpen) parts.push(`${cbOpen} CB open`);
-    else if (rateLimited) parts.push(`${rateLimited} RL`);
-    // Phone header only has room for the compact count. Desktop keeps the full summary.
-    pill.textContent = window.innerWidth <= 768 ? `${ready}/${list.length}` : parts.join(' · ');
+    const ready = list.length - paused - inactive - failed - starting - limited;
+    pill.textContent = window.innerWidth <= 768 ? `${ready}/${list.length}` : `${ready}/${list.length} ready`;
     if (pillBtn) {
       pillBtn.classList.toggle('has-danger', failed > 0 || cbOpen > 0);
-      pillBtn.classList.toggle('has-warning', !failed && !cbOpen && (rateLimited > 0 || paused === list.length));
-      pillBtn.title = `${ready} active, ${paused} paused/inactive, ${failed} failed${rateLimited ? `, ${rateLimited} rate-limited` : ''}${cbOpen ? `, ${cbOpen} circuit breaker(s) open` : ''}`;
+      pillBtn.classList.toggle('has-warning', !failed && !cbOpen && (limited > 0 || ready === 0));
+      pillBtn.title = [`${ready} ready`, busy && `${busy} busy`, limited && `${limited} rate limited`, paused && `${paused} paused`,
+        inactive && `${inactive} inactive`, failed && `${failed} failed`, starting && `${starting} starting`,
+        cbOpen && `${cbOpen} circuit breaker${cbOpen === 1 ? '' : 's'} open`].filter(Boolean).join(', ');
     }
   }
 
   let activeMenu = null;
-  document.addEventListener('click', () => { if (activeMenu) { activeMenu.remove(); activeMenu = null; } });
+  function closeBadgeMenu(returnFocus = false) {
+    if (!activeMenu) return;
+    const { agentId } = activeMenu.dataset;
+    activeMenu.remove();
+    activeMenu = null;
+    if (returnFocus) document.getElementById(`badge-${agentId}`)?.focus();
+  }
+  document.addEventListener('click', () => closeBadgeMenu());
 
   function showBadgeMenu(e, agent) {
-    if (activeMenu) { activeMenu.remove(); activeMenu = null; }
+    closeBadgeMenu();
     const af = getAuthFetch();
     if (!af) return;
     const menu = document.createElement('div');
     menu.className = 'badge-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', `${agent.name || agent.id} actions`);
     const agentId = agent.id;
+    menu.dataset.agentId = agentId;
     const badge = document.getElementById(`badge-${agentId}`);
     const bar = badge?.querySelector('.status-bar');
     const status = bar ? (bar.classList.contains('thinking') ? 'thinking' : bar.classList.contains('unavailable') ? 'inactive' : 'idle') : 'idle';
@@ -254,12 +366,14 @@
 
     for (const item of items) {
       const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      btn.tabIndex = -1;
       btn.className = `badge-menu-item ${item.cls || ''}`;
       btn.textContent = item.label;
       btn.addEventListener('click', async (ev) => {
         ev.stopPropagation();
-        menu.remove();
-        activeMenu = null;
+        closeBadgeMenu(true);
         if (item.action === 'settings') { openAgentSettings(agent); return; }
         if (item.action === 'delete') {
           if (!confirm(`Delete agent "${agent.name || agent.id}"? This cannot be undone.`)) return;
@@ -283,8 +397,19 @@
     const rect = badge?.getBoundingClientRect();
     if (rect) {
       menu.style.top = (rect.bottom + 4) + 'px';
-      menu.style.left = Math.min(rect.left, window.innerWidth - 170) + 'px';
+      menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 170)) + 'px';
     }
+    menu.addEventListener('keydown', (ev) => {
+      const entries = [...menu.children];
+      const at = entries.indexOf(document.activeElement);
+      const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: entries.length - 1 }[ev.key];
+      if (next !== undefined) entries[(next + entries.length) % entries.length].focus();
+      else if (ev.key === 'Escape' || ev.key === 'Tab') closeBadgeMenu(true);
+      else return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    menu.firstElementChild?.focus();
   }
 
   async function refreshAgentHealth() {
@@ -300,7 +425,7 @@
       // Sync the header Pause All / Resume All toggle with reality — it
       // previously only tracked its own clicks, so a page load into an
       // all-paused system showed "Pause All" and the first click no-opped.
-      const agentEntries = Object.values(health.agents);
+      const agentEntries = Object.entries(health.agents).filter(([id, a]) => !isGovernor(id, a)).map(([, a]) => a);
       if (agentEntries.length > 0 && window.SynapseSettings?.updateAllPauseButton) {
         window.SynapseSettings.updateAllPauseButton(agentEntries.every(a => a.status === 'paused'));
       }
@@ -312,73 +437,8 @@
       for (const [id, info] of Object.entries(health.agents)) {
         const badge = document.getElementById(`badge-${id}`);
         if (!badge) continue;
-        const bar = badge.querySelector('.status-bar');
-        if (bar) {
-          bar.className = 'status-bar';
-          bar.innerHTML = '';
-          // _status (lifecycle) takes priority over status (operational) —
-          // a failed agent is failed regardless of what its routine is doing.
-          if (info._status === 'inactive') {
-            bar.classList.add('unavailable');
-          } else if (info._status === 'failed') {
-            bar.classList.add('failed');
-          } else if (info._status === 'paused') {
-            bar.classList.add('paused');
-          } else if (info._status === 'registered') {
-            bar.classList.add('registered');
-          } else if (info.status === 'thinking') {
-            bar.classList.add('thinking');
-          } else if (info.status.startsWith('rate_limited')) {
-            const isSoft = info.status.includes('(est.)');
-            bar.classList.add(isSoft ? 'rate_limited_soft' : 'rate_limited', 'has-label');
-            let label;
-            if (isSoft) {
-              const m = info.status.match(/rate_limited\s+(~\S+)/);
-              label = m ? m[1] : '~?';
-            } else {
-              const m = info.status.match(/\(([^)]+)\)/);
-              label = m ? m[1] : 'rl';
-            }
-            bar.innerHTML = `<span class="bar-half"></span><span class="bar-label">${label}</span><span class="bar-half"></span>`;
-          } else if (info.status.startsWith('fallback')) {
-            const fm = info.status.match(/(\d+[mhds])/);
-            if (fm) {
-              bar.classList.add('fallback', 'has-label');
-              bar.innerHTML = `<span class="bar-half"></span><span class="bar-label">${fm[1]}</span><span class="bar-half"></span>`;
-            } else {
-              bar.classList.add('fallback');
-            }
-          } else {
-            bar.classList.add('idle');
-          }
-        }
-        badge.classList.toggle('unavailable', info._status === 'inactive');
-        badge.classList.toggle('failed', info._status === 'failed');
-        badge.classList.toggle('paused', info._status === 'paused');
-        badge.classList.toggle('registered', info._status === 'registered');
-        const isRateLimited = info.status.startsWith('rate_limited') || info.status.startsWith('fallback');
-        const isSoftLimit = info.status.startsWith('rate_limited') && info.status.includes('(est.)');
-        badge.classList.toggle('rate-limited-soft', isSoftLimit);
-        badge.classList.toggle('rate-limited', isRateLimited && !isSoftLimit);
-        // Title shows lifecycle state when notable; otherwise operational status.
-        // For failed agents, append the validation error so hover answers "why?".
-        let titleStatus;
-        if (info._status === 'failed') {
-          titleStatus = info.lastValidationError ? `failed: ${info.lastValidationError}` : 'failed';
-        } else if (info._status === 'paused') {
-          titleStatus = 'paused';
-        } else if (info._status === 'registered') {
-          titleStatus = 'starting';
-        } else if (info._status === 'inactive') {
-          titleStatus = 'inactive';
-        } else {
-          titleStatus = info.status;
-        }
-        // Show the user's display name, not the lowercased route id (Block #18).
-        // initAgentBadges renders title with a.name; this path overrides on
-        // every health tick and was reverting case ("DataAnalyst" → "dataanalyst").
-        const displayName = agentsList.find(a => a.id === id)?.name || id;
-        badge.title = `${displayName} — ${info.model} — ${titleStatus}`;
+        // The display name, not the lowercased route id (Block #18).
+        paintBadgeState(badge, agentsList.find(a => a.id === id) || { id }, info);
       }
 
       // Sandbox info
@@ -441,6 +501,13 @@
     if (modelSpan) {
       modelSpan.textContent = shortModel(newModel, provider, displayModel);
     }
+    if (provider) {
+      badge.classList.remove(...Object.values(PROVIDER_COLORS));
+      if (PROVIDER_COLORS[provider]) badge.classList.add(PROVIDER_COLORS[provider]);
+      badge.dataset.provider = provider;
+    }
+    badge.dataset.model = newModel || '';
+    describeBadge(badge, badge.querySelector('.badge-name')?.textContent || agentName);
     agentModels[agentName] = newModel;
     agentModels[agentName.toLowerCase()] = newModel;
   }
@@ -452,44 +519,31 @@
     if (!badge) return;
     const transientKey = `agent-status:${speaker.toLowerCase()}`;
 
-    badge.classList.remove('thinking', 'executing', 'active', 'rate-limited', 'timed-out', 'fallback');
-    const dot = badge.querySelector('.status-dot');
-    if (dot) {
-      dot.className = 'status-dot';
-      dot.classList.add(
-        status === 'thinking' ? 'thinking' :
-        status === 'rate_limited' ? 'rate_limited' :
-        status === 'fallback' ? 'rate_limited' :
-        'idle'
-      );
+    // Live events repaint the same bar the health poll does. A paused or failed
+    // agent keeps saying so.
+    const lifecycle = badge.dataset.lifecycle || 'active';
+    if (!['inactive', 'failed', 'paused'].includes(lifecycle)) {
+      paintBadgeState(badge, { name: badge.querySelector('.badge-name')?.textContent || speaker }, { _status: lifecycle, status, model: badge.dataset.model });
     }
 
     if (status === 'thinking') {
-      badge.classList.add('thinking');
       if (appendSystem) appendSystem(`${speaker} is thinking...`, null, { transientKey });
     } else if (status === 'executing') {
-      badge.classList.add('executing');
       if (appendSystem) appendSystem(`${speaker} is executing...`, null, { transientKey });
     } else if (status === 'passed') {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('active');
     } else if (status === 'fallback') {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('fallback');
     } else if (status === 'rate_limited') {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('rate-limited');
     } else if (status === 'timeout') {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('timed-out');
       if (appendSystem) appendSystem(`${speaker} timed out`);
     } else if (status === 'error') {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('active');
       if (appendSystem) appendSystem(`${speaker} encountered an error`);
     } else {
       if (dismissSystem) dismissSystem(transientKey);
-      badge.classList.add('active');
     }
   }
 
@@ -1452,6 +1506,7 @@
     rosterMarkers.clear();
     if (roster) roster.hidden = true;
     document.body.classList.remove('mobile-roster-open');
+    updateStripOverflow();
     const pill = document.getElementById('agents-status-pill');
     if (pill) pill.setAttribute('aria-expanded', 'false');
   }
@@ -1541,10 +1596,37 @@
     window.addEventListener('resize', syncPillForViewport);
   }
 
+  // Add agent and theme: labelled entries behind one header button, so the
+  // strip keeps the width. The phone roster borrows the same two nodes.
+  function initHeaderMenu() {
+    const toggle = document.getElementById('btn-header-menu');
+    const menu = document.getElementById('header-menu');
+    if (!toggle || !menu) return;
+    const set = (open, returnFocus = false) => {
+      menu.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      if (open) menu.querySelector('button')?.focus();
+      else if (returnFocus) toggle.focus();
+    };
+    toggle.addEventListener('click', () => set(menu.hidden));
+    document.addEventListener('click', (e) => { if (!menu.hidden && !e.target.closest('#header-menu, #btn-header-menu')) set(false); });
+    menu.addEventListener('click', (e) => { if (e.target.closest('#btn-add-agent')) set(false); });
+    for (const el of [toggle, menu]) {
+      el.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || menu.hidden) return;
+        e.preventDefault();
+        e.stopPropagation();
+        set(false, true);
+      });
+    }
+  }
+
   function init() {
     badgesEl = document.getElementById('agent-badges');
     contextLabel = document.getElementById('context-label');
     initMobileRoster();
+    initStripOverflow();
+    initHeaderMenu();
 
     // Start health polling
     setInterval(refreshAgentHealth, 15000);

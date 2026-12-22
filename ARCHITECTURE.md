@@ -1,5 +1,9 @@
 # Synapse Architecture
 
+## Design Decisions & Work Contract
+Before planning, editing, or reviewing behavior changes, read [docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) and follow the repository work contract in [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md).
+
+
 ## System Overview
 
 ```

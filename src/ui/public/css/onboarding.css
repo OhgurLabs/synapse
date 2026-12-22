@@ -116,13 +116,13 @@
 }
 
 .onboarding-progress-step.completed .step-number {
-  background: #22c55e;
-  color: #fff;
-  border-color: #22c55e;
+  background: var(--success-solid);
+  color: var(--on-primary);
+  border-color: var(--success-solid);
 }
 
 .onboarding-progress-step.completed .step-label {
-  color: #22c55e;
+  color: var(--success);
   font-weight: 600;
 }
 
@@ -164,9 +164,9 @@
 }
 
 .onboarding-progress-step.active .step-number {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
 }
 
 .onboarding-progress-step.active .step-label {
@@ -364,7 +364,7 @@
 
 .onboarding-btn-primary {
   background: var(--primary);
-  color: #fff;
+  color: var(--on-primary);
   border-color: transparent;
 }
 
@@ -426,13 +426,13 @@
 .onboarding-validation-card-icon.success {
   background: rgba(34, 197, 94, 0.15);
   border: 1px solid rgba(34, 197, 94, 0.35);
-  color: #22c55e;
+  color: var(--success);
 }
 
 .onboarding-validation-card-icon.error {
   background: rgba(239, 68, 68, 0.15);
   border: 1px solid rgba(239, 68, 68, 0.35);
-  color: #ef4444;
+  color: var(--danger);
 }
 
 .onboarding-validation-card-icon.pending {
@@ -466,7 +466,7 @@
   border: 1px solid rgba(239, 68, 68, 0.2);
   border-radius: 6px;
   font-size: 11px;
-  color: #f87171;
+  color: var(--danger);
 }
 
 .onboarding-validation-card-fix {
@@ -476,7 +476,7 @@
   border: 1px solid rgba(96, 165, 250, 0.2);
   border-radius: 6px;
   font-size: 11px;
-  color: #60a5fa;
+  color: var(--accent);
 }
 
 .onboarding-validation-card-fix code {
@@ -563,7 +563,7 @@
 
 .onboarding-form-field .field-error {
   font-size: 11px;
-  color: #ef4444;
+  color: var(--danger);
   margin-top: 4px;
   min-height: 16px;
 }
@@ -635,7 +635,7 @@
   align-items: center;
   justify-content: center;
   font-size: 16px;
-  color: #60a5fa;
+  color: var(--accent);
 }
 
 .onboarding-test-display-title {
@@ -686,11 +686,11 @@
 }
 
 .onboarding-test-status .status-dot.success {
-  background: #22c55e;
+  background: var(--success);
 }
 
 .onboarding-test-status .status-dot.error {
-  background: #ef4444;
+  background: var(--danger);
 }
 
 .onboarding-test-result {
@@ -703,11 +703,11 @@
 }
 
 .onboarding-test-result.success {
-  border-left: 3px solid #22c55e;
+  border-left: 3px solid var(--success);
 }
 
 .onboarding-test-result.error {
-  border-left: 3px solid #ef4444;
+  border-left: 3px solid var(--danger);
 }
 
 .onboarding-test-result .result-title {
@@ -716,11 +716,11 @@
 }
 
 .onboarding-test-result .result-title.success {
-  color: #22c55e;
+  color: var(--success);
 }
 
 .onboarding-test-result .result-title.error {
-  color: #ef4444;
+  color: var(--danger);
 }
 
 .onboarding-test-result .result-detail {
@@ -1006,7 +1006,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: #ef4444;
+  color: var(--danger);
   margin-bottom: 4px;
 }
 

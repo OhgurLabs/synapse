@@ -3,6 +3,7 @@
 import { join } from 'path';
 import { createLogger } from '../logger.js';
 import { loadAlertHistory, appendAlertEntry } from './alert-history-store.js';
+import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
 import { getDb, rowToCampaign, rowToMilestone, stateDbExists } from './state-db.js';
 import { assertSafeProjectId } from '../safe-id.js';
 import { rosterAllowsAgent } from '../roster.js';
@@ -200,7 +201,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
   // Load persisted alert history with retention pruning and activeAlerts reconstruction
   if (filePath) {
     try {
-      const loaded = loadAlertHistory(filePath);
+      const loaded = loadAlertHistory(filePath, { agents: healthDeps?.agents });
       const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
 
       // Track fired conditions and their latest alert objects
@@ -336,12 +337,27 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
     log.warn('Agent anomaly alert fired', { agentId, category, rollingRate, severity, trend });
   }
 
+  function isUnregisteredAgent(agentId) {
+    return !!healthDeps?.agents
+      && typeof agentId === 'string'
+      && !!agentId.trim()
+      && !Object.hasOwn(healthDeps.agents, agentId);
+  }
+
+  function pruneUnregisteredAnomalies() {
+    for (const [key, alert] of activeAlerts) {
+      // Live membership changes invalidate active state; startup also prunes disk.
+      if (isUnregisteredAgentAnomaly(alert, healthDeps?.agents)) activeAlerts.delete(key);
+    }
+  }
+
   function evaluateAgentAnomalies() {
     if (!performanceStore) return;
     const threshold = config?.router?.alertAnomalyThreshold ?? 0.7;
     const allRates = performanceStore.getAllRollingRates();
 
     for (const { agentId, category, rollingRate, dispatchCount, trend } of allRates) {
+      if (isUnregisteredAgent(agentId)) continue;
       const condition = `agent-anomaly:${agentId}:${category}`;
 
       if (rollingRate === null) {
@@ -605,6 +621,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
 
   async function tick() {
     try {
+      pruneUnregisteredAnomalies();
       const health = await computeSubsystemStatuses(healthDeps);
       evaluateSubsystemConditions(health);
       evaluateDiskCorruption();
@@ -630,6 +647,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
   }
 
   function getActiveAlerts() {
+    pruneUnregisteredAnomalies();
     return [...activeAlerts.values()];
   }
 

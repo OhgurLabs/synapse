@@ -16,6 +16,7 @@ import { validateConsultResponse } from './consult-protocol.js';
 import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { createChatSessions, isChatResumeFailure } from './chat-session.js';
 import { getOmpRpcPool, hasActiveOmpRpcPool, warmFingerprintFor } from '../agents/omp-rpc-pool.js';
+import { recordDispatchOccupancy } from '../fleet-context.js';
 
 export { providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
 
@@ -946,6 +947,7 @@ export function createAgentInteraction(deps) {
     compactionManager, runCompaction, PROJECT_DIR,
     verifyPersonaIntegrity, registerPersonaHash, auditDispatch, resolvePermissions,
     circuitBreaker, errorRegistry, memoryWriteBackService, parseExplicitMemoryCommands,
+    fleetContext = null,
   } = deps;
 
   const RATE_LIMIT_COOLDOWN_MS = config.orchestrator.rateLimitCooldownMs;
@@ -1449,12 +1451,18 @@ export function createAgentInteraction(deps) {
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
         const error = new Error(`${label} timed out after ${ms / 1000}s`);
+        error.code = 'AGENT_TIMEOUT';
+        error.timeoutMs = ms;
+        // Reject first so Promise.race keeps the timeout reason even if cancel
+        // synchronously rejects the in-flight send. Then abort the child.
         reject(error);
-        try {
-          cancel?.(error);
-          promise.abort?.();
-        } catch (abortError) {
+        try { cancel?.(error); }
+        catch (abortError) {
           log.warn('Could not cancel timed-out agent', { agent: label, error: abortError.message });
+        }
+        try { promise.abort?.(); }
+        catch (abortError) {
+          log.warn('Could not abort timed-out agent promise', { agent: label, error: abortError.message });
         }
       }, ms);
     });
@@ -1853,6 +1861,17 @@ export function createAgentInteraction(deps) {
         const send = async () => {
           context ??= buildContext();
           if (typeof context !== 'string') context = await context;
+          if (attempt === 0) {
+            recordDispatchOccupancy(fleetContext, {
+              agentId: name,
+              projectId,
+              parentId: agent.parentId || null,
+              label: agent.name || name,
+              status: 'running',
+              prompt: context,
+              messageDelta: 1,
+            });
+          }
           const resumed = session?.resumed === true;
           if (threadMeta.chatOnly) {
             Object.assign(sendOptions, { scopedChatSession: !!session, sessionId: session?.sessionId, resumeSession: resumed });
@@ -2002,6 +2021,18 @@ export function createAgentInteraction(deps) {
           session?.invalidate();
           broadcastToChannel(projectId, channelId, { type: 'status', speaker: name, status: 'passed' });
         }
+        recordDispatchOccupancy(fleetContext, {
+          agentId: name,
+          projectId,
+          parentId: agent.parentId || null,
+          label: agent.name || name,
+          status: 'idle',
+          prompt: typeof context === 'string' ? context : '',
+          assistantText: typeof response === 'string' ? response : '',
+          inputTokens,
+          outputTokens,
+          messageDelta: typeof response === 'string' && response.trim() ? 1 : 0,
+        });
         return {
           response: response || null,
           inputTokens,

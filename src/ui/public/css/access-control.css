@@ -18,16 +18,16 @@
 .ac-chip.allow { color: var(--success-text); border-color: var(--success-border); background: var(--success-bg); }
 .ac-chip.deny { color: var(--danger-text); border-color: transparent; background: var(--danger-bg); }
 .ac-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 650; letter-spacing: 0.2px; }
-.ac-badge.admin { color: #f8fafc; background: var(--primary); }
+.ac-badge.admin { color: var(--on-primary); background: var(--primary); }
 .ac-badge.operator { color: var(--accent); background: var(--accent-bg); border: 1px solid var(--accent-border); }
-.ac-badge.reviewer { color: var(--warning); background: var(--warning-bg); }
+.ac-badge.reviewer { color: var(--accent); background: var(--accent-bg); border: 1px solid var(--accent-border); }
 .ac-badge.viewer { color: var(--text-soft); background: var(--surface-3); border: 1px solid var(--border); }
 .ac-badge.ok { color: var(--success-text); background: var(--success-bg); }
 .ac-badge.off { color: var(--danger-text); background: var(--danger-bg); }
-.ac-btn { background: var(--surface-3); color: var(--text); border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer; }
+.ac-btn { background: var(--surface-3); color: var(--text); border: 1px solid var(--outline); border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer; }
 .ac-btn:hover { background: var(--surface-hover); }
 .ac-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.ac-btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.ac-btn.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .ac-btn.primary:hover { background: var(--primary-hover); }
 .ac-btn.danger { color: var(--danger-text); border-color: transparent; background: var(--danger-bg); }
 .ac-btn:disabled { opacity: 0.55; cursor: not-allowed; }

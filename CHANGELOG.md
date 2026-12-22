@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.27] — 2026-12-22
+
+### Added
+
+- **UI and usability overhaul** (`src/ui/public/`) —
+  prominent `Synapse` brand header with hybrid agent status pills, unified expandable workspace tree with reload-persistent disclosure state and empty-folder cleanup, instant-paint `Loops` view, collapsed `Work` and `Fleet` history disclosures, newest-first flush `Activity` drawer, responsive mobile `Settings` and `PRs` polish, and accessible light/dark contrast across viewports.
+- **Updated harness model defaults** (`src/harnesses/registry.js`) —
+  added `Claude Opus/Sonnet 5.6` and `GPT-6.3 Astra` model defaults across harness descriptors with reviewed harness-pin update safety.
+
+### Fixed
+
+- **Multi-agent engine and lifecycle hardening** (`src/orchestrator/lifecycle.js`, `src/orchestrator/git-worktrees.js`, `src/orchestrator/project-lifecycle.js`, `src/snapshot-manager.js`, `src/tasks.js`) —
+  isolated per-task git worktree execution with durable timeout worktree salvage, bounded timeout escalation/failover, phase-aware review cookie protection, Graceful Drain pickup freeze, deferred non-empty PR auto-open with SHA-pinned re-reviews and 3-dot merge-base bounded diffs, non-blocking async `git bundle` project-lifecycle snapshots with same-key retry locking, and read-only reviewer shell/no-fix verification guards.
+- **Self-contained release tarball packaging** (`package.json`) —
+  included `pnpm-lock.yaml` and `pnpm-workspace.yaml` in `package.json` `files` so cold `tar` extracts install cleanly with `pnpm install --prod --frozen-lockfile`.
+
 ## [0.1.0-beta.26] — 2026-12-20
 
 ### Added
@@ -31,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check or apply pinned CLI harness updates into `~/.local/bin` without root and without a global package install. The default mode is read-only. Apply is explicit, refuses unknown tool names, records a SHA-256 before replacing bytes, and restores the previous binary if the post-update version check fails.
 
 ### Fixed
+
+- **Live dogfood gaps** — chat and dispatch turns record fleet-context messages and tokens (including prebuilt roundtable prompts), clean embedding aborts log below ERROR, routine heartbeat and pickup lines stay at debug, new projects default to allocation 0 while still honoring an explicit value, and `POST /api/projects/:id/chat` queues a turn through the existing chat handler and project RBAC.
 
 - **First-run experience** — Pacing and Settings persist in the configured state directory, Alerts align with the workspace, Loops show version details and preserve edits during live polling on smaller screens, and Onboarding reports actual connection status.
 

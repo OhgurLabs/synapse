@@ -21,6 +21,14 @@ const log = createLogger('state');
 // Cap for project-level systemInstructions — injected into every agent
 // prompt's trusted region; unbounded text would bloat every dispatch.
 const MAX_SYSTEM_INSTRUCTIONS_LENGTH = 4000;
+export function resolveNewProjectAllocation(allocation) {
+  if (allocation === undefined) return 0;
+  if (typeof allocation !== 'number' || !Number.isFinite(allocation) || allocation < 0 || allocation > 100) {
+    throw new Error(`allocation must be a finite number 0-100, got ${allocation}`);
+  }
+  return allocation;
+}
+
 export function validateId(id, label = 'ID') {
   if (!id || typeof id !== 'string' || !SAFE_ID_RE.test(id) || id.length > config.state.maxIdLength) {
     throw new Error(`Invalid ${label}: "${id}" — must be alphanumeric/hyphens/underscores, max ${config.state.maxIdLength} chars`);
@@ -598,7 +606,7 @@ export class StateManager {
 
   // --- Projects ---
 
-  createProject(id, { displayName, projectDir, channels = ['general'], mode, repoConfig, sealed = false, firstBuildHold = false, agents = null } = {}) {
+  createProject(id, { displayName, projectDir, channels = ['general'], mode, repoConfig, sealed = false, firstBuildHold = false, agents = null, allocation } = {}) {
     validateId(id, 'project ID');
     for (const ch of channels) validateId(ch, 'channel ID');
     const projDir = join(this.projectsDir, id);
@@ -625,7 +633,7 @@ export class StateManager {
       sealed,
       channels,
       defaultChannel: channels[0] || 'general',
-      allocation: sealed ? 0 : 100,
+      allocation: sealed ? 0 : resolveNewProjectAllocation(allocation),
       mode: (mode === 'continuous' || mode === 'oneshot') ? mode : 'static',
       // Wizard-created starter projects: when the FIRST campaign completes,
       // the strategist flips the project to static and tells the user where

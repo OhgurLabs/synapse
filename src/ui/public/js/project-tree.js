@@ -1,3 +1,5 @@
+import { openMenu } from './popover.js';
+
 export const LIFECYCLE_LABELS = {
   active: 'Active', tabled: 'Tabled', completed: 'Completed', abandoned: 'Abandoned', archived: 'Archived',
 };
@@ -9,6 +11,7 @@ let indexes = null;
 let view = null;
 let pendingFocus = null;
 let principal = null;
+let initialLocated = false;
 let disclosure = {};
 let dragging = null;
 let target = null;
@@ -17,6 +20,11 @@ let scrollFrame = null;
 let scrollDirection = 0;
 let painted = null;
 const rows = new Map();
+// Focus ("drill in") history: [{ key, label, project, scroll }]. The last entry is the
+// tree's temporary root; Back pops it and puts the scroll position and keyboard focus back.
+let focusStack = [];
+const PHONE = 768;
+const phone = () => window.innerWidth <= PHONE;
 
 export async function settingsRequest(path, method = 'GET', body, headers = {}) {
   const fetch = window.SynapseWebSocket?.authFetch;
@@ -43,6 +51,9 @@ export function element(tag, options = {}, ...children) {
   node.append(...children.filter(child => child != null));
   return node;
 }
+
+/** append() that skips missing parts instead of printing "null". */
+export const put = (host, ...nodes) => host.append(...nodes.filter(node => node != null && node !== '' && node !== false));
 
 export const button = (text, click, attrs = {}) =>
   element('button', { type: 'button', class: 'pace-save-btn', ...attrs, text, on: { click } });
@@ -73,13 +84,23 @@ export function projectState(project) {
 }
 
 export function setProjectTreePrincipal(id) {
-  if (principal === id) return;
-  principal = id;
+  const nextPrincipal = id || 'default';
+  if (principal === nextPrincipal) return;
+  principal = nextPrincipal;
   generation++;
   layout = newLayout();
   indexes = null;
+  initialLocated = false;
   disclosure = {};
-  try { disclosure = JSON.parse(localStorage.getItem('synapse:project-tree:' + id)) ?? {}; } catch {}
+  focusStack = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem('synapse:project-tree:' + principal));
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) disclosure = saved;
+  } catch {}
+  try {
+    const saved = JSON.parse(localStorage.getItem('synapse:project-tree-focus:' + principal));
+    if (Array.isArray(saved)) focusStack = saved.filter(entry => typeof entry?.key === 'string');
+  } catch {}
 }
 
 export async function refreshProjectTree() {
@@ -87,28 +108,93 @@ export async function refreshProjectTree() {
   const next = await settingsRequest('/api/project-tree?include=runtime');
   if (request !== generation) return layout;
   if (next.revision !== layout.revision || Boolean(next.capabilities?.canEdit) !== Boolean(layout.capabilities?.canEdit)) indexes = null;
-  const initial = !layout.runtime || !Object.keys(layout.runtime).length;
   layout = next;
-  if (initial && window.SynapseInput?.activeProject) locateTreeProject(window.SynapseInput.activeProject);
+  if (!initialLocated) {
+    initialLocated = true;
+    if (window.SynapseInput?.activeProject) locateTreeProject(window.SynapseInput.activeProject);
+  }
   view?.render();
   return layout;
 }
 
-export function locateTreeProject(projectId) {
+export function locateTreeProject(projectId, { force = false } = {}) {
+  if (!projectId) return;
+  const project = window.SynapseInput?.projects.find(entry => entry.id === projectId);
+  const state = project ? projectState(project) : 'active';
+  if (!force && state !== 'active') return;
   const { parentByNode } = getIndexes();
   let parent = parentByNode.get('project:' + projectId);
   while (parent) {
-    setExpanded('group:' + parent, true);
-    parent = parentByNode.get('group:' + parent);
+    const groupKey = 'group:' + parent;
+    if (force || !Object.hasOwn(disclosure, groupKey)) setExpanded(groupKey, true);
+    parent = parentByNode.get(groupKey);
   }
-  const project = window.SynapseInput?.projects.find(entry => entry.id === projectId);
-  const state = project ? projectState(project) : 'active';
-  if (state !== 'active') setExpanded('state:' + state, true);
-  setExpanded('project:' + projectId, true);
+  if (state !== 'active' && force) setExpanded('state:' + state, true);
+  const projectKey = 'project:' + projectId;
+  if (force || !Object.hasOwn(disclosure, projectKey)) setExpanded(projectKey, true);
+}
+
+function saveFocus() {
+  if (principal == null) return;
+  try { localStorage.setItem('synapse:project-tree-focus:' + principal, JSON.stringify(focusStack)); } catch {}
+}
+
+const itemFor = key => document.querySelector('#project-tree [data-tree-key="' + CSS.escape(key) + '"]');
+
+/** Make one node the tree's temporary root. */
+export function focusNode(key, label, project = null) {
+  if (focusStack.at(-1)?.key === key) return;
+  const tree = document.getElementById('project-tree');
+  focusStack.push({ key, label, project, scroll: tree.scrollTop });
+  saveFocus();
+  view?.render();
+  tree.scrollTop = 0;
+  itemFor(key)?.focus({ preventScroll: true });
+  report('Focused on ' + label);
+}
+
+/** Leave focus down to `depth` entries (default: one step back). */
+export function focusBack(depth = focusStack.length - 1) {
+  const left = focusStack[depth];
+  if (!left) return;
+  focusStack.length = depth;
+  saveFocus();
+  view?.render();
+  document.getElementById('project-tree').scrollTop = left.scroll;
+  itemFor(left.key)?.focus({ preventScroll: true });
+  report(depth ? 'Back to ' + focusStack[depth - 1].label : 'Back to the whole workspace');
+}
+
+function renderFocusBar(focus) {
+  const bar = document.getElementById('tree-focus-bar');
+  if (!bar) return;
+  const crumbs = focusStack.map((entry, index) => ({ label: entry.label, go: () => focusBack(index + 1) }));
+  // A campaign opened straight from the workspace still names its project.
+  if (focus?.project && !focusStack.some(entry => entry.key === focus.project.key)) {
+    crumbs.splice(-1, 0, { label: focus.project.label, go: () => {
+      focusStack.splice(-1, 1, { ...focus.project, project: null, scroll: focus.scroll });
+      saveFocus();
+      view.render();
+      itemFor(focus.project.key)?.focus();
+    } });
+  }
+  const fingerprint = JSON.stringify(focus ? crumbs.map(crumb => crumb.label) : null);
+  if (bar.dataset.fingerprint === fingerprint) return;
+  bar.dataset.fingerprint = fingerprint;
+  bar.hidden = !focus;
+  if (!focus) return bar.replaceChildren();
+  bar.replaceChildren(
+    button('‹ Back', () => focusBack(), { class: 'tree-back' }),
+    element('span', { class: 'tree-crumbs' }, button('Workspace', () => focusBack(0), { class: 'tree-crumb' }),
+      ...crumbs.flatMap((crumb, index) => [element('span', { 'aria-hidden': 'true', text: '›' }),
+        index === crumbs.length - 1 ? element('span', { class: 'tree-crumb is-current', 'aria-current': 'location', title: crumb.label, text: crumb.label })
+          : button(crumb.label, crumb.go, { class: 'tree-crumb', title: crumb.label })])),
+  );
 }
 
 export function setExpanded(key, expanded) {
   disclosure[key] = expanded;
+  if (principal == null) return;
   try { localStorage.setItem('synapse:project-tree:' + principal, JSON.stringify(disclosure)); } catch {}
 }
 
@@ -264,7 +350,7 @@ function stopDrag() {
 }
 
 function autoScroll(clientY) {
-  const scroller = document.getElementById('sidebar');
+  const scroller = document.getElementById('project-tree');
   if (!scroller) return;
   const bounds = scroller.getBoundingClientRect();
   scrollDirection = clientY < bounds.top + 38 ? -1 : clientY > bounds.bottom - 38 ? 1 : 0;
@@ -326,7 +412,105 @@ function reorder(container, children) {
   }
 }
 
-export function renderProjectTree({ projects, activeProject, activeChannel, renderProject, renderContext }) {
+const isOpen = spec => disclosure[spec.key] ?? spec.open ?? false;
+
+/** Specs whose label matches, plus the branches leading to them (forced open). */
+function filterSpecs(specs, query) {
+  const out = [];
+  for (const spec of specs) {
+    if (spec.kind === 'note') continue;
+    const children = spec.expandable ? filterSpecs(spec.children(), query) : [];
+    if (children.length) out.push({ ...spec, forced: true, children: () => children });
+    else if (String(spec.label).toLowerCase().includes(query)) out.push(spec);
+  }
+  return out;
+}
+
+/** What the row's ⋯ button, Shift+F10 and the Menu key open. */
+function openRowMenu({ item, spec, root, movable }) {
+  const items = [...(spec.actions?.() ?? [])];
+  if (spec.focusable && !root) items.push({ label: 'Focus', run: () => focusNode(spec.key, spec.label, spec.project) });
+  if (movable) items.push({ label: 'Move to…', run: () => openMoveDialog({ ...spec.place, name: spec.label }) });
+  if (items.length) openMenu({ label: 'Actions for ' + spec.label, items, anchor: item.firstElementChild, returnFocus: () => item.isConnected && item.focus() });
+}
+
+function createRecord(key) {
+  const record = {
+    item: element('div', { role: 'treeitem', tabindex: -1, 'data-tree-key': key, class: 'sidebar-section v7-tree-item' }),
+    body: element('div', { role: 'group' }),
+  };
+  const { item } = record;
+  // sidebar.js drives these from the keyboard; the row below drives them from the pointer.
+  record.toggle = () => {
+    const { spec, open, root } = record;
+    if (!spec.expandable || root) return;
+    // Phone: one level at a time, with Back, instead of a deep indented list.
+    if (!open && spec.focusable && phone()) focusNode(key, spec.label, spec.project);
+    else { setExpanded(key, !open); view.render(); }
+  };
+  item.treeToggle = record.toggle;
+  item.treeActivate = () => (record.spec.activate ? record.spec.activate() : record.toggle());
+  item.onkeydown = event => {
+    if (event.target !== item) return;
+    if (event.key === 'Escape' && focusStack.length) focusBack();
+    else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openRowMenu(record);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  return record;
+}
+
+function buildRow(record, tree) {
+  const { spec, item, body, open, root, movable } = record;
+  const { key, place } = spec;
+  const main = element('div', { class: 'tree-main', id: 'tree-label-' + key });
+  const row = element('div', { class: 'sidebar-project v7-tree-row kind-' + spec.kind + (spec.className ? ' ' + spec.className : '') });
+  spec.paint(main);
+  if (spec.expandable && !root) {
+    row.append(element('button', { type: 'button', class: 'arrow' + (open ? '' : ' collapsed'), tabindex: -1, 'aria-label': (open ? 'Collapse ' : 'Expand ') + spec.label,
+      on: { click: event => { event.stopPropagation(); item.focus({ preventScroll: true }); record.toggle(); } } }, element('span', { 'aria-hidden': 'true', text: '▾' })));
+  } else if (!root) row.append(element('span', { class: 'arrow-space', 'aria-hidden': 'true' }));
+  row.append(main);
+  if (movable) {
+    const handle = button('⋮⋮', event => { event.stopPropagation(); openMoveDialog({ ...place, name: spec.label }); },
+      { class: 'project-drag-handle', draggable: 'true', tabindex: -1, 'aria-label': 'Move ' + spec.label, title: 'Drag or open Move to…' });
+    handle.addEventListener('dragstart', event => {
+      dragging = { ...place, name: spec.label };
+      event.dataTransfer.setData('text/plain', key);
+      event.dataTransfer.effectAllowed = 'move';
+      tree.classList.add('project-tree-dragging');
+    });
+    handle.addEventListener('dragend', stopDrag);
+    row.append(handle);
+    attachDrop(row, place, place.parent, key);
+  }
+  if (spec.actions || (spec.focusable && !root) || movable) {
+    row.append(element('button', { type: 'button', class: 'tree-menu-btn', tabindex: -1, 'aria-haspopup': 'menu', 'aria-label': 'Actions for ' + spec.label,
+      on: { click: event => { event.stopPropagation(); openRowMenu(record); } } }, element('span', { 'aria-hidden': 'true', text: '⋯' })));
+  }
+  row.classList.toggle('is-selected', spec.selected === true);
+  row.classList.toggle('is-inert', !spec.activate && !spec.expandable);
+  row.addEventListener('click', () => {
+    item.focus({ preventScroll: true });
+    item.treeActivate();
+  });
+  body.className = 'tree-children' + (spec.kind === 'folder' || spec.kind === 'state' ? ' project-folder-children' : spec.kind === 'project' ? ' sidebar-channels' : '');
+  item.setAttribute('aria-labelledby', main.id);
+  if (spec.expandable) item.setAttribute('aria-expanded', String(open)); else item.removeAttribute('aria-expanded');
+  if (spec.current) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
+  for (const [name, value] of Object.entries(spec.dataset ?? {})) item.dataset[name] = value;
+  if (item.firstElementChild && item.firstElementChild !== body) item.firstElementChild.replaceWith(row);
+  else item.prepend(row);
+}
+
+/**
+ * Paint the whole tree into its one scrollport.
+ *
+ * `projectSpec(project)` returns the row spec of a project (shape documented in
+ * workspace-branch.js) with `attention` for the filter and folder rollups.
+ */
+export function renderProjectTree({ projects, projectSpec, attentionOf, renderContext }) {
   const tree = document.getElementById('project-tree');
   if (!tree) return;
   view = { render: () => window.SynapseInput.renderSidebar() };
@@ -341,115 +525,124 @@ export function renderProjectTree({ projects, activeProject, activeChannel, rend
   }
   const canEdit = layout.capabilities?.canEdit === true;
   const query = search?.value.trim().toLowerCase() ?? '';
-  const lifecycle = filter?.value ?? '';
-  const editable = canEdit && !query && !lifecycle;
-  for (const id of ['project-new-folder', 'project-new-project']) {
-    const control = document.getElementById(id);
-    if (control) control.hidden = !canEdit;
-  }
-  const { byParent, paths, parentByNode } = getIndexes();
+  const wanted = filter?.value ?? '';
+  const editable = canEdit && !query && !wanted;
+  const add = document.getElementById('btn-tree-add');
+  if (add) add.hidden = !canEdit;
+  const { byParent, byId, paths, parentByNode } = getIndexes();
   const byProject = new Map(projects.map(project => [project.id, project]));
   const focused = document.activeElement?.closest('[data-tree-key]')?.dataset.treeKey;
   const kept = new Set();
-  const matches = project => {
-    if (lifecycle && projectState(project) !== lifecycle) return false;
-    const path = paths.get(parentByNode.get('project:' + project.id)) ?? '';
-    return !query || [project.displayName, project.id, path].some(value => value?.toLowerCase().includes(query));
-  };
-  const visibleProjects = new Set(projects.filter(matches).map(project => project.id));
-  const visibleFolders = new Set();
-  if (query || lifecycle) {
-    for (const id of visibleProjects) {
-      let parent = parentByNode.get('project:' + id);
-      while (parent) { visibleFolders.add(parent); parent = parentByNode.get('group:' + parent); }
+
+  // Project specs that survive the search and the filter, with matching branches forced open.
+  const visible = new Map();
+  for (const project of projects) {
+    let spec = projectSpec(project);
+    if (wanted && (wanted === 'attention' ? !spec.attention : projectState(project) !== wanted)) continue;
+    if (query) {
+      const path = paths.get(parentByNode.get('project:' + project.id)) ?? '';
+      const named = [project.displayName, project.id, path].some(value => value?.toLowerCase().includes(query));
+      const children = filterSpecs(spec.children(), query);
+      if (children.length) spec = { ...spec, forced: true, children: () => children };
+      else if (!named) continue;
     }
+    visible.set(project.id, spec);
+  }
+  const active = id => visible.has(id) && projectState(byProject.get(id)) === 'active';
+  const visibleFolders = new Set();
+  for (const id of visible.keys()) {
+    if (!active(id)) continue;
+    let parent = parentByNode.get('project:' + id);
+    while (parent) { visibleFolders.add(parent); parent = parentByNode.get('group:' + parent); }
   }
 
-  function visit(node, level, parent, canonical) {
-    const key = node.type + ':' + node.id;
-    const project = node.type === 'project' ? byProject.get(node.id) : null;
-    const status = project ? projectState(project) : null;
-    const runtime = project ? projectRuntime(project.id) : null;
-    const expanded = Boolean(query || lifecycle) || (disclosure[key] ?? (project?.id === activeProject));
-    const label = project ? project.displayName || project.id : node.name;
-    const fingerprint = JSON.stringify([label, level, parent, project, expanded, runtime, canonical, editable, canEdit, activeProject === node.id, activeProject === node.id ? activeChannel : null, query]);
+  const projectNode = (id, parent, canonical) => ({ ...visible.get(id), place: { type: 'project', id, parent, canonical } });
+  const inFolder = id => (byParent.get(id) ?? []).flatMap(child => (child.type === 'project' ? [child.id] : inFolder(child.id)));
+  function folderSpec(group, parent) {
+    const attention = attentionOf(inFolder(group.id).filter(id => active(id)));
+    return {
+      key: 'group:' + group.id, kind: 'folder', label: group.name, fp: [attention], expandable: true, focusable: true,
+      forced: Boolean(query || wanted), dataset: { attention: String(attention) }, place: { type: 'group', id: group.id, parent, canonical: true },
+      paint: row => put(row, element('span', { class: 'project-node-label', text: group.name }), attentionPill(attention)),
+      actions: canEdit ? () => [{ label: 'Rename folder', run: () => openFolderEditor(group) }] : null,
+      children: () => nodesIn(group.id),
+    };
+  }
+  const nodesIn = parent => (byParent.get(parent) ?? []).flatMap(node => {
+    if (node.type === 'project') return active(node.id) ? [projectNode(node.id, parent, true)] : [];
+    return visibleFolders.has(node.id) ? [folderSpec(node, parent)] : [];
+  });
+
+  function mount(spec, level) {
+    const { key, place } = spec;
+    const root = focus?.key === key;
+    // On a phone a project or campaign only opens by focusing it, never inline.
+    const open = Boolean(spec.expandable && (root || spec.forced || (isOpen(spec) && !(phone() && spec.focusable))));
+    const movable = editable && place?.canonical === true;
+    const fingerprint = JSON.stringify([spec.kind, spec.label, spec.fp, spec.dataset, spec.className, spec.selected, spec.current, open, root, movable, place?.parent, Boolean(spec.actions), Boolean(spec.activate)]);
     let record = rows.get(key);
-    if (!record || record.fingerprint !== fingerprint) {
-      const item = record?.item ?? element('div', { role: 'treeitem', tabindex: -1, 'data-tree-key': key });
-      const row = element('div', { class: 'sidebar-project v7-tree-row' });
-      const name = element('span', { class: 'project-node-label', text: label, id: 'tree-label-' + key });
-      const body = element('div', { role: 'group', class: project ? 'sidebar-channels' : 'project-folder-children' });
-      item.className = 'sidebar-section v7-tree-item';
-      item.setAttribute('aria-labelledby', name.id);
-      item.setAttribute('aria-level', level);
-      item.setAttribute('aria-expanded', String(expanded));
-      const toggle = () => { setExpanded(key, !expanded); view.render(); };
-      item.onkeydown = event => {
-        if (event.target !== item) return;
-        if (editable && canonical && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
-          event.preventDefault();
-          openMoveDialog({ ...node, name: label });
-        }
-      };
-      row.addEventListener('click', () => {
-        item.focus({ preventScroll: true });
-        toggle();
-      });
-      item.treeToggle = toggle;
-      row.append(element('span', { class: 'arrow' + (expanded ? '' : ' collapsed'), 'aria-hidden': 'true', text: '▾' }), name);
-      if (editable && canonical) {
-        const handle = button('⋮⋮', event => { event.stopPropagation(); openMoveDialog({ ...node, name: label }); },
-          { class: 'project-drag-handle', draggable: 'true', tabindex: -1, 'aria-label': 'Move ' + label, title: 'Drag or open Move to…' });
-        handle.addEventListener('dragstart', event => {
-          dragging = { ...node, name: label };
-          event.dataTransfer.setData('text/plain', key);
-          event.dataTransfer.effectAllowed = 'move';
-          tree.classList.add('project-tree-dragging');
-        });
-        handle.addEventListener('dragend', stopDrag);
-        row.append(handle);
-        attachDrop(row, node, parent, key);
-      }
-      if (project) {
-        item.dataset.project = project.id;
-        renderProject({ project, row, body, status, runtime, expanded, level, matchedPath: query ? paths.get(parentByNode.get(key)) : null, canEdit });
-      }
-      item.replaceChildren(row, ...(expanded ? [body] : []));
-      record = { item, body, fingerprint };
-      rows.set(key, record);
+    if (!record) rows.set(key, record = createRecord(key));
+    Object.assign(record, { spec, open, root, movable });
+    record.item.setAttribute('aria-level', level);
+    if (record.fingerprint !== fingerprint) {
+      record.fingerprint = fingerprint;
+      buildRow(record, tree);
     }
     kept.add(key);
-    if (!project && expanded) {
-      const children = (byParent.get(node.id) ?? []).filter(child => child.type === 'group'
-        ? (!query && !lifecycle) || visibleFolders.has(child.id)
-        : visibleProjects.has(child.id) && projectState(byProject.get(child.id)) === 'active');
-      reorder(record.body, children.map(child => visit(child, level + 1, node.id, canonical)));
-    }
+    const children = open ? spec.children() : [];
+    if (children.length) {
+      reorder(record.body, children.map(child => mount(child, level + 1)));
+      if (!record.body.isConnected || record.body.parentElement !== record.item) record.item.append(record.body);
+    } else record.body.remove();
+    // Lazy branches load when they open and again when their summary moves on.
+    const wantsLoad = open && spec.onExpand ? JSON.stringify(spec.fp) : null;
+    if (wantsLoad && record.loadedFor !== wantsLoad) queueMicrotask(spec.onExpand);
+    record.loadedFor = wantsLoad;
     return record.item;
   }
 
-  const root = [];
-  for (const node of byParent.get(null) ?? []) {
-    if (node.type === 'project' ? visibleProjects.has(node.id) && projectState(byProject.get(node.id)) === 'active'
-      : (!query && !lifecycle) || visibleFolders.has(node.id)) root.push(visit(node, 1, null, true));
-  }
-  for (const project of projects) {
-    if (visibleProjects.has(project.id) && projectState(project) === 'active' && !Object.hasOwn(layout.placements, project.id)) {
-      root.push(visit({ type: 'project', id: project.id }, 1, null, false));
+  // ── Roots: the focused node, or the whole workspace ──
+  let focus = null;
+  let roots = [];
+  if (!query && !wanted) {
+    while (focusStack.length) {
+      focus = focusStack.at(-1);
+      const projectId = (focus.project?.key ?? focus.key).replace(/^project:/, '');
+      const spec = focus.key.startsWith('group:') ? byId.has(focus.key.slice(6)) && visibleFolders.has(focus.key.slice(6)) && folderSpec(byId.get(focus.key.slice(6)), null)
+        : focus.key.startsWith('project:') ? visible.get(projectId)
+          : visible.get(projectId)?.children().find(child => child.key === focus.key);
+      if (spec) { roots = [{ ...spec, place: null }]; break; }
+      // Still loading is not the same as gone.
+      if (!projects.length || (focus.project && visible.has(projectId) && !visible.get(projectId).loaded) || (focus.key.startsWith('group:') && !layout.revision)) break;
+      report(focus.label + ' is no longer available');
+      focusStack.pop();
+      saveFocus();
+      focus = null;
     }
   }
-  for (const [state, label] of Object.entries(LIFECYCLE_LABELS)) {
-    if (state === 'active') continue;
-    const items = projects.filter(project => visibleProjects.has(project.id) && projectState(project) === state);
-    if (!items.length) continue;
-    const item = visit({ type: 'state', id: state, name: label }, 1, null, false);
-    const record = rows.get('state:' + state);
-    if (item.getAttribute('aria-expanded') === 'true') {
-      reorder(record.body, items.map(project => visit({ type: 'project', id: project.id }, 2, null, false)));
+  renderFocusBar(focus);
+  if (!focus) {
+    roots = nodesIn(null);
+    for (const project of projects) {
+      if (active(project.id) && !Object.hasOwn(layout.placements, project.id)) roots.push(projectNode(project.id, null, false));
     }
-    root.push(item);
+    for (const [state, label] of Object.entries(LIFECYCLE_LABELS)) {
+      if (state === 'active') continue;
+      const items = projects.filter(project => visible.has(project.id) && projectState(project) === state);
+      if (!items.length) continue;
+      roots.push({ key: 'state:' + state, kind: 'state', label, fp: [items.length], expandable: true, forced: Boolean(query || wanted),
+        paint: row => row.append(element('span', { class: 'project-node-label', text: `${label} (${items.length})` })),
+        children: () => items.map(project => projectNode(project.id, null, false)) });
+    }
   }
-  if (editable) {
+  const items = roots.map(spec => mount(spec, 1));
+  const empty = document.getElementById('project-tree-empty');
+  if (empty) {
+    empty.hidden = items.length > 0;
+    empty.textContent = query ? `Nothing matches “${search.value.trim()}”.` : wanted === 'attention' ? 'Nothing needs a decision.' : wanted ? 'No projects in this state.'
+      : focus ? 'Loading…' : 'No projects yet.';
+  }
+  if (editable && !focus) {
     const end = tree.querySelector('.project-root-drop') ?? element('div', { class: 'project-root-drop', text: 'Move to end of Projects' });
     end.ondragover = event => {
       if (!dragging) return;
@@ -460,15 +653,20 @@ export function renderProjectTree({ projects, activeProject, activeChannel, rend
     };
     end.ondrop = acceptDrop;
     end.ondragleave = () => { if (target?.parent === null && !target.anchor) target = null; };
-    root.push(end);
+    items.push(end);
   }
-  reorder(tree, root);
+  reorder(tree, items);
   for (const key of rows.keys()) if (!kept.has(key)) rows.delete(key);
   const focusKey = pendingFocus ?? focused;
   if (focusKey) {
-    const item = tree.querySelector('[data-tree-key="' + CSS.escape(focusKey) + '"]');
+    const item = itemFor(focusKey);
     if (item && document.activeElement !== item && (pendingFocus || document.activeElement === document.body)) item.focus({ preventScroll: true });
   }
   pendingFocus = null;
   renderContext?.();
+}
+
+/** Count of open decisions. The text says so too: colour is never the only cue. */
+export function attentionPill(count) {
+  return count ? element('span', { class: 'tree-attention', title: `${count} need${count === 1 ? 's' : ''} a decision` }, ` ${count} `, element('span', { class: 'sr-only', text: 'need a decision' })) : null;
 }

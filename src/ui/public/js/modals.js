@@ -631,9 +631,10 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
     // Bind Escape key handler and focus trap
     document.addEventListener('keydown', (e) => {
-      // A native dialog handles its own Escape. Do not also close the modal
-      // or detail panel sitting underneath it.
+      // A native dialog or a base overlay handles its own Escape. Do not also
+      // close the modal or detail panel sitting underneath it.
       if (document.querySelector('dialog[open]')) return;
+      if (document.querySelector('.modal-base-overlay.visible')) return;
 
       // Find all visible legacy modals
       const visibleLegacyModals = Array.from(document.querySelectorAll('.modal-overlay.visible'));
@@ -657,12 +658,16 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
       // No modal is open - handle other global shortcuts
       if (e.key === 'Escape') {
-        // Close task and campaign detail panels if they exist
-        if (window.SynapseTasks && window.SynapseTasks.closeTaskDetail) {
-          window.SynapseTasks.closeTaskDetail();
+        // Escape ladder, one rung per press: the campaign detail overlay goes
+        // first, the task overlay only on the next press. Never both at once.
+        const campaignOverlay = document.getElementById('campaign-detail-overlay');
+        const taskOverlay = document.getElementById('task-detail-overlay');
+        if (campaignOverlay?.classList.contains('visible')) {
+          window.SynapseCampaigns?.closeCampaignDetail?.();
+          return;
         }
-        if (window.SynapseCampaigns && window.SynapseCampaigns.closeCampaignDetail) {
-          window.SynapseCampaigns.closeCampaignDetail();
+        if (taskOverlay?.classList.contains('visible')) {
+          window.SynapseTasks?.closeTaskDetail?.();
         }
       }
     });
@@ -945,9 +950,11 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     refreshWebhookList,
     refreshCredentialList,
     deleteCredential,
+
     refreshWorkflowList,
     loadWorkflowRuns,
     init,
+    focusTrap: handleModalFocusTrap,
   };
   // Expose as bare globals for inline onclick="closeModal(...)" handlers in index.html
   window.closeModal = closeModal;

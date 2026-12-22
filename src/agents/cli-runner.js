@@ -26,6 +26,25 @@ import { readTokens } from './token-readers.js';
 import { loadRoutingPolicy, assertGeminiTransport } from './routing-policy.js';
 
 const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
+const REQUEST_KILL_GRACE_MS = 1500;
+
+/**
+ * SIGTERM then SIGKILL one child only. A later sibling, or a child added to
+ * the agent during grace, is not in this closure and is never signaled.
+ * Idempotent: signal abort and promise.abort share one timer.
+ */
+export function cancelOwnedChild(child, { graceMs = REQUEST_KILL_GRACE_MS } = {}) {
+  if (!child || child._cancelOwned) return child?._cancelOwned || null;
+  const pid = child.pid;
+  const grace = Number.isFinite(Number(graceMs)) && Number(graceMs) >= 0 ? Number(graceMs) : REQUEST_KILL_GRACE_MS;
+  try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill?.('SIGTERM'); } catch { /* already dead */ } }
+  const timer = setTimeout(() => {
+    try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill?.('SIGKILL'); } catch { /* dead */ } }
+  }, grace);
+  timer.unref?.();
+  child._cancelOwned = timer;
+  return timer;
+}
 
 // These flags can choose another thread or override chat's tool boundary.
 const CHAT_CONFLICTING_FLAGS = {
@@ -410,6 +429,8 @@ export class CliAgent {
 
   _sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options = {}, desc = this.descriptor) {
     const startTime = Date.now();
+    let ownedChild = null;
+    let ownedGraceMs = REQUEST_KILL_GRACE_MS;
 
     const promise = new Promise((resolve, reject) => {
       let actualCmd = cliPath;
@@ -442,6 +463,7 @@ export class CliAgent {
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       });
+      ownedChild = child;
       this.activeChildren.add(child);
       observeChatOutput(child, desc, options);
       let onAbort = null;
@@ -461,16 +483,12 @@ export class CliAgent {
         }, effectiveTimeoutMs);
         timeoutHandle.unref?.();
       }
-      let abortKillHandle = null;
+      const killGraceMs = Number.isFinite(Number(options?.killGraceMs)) && Number(options.killGraceMs) >= 0
+        ? Number(options.killGraceMs)
+        : REQUEST_KILL_GRACE_MS;
+      ownedGraceMs = killGraceMs;
       if (options?.signal) {
-        onAbort = () => {
-          const pid = child.pid;
-          try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-          abortKillHandle = setTimeout(() => {
-            try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
-          }, 1500);
-          abortKillHandle.unref?.();
-        };
+        onAbort = () => { cancelOwnedChild(child, { graceMs: killGraceMs }); };
         if (options.signal.aborted) {
           onAbort();
         } else {
@@ -488,7 +506,7 @@ export class CliAgent {
       child.on('close', (code, signal) => {
         stdout += stdoutDecoder.end();
         if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
-        if (abortKillHandle) { clearTimeout(abortKillHandle); abortKillHandle = null; }
+        if (child._cancelOwned) { clearTimeout(child._cancelOwned); child._cancelOwned = null; }
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
         const durationMs = Date.now() - startTime;
@@ -557,13 +575,7 @@ export class CliAgent {
     });
 
     promise.abort = () => {
-      for (const child of this.activeChildren) {
-        try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already dead */ }
-        const pid = child.pid;
-        setTimeout(() => {
-          try { process.kill(-pid, 0); process.kill(-pid, 'SIGKILL'); } catch { /* dead */ }
-        }, STOP_GRACE_MS);
-      }
+      if (ownedChild) cancelOwnedChild(ownedChild, { graceMs: ownedGraceMs });
     };
 
     return promise;
@@ -597,7 +609,7 @@ export class CliAgent {
       defaultBackend: backend ? 'local-gpu' : null,
       taskId: options.taskId,
       kind: options.probe ? 'probe' : (options.chatAgentId ? 'chat' : null),
-      maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : (options.timeoutMs || this._timeout || null)),
+      maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : ((options.timeoutMs || this._timeout) ? Number(options.timeoutMs || this._timeout) + 60_000 : null)),
       sandboxLimits: options.sandboxLimits || this._sandboxLimits || null,
     });
 
@@ -760,21 +772,23 @@ export class CliAgent {
   }
 
   async stop(reason = 'unknown') {
-    if (this.activeChildren.size === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
-    const count = this.activeChildren.size;
-    for (const child of this.activeChildren) {
+    // Snapshot at entry. A child started during grace belongs to a newer
+    // request and must not receive this stop's SIGKILL.
+    const snapshot = [...this.activeChildren];
+    if (snapshot.length === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
+    for (const child of snapshot) {
       try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already dead */ }
     }
     await new Promise((r) => setTimeout(r, STOP_GRACE_MS));
     let forced = 0;
-    for (const child of this.activeChildren) {
+    for (const child of snapshot) {
       try {
         process.kill(-child.pid, 0);
         process.kill(-child.pid, 'SIGKILL');
         forced++;
       } catch { /* dead */ }
+      this.activeChildren.delete(child);
     }
-    this.activeChildren.clear();
-    return { agent: this.name, reason, cleaned: count - forced, forced };
+    return { agent: this.name, reason, cleaned: snapshot.length - forced, forced };
   }
 }

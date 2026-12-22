@@ -59,22 +59,26 @@
   font-size: 12px;
 }
 .fleet-swatch,
-.fleet-seg[data-seg="systemPrompt"] { background: #60a5fa; }
-.fleet-seg[data-seg="toolSchemas"] { background: #a78bfa; }
-.fleet-seg[data-seg="userMessages"] { background: #34d399; }
-.fleet-seg[data-seg="injectedContext"] { background: #f59e0b; }
-.fleet-seg[data-seg="skillInjections"] { background: #f472b6; }
-.fleet-seg[data-seg="assistantMessages"] { background: #38bdf8; }
-.fleet-seg[data-seg="toolResults"] { background: #fb7185; }
-.fleet-seg[data-seg="freeWindow"] { background: #2a3140; }
-.fleet-swatch[data-seg="systemPrompt"] { background: #60a5fa; }
-.fleet-swatch[data-seg="toolSchemas"] { background: #a78bfa; }
-.fleet-swatch[data-seg="userMessages"] { background: #34d399; }
-.fleet-swatch[data-seg="injectedContext"] { background: #f59e0b; }
-.fleet-swatch[data-seg="skillInjections"] { background: #f472b6; }
-.fleet-swatch[data-seg="assistantMessages"] { background: #38bdf8; }
-.fleet-swatch[data-seg="toolResults"] { background: #fb7185; }
-.fleet-swatch[data-seg="freeWindow"] { background: #2a3140; }
+.fleet-seg[data-seg="systemPrompt"] { background: var(--seg-system); }
+.fleet-seg[data-seg="toolSchemas"] { background: var(--seg-schemas); }
+.fleet-seg[data-seg="userMessages"] { background: var(--seg-user); }
+.fleet-seg[data-seg="injectedContext"] { background: var(--seg-context); }
+.fleet-seg[data-seg="skillInjections"] { background: var(--seg-skills); }
+.fleet-seg[data-seg="assistantMessages"] { background: var(--seg-assistant); }
+.fleet-seg[data-seg="toolResults"] { background: var(--seg-tools); }
+/* Free space is the quiet remainder: recessed into the track, never a loud fill. */
+.fleet-seg[data-seg="freeWindow"] {
+  background: color-mix(in srgb, var(--seg-free) 32%, var(--surface-4));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 50%, var(--surface-4));
+}
+.fleet-swatch[data-seg="systemPrompt"] { background: var(--seg-system); }
+.fleet-swatch[data-seg="toolSchemas"] { background: var(--seg-schemas); }
+.fleet-swatch[data-seg="userMessages"] { background: var(--seg-user); }
+.fleet-swatch[data-seg="injectedContext"] { background: var(--seg-context); }
+.fleet-swatch[data-seg="skillInjections"] { background: var(--seg-skills); }
+.fleet-swatch[data-seg="assistantMessages"] { background: var(--seg-assistant); }
+.fleet-swatch[data-seg="toolResults"] { background: var(--seg-tools); }
+.fleet-swatch[data-seg="freeWindow"] { background: var(--seg-free); }
 .fleet-swatch {
   width: 10px;
   height: 10px;
@@ -88,18 +92,35 @@
   min-width: 0;
 }
 .fleet-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   padding: 28px 16px;
   border: 1px dashed var(--border-strong, #353c49);
   border-radius: 10px;
   color: var(--text-muted, #9aa3b2);
   text-align: center;
 }
+/* Offered when work is in flight: the way from an idle fleet to the Work view. */
+.fleet-empty-action {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fleet-empty-action:hover { border-color: var(--focus); }
 .fleet-error {
   padding: 16px;
   border: 1px solid var(--danger-text, #f87171);
   border-radius: 10px;
   color: var(--danger-text, #f87171);
-  background: #2a1418;
+  background: var(--danger-bg);
 }
 .fleet-node {
   display: flex;
@@ -167,8 +188,36 @@
   padding: 1px 7px;
 }
 .fleet-chip-reclaim { color: var(--success-text, #34d399); }
+.fleet-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 4px;
+}
+.fleet-history-toggle {
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.fleet-history-toggle:hover { border-color: var(--border-strong); }
+.fleet-history-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.fleet-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
 @media (max-width: 720px) {
   .fleet-view { padding: 12px; }
   .fleet-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fleet-node { width: calc(100% - var(--depth, 0) * 12px); margin-left: calc(var(--depth, 0) * 12px); }
+  .fleet-history-toggle { min-height: 44px; }
 }

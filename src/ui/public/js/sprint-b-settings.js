@@ -31,19 +31,24 @@ function bindForm(form, save, feedback, done) {
 export function renderLayoutManagement(mount, projects, reload) {
   const layout = getLayout();
   if (!layout.capabilities.canEdit) return;
-  const list = element('div', { class: 'v7-card' }, element('h3', { text: 'Project folders' }));
-  list.append(button('New folder', () => openFolderEditor(null, null, reload)));
+  const list = element('div', { class: 'v7-card settings-folder-list' }, element('h3', { text: 'Project folders' }));
+  const newFolder = button('New folder', () => openFolderEditor(null, null, reload));
+  // button() spreads attrs over class and would drop pace-save-btn.
+  newFolder.classList.add('settings-primary');
+  list.append(newFolder);
   for (const group of layout.groups) {
-    list.append(row(
-      element('span', { text: group.name }),
-      button('Rename', () => openFolderEditor(group, null, reload)),
-      button('Move to…', () => openMoveDialog({ type: 'group', ...group }, reload)),
-      button('Delete empty folder', async () => {
-        try {
-          await editLayout('/api/project-groups/' + encodeURIComponent(group.id), 'DELETE', {});
-          reload();
-        } catch { /* The layout status announces a conflict. */ }
-      }),
+    list.append(element('div', { class: 'settings-folder-row' },
+      element('span', { class: 'settings-folder-name', text: group.name }),
+      element('div', { class: 'settings-folder-actions' },
+        button('Rename', () => openFolderEditor(group, null, reload)),
+        button('Move to…', () => openMoveDialog({ type: 'group', ...group }, reload)),
+        button('Delete empty folder', async () => {
+          try {
+            await editLayout('/api/project-groups/' + encodeURIComponent(group.id), 'DELETE', {});
+            reload();
+          } catch { /* The layout status announces a conflict. */ }
+        }),
+      ),
     ));
   }
   const batch = element('details', { class: 'v7-card' }, element('summary', { text: 'Bulk move projects' }));
@@ -419,6 +424,74 @@ function providerCard(budget, telemetry, providerWindow, reload, gaugeMounts) {
   return card;
 }
 
+function isAdminSession() {
+  const auth = window.SynapseAuth;
+  return !(auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin');
+}
+
+function renderHarnessVersionsCard() {
+  const statusEl = element('p', { class: 'settings-hint', text: 'Check installed harness binaries or preview a dry-run update plan (read-only).' });
+  const output = element('div', { id: 'harness-versions-output', 'aria-live': 'polite' });
+  const checkBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-check-btn', text: 'Check versions' });
+  const dryRunBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-dryrun-btn', text: 'Dry-run preview' });
+
+  const renderTable = (data) => {
+    const rows = Array.isArray(data?.harnesses) ? data.harnesses : [];
+    if (!rows.length) {
+      output.replaceChildren(element('p', { class: 'settings-hint', text: 'No harness records returned.' }));
+      return;
+    }
+    const thead = element('thead', {}, element('tr', {},
+      element('th', { text: 'Harness' }),
+      element('th', { text: 'Installed' }),
+      element('th', { text: 'Version' }),
+      element('th', { text: 'Planned / Status' }),
+    ));
+    const tbody = element('tbody', {}, ...rows.map(item => element('tr', {},
+      element('td', { text: item.name || '—' }),
+      element('td', { text: item.installed ? 'Yes' : 'No' }),
+      element('td', { text: item.version || '—' }),
+      element('td', { text: data.mode === 'dry-run' && item.planned_command ? item.planned_command : (item.status || '—') }),
+    )));
+    output.replaceChildren(
+      element('p', { class: 'settings-hint', text: `Mode: ${data.mode || 'check'} · Mutated: ${data.mutated ? 'yes' : 'no'}` }),
+      element('table', { class: 'settings-pace-table settings-table' }, thead, tbody),
+    );
+  };
+
+  const runAction = async (mode) => {
+    checkBtn.disabled = true;
+    dryRunBtn.disabled = true;
+    statusEl.textContent = mode === 'dry-run' ? 'Running dry-run preview…' : 'Checking installed harnesses…';
+    try {
+      const data = mode === 'dry-run'
+        ? await settingsRequest('/api/admin/harnesses/update', 'POST', { dryRun: true })
+        : await settingsRequest('/api/admin/harnesses/status');
+      statusEl.textContent = mode === 'dry-run'
+        ? 'Dry-run preview complete (no files modified).'
+        : 'Harness version check complete (read-only).';
+      renderTable(data);
+    } catch (error) {
+      statusEl.textContent = error.message || 'Harness check failed';
+    } finally {
+      checkBtn.disabled = false;
+      dryRunBtn.disabled = false;
+    }
+  };
+
+  checkBtn.addEventListener('click', () => runAction('check'));
+  dryRunBtn.addEventListener('click', () => runAction('dry-run'));
+
+  return element(
+    'article',
+    { class: 'v7-card', id: 'settings-harness-versions-card' },
+    element('h3', { text: 'Harness Versions & Check' }),
+    statusEl,
+    row(checkBtn, dryRunBtn),
+    output,
+  );
+}
+
 export async function renderProviders(mount) {
   const openKeys = Array.from(mount.querySelectorAll('article'), article =>
     Array.from(article.querySelectorAll(':scope > details'), detail => detail.open));
@@ -446,6 +519,9 @@ export async function renderProviders(mount) {
         });
         mount.append(element('article', { class: 'v7-card' }, element('h3', { text: id }), add));
       }
+    }
+    if (isAdminSession()) {
+      mount.append(renderHarnessVersionsCard());
     }
     Array.from(mount.querySelectorAll('article')).forEach((article, index) =>
       Array.from(article.querySelectorAll(':scope > details')).forEach((detail, sub) => { detail.open = Boolean(openKeys[index]?.[sub]); }));

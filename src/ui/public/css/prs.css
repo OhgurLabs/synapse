@@ -1,5 +1,5 @@
 #prs-view {
-  color: var(--text-primary, #e6eaf2);
+  color: var(--text);
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
@@ -18,13 +18,27 @@
   gap: 1rem;
 }
 
+/* Empty state: title + one sentence, no action (nothing to do until a project
+   has a Git remote). */
+.prs-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 20px 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.prs-empty strong { color: var(--text-strong); font-size: 13px; }
+
 .prs-list,
 .prs-detail {
   min-width: 0;
   padding: 1rem;
-  border: 1px solid var(--border-color, #344056);
+  border: 1px solid var(--outline);
   border-radius: 0.55rem;
-  background: var(--bg-panel, #172132);
+  background: var(--panel);
 }
 
 .prs-layout h2,
@@ -46,15 +60,15 @@
 .prs-list-item > span:not(.prs-badge) {
   display: block;
   margin-block: 0.3rem;
-  color: var(--text-secondary, #b4c0d5);
+  color: var(--text-secondary);
 }
 
 .prs-list-item,
 .prs-button {
-  border: 1px solid var(--border-color, #43516a);
+  border: 1px solid var(--outline);
   border-radius: 0.4rem;
-  background: var(--bg-elevated, #233049);
-  color: inherit;
+  background: var(--raised);
+  color: var(--text);
   font: inherit;
   cursor: pointer;
 }
@@ -66,16 +80,16 @@
 .prs-list-item[aria-pressed="true"],
 .prs-button:not(:disabled):hover,
 .prs-list-item:hover {
-  border-color: var(--accent-color, #83b7ff);
+  border-color: var(--accent);
 }
 
 .prs-layout :is(button, a):focus-visible {
-  outline: 2px solid var(--accent-color, #83b7ff);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
 .prs-button:disabled {
-  opacity: 0.55;
+  opacity: 0.80;
   cursor: default;
 }
 
@@ -85,16 +99,16 @@
   padding: 0.16rem 0.45rem;
   border: 1px solid currentColor;
   border-radius: 0.35rem;
-  color: var(--text-secondary, #b4c0d5);
+  color: var(--text-secondary);
   font-size: 0.8em;
 }
 
 .prs-badge--success {
-  color: var(--text-success, #a0efba);
+  color: var(--success-text);
 }
 
 .prs-badge--warning {
-  color: var(--text-warning, #ffd18a);
+  color: var(--warning-text);
 }
 
 .prs-field {
@@ -106,7 +120,7 @@
 }
 
 .prs-label {
-  color: var(--text-secondary, #b4c0d5);
+  color: var(--text-secondary);
 }
 
 .prs-section,
@@ -114,7 +128,7 @@
 .prs-review {
   margin-block: 0.75rem;
   padding-block-start: 0.75rem;
-  border-top: 1px solid var(--border-color, #344056);
+  border-top: 1px solid var(--outline);
 }
 
 .prs-actions {
@@ -134,13 +148,13 @@
 
 .prs-table :is(th, td) {
   padding: 0.35rem;
-  border-bottom: 1px solid var(--border-color, #344056);
+  border-bottom: 1px solid var(--outline);
   text-align: start;
   vertical-align: top;
 }
 
 .prs-link {
-  color: var(--accent-color, #83b7ff);
+  color: var(--primary-text);
   text-underline-offset: 0.18em;
 }
 
@@ -175,6 +189,23 @@
     min-width: 0;
     max-width: 100%;
     overflow-x: auto;
+  }
+  /* Phone touch targets and iOS zoom-safe field sizes (U08). */
+  .prs-button,
+  .prs-list-item {
+    min-height: 44px;
+  }
+  .prs-layout :is(input, textarea, select) {
+    font-size: 16px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .prs-layout textarea {
+    width: 100%;
+  }
+  .prs-layout h2,
+  .prs-layout h3 {
+    max-width: 100%;
   }
 }
 

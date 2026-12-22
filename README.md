@@ -11,7 +11,7 @@ Bring your own agent. Any harness, any provider. Subscription or API. Local or c
 ## Quick Start
 
 ```bash
-npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.26/synapse-0.1.0-beta.26.tgz   # provides the `synapse` command
+npm install -g https://github.com/OhgurLabs/synapse/releases/download/v0.1.0-beta.27/synapse-0.1.0-beta.27.tgz   # provides the `synapse` command
 synapse init          # interactive setup: detect CLIs, configure providers
 synapse start
 ```
@@ -86,7 +86,7 @@ Top-level isolation boundary. Each project has its own agents, campaigns, tasks,
 **Allocation** (0–100%) controls how agent attention is distributed across projects:
 - **Project selection**: When an idle agent seeks work, it does a weighted random draw across projects. A project at 100% gets proportionally more agent visits than one at 25%.
 - **Concurrency cap**: Each project's max concurrent tasks is `ceil(allocation / 100 × maxConcurrentTasks)`. At 100% you get 3 concurrent tasks (default), at 25% you get 1.
-- **0% pauses the project** — no work dispatched, but campaigns and state are preserved.
+- **0% pauses the project** — no work dispatched, but campaigns and state are preserved. New projects default to 0; pass `allocation` on create or PATCH it before agents should seek work.
 
 Example: main=100, sideproject=25, research=25 → main gets 67% of agent attention, others get 17% each.
 
@@ -159,6 +159,7 @@ Synapse exposes a REST API on the same port as the WebSocket server. Key endpoin
 | `GET` | `/api/health` | System health, agent status, circuit breaker state |
 | `GET` | `/api/projects` | List projects |
 | `PATCH` | `/api/projects/:id` | Update project (allocation, mode, vision, repoConfig, agents) |
+| `POST` | `/api/projects/:id/chat` | Queue an operator chat turn through the same handler as WebSocket `user_message` |
 | `GET` | `/api/projects/:id/campaigns` | List campaigns |
 | `GET` | `/api/projects/:id/tasks` | List tasks |
 | `GET` | `/api/agents` | List agents with status |

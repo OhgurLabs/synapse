@@ -7,6 +7,44 @@ import { bindProjectEscalation, projectEscalationMarkup } from './projects.js';
 export function initSettings() {
   const authFetch = () => window.SynapseWebSocket?.authFetch;
 
+  // One description line per tab; label and order live on the nav buttons in
+  // index.html so the markup stays the single source for both.
+  const TAB_DESC = {
+    projects: 'Project mode, allocation, vision, review policy and per-project Git settings.',
+    tasks: 'How tasks are queued and limited across projects.',
+    routing: 'Which model or agent handles a request, in priority order.',
+    pacing: 'Spend and rate ceilings per provider bucket.',
+    circuitbreaker: 'When a failing provider is paused and for how long.',
+    escalation: 'Who is consulted and when work escalates.',
+    providers: 'Provider health and remaining quota.',
+    apikeys: 'Scoped keys for automation.',
+    access: 'Users, roles and permissions. Admins only.',
+    chat: 'Composer and conversation behaviour.',
+    timezone: 'Time zone used in schedules and timestamps.',
+  };
+  // Read-only roles that cannot hold keys (API Keys). Access Control is for
+  // administrators only (see sessionIsNonAdmin).
+  const NO_KEY_ROLES = ['viewer', 'support'];
+  const LAST_TAB_KEY = 'synapse:settings-last-tab';
+
+  const isPhone = () => window.matchMedia('(max-width: 768px)').matches;
+  // Same admin test the server applies: the master credential is user
+  // 'default'; everyone else needs the admin role. A missing identity is
+  // left to the server to decide (nothing is disabled).
+  const sessionIsNonAdmin = () => {
+    const auth = window.SynapseAuth;
+    return !!auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin';
+  };
+  const tabLabel = (tab) => document.querySelector(`.settings-tab[data-tab="${tab}"]`)?.textContent?.trim() || '';
+
+  // The toast names the section it came from ("Time Zone: saved UTC") unless
+  // the message already starts with it.
+  function sectioned(msg) {
+    const label = tabLabel(document.querySelector('.settings-tab.active')?.dataset.tab);
+    const head = (label.split(/\s+/)[0] || '').toLowerCase();
+    return head && !msg.toLowerCase().includes(head) ? `${label}: ${msg}` : msg;
+  }
+
   function toast(msg, type = 'info') {
     const tc = document.getElementById('toast-container');
     if (!tc) return;
@@ -17,7 +55,7 @@ export function initSettings() {
     t.className = `toast ${type}`;
     const text = document.createElement('span');
     text.className = 'toast-text';
-    text.textContent = msg;
+    text.textContent = sectioned(String(msg));
     const dismiss = document.createElement('button');
     dismiss.type = 'button';
     dismiss.className = 'toast-dismiss';
@@ -25,10 +63,47 @@ export function initSettings() {
     dismiss.addEventListener('click', () => t.remove());
     t.append(text, dismiss);
     tc.appendChild(t);
-    setTimeout(() => t.remove(), 3000);
+    setTimeout(() => t.remove(), 3500);
   }
 
-  function openSettingsModal() {
+  function applyAdminGating() {
+    const nonAdmin = sessionIsNonAdmin();
+    const disabled = { access: nonAdmin, apikeys: nonAdmin && NO_KEY_ROLES.includes(window.SynapseAuth?.userRole || '') };
+    for (const [tab, off] of Object.entries(disabled)) {
+      document.querySelector(`.settings-tab[data-tab="${tab}"]`)?.toggleAttribute('disabled', off);
+    }
+    return disabled;
+  }
+
+  // Phone: Settings is two-level. The nav list is the first screen; a tab
+  // opens as a subview with a Back button. Desktop shows nav + panel side by side.
+  function showNavList() {
+    document.body.classList.remove('settings-subview');
+    const back = document.getElementById('settings-back-btn');
+    if (back) back.hidden = true;
+  }
+
+  function enterSubview() {
+    document.body.classList.add('settings-subview');
+    const back = document.getElementById('settings-back-btn');
+    if (back) back.hidden = false;
+    const panel = document.getElementById('settings-panel-' + (document.querySelector('.settings-tab.active')?.dataset.tab || ''));
+    if (panel) {
+      // The content is still loading, so focus the panel region itself.
+      panel.tabIndex = -1;
+      panel.focus({ preventScroll: true });
+    }
+  }
+
+  function rememberedTab(disabled) {
+    let last = 'projects';
+    try { last = sessionStorage.getItem(LAST_TAB_KEY) || 'projects'; } catch {}
+    return document.querySelector(`.settings-tab[data-tab="${last}"]`) && !disabled[last] ? last : 'projects';
+  }
+
+  // Opens on `initialTab` when given, else the last-used tab on desktop or the
+  // nav list on phone.
+  function openSettingsModal(initialTab) {
     // Delegate to the shared modal machinery so scroll-lock, initial focus,
     // and focus-restore all apply (direct classList toggling bypassed them).
     if (window.openModal) { window.openModal('modal-settings'); }
@@ -37,13 +112,33 @@ export function initSettings() {
       if (!overlay) return;
       overlay.classList.add('visible');
     }
-    switchTab('projects');
+    const disabled = applyAdminGating();
+    const wanted = initialTab && !disabled[initialTab] ? initialTab : '';
+    clearSettingsSearch();
+    if (isPhone()) {
+      showNavList();
+      // Focus the dialog container: focusing an input would pop the keyboard.
+      const panel = document.getElementById('settings-panel');
+      if (panel) { panel.tabIndex = -1; panel.focus({ preventScroll: true }); }
+      if (wanted) switchTab(wanted);
+    } else {
+      switchTab(wanted || rememberedTab(disabled));
+      document.getElementById('settings-search')?.focus();
+    }
   }
 
   function closeSettingsModal() {
+    showNavList();
     if (window.closeModal) { window.closeModal('modal-settings'); return; }
     const overlay = document.getElementById('modal-settings');
     if (overlay) overlay.classList.remove('visible');
+  }
+
+  // Open Settings straight onto one tab (sidebar "Access control", Loops
+  // schedule hint, activity Escalations).
+  function openTo(tab) {
+    openSettingsModal(tab);
+    if (!isPhone()) document.querySelector('#modal-settings .settings-body')?.scrollTo?.({ top: 0 });
   }
 
   // The Routing tab and project blocks share this agent-priority editor.
@@ -59,7 +154,7 @@ export function initSettings() {
       h += `<div class="settings-hint">${esc(hint)}</div>`;
       if (ranks.length === 0) h += `<div class="settings-hint" style="font-style:italic">No ranks set — legacy default ordering applies.</div>`;
       ranks.forEach((id, i) => {
-        h += `<div class="prio-row" style="display:flex;gap:6px;align-items:center;padding:2px 0">`
+        h += `<div class="prio-row">`
           + `<span style="width:28px;opacity:.7">#${i + 1}</span><span style="flex:1">${esc(id)}</span>`
           + `<button class="pace-save-btn prio-up" data-id="${esc(id)}"${i === 0 ? ' disabled' : ''}>&#8593;</button>`
           + `<button class="pace-save-btn prio-down" data-id="${esc(id)}"${i === ranks.length - 1 ? ' disabled' : ''}>&#8595;</button>`
@@ -68,7 +163,7 @@ export function initSettings() {
       if (unranked.length) {
         h += `<div class="settings-hint" style="margin-top:4px">Unranked (follow ranked agents in default order):</div>`;
         unranked.forEach(id => {
-          h += `<div class="prio-row" style="display:flex;gap:6px;align-items:center;padding:2px 0;opacity:.75">`
+          h += `<div class="prio-row prio-unranked">`
             + `<span style="width:28px"></span><span style="flex:1">${esc(id)}</span>`
             + `<button class="pace-save-btn prio-add" data-id="${esc(id)}">Rank</button></div>`;
         });
@@ -94,18 +189,64 @@ export function initSettings() {
   }
 
   function revealSettingsTab(tab) {
-    const bar = document.querySelector('.settings-tabs');
-    const button = document.querySelector(`.settings-tab[data-tab="${tab}"]`);
-    if (!bar || !button) return;
-    const left = button.offsetLeft;
-    const right = left + button.offsetWidth;
-    if (left < bar.scrollLeft) bar.scrollLeft = Math.max(0, left - 12);
-    else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth + 12;
+    document.querySelector(`.settings-tab[data-tab="${tab}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  // Search: every space-separated term must appear in the button's label or
+  // its data-keywords. Groups with no match hide; Enter opens the first hit.
+  function applySettingsSearch() {
+    const search = document.getElementById('settings-search');
+    if (!search) return null;
+    const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let first = null;
+    let matches = 0;
+    document.querySelectorAll('.settings-tab').forEach(btn => {
+      const hay = `${btn.textContent} ${btn.dataset.keywords || ''}`.toLowerCase();
+      const hit = terms.every(term => hay.includes(term));
+      btn.hidden = !hit;
+      if (hit) { matches += 1; if (!first) first = btn; }
+    });
+    document.querySelectorAll('.settings-nav-group').forEach(group => {
+      group.hidden = !group.querySelector('.settings-tab:not([hidden])');
+    });
+    const empty = document.getElementById('settings-search-empty');
+    if (empty) {
+      empty.hidden = matches > 0;
+      if (!matches) empty.textContent = `No setting matches '${search.value.trim()}'`;
+    }
+    return first;
+  }
+
+  function clearSettingsSearch() {
+    const search = document.getElementById('settings-search');
+    if (!search) return;
+    search.value = '';
+    applySettingsSearch();
+  }
+
+  function initSettingsSearch() {
+    const search = document.getElementById('settings-search');
+    if (!search) return;
+    search.addEventListener('input', applySettingsSearch);
+    search.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        applySettingsSearch()?.click();
+      } else if (e.key === 'Escape' && search.value) {
+        // First Esc clears the search; the next one closes Settings.
+        e.stopPropagation();
+        clearSettingsSearch();
+      }
+    });
   }
 
   function switchTab(tab) {
     document.querySelectorAll('.settings-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
     document.querySelectorAll('.settings-tab-panel').forEach(p => p.style.display = p.id === `settings-panel-${tab}` ? '' : 'none');
+    const desc = document.getElementById('settings-panel-desc');
+    if (desc) desc.textContent = TAB_DESC[tab] || '';
+    try { sessionStorage.setItem(LAST_TAB_KEY, tab); } catch {}
+    if (isPhone() && document.getElementById('modal-settings')?.classList.contains('visible')) enterSubview();
     revealSettingsTab(tab);
     const loaders = {
       providers: () => renderProviders(document.getElementById('settings-panel-providers')),
@@ -132,7 +273,7 @@ export function initSettings() {
         .sort((a, b) => Number(projectState(a) !== 'active') - Number(projectState(b) !== 'active'));
       let html = '<div id="project-layout-management"></div>';
       html += '<div class="settings-hint">Continuous projects auto-generate new campaigns from the vision when all milestones complete. Static projects pause when campaigns finish.</div>';
-      html += '<table class="settings-pace-table"><thead><tr><th>Project</th><th>Mode</th><th>Allocation</th><th></th></tr></thead><tbody>';
+      html += '<table class="settings-pace-table settings-table"><thead><tr><th>Project</th><th>Mode</th><th>Allocation</th><th></th></tr></thead><tbody>';
       // Sealed projects (the `default` chat surface) are excluded — the
       // sidebar already hides their allocation controls; rendering mode/repo
       // editors for them here offered knobs that don't apply.
@@ -159,10 +300,12 @@ export function initSettings() {
         html += `<td><button class="pace-save-btn proj-save-btn" data-project="${esc(p.id)}">Save</button></td></tr>`;
         // Repository sub-row — repoConfig editor. Lives directly under each
         // project so the operator never has to hunt for the gate that
-        // controls "where does this project's code land."
+        // controls "where does this project's code land." A disclosure whose
+        // summary names the current mode keeps the row to one line until used.
+        const repoModeLabel = { none: 'None', local: 'Local', github: 'GitHub', git: 'Git Remote' }[rcMode] || rcMode;
         html += `<tr class="repo-config-row" data-project="${esc(p.id)}"><td colspan="4">`;
         html += `<div class="repo-config-block">`;
-        html += `<div class="repo-config-title">Repository</div>`;
+        html += `<details class="repo-config"><summary>Repository · <strong>${esc(repoModeLabel)}</strong></summary>`;
         html += `<div class="repo-config-row-fields">`;
         html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="none"${rcMode==='none'?' checked':''}> None <span class="repo-mode-hint">— no git ops</span></label>`;
         html += `<label class="repo-mode-label"><input type="radio" name="repo-mode-${esc(p.id)}" value="local"${rcMode==='local'?' checked':''}> Local <span class="repo-mode-hint">— branch + commit, no push</span></label>`;
@@ -182,12 +325,13 @@ export function initSettings() {
         html += `<button class="repo-save-btn" data-project="${esc(p.id)}">Save Repository</button>`;
         html += `<div class="settings-hint repo-working-dir-hint">Must be inside SYNAPSE_ALLOWED_WORKSPACE_ROOTS. Empty uses the project workspace.</div>`;
         html += `</div>`;
+        html += `</details>`;
         // Vision editor — continuous mode generates campaigns FROM this text;
         // the hint above referenced it but no UI could set it (P1).
         html += `<div class="repo-config-title" style="margin-top:8px">Vision</div>`;
         html += `<div class="settings-hint">Continuous projects generate new campaigns from this vision when milestones complete.</div>`;
-        html += `<textarea class="vision-input" data-project="${esc(p.id)}" rows="3" placeholder="What should this project become? Continuous mode plans campaigns toward this." style="width:100%;font-size:12px">${esc(p.vision || '')}</textarea>`;
-        html += `<button class="pace-save-btn vision-save-btn" data-project="${esc(p.id)}" style="margin-top:4px">Save Vision</button>`;
+        html += `<textarea class="vision-input" data-project="${esc(p.id)}" rows="3" placeholder="What should this project become? Continuous mode plans campaigns toward this.">${esc(p.vision || '')}</textarea>`;
+        html += `<button class="pace-save-btn vision-save-btn" data-project="${esc(p.id)}">Save Vision</button>`;
         // #105 per-project agent priority override (falls back to the global
         // default from the Routing tab when cleared).
         html += `<div class="prio-project-mount" data-project="${esc(p.id)}"></div>`;
@@ -408,7 +552,7 @@ export function initSettings() {
 
     let html = `<div class="settings-section-title">Per-Bucket Dispatch Caps (rolling ${windowLabel} &amp; 24h windows)</div>`;
     html += '<div class="settings-hint">Caps spread weekly quotas across 7 days so buckets cannot burn out in 2 days. Local providers are unlimited.</div>';
-    html += `<table class="settings-pace-table"><thead><tr><th>Bucket</th><th>${windowLabel} Usage</th><th>Max / ${windowLabel}</th><th>24h Usage</th><th>Max / 24h</th><th>Status</th><th></th></tr></thead><tbody>`;
+    html += `<table class="settings-pace-table settings-table"><thead><tr><th>Bucket</th><th>${windowLabel} Usage</th><th>Max / ${windowLabel}</th><th>24h Usage</th><th>Max / 24h</th><th>Status</th><th></th></tr></thead><tbody>`;
     const provSet = new Set(['claude', 'codex', 'gemini', 'glm', 'grok', 'antigravity:gemini', 'antigravity:claude-gpt', 'antigravity:argon', 'ollama', 'llama']);
     Object.keys(defaults).forEach(p => provSet.add(p));
     Object.keys(dailyDefaults).forEach(p => provSet.add(p));
@@ -426,11 +570,12 @@ export function initSettings() {
       if (isLocal) {
         html += `<tr class="pace-local"><td>${esc(prov)}</td><td>${used}</td><td>Unlimited</td><td>${dailyUsed}</td><td>Unlimited</td><td><span class="pace-badge pace-unlimited">local</span></td><td></td></tr>`;
       } else {
-        html += `<tr><td>${esc(prov)}</td><td>${used} / ${max}</td>`;
-        html += `<td data-label="Hourly"><input type="number" class="pace-input" data-label="Hourly" data-provider="${esc(prov)}" value="${max}" min="0" max="1000" step="1" style="width:64px"></td>`;
-        html += `<td>${dailyUsed}${dailyMax !== '' && dailyMax !== null ? ' / ' + dailyMax : ''}</td>`;
-        html += `<td data-label="Daily"><input type="number" class="pace-daily-input" data-label="Daily" data-provider="${esc(prov)}" value="${dailyMax ?? ''}" min="0" max="5000" step="1" placeholder="-" style="width:68px"></td>`;
-        html += `<td><span class="pace-badge ${blocked ? 'pace-blocked' : 'pace-ok'}">${esc(statusText)}</span></td>`;
+        // data-label names each cell when the phone card layout stacks the row.
+        html += `<tr><td>${esc(prov)}</td><td data-label="Used (${windowLabel})">${used} / ${max}</td>`;
+        html += `<td data-label="${windowLabel} cap"><input type="number" class="pace-input" data-provider="${esc(prov)}" value="${max}" min="0" max="1000" step="1" style="width:64px"></td>`;
+        html += `<td data-label="Used (24h)">${dailyUsed}${dailyMax !== '' && dailyMax !== null ? ' / ' + dailyMax : ''}</td>`;
+        html += `<td data-label="24h cap"><input type="number" class="pace-daily-input" data-provider="${esc(prov)}" value="${dailyMax ?? ''}" min="0" max="5000" step="1" placeholder="-" style="width:68px"></td>`;
+        html += `<td data-label="Status"><span class="pace-badge ${blocked ? 'pace-blocked' : 'pace-ok'}">${esc(statusText)}</span></td>`;
         html += `<td><button class="pace-save-btn" data-provider="${esc(prov)}">Save</button></td></tr>`;
       }
     }
@@ -479,7 +624,7 @@ export function initSettings() {
       container.innerHTML = `
         <div class="settings-section-title">Routing</div>
         <div class="settings-hint">Controls how Synapse selects agents for dispatch.</div>
-        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Directed Routing</td><td><select class="settings-select" id="routing-enabled"><option value="true"${enabled?' selected':''}>Enabled</option><option value="false"${!enabled?' selected':''}>Disabled</option></select></td><td></td></tr>
         <tr><td>Local-First Preference</td><td><select class="settings-select" id="routing-localfirst"><option value="true"${localFirst?' selected':''}>Enabled</option><option value="false"${!localFirst?' selected':''}>Disabled</option></select></td><td></td></tr>
         <tr><td>Floor Weight (min %)</td><td><input type="number" class="pace-input" id="routing-floor" value="${floorWeight}" min="0.01" max="0.5" step="0.01" style="width:70px"></td><td rowspan="2"><button class="pace-save-btn" id="routing-save">Save</button></td></tr>
@@ -541,7 +686,7 @@ export function initSettings() {
       container.innerHTML = `
         <div class="settings-section-title">Circuit Breaker</div>
         <div class="settings-hint">Protects against cascading failures. When an agent fails N times, it enters cooldown before retry.</div>
-        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Failure Threshold</td><td><input type="number" class="pace-input" id="cb-threshold" value="${threshold}" min="1" max="50" step="1" style="width:70px"></td><td rowspan="3"><button class="pace-save-btn" id="cb-save">Save</button></td></tr>
         <tr><td>Cooldown (seconds)</td><td><input type="number" class="pace-input" id="cb-cooldown" value="${cooldown}" min="5" max="600" step="5" style="width:70px"></td></tr>
         <tr><td>Failure Memory (minutes)<div class="settings-hint" style="margin:2px 0 0">Failures older than this are ignored when counting toward the threshold</div></td><td><input type="number" class="pace-input" id="cb-failureage" value="${failureAgeMin}" min="1" max="1440" step="1" style="width:70px"></td></tr>
@@ -576,7 +721,7 @@ export function initSettings() {
       container.innerHTML = `
         <div class="settings-section-title">Tasks & Lifecycle</div>
         <div class="settings-hint">Controls task execution concurrency and timeouts.</div>
-        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Pickup Slots (concurrent)</td><td><input type="number" class="pace-input" id="task-slots" value="${pickupSlots}" min="1" max="20" step="1" style="width:70px"></td><td rowspan="3"><button class="pace-save-btn" id="task-save">Save</button></td></tr>
         <tr><td>Stuck Timeout (seconds)<div class="settings-hint" style="margin:2px 0 0">Local OpenAI-compatible servers use a longer built-in override (30 min) — this value applies to cloud providers.</div></td><td><input type="number" class="pace-input" id="task-stuck" value="${stuckTimeout}" min="60" max="3600" step="30" style="width:70px"></td></tr>
         <tr><td>Max Requeues</td><td><input type="number" class="pace-input" id="task-requeues" value="${maxRequeues}" min="0" max="5" step="1" style="width:70px"></td></tr>
@@ -625,7 +770,7 @@ export function initSettings() {
       if (active.length === 0) {
         queue = '<div class="settings-hint">No active escalations.</div>';
       } else {
-        queue = `<table class="settings-pace-table"><thead><tr><th>Project</th><th>Task</th><th>Phase</th><th>Tier</th><th>Target</th><th>Age</th><th>Note</th><th></th></tr></thead><tbody>`;
+        queue = `<table class="settings-pace-table settings-table"><thead><tr><th>Project</th><th>Task</th><th>Phase</th><th>Tier</th><th>Target</th><th>Age</th><th>Note</th><th></th></tr></thead><tbody>`;
         for (const row of active) {
           const id = esc(row.id || '');
           queue += `<tr><td>${esc(row.projectId || '')}</td><td>${esc(row.taskId || '')}</td><td>${esc(row.phase || '')}</td><td>${esc(row.toTier || row.targetTier || '')}</td><td>${esc(row.targetAgent || '')}</td><td>${esc(escalationAge(row.ageMs))}</td>`;
@@ -637,7 +782,7 @@ export function initSettings() {
       container.innerHTML = `
         <div class="settings-section-title">Escalation</div>
         <div class="settings-hint">L1 keeps the task while it consults L2. Ownership moves only on an upward escalation, and only as far as L3 before a human.</div>
-        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Enabled</td><td><input type="checkbox" id="esc-enabled"${enabled ? ' checked' : ''}></td><td rowspan="7"><button class="pace-save-btn" id="esc-save" type="button">Save</button></td></tr>
         <tr><td>Max retries before consult</td><td><input type="number" class="pace-input" id="esc-retries" value="${Number(maxRetries)}" min="1" max="20" step="1" style="width:70px"></td></tr>
         <tr><td>Max consults per task</td><td><input type="number" class="pace-input" id="esc-consults" value="${Number(maxConsults)}" min="1" max="20" step="1" style="width:70px"></td></tr>
@@ -808,7 +953,7 @@ export function initSettings() {
       container.innerHTML = `
         <div class="settings-section-title">Timezone</div>
         <div class="settings-hint">The zone cron schedules are evaluated in and times are shown in. Leave on "Follow server" to use the host zone. A schedule can still pin its own zone with <code>--tz</code>.</div>
-        <table class="settings-pace-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
+        <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Instance timezone</td><td>${picker}</td><td><button class="pace-save-btn" id="tz-save">Save</button></td></tr>
         <tr><td>Currently effective<div class="settings-hint" style="margin:2px 0 0">What the setting resolves to right now.</div></td><td colspan="2"><strong id="tz-effective">${esc(data.effective)}</strong> &mdash; <span id="tz-now">${esc(data.nowInEffective)}</span></td></tr>
         <tr><td>Server (host) zone</td><td colspan="2">${esc(data.hostTimezone)}</td></tr>
@@ -859,7 +1004,7 @@ export function initSettings() {
       if (keys.length === 0) {
         html += '<div class="settings-hint">No keys yet.</div>';
       } else {
-        html += '<table class="settings-pace-table"><thead><tr><th>Name</th><th>Role</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>';
+        html += '<table class="settings-pace-table settings-table"><thead><tr><th>Name</th><th>Role</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>';
         for (const k of keys) {
           const created = k.createdAt ? new Date(k.createdAt).toLocaleDateString() : '';
           const used = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : 'never';
@@ -931,12 +1076,25 @@ export function initSettings() {
     btn.classList.toggle('all-resume', allPaused);
   }
 
-  document.getElementById('btn-settings')?.addEventListener('click', openSettingsModal);
-  document.getElementById('activity-escalations')?.addEventListener('click', () => {
-    openSettingsModal();
-    switchTab('escalation');
+  document.getElementById('btn-settings')?.addEventListener('click', () => openSettingsModal());
+  document.getElementById('activity-escalations')?.addEventListener('click', () => openTo('escalation'));
+  document.getElementById('btn-access-control')?.addEventListener('click', () => openTo('access'));
+  document.getElementById('settings-back-btn')?.addEventListener('click', () => {
+    // Back returns to the nav list and to the tab that was just open.
+    const tab = document.querySelector('.settings-tab.active');
+    showNavList();
+    if (isPhone()) (tab || document.getElementById('settings-search'))?.focus();
   });
+  initSettingsSearch();
   document.getElementById('settings-close-btn')?.addEventListener('click', closeSettingsModal);
+  // Escape and the backdrop close through modals.js, not closeSettingsModal:
+  // follow the visibility class so the phone subview state always resets.
+  const settingsOverlay = document.getElementById('modal-settings');
+  if (settingsOverlay) {
+    new MutationObserver(() => {
+      if (!settingsOverlay.classList.contains('visible')) showNavList();
+    }).observe(settingsOverlay, { attributes: true, attributeFilter: ['class'] });
+  }
   // Sign out — POST /api/auth/logout existed with zero UI callers; there was
   // no way to end a session short of clearing the cookie by hand.
   document.getElementById('settings-logout-btn')?.addEventListener('click', async () => {
@@ -951,7 +1109,9 @@ export function initSettings() {
     const btn = document.getElementById('btn-all-pause');
     toggleAllPause((btn?.dataset.action || 'pause') === 'pause');
   });
-  document.querySelectorAll('.settings-tab').forEach(tab => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
+  document.querySelectorAll('.settings-tab').forEach(tab => tab.addEventListener('click', () => {
+    if (!tab.disabled) switchTab(tab.dataset.tab);
+  }));
 
   setInterval(() => {
     if (!document.getElementById('modal-settings')?.classList.contains('visible')) return;
@@ -963,6 +1123,8 @@ export function initSettings() {
 
   return {
     openSettingsModal,
+    openTo,
+    switchTab,
     toggleAllPause,
     updateAllPauseButton,
     toast,

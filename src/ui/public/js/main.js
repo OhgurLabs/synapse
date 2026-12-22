@@ -24,8 +24,10 @@
  *
  *   Phase 3 — Message & Task Systems:
  *     messages.js   → window.SynapseMessages (needs agents.agentColors)
+ *     workspace-model.js → window.SynapseWorkspaceModel (pure read model; needs nothing)
  *     tasks.js      → window.SynapseTasks    (needs health utilities)
  *     campaigns.js  → window.SynapseCampaigns (needs tasks + health)
+ *     shell-nav.js  → window.SynapseShellNav (views, Work scope and counters)
  *
  *   Phase 4 — Input & Modals:
  *     input.js      → window.SynapseInput    (needs messages + agents)
@@ -51,10 +53,12 @@ import './guardrails.js';
 import './checkpoints.js';
 import './tracing-utils.js';
 import './reviewer-metrics.js';
+import './workspace-model.js';
 import './messages.js';
 import './tasks.js';
 import './conversation.js';
 import './campaigns.js';
+import './shell-nav.js';
 import './loops.js';
 import './prs.js';
 import './fleet-context.js';
@@ -83,6 +87,9 @@ document.addEventListener('DOMContentLoaded', function () {
   // SynapseKeyboardShortcuts (globals that no file ever defined).
   if (window.SynapseReviewerMetrics) window.SynapseReviewerMetrics.init();
 
+  // Shell navigation owns tab/panel switching; init it before any view is shown.
+  if (window.SynapseShellNav) window.SynapseShellNav.init();
+
   // Phase 3: Message & Task Systems
   if (window.SynapseMessages) window.SynapseMessages.init();
   if (window.SynapseTasks) window.SynapseTasks.init();
@@ -90,36 +97,15 @@ document.addEventListener('DOMContentLoaded', function () {
   if (window.SynapseCampaigns) window.SynapseCampaigns.init();
   if (window.SynapseLoops) window.SynapseLoops.init();
   if (window.SynapsePrs) {
-    const tabProjects = document.getElementById('nav-tab-projects');
-    const tabLoops = document.getElementById('nav-tab-loops');
     const tabPrs = document.getElementById('nav-tab-prs');
-    const loopsView = document.getElementById('loops-view');
     const prsView = document.getElementById('prs-view');
-    const projectHeader = document.getElementById('project-canvas-header');
-    const transcriptStage = document.getElementById('transcript-stage');
-    const messagesEl = document.getElementById('messages');
-    const threadBar = document.getElementById('thread-filter-bar');
-    const inputArea = document.getElementById('input-area');
     const prsAuthFetch = (url, opts = {}) => (
       window.SynapseWebSocket && typeof window.SynapseWebSocket.authFetch === 'function'
         ? window.SynapseWebSocket.authFetch(url, opts)
         : fetch(url, { credentials: 'same-origin', ...opts })
     );
     const openPrsView = () => {
-      if (tabProjects) { tabProjects.classList.remove('active'); tabProjects.setAttribute('aria-selected', 'false'); }
-      if (tabLoops) { tabLoops.classList.remove('active'); tabLoops.setAttribute('aria-selected', 'false'); }
-      if (tabPrs) { tabPrs.classList.add('active'); tabPrs.setAttribute('aria-selected', 'true'); }
-      if (loopsView) loopsView.style.display = 'none';
-      const fleetView = document.getElementById('fleet-view');
-      const tabFleet = document.getElementById('nav-tab-fleet');
-      if (fleetView) fleetView.style.display = 'none';
-      if (tabFleet) { tabFleet.classList.remove('active'); tabFleet.setAttribute('aria-selected', 'false'); }
-      if (projectHeader) projectHeader.style.display = 'none';
-      if (transcriptStage) transcriptStage.style.display = 'none';
-      if (messagesEl) messagesEl.style.display = 'none';
-      if (threadBar) threadBar.style.display = 'none';
-      if (inputArea) inputArea.style.display = 'none';
-      if (prsView) prsView.style.display = 'flex';
+      window.SynapseShellNav.show('prs');
       const activeProj = window.SynapseInput?.activeProject || null;
       window.SynapsePrs.open(activeProj);
     };
@@ -129,18 +115,6 @@ document.addEventListener('DOMContentLoaded', function () {
       authFetch: prsAuthFetch,
       projectId: window.SynapseInput?.activeProject || null,
       activateTab: openPrsView,
-    });
-    const tabFleet = document.getElementById('nav-tab-fleet');
-    const tabs = [tabProjects, tabLoops, tabPrs, tabFleet].filter(Boolean);
-    tabs.forEach((tab, idx) => {
-      tab.addEventListener('keydown', (ev) => {
-        let next = null;
-        if (ev.key === 'ArrowRight') next = tabs[(idx + 1) % tabs.length];
-        else if (ev.key === 'ArrowLeft') next = tabs[(idx - 1 + tabs.length) % tabs.length];
-        else if (ev.key === 'Home') next = tabs[0];
-        else if (ev.key === 'End') next = tabs[tabs.length - 1];
-        if (next) { ev.preventDefault(); next.focus(); next.click(); }
-      });
     });
     window.addEventListener('synapse:project-changed', (ev) => {
       if (ev?.detail?.projectId) window.SynapsePrs.setProject(ev.detail.projectId);

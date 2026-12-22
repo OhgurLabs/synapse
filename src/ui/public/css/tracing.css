@@ -19,9 +19,9 @@
 }
 
 .trace-link-btn:hover {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
 }
 
 .trace-link-btn:active {
@@ -71,9 +71,9 @@
 }
 
 .rd-table .trace-link-btn:hover {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
 }
 
 .rd-table .trace-link-btn:active {

@@ -124,7 +124,7 @@ const INTERNAL_OPERATOR_ACTIONS = Object.freeze([
   'agent_activate', 'agent_config_update', 'agent_create', 'agent_deactivate', 'agent_delete',
   'agent_pause', 'agent_resume', 'agents_all_pause', 'agents_all_resume', 'alert_ack', 'alert_ack_all',
   'apply_routing_recommendation', 'audit_export', 'audit_schedule', 'campaign_approve_cycle',
-  'campaign_complete', 'campaign_read', 'campaign_recovery_ack', 'campaign_reject', 'campaign_rollback',
+  'campaign_complete', 'campaign_read', 'campaign_failure_ack', 'campaign_milestone_evidence', 'campaign_recovery_ack', 'campaign_reject', 'campaign_rollback',
   'campaign_retire', 'campaign_revive', 'cb_hold', 'cb_reset', 'circuit_breaker_hold', 'circuit_breaker_reset',
   'council_cancel', 'council_verdict', 'cross_project_scan', 'dispatch_replay', 'execution_windows',
   'global_agent_priority_update', 'harness_qualify_resume', 'loop_effect_resolve', 'loop_evidence_download',
@@ -132,7 +132,7 @@ const INTERNAL_OPERATOR_ACTIONS = Object.freeze([
   'project_promote', 'project_restore_preview', 'project_retire', 'project_revive', 'project_snapshot_export',
   'provider_failover', 'provider_quota', 'rollback_routing_weights', 'routing:rollback',
   'routing_proposal_approve', 'routing_weight_override', 'schedule_pause', 'schedule_resume',
-  'ssrf_policy_update', 'swarm_admin', 'task_consult', 'task_escalate', 'task_resume',
+  'ssrf_policy_update', 'swarm_admin', 'task_consult', 'task_dismiss', 'task_escalate', 'task_resume',
   'view_error_chains', 'view_trace', 'view_telemetry', 'weight_override',
 ]);
 

@@ -700,7 +700,11 @@
     list.append(element('h2', 'Pull requests'));
     if (!projectId) list.append(element('p', 'Select a project.'));
     else if (listRequest) list.append(element('p', 'Loading pull requests…'));
-    else if (!items.length) list.append(element('p', 'No pull requests.'));
+    else if (!items.length) {
+      const empty = element('p', null, 'prs-empty');
+      empty.append(element('strong', 'No pull requests'), element('span', 'PRs appear here once a project has a Git remote and merged work.'));
+      list.append(empty);
+    }
     for (const pr of items) {
       const id = idOf(pr);
       const item = button(pr.title || id, () => selectPr(id));
@@ -711,8 +715,11 @@
       list.append(item);
     }
     const panel = element('section', null, 'prs-detail');
-    if (detailRequest && !detail) panel.append(element('p', 'Loading pull request…'));
-    else if (detail) {
+    let hasPanelContent = false;
+    if (detailRequest && !detail) {
+      panel.append(element('p', 'Loading pull request…'));
+      hasPanelContent = true;
+    } else if (detail) {
       panel.append(element('h2', detail.title || selectedId), badge(freshness(detail),
         freshness(detail) === 'Current approval' ? 'success' : 'warning'));
       panel.append(line('Approved source SHA', approvedSha(detail) ? formatPublicSha(approvedSha(detail), true) : '—', true),
@@ -721,13 +728,19 @@
       renderReviews(detail, panel);
       renderDraft(detail, panel);
       renderActions(detail, panel);
-    } else if (projectId && !selectedId) panel.append(element('p', 'Select a pull request.'));
+      hasPanelContent = true;
+    } else if (projectId && items.length > 0 && !selectedId) {
+      panel.append(element('p', 'Select a pull request.'));
+      hasPanelContent = true;
+    }
     if (message) {
       const status = element('p', message, 'prs-status');
       status.setAttribute('role', 'status');
       panel.append(status);
+      hasPanelContent = true;
     }
-    layout.append(list, panel);
+    layout.append(list);
+    if (hasPanelContent) layout.append(panel);
     ownedView.replaceChildren(layout);
     return ownedView;
   }

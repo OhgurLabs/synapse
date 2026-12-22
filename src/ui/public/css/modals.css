@@ -77,6 +77,25 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
+/* Settings button targets (U08). min-height only — a fixed height would shrink the phone pacing tab. */
+#modal-settings button {
+  min-height: 32px;
+}
+#modal-settings .settings-primary,
+#modal-settings #project-layout-management > .v7-card > button,
+#modal-settings .proj-save-btn,
+#modal-settings .vision-save-btn,
+#modal-settings .prio-save,
+#modal-settings #settings-logout-btn,
+#modal-settings #routing-save,
+#modal-settings #cb-save,
+#modal-settings #task-save,
+#modal-settings #esc-save,
+#modal-settings #tz-save,
+#modal-settings button.pace-save-btn[data-provider] {
+  min-height: 40px;
+}
+
 .modal-base-body {
   padding: 24px;
   overflow-y: auto;
@@ -89,6 +108,50 @@
   display: flex;
   justify-content: flex-end;
   gap: 12px;
+}
+
+/* Project folders: name column plus actions. Tokens only; rows stay at least 32px. */
+#modal-settings .settings-folder-list {
+  display: grid;
+  gap: var(--space-2);
+}
+
+#modal-settings .settings-folder-list > .settings-primary {
+  justify-self: start;
+  width: fit-content;
+}
+
+#modal-settings .settings-folder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  min-height: 32px;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+#modal-settings .settings-folder-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#modal-settings .settings-folder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+@media (max-width: 600px) {
+  #modal-settings .settings-folder-row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+
+  #modal-settings .settings-folder-actions {
+    justify-content: flex-start;
+  }
 }
 
 @media (max-width: 768px) {
@@ -176,7 +239,7 @@
 .co-narrative-summary p:first-child { margin-top: 0; }
 .co-narrative-summary p:last-child { margin-bottom: 0; }
 .co-empty-state { text-align: center; padding: 24px 16px; color: var(--text-faint); font-size: 12px; }
-.cd-view-closeout-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--primary); color: #fff; border: none; border-radius: 6px; font-size: 11px; font-weight: 500; cursor: pointer; margin-top: 8px; }
+.cd-view-closeout-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--primary); color: var(--on-primary); border: none; border-radius: 6px; font-size: 11px; font-weight: 500; cursor: pointer; margin-top: 8px; }
 .cd-view-closeout-btn:hover { background: var(--primary-hover); }
 .cd-view-closeout-btn .co-btn-icon { font-size: 12px; }
 
@@ -206,6 +269,35 @@
 
 .cd-empty-state { text-align: center; padding: 24px 16px; color: var(--text-faint); font-size: 12px; }
 .cd-milestone .cd-no-tasks { padding: 12px 8px; font-size: 11px; color: var(--text-faint); text-align: center; }
+
+/* Vision and agent-priority rows. Tokens only; Save Vision sits at the inline end. */
+#modal-settings .vision-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 16px;
+  color: var(--text);
+  background: var(--surface-1);
+  border: 1px solid var(--outline);
+  padding: var(--space-2);
+}
+
+#modal-settings .vision-save-btn {
+  display: block;
+  width: fit-content;
+  margin-inline-start: auto;
+  margin-top: var(--space-1);
+}
+
+#modal-settings .prio-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 0;
+}
+
+#modal-settings .prio-row.prio-unranked {
+  opacity: 0.75;
+}
 
 @media (max-width: 600px) {
   #campaign-detail-panel { width: 95vw; padding: 16px; }

@@ -13,6 +13,7 @@ import { join, dirname, extname, basename, resolve, sep } from 'path';
 import { execFile } from 'child_process';
 import { createHash as _createHash, randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
+import { formatListenHost, resolveListenArgs } from '../bind-host.js';
 import { WebSocketServer } from 'ws';
 import { performance } from 'perf_hooks';
 import { createLogger } from '../logger.js';
@@ -25,6 +26,7 @@ import {
 import { registerPersonaHash, setAgentPaused, isAgentPaused, loadAgentsConfig as _loadAgentsConfig, getEffectiveRoles } from './agents.js';
 // BYOH Phase 1+: descriptor registry for create-flow exposure.
 import { DESCRIPTORS, getDescriptor, detectAllHarnesses, HARNESSES } from '../harnesses/registry.js';
+import { HarnessUpdaterError, runHarnessUpdater } from './harness-updater.js';
 import { scanHarnessConfigs } from '../harnesses/config-scan.js';
 import { queryHarnessModels } from '../harnesses/model-query.js';
 import { ONBOARDING_TEMPLATES } from './onboarding-templates.js';
@@ -84,8 +86,9 @@ import { tryHandleAccessRoutes, buildAuthMeBody } from './access-routes.js';
 import { AnalyticsSignalsStore } from './analytics-signals-store.js';
 import ssrfConfigStore from '../ssrf-config-store.js';
 import { loadAlertHistory } from './alert-history-store.js';
+import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
 import { buildCampaignTraceTree, buildErrorChain } from './trace-builder.js';
-import { TERMINAL_TASK_STATUSES, findTaskAcrossProjects } from '../tasks.js';
+import { TERMINAL_TASK_STATUSES, findTaskAcrossProjects, isTaskDismissed } from '../tasks.js';
 import {
   retireCampaign as runRetireCampaign,
   reviveCampaign as runReviveCampaign,
@@ -152,6 +155,15 @@ function collectRosterAgentIds(v) {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, '..');
+const APP_VERSION = readDesktopAppVersion();
+function readDesktopAppVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.json'), 'utf8'));
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 // Steering event types for WebSocket propagation
 const STEERING_EVENT_TYPES = {
@@ -1737,6 +1749,7 @@ export function createHandleApi(deps) {
     ? deps.broadcastToChannel
     : broadcastToChannel;
   const drainController = deps.drainController || null;
+  const harnessUpdater = deps.harnessUpdater || runHarnessUpdater;
 
   const loadConversationAgentsConfig = () => {
     const loader = typeof loadAgentsConfig === 'function' ? loadAgentsConfig : _loadAgentsConfig;
@@ -2348,7 +2361,8 @@ export function createHandleApi(deps) {
       const unscoped = principalIsUnscoped(authResult);
       const permitted = principalPermits(action);
       const systemCredential = authResult.credentialType === 'master'
-        || authResult.credentialType === 'disabled';
+        || authResult.credentialType === 'disabled'
+        || (authResult.credentialType === 'cookie' && authResult.userId === 'default');
       if (!unscoped || !permitted) return false;
       return systemCredential || requestUserRole === 'admin';
     }
@@ -2408,6 +2422,88 @@ export function createHandleApi(deps) {
         return true;
       }
       json(res, { error: 'Method not allowed' }, 405);
+      return true;
+    }
+
+    if (path === '/api/admin/harnesses/status' || path === '/api/admin/harnesses/update') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      const harnessAction = mutationActionForRoute('POST', '/api/admin/harnesses/update');
+      if (!drainAdminPermits(harnessAction)) {
+        json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      if (path === '/api/admin/harnesses/status') {
+        if (req.method !== 'GET') {
+          json(res, { error: 'Method not allowed' }, 405);
+          return true;
+        }
+        const only = url.searchParams.get('only') || undefined;
+        Promise.resolve(harnessUpdater({ mode: 'check', only }))
+          .then(result => json(res, result.payload, result.statusCode))
+          .catch(err => {
+            if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
+              json(res, { error: err.message, code: err.code }, err.statusCode);
+            } else {
+              respondApiError(res, err);
+            }
+          });
+        return true;
+      }
+      if (req.method !== 'POST') {
+        json(res, { error: 'Method not allowed' }, 405);
+        return true;
+      }
+      handleBody(req, res, raw => {
+        let body = {};
+        const text = String(raw || '').trim();
+        if (text) {
+          try {
+            body = JSON.parse(text);
+          } catch {
+            json(res, { error: 'Invalid JSON body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            json(res, { error: 'Request body must be a JSON object', code: 'INVALID_BODY' }, 400);
+            return;
+          }
+        }
+        if (body.apply === true && body.dryRun === true) {
+          json(res, { error: 'Conflicting options: apply and dryRun cannot both be true', code: 'CONFLICTING_MODE' }, 400);
+          return;
+        }
+        const mode = (body.apply === true && body.dryRun !== true) ? 'apply' : 'dry-run';
+        const force = body.force === true;
+        Promise.resolve(harnessUpdater({ mode, only: body.only, force }))
+          .then(result => {
+            try {
+              operatorAuditStore?.append({
+                action: harnessAction,
+                operatorId: requestUserId || 'operator',
+                status: result.statusCode < 400 ? 'success' : 'error',
+                decision: 'allow',
+                source: 'api',
+                resource: path,
+                details: {
+                  mode,
+                  only: body.only ?? null,
+                  mutated: Boolean(result.payload?.mutated),
+                },
+              });
+            } catch (auditErr) {
+              log.warn('Harness updater audit append failed', { error: auditErr.message });
+            }
+            json(res, result.payload, result.statusCode);
+          })
+          .catch(err => {
+            if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
+              json(res, { error: err.message, code: err.code }, err.statusCode);
+            } else {
+              respondApiError(res, err);
+            }
+          });
+      });
       return true;
     }
 
@@ -2487,9 +2583,9 @@ export function createHandleApi(deps) {
         if (scope) { json(res, { error: 'An unscoped credential is required' }, 403); return true; }
         if (!requireOperatorRole(action, { projectId })) return true;
       }
-      const send = body => {
+      const send = async body => {
         try {
-          const result = operation(body);
+          const result = await operation(body);
           const actual = result?.pending ? 202 : status;
           if (!read) {
             try { operatorAuditStore?.append({ action, operatorId: requestUserId || 'operator', projectId,
@@ -2515,7 +2611,7 @@ export function createHandleApi(deps) {
         let body;
         try { body = requireRecord(raw.trim() ? JSON.parse(raw) : {}); }
         catch { json(res, { error: 'Expected a JSON object', code: 'INVALID_BODY' }, 400); return; }
-        send(body);
+        return send(body);
       });
       return true;
     }
@@ -2604,10 +2700,10 @@ export function createHandleApi(deps) {
     }
     const lifecycleTransitionMatch = path.match(/^\/api\/projects\/([^/]+)\/lifecycle\/transitions$/);
     if (lifecycleTransitionMatch && req.method === 'POST') {
-      return sprintRoute('project_lifecycle', body => {
+      return sprintRoute('project_lifecycle', async body => {
         const id = windowProjectId(lifecycleTransitionMatch[1]);
         const { to, reason, expectedVersion } = body;
-        const result = requireSprintStore(projectLifecycle).transition(id, { to, reason, expectedVersion,
+        const result = await requireSprintStore(projectLifecycle).transition(id, { to, reason, expectedVersion,
           idempotencyKey: req.headers['idempotency-key'] ?? null }, requestUserId || 'operator');
         if (!result.pending && result.lifecycle.state === 'active') kickStrategist('project lifecycle reopened');
         return { ...result, operationId: result.operation?.id ?? null };
@@ -3095,6 +3191,9 @@ export function createHandleApi(deps) {
         provider: v.provider || configMap[k]?.provider || null,
         harness: v.harness || configMap[k]?.harness || null,
         role: v.role || null, status: v._status || 'active',
+        // Live pause overlay (agents-state.json): the onboarding wizard and
+        // dashboard skip paused agents instead of probing them.
+        paused: isAgentPaused(k) === true,
         // lastValidationError lets the badge title explain *why* an agent is
         // failed on first paint, before /api/health refresh fires.
         lastValidationError: v.lastValidationError || null,
@@ -3235,6 +3334,7 @@ export function createHandleApi(deps) {
       store: projectTemplateStore,
       stateManager,
       taskManager,
+      campaignManager,
       loopStore: deps.loopStore,
       agents,
       authResult,
@@ -3530,6 +3630,7 @@ export function createHandleApi(deps) {
       // Parse and validate request body
       handleBody(req, res, body => {
         let skipCanary = false;
+        let force = false;
 
         if (body) {
           try {
@@ -3542,6 +3643,13 @@ export function createHandleApi(deps) {
                 }
                 skipCanary = parsed.skipCanary;
               }
+              if ('force' in parsed) {
+                if (typeof parsed.force !== 'boolean') {
+                  json(res, { error: 'force must be a boolean' }, 400);
+                  return;
+                }
+                force = parsed.force;
+              }
             } else {
               json(res, { error: 'Request body must be an object' }, 400);
               return;
@@ -3550,6 +3658,16 @@ export function createHandleApi(deps) {
             json(res, { error: 'Invalid JSON in request body' }, 400);
             return;
           }
+        }
+
+        // Pause guard: a paused agent is not probed. A validation is a REAL
+        // dispatch (canary), and a paused agent — typically a local GPU agent
+        // parked by the operator — must stay parked: every dashboard load or
+        // wizard run that re-validates the roster would otherwise wake it.
+        // Only an explicit `force: true` overrides the pause.
+        if (isAgentPaused(agentId) && !force) {
+          json(res, { ok: false, skipped: true, paused: true, reason: 'Agent is paused' });
+          return;
         }
 
         // Start validation and add lock
@@ -3858,11 +3976,11 @@ export function createHandleApi(deps) {
       if (!requireOperatorRole('agent_activate', { resourceId: agentId })) return true;
       const agent = agents[agentId];
       if (!agent) { json(res, { error: 'Agent not found' }, 404); return true; }
-      agent._status = 'idle';
+      agent._status = 'active';
       saveAgentsConfig();
-      broadcast({ type: 'agent_state_changed', agentId, status: 'idle', reason: 'Operator activated' });
+      broadcast({ type: 'agent_state_changed', agentId, status: 'active', reason: 'Operator activated' });
       log.info('Agent activated', { agentId, operator: requestUserId });
-      json(res, { ok: true, agentId, status: 'idle' });
+      json(res, { ok: true, agentId, status: 'active' });
       return true;
     }
 
@@ -5349,7 +5467,7 @@ export function createHandleApi(deps) {
       handleBody(req, res, body => {
         try {
           const parsed = JSON.parse(body);
-          const { id, displayName, projectDir, channels, mode, firstBuildHold, agents: rosterInput } = parsed;
+          const { id, displayName, projectDir, channels, mode, firstBuildHold, agents: rosterInput, allocation } = parsed;
           if (!id) { json(res, { error: 'id required' }, 400); return; }
           // Roster choice is REQUIRED at creation (operator ruling
           // 2026-08-01): without it the project defaults to ALL agents and
@@ -5364,7 +5482,7 @@ export function createHandleApi(deps) {
             json(res, { error: `Unknown agent id(s): ${unknownRosterIds.join(', ')}` }, 400);
             return;
           }
-          const proj = stateManager.createProject(id, { displayName, projectDir, channels, mode, firstBuildHold, agents: rosterInput });
+          const proj = stateManager.createProject(id, { displayName, projectDir, channels, mode, firstBuildHold, agents: rosterInput, allocation });
           json(res, proj, 201);
           broadcast(
             { type: 'project_created', project: stateManager.getProject(id) ? { id, ...proj } : proj },
@@ -5378,6 +5496,70 @@ export function createHandleApi(deps) {
           }
           kickStrategist(`project created: ${id}`);
         } catch (e) { respondApiError(res, e, { status: 400 }); }
+      });
+      return true;
+    }
+
+
+    const projectChatMatch = path.match(/^\/api\/projects\/([^/]+)\/chat$/);
+    if (projectChatMatch && req.method === 'POST') {
+      const projectId = decodeURIComponent(projectChatMatch[1]);
+      if (typeof handleUserMessage !== 'function' || typeof queueTurn !== 'function') {
+        json(res, { error: 'Chat dispatch is unavailable' }, 503);
+        return true;
+      }
+      handleBody(req, res, body => {
+        let parsed;
+        try { parsed = JSON.parse(body); }
+        catch { json(res, { error: 'Expected a JSON object' }, 400); return; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          json(res, { error: 'Expected a JSON object' }, 400);
+          return;
+        }
+        const content = parsed.content;
+        if (typeof content !== 'string' || !content.trim()) {
+          json(res, { error: 'content is required' }, 400);
+          return;
+        }
+        if (content.length > 50000) {
+          json(res, { error: 'Message too long (max 50KB)' }, 400);
+          return;
+        }
+        const project = stateManager.getProject(projectId);
+        if (!project) { json(res, { error: 'Project not found' }, 404); return; }
+        const channelId = parsed.channel || project.defaultChannel || 'general';
+        try { assertSafeId(channelId, 'channel ID'); }
+        catch { json(res, { error: 'Invalid channel ID' }, 400); return; }
+        if (!stateManager.getChannel(projectId, channelId)) {
+          json(res, { error: 'Channel not found' }, 404);
+          return;
+        }
+        try { parseConversationOptions(parsed.conversation); }
+        catch (error) { json(res, { error: error.message }, 400); return; }
+        const admission = stateManager.projectAdmission?.(projectId, { intent: parsed.intent || 'interactive' });
+        if (admission?.allowed === false) {
+          json(res, { error: 'This project is outside its execution window or on hold' }, 409);
+          return;
+        }
+        const speaker = requestUserId === 'default' || !requestUserId
+          ? (config.operator?.name || 'operator')
+          : requestUserId;
+        const meta = {
+          chatReceivedAt: Date.now(),
+          replyTo: parsed.replyTo || null,
+          replyToThreadId: parsed.replyToThreadId || null,
+          mode: parsed.mode || null,
+          conversation: parsed.conversation,
+          intent: parsed.intent,
+          authIdentity: {
+            principalId: requestUserId,
+            role: requestUserRole,
+            scopedProjectId: authResult?.scopedProjectId || null,
+          },
+        };
+        queueTurn(projectId, channelId, requestUserId || 'default', () =>
+          handleUserMessage(content, projectId, channelId, meta, speaker, requestUserId || 'default'));
+        json(res, { accepted: true, projectId, channelId }, 202);
       });
       return true;
     }
@@ -7075,9 +7257,14 @@ export function createHandleApi(deps) {
 
       if (authResult?.authenticated && canEditLayout) healthData.quotas = getQuotas().telemetry;
 
+      // Current registry membership, not pause/eligibility, determines which
+      // agent anomalies belong in live health. Leave other conditions intact.
+      const keepHealthAlert = entry => !isUnregisteredAgentAnomaly(entry, agents);
+      healthData.alerts = healthData.alerts.filter(keepHealthAlert);
+
       // Add anomaly alerts if available
       if (anomalyDetector) {
-        healthData.anomalyAlerts = anomalyDetector.getActiveAlerts();
+        healthData.anomalyAlerts = anomalyDetector.getActiveAlerts().filter(keepHealthAlert);
       }
 
       // Add task metrics if available
@@ -7108,6 +7295,11 @@ export function createHandleApi(deps) {
       healthData.drain = typeof drainController?.healthSummary === 'function'
         ? drainController.healthSummary()
         : { draining: false, activeExecutions: 0, activeLoopRuns: 0, degraded: false, readyToRestart: false };
+
+      // Non-sensitive discovery for a remote-attach desktop shell.
+      healthData.appVersion = APP_VERSION;
+      healthData.wsPath = '/ws';
+      healthData.desktopReady = true;
 
       json(res, healthData);
       return true;
@@ -8741,26 +8933,34 @@ export function createHandleApi(deps) {
       writeFileSync(ackPath, JSON.stringify(acks, null, 2));
     }
 
-    // Mark a single alert read: body { key } (the _key field served by GET)
-    if (path === '/api/alerts/ack' && req.method === 'POST') {
-      if (!requireOperatorRole('alert_ack')) return true;
-      handleBody(req, res, body => {
-        try {
-          const { key } = JSON.parse(body || '{}');
-          if (!key || typeof key !== 'string') { json(res, { error: 'key is required' }, 400); return; }
-          const acks = loadAlertAcks();
-          if (!acks.keys.includes(key)) acks.keys.push(key);
-          saveAlertAcks(acks);
-          json(res, { ok: true });
-        } catch (err) { respondApiError(res, err, { status: 400 }); }
-      });
-      return true;
-    }
-
-    // Mark everything currently visible read: keys for known conditions
-    // (suppresses refires) + a watermark for the long tail.
-    if (path === '/api/alerts/ack-all' && req.method === 'POST') {
-      if (!requireOperatorRole('alert_ack_all')) return true;
+    // Mark one alert read (dismissed). The key is the `_key` field GET serves:
+    // in the body ({ key }, /ack) or as the path segment (/dismiss).
+    const alertDismissMatch = path.match(/^\/api\/alerts\/([^/]+)\/dismiss$/);
+    const isAlertDismiss = (path === '/api/alerts/ack' || alertDismissMatch) && req.method === 'POST';
+    const isAlertClear = (path === '/api/alerts/ack-all' || path === '/api/alerts/clear') && req.method === 'POST';
+    if (isAlertDismiss || isAlertClear) {
+      if (!requireOperatorRole(isAlertDismiss ? 'alert_ack' : 'alert_ack_all')) return true;
+      if (isAlertDismiss) {
+        let key;
+        handleBody(req, res, body => {
+          try {
+            // A malformed escape in the key is a bad request, not a thrown handler.
+            if (alertDismissMatch) key = decodeURIComponent(alertDismissMatch[1]);
+            if (!alertDismissMatch) {
+              const parsed = JSON.parse(body || '{}');
+              key = parsed.key;
+            }
+            if (!key || typeof key !== 'string') { json(res, { error: 'key is required' }, 400); return; }
+            const acks = loadAlertAcks();
+            if (!acks.keys.includes(key)) acks.keys.push(key);
+            saveAlertAcks(acks);
+            json(res, { ok: true, dismissed: key });
+          } catch (err) { respondApiError(res, err, { status: 400 }); }
+        });
+        return true;
+      }
+      // Mark everything currently visible read: keys for known conditions
+      // (suppresses refires) + a watermark for the long tail.
       try {
         const active = alertMonitor ? alertMonitor.getActiveAlerts() : [];
         const historyPath = alertStatePaths().history;
@@ -15025,6 +15225,7 @@ export function createHandleApi(deps) {
         store,
         allowProject,
       });
+      for (const node of dag.nodes || []) if (node.kind !== 'task' && isAgentPaused(node.id)) node.status = 'paused';
       if (scoped) {
         const allowedIds = new Set();
         dag.nodes = (dag.nodes || []).filter((node) => {
@@ -15283,6 +15484,80 @@ export function createHandleApi(deps) {
         });
 
         json(res, { ok: true, status: 'resumed' });
+      });
+      return true;
+    }
+    // --- Failed-task dismissal (operator acknowledgement) ---
+    // A dismissal never changes a task's status: it records that the failure
+    // was seen, so the dashboard stops counting it as a pending decision.
+    const taskDismissMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/dismiss$/);
+    const projectClearFailedMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/clear-failed$/);
+    if ((taskDismissMatch || projectClearFailedMatch) && req.method === 'POST') {
+      const projId = decodeURIComponent(taskDismissMatch ? taskDismissMatch[1] : projectClearFailedMatch[1]);
+      if (!requireOperatorRole('task_dismiss', { projectId: projId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          const reason = auditReason || 'Failure acknowledged by operator';
+          const failed = () => taskManager.listTasks(projId).filter(t => t.status === 'failed' && !isTaskDismissed(t));
+          let result;
+          if (taskDismissMatch) {
+            const taskId = decodeURIComponent(taskDismissMatch[2]);
+            const task = taskManager.getTask(projId, taskId);
+            if (!task) { json(res, { error: 'Task not found' }, 404); return; }
+            result = taskManager.dismissTasks(projId, [taskId], { userId: operatorId, reason });
+          } else {
+            result = taskManager.dismissTasks(projId, failed().map(t => t.id), { userId: operatorId, reason });
+          }
+          for (const taskId of result.dismissed) {
+            const task = taskManager.getTask(projId, taskId);
+            operatorAuditStore.append({
+              action: 'task_dismiss', projectId: projId, taskId, operatorId, status: 'success', decision: 'allow',
+              details: `Dismissed failed task "${task?.title || taskId}"`, source, reason: auditReason, correlationId, dispatchId, traceId,
+            });
+            broadcast({ type: 'task_dismissed', projectId: projId, taskId, operatorId });
+          }
+          json(res, { ok: true, ...result });
+        } catch (err) {
+          log.error('Task dismiss failed', { projectId: projId, error: err.message });
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+    // Bulk clear across every project the principal may see (scoped credentials are narrowed).
+    if (path === '/api/tasks/clear-failed' && req.method === 'POST') {
+      if (!requireOperatorRole('task_dismiss')) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          const reason = auditReason || 'Failure acknowledged by operator';
+          const byProject = {};
+          let total = 0;
+          for (const proj of stateManager.listProjects()) {
+            if (!principalAllowsProject(authResult, proj.id)) continue;
+            const ids = taskManager.listTasks(proj.id).filter(t => t.status === 'failed' && !isTaskDismissed(t)).map(t => t.id);
+            if (!ids.length) continue;
+            const result = taskManager.dismissTasks(proj.id, ids, { userId: operatorId, reason });
+            byProject[proj.id] = result;
+            total += result.dismissed.length;
+            for (const taskId of result.dismissed) {
+              operatorAuditStore.append({
+                action: 'task_dismiss', projectId: proj.id, taskId, operatorId, status: 'success', decision: 'allow',
+                details: 'Dismissed failed task (bulk clear)', source, reason: auditReason, correlationId, dispatchId, traceId,
+              });
+              broadcast({ type: 'task_dismissed', projectId: proj.id, taskId, operatorId });
+            }
+          }
+          json(res, { ok: true, dismissed: total, byProject });
+        } catch (err) {
+          log.error('Bulk task dismiss failed', { error: err.message });
+          respondApiError(res, err, { status: 400 });
+        }
       });
       return true;
     }
@@ -16778,9 +17053,9 @@ export function createHandleApi(deps) {
     const projectRetireMatch = path.match(/^\/api\/projects\/([^/]+)\/retire$/);
     if (projectRetireMatch && req.method === 'POST') {
       if (projectLifecycle) {
-        return sprintRoute('project_retire', body => {
+        return sprintRoute('project_retire', async body => {
           const id = windowProjectId(projectRetireMatch[1]);
-          const result = projectLifecycle.transition(id, { to: 'abandoned', reason: body.reason, legacy: true,
+          const result = await projectLifecycle.transition(id, { to: 'abandoned', reason: body.reason, legacy: true,
             reviveCampaigns: body.reviveCampaigns !== false }, requestUserId || 'operator');
           if (result.pending) return { ok: true, pending: true, operationId: result.operation.id };
           const legacy = result.legacyResult ?? {};
@@ -16813,9 +17088,9 @@ export function createHandleApi(deps) {
     const projectReviveMatch = path.match(/^\/api\/projects\/([^/]+)\/revive$/);
     if (projectReviveMatch && req.method === 'POST') {
       if (projectLifecycle) {
-        return sprintRoute('project_revive', body => {
+        return sprintRoute('project_revive', async body => {
           const id = windowProjectId(projectReviveMatch[1]);
-          const result = projectLifecycle.transition(id, { to: 'active', reason: body.reason, legacy: true,
+          const result = await projectLifecycle.transition(id, { to: 'active', reason: body.reason, legacy: true,
             reviveCampaigns: body.reviveCampaigns !== false }, requestUserId || 'operator');
           if (result.pending) return { ok: true, pending: true, operationId: result.operation.id };
           const legacy = result.legacyResult ?? {};
@@ -16967,6 +17242,67 @@ export function createHandleApi(deps) {
             decision: 'deny',
             details: err.message,
           });
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+    // Acknowledge a failed campaign: the operator has seen the failure. The
+    // campaign stays `failed` (retire is the deliberate way to close it).
+    const campaignAckMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/acknowledge$/);
+    if (campaignAckMatch && req.method === 'POST') {
+      const projId = decodeURIComponent(campaignAckMatch[1]);
+      const campId = decodeURIComponent(campaignAckMatch[2]);
+      if (!requireOperatorRole('campaign_failure_ack', { projectId: projId, campaignId: campId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          if (!campaignManager.getCampaign(projId, campId)) { json(res, { error: 'Campaign not found' }, 404); return; }
+          const result = campaignManager.acknowledgeFailure(projId, campId, { userId: operatorId, reason: auditReason || 'Failure acknowledged by operator' });
+          if (result.acknowledged) {
+            operatorAuditStore.append({
+              action: 'campaign_failure_ack', projectId: projId, campaignId: campId, operatorId, status: 'success', decision: 'allow',
+              details: 'Acknowledged failed campaign', source, reason: auditReason, correlationId, dispatchId, traceId,
+            });
+          }
+          json(res, { ok: true, acknowledged: result.acknowledged, campaignId: campId,
+            failureAcknowledged: result.campaign?.failureAcknowledged || null });
+        } catch (err) {
+          log.error('Campaign acknowledge failed', { projectId: projId, campaignId: campId, error: err.message });
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+    // Record one evidence proof on a waiting gate (input to the auto-approval policy).
+    //
+    // TRUST DECISION (recorded 2026-12-21, review of the evidence auto-approval): the proof's
+    // agentId / instanceId / freshContext are ATTESTED BY THE OPERATOR who posts here. This route
+    // is operator-only (campaign_milestone_evidence) and every proof is logged with that operator
+    // as recordedBy, in the operator audit store and in the campaign event log, so a false
+    // identity is attributable. Unlike Loop runs, campaign tasks keep no checker session record
+    // to bind a proof to (loop-evidence.js validateCheckerSessionBinding has no counterpart here),
+    // so "verified independent" means "asserted by an operator", not "matched to a session".
+    // Everything the system CAN verify without that record it does: the proof is bound to the
+    // pending approval request and its SHA must be the campaign branch tip, the checker must
+    // differ from every recorded worker, and the gate's freeze is revalidated inside the CAS write.
+    const milestoneEvidenceMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/milestones\/([^/]+)\/evidence$/);
+    if (milestoneEvidenceMatch && req.method === 'POST') {
+      const [projId, campId, milestoneId] = milestoneEvidenceMatch.slice(1).map(decodeURIComponent);
+      if (!requireOperatorRole('campaign_milestone_evidence', { projectId: projId, campaignId: campId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          const operatorId = requestUserId || 'system';
+          const entry = campaignManager.recordMilestoneEvidence(projId, campId, milestoneId, payload, operatorId);
+          operatorAuditStore.append({
+            action: 'campaign_milestone_evidence', projectId: projId, campaignId: campId, operatorId, status: 'success', decision: 'allow',
+            details: `Recorded evidence anchor "${entry.anchorId}" (${entry.outcome}) bound to ${entry.boundSha}`, milestoneId,
+          });
+          json(res, { ok: true, evidence: entry });
+        } catch (err) {
           respondApiError(res, err, { status: 400 });
         }
       });
@@ -19708,7 +20044,7 @@ export function createApiServer(deps) {
             if (!authorizeMutation('/api/projects', parsed.id)) return;
             assertSafeProjectId(parsed.id);
             if (stateManager.getProject(parsed.id)) { sendError('Project already exists'); return; }
-            stateManager.createProject(parsed.id, { displayName: parsed.displayName, projectDir: parsed.projectDir, mode: parsed.mode });
+            stateManager.createProject(parsed.id, { displayName: parsed.displayName, projectDir: parsed.projectDir, mode: parsed.mode, allocation: parsed.allocation });
             broadcast(
               { type: 'project_created', project: stateManager.listProjects().find(p => p.id === parsed.id) },
               { userId }
@@ -19803,12 +20139,14 @@ export function createApiServer(deps) {
       }
     }
 
-    server.listen(PORT, async () => {
+    const listenArgs = resolveListenArgs(PORT, config?.server?.bindHost);
+    const startedUrl = `http://${formatListenHost(config?.server?.bindHost)}:${PORT}`;
+    server.listen(...listenArgs, async () => {
       const projects = stateManager.listProjects();
       if (auth.isEnabled()) {
-        log.info('server started', { url: `http://localhost:${PORT}`, auth: 'enabled', loginPage: '/login', password: auth.hasPassword() });
+        log.info('server started', { url: startedUrl, auth: 'enabled', loginPage: '/login', password: auth.hasPassword() });
       } else {
-        log.info('server started', { url: `http://localhost:${PORT}`, auth: 'disabled' });
+        log.info('server started', { url: startedUrl, auth: 'disabled' });
       }
       log.info('projects loaded', { projects: projects.length > 0 ? projects.map(p => p.id) : [] });
       log.info('data directory', { path: stateManager.baseDir });

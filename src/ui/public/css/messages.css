@@ -29,7 +29,7 @@
   #input-area { grid-area: input; padding: 12px 20px; background: var(--surface-1); border-top: 1px solid var(--border); display: flex; gap: 10px; align-items: flex-end; }
   #input { width: 100%; padding: 10px 14px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text); font-size: 14px; font-family: inherit; outline: none; resize: none; min-height: 56px; max-height: 200px; }
   #input:focus { border-color: var(--border-focus); }
-  #send { padding: 10px 20px; background: var(--primary); color: white; border: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer; }
+  #send { padding: 10px 20px; background: var(--primary); color: var(--on-primary); border: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer; }
   #send:hover { background: var(--primary-hover); }
   #send:disabled { background: var(--border-strong); cursor: not-allowed; }
 
@@ -37,7 +37,8 @@
   .autocomplete-dropdown { display: none; position: absolute; bottom: 100%; left: 0; right: 0; background: var(--surface-1); border: 1px solid var(--border-focus); border-radius: 8px; margin-bottom: 4px; overflow: hidden; z-index: 50; }
   .autocomplete-dropdown.visible { display: block; }
   .autocomplete-item { padding: 8px 14px; font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 8px; }
-  .autocomplete-item:hover, .autocomplete-item.selected { background: var(--surface-hover); }
+  .autocomplete-item:hover { background: var(--surface-hover); }
+  .autocomplete-item.selected { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--focus); }
   .autocomplete-item .dot { width: 8px; height: 8px; border-radius: 50%; }
   .autocomplete-item .label { color: var(--text); }
   .autocomplete-item .hint { color: var(--text-faint); font-size: 11px; margin-left: auto; }
@@ -55,7 +56,7 @@
   .modal-actions { display: flex; gap: 8px; margin-top: 20px; justify-content: flex-end; }
   .modal-actions button { padding: 8px 16px; border-radius: 6px; border: none; font-size: 13px; cursor: pointer; }
   .modal-actions .btn-cancel { background: var(--surface-3); color: var(--text-muted); }
-  .modal-actions .btn-create { background: var(--primary); color: #fff; }
+  .modal-actions .btn-create { background: var(--primary); color: var(--on-primary); }
   .modal-actions .btn-cancel:hover { background: var(--surface-hover-strong); }
   .modal-actions .btn-create:hover { background: var(--primary-hover); }
 
@@ -83,7 +84,7 @@
   .diff-array-item .diff-item-value { color: var(--text); flex: 1; }
   .diff-json-block { padding: 12px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; background: var(--surface-2); }
   .diff-json-block pre { margin: 8px 0 0 0; padding: 12px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: 4px; font-size: 11px; font-family: 'SF Mono', 'Cascadia Code', monospace; color: var(--text); overflow-x: auto; white-space: pre; }
-  .modal-actions .btn-confirm { background: var(--primary); color: #fff; }
+  .modal-actions .btn-confirm { background: var(--primary); color: var(--on-primary); }
   .modal-actions .btn-confirm:hover { background: var(--primary-hover); }
   .modal-actions .btn-confirm:disabled { background: var(--border-strong); color: var(--text-muted); cursor: not-allowed; }
 

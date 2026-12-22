@@ -2,6 +2,7 @@
 
 import { createLogger } from '../logger.js';
 import { loadAlertHistory, appendAlertEntry } from './alert-history-store.js';
+import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
 import { existsSync, unlinkSync } from 'fs';
 
 const log = createLogger('anomaly-detector');
@@ -11,7 +12,7 @@ const DEFAULT_WINDOW_SIZE = 10;
 const DEFAULT_INTERVAL_MS = 60_000;
 
 export function createAnomalyDetector(opts = {}) {
-  const { events, performanceStore, config, filePath, anomalyHistoryStore, historyStore } = opts;
+  const { events, performanceStore, config, filePath, anomalyHistoryStore, historyStore, getAgents } = opts;
   const activeAlerts = new Map();  // alertKey → alert object
   let alertHistory = [];
   let interval = null;
@@ -45,7 +46,10 @@ export function createAnomalyDetector(opts = {}) {
   // Load and restore persisted alert history and active alerts
   // Support both SQLite store (preferred) and legacy JSONL filePath
   if (store) {
-    // Use SQLite-backed store
+    // Use SQLite-backed store. Prune the complete ledger before querying its
+    // capped page; injected read-only stores still get restoration filtering.
+    const agents = getAgents?.();
+    store.pruneUnregisteredAgentAnomalies?.(agents);
     const result = store.query({ limit: maxHistory + 100 });
     const entries = result.entries;
     
@@ -55,6 +59,7 @@ export function createAnomalyDetector(opts = {}) {
 
     // First pass: categorize entries
     for (const entry of entries) {
+      if (isUnregisteredAgentAnomaly(entry, agents)) continue;
       // Handle both SQLite format (with type field) and legacy format
       const entryType = entry.type || 'resolved';
       const entryTime = entry.firedAt ? new Date(entry.firedAt).getTime() : null;
@@ -108,7 +113,7 @@ export function createAnomalyDetector(opts = {}) {
     const now = Date.now();
     const cutoffTime = now - retentionMs;
 
-    const loaded = loadAlertHistory(filePath);
+    const loaded = loadAlertHistory(filePath, { agents: getAgents?.() });
     const firedMap = new Map();
     const resolvedEntries = [];
     const legacyEntries = [];
@@ -219,13 +224,24 @@ export function createAnomalyDetector(opts = {}) {
     log.info('Anomaly alert resolved', { agentId, category });
   }
 
+  function pruneUnregisteredAlerts(agents) {
+    if (!agents) return;
+    for (const [key, alert] of activeAlerts) {
+      // Live membership changes invalidate active state; startup also prunes disk.
+      if (isUnregisteredAgentAnomaly(alert, agents)) activeAlerts.delete(key);
+    }
+  }
+
   function checkAll() {
+    const agents = getAgents?.();
+    pruneUnregisteredAlerts(agents);
     const windows = performanceStore?.getDispatchWindows(windowSize, { excludeInfrastructure: true });
     if (!windows) return;
 
     for (const windowData of windows) {
       const { agentId, category, successRate, dispatchCount, insufficientData } = windowData;
-      
+      if (agents && !Object.hasOwn(agents, agentId)) continue;
+
       if (insufficientData) {
         continue;
       }
@@ -255,6 +271,7 @@ export function createAnomalyDetector(opts = {}) {
   }
 
   function getActiveAlerts() {
+    pruneUnregisteredAlerts(getAgents?.());
     return [...activeAlerts.values()];
   }
 

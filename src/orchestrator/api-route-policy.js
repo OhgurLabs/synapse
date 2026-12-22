@@ -17,7 +17,7 @@ export function mutationActionForRoute(method, path) {
   if (path === '/api/auth/rotate') return 'auth_token_rotate';
   if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/pause$/.test(path)) return 'campaign_pause';
   if (path === '/api/routing-recommendations') return 'routing_recommendation';
-  if (path === '/api/admin/drain' || path === '/api/admin/drain/cancel') return 'control_plane_mutation';
+  if (path === '/api/admin/drain' || path === '/api/admin/drain/cancel' || path === '/api/admin/harnesses/update') return 'control_plane_mutation';
   return 'control_plane_mutation';
 }
 

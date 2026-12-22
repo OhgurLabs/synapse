@@ -32,21 +32,21 @@
 }
 
 .agent-status-badge.healthy {
-  background: #052e16;
-  color: #34d399;
-  border: 1px solid #16a34a;
+  background: var(--success-bg);
+  color: var(--success);
+  border: 1px solid var(--success-border);
 }
 
 .agent-status-badge.degraded {
-  background: #422006;
-  color: #fbbf24;
-  border: 1px solid #d97706;
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
 }
 
 .agent-status-badge.down {
-  background: #450a0a;
-  color: #fca5a5;
-  border: 1px solid #dc2626;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
 }
 
 .agent-status-badge .status-icon {
@@ -113,9 +113,9 @@
 .error-category-badge.auth-expired,
 .error-category-badge.spawn-failure,
 .error-category-badge.persona-invalid {
-  background: #450a0a;
-  color: #f87171;
-  border: 1px solid #dc2626;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
 }
 
 .error-action-required {
@@ -210,9 +210,9 @@
 }
 
 .cb-state-badge.closed {
-  background: #052e16;
-  color: #22c55e;
-  border: 1px solid #16a34a;
+  background: var(--success-bg);
+  color: var(--success);
+  border: 1px solid var(--success-border);
 }
 
 .cb-state-badge.half-open {
@@ -222,9 +222,9 @@
 }
 
 .cb-state-badge.open {
-  background: #450a0a;
-  color: #f87171;
-  border: 1px solid #dc2626;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
 }
 
 .cb-failure-count {
@@ -401,8 +401,8 @@
   border-radius: 7px;
   font-size: 9px;
   font-weight: 700;
-  background: color-mix(in srgb, var(--danger) 80%, #000);
-  color: #fff;
+  background: var(--danger-solid);
+  color: var(--on-primary);
   line-height: 1;
 }
 

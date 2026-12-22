@@ -7,7 +7,8 @@
  * @exports {
  *   refreshTasks(): void,
  *   renderTasks(): void,
- *   openTaskDetail(projectId: string, taskId: string): void,
+ *   openTaskDetail(projectId: string, taskId: string): Promise<void>,
+ *   taskAction(projectId: string, taskId: string, action: string): Promise<void>,
  *   closeTaskDetail(): void,
  *   renderTaskDetail(task: Object, projectId: string): void,
  *   tasksCache: Object,
@@ -25,7 +26,10 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
   // --- State ---
   let tasksPanel = null;
-  let tasksCache = {};
+  // Tasks live in the store the workspace tree reads too, so the figures cannot drift apart.
+  const workspace = () => window.SynapseWorkspaceModel.store;
+  const cachedTasks = () => workspace().model.tasksByProject();
+  let detailRequest = 0;
   const unreadConversationThreads = new Set();
 
   // --- Constants ---
@@ -54,7 +58,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   // --- Functions ---
 
   function findTaskByThreadId(threadId) {
-    for (const tasks of Object.values(tasksCache)) {
+    for (const tasks of Object.values(cachedTasks())) {
       for (const t of tasks) {
         if (t.threadId === threadId) return t;
       }
@@ -88,41 +92,41 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     }
   }
 
+  // Several store updates in one frame draw the list once.
+  let framePending = false;
+  function nextFrame(paint) {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => { framePending = false; paint(); });
+  }
+
   function refreshTasks() {
     if (!tasksPanel) return;
     fetchAllTasks();
   }
 
+  // One bulk request for every project (the rate limiter counts per token, so a
+  // request per project would drain the budget every open tab shares). A failed
+  // request keeps the last list: stale tasks beat an empty panel.
   async function fetchAllTasks() {
-    const projects = window.SynapseInput ? window.SynapseInput.projects : [];
-    if (!projects.length) return;
+    if (!window.SynapseInput?.projects?.length) return;
+    await workspace().loadTasks();
+  }
 
-    // ONE request for every project. This used to loop and issue one request
-    // per project on every 30s poll (and once more on init), so a dashboard's
-    // request rate scaled linearly with project count -- against a 120/min
-    // budget the rate limiter keys on the TOKEN, meaning every open tab shares
-    // the same bucket.
-    //
-    // The old loop had per-project try/catch specifically so one project's
-    // failure could not blank the whole panel. A single request brings back
-    // all-or-nothing failure, so on error we keep the PREVIOUS cache and
-    // re-render it rather than clearing -- stale tasks beat an empty panel,
-    // and the next poll is only 30s away.
+  /** Pause, resume or dismiss a task from any surface. */
+  async function taskAction(projectId, taskId, action) {
     try {
-      const res = await window.SynapseWebSocket.authFetch('/api/tasks?status=active');
-      if (res.ok) {
-        const byProject = await res.json();
-        // Replace wholesale so projects that no longer have active tasks are
-        // cleared, but only for projects the response actually mentions.
-        for (const proj of projects) {
-          if (Object.prototype.hasOwnProperty.call(byProject, proj.id)) {
-            tasksCache[proj.id] = byProject[proj.id];
-          }
-        }
+      const res = await window.SynapseWebSocket.authFetch(
+        `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/${action}`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'HTTP ' + res.status);
       }
-    } catch (e) { /* keep the previous cache; render what we already have */ }
-
-    try { renderTasks(); } catch (e) { /* ignore render errors */ }
+      if (action === 'dismiss') window.SynapseMessages?.showToast?.('Failure dismissed', 'success');
+    } catch (err) {
+      window.SynapseMessages?.showToast?.(`Task ${action} failed: ${err.message}`, 'error');
+    }
+    fetchAllTasks();
   }
 
   // ─── Group-collapse state (persisted in localStorage) ────────────────────
@@ -136,55 +140,53 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   function saveCollapsedTaskGroups(set) {
     try { localStorage.setItem(TASKS_COLLAPSED_KEY, JSON.stringify([...set])); } catch (_) {}
   }
-  // Campaigns created AFTER page load (e.g. strategist generations) are not
-  // in the campaigns cache — it loads once at init — so their task groups
-  // rendered a literal "(campaign campaign_…)" placeholder forever. On a
-  // title miss, refresh that project's campaign list ONCE and re-render.
+  // Campaigns created after the last campaign refresh have no title yet: ask
+  // for that project's list once, and never guess from another project.
   const requestedCampaignTitles = new Set();
-
-  // Lookup campaign title from campaigns module's exposed cache (read-only).
   function lookupCampaignTitle(projId, campId) {
-    try {
-      const cache = window.SynapseCampaigns && window.SynapseCampaigns.campaignsCache;
-      const list = cache && cache[projId];
-      if (!list) return null;
-      const c = list.find(x => x.id === campId);
-      return c ? (c.title || c.name || null) : null;
-    } catch (_) { return null; }
+    const found = workspace().model.campaignsOf(projId).find(c => c.id === campId);
+    if (found) return found.title || found.name || campId;
+    const key = projId + '/' + campId;
+    if (workspace().model.campaignLoadState(projId).status === 'ready' && !requestedCampaignTitles.has(key)) {
+      requestedCampaignTitles.add(key);
+      workspace().touchCampaigns(projId);
+    }
+    return null;
   }
 
   function renderTasks() {
-    if (!tasksPanel) return;
+    if (tasksPanel) window.SynapseShellNav.repaint(tasksPanel, paintTasks);
+  }
+
+  function paintTasks() {
     tasksPanel.innerHTML = '';
-    const activeTasks = [];
-    for (const [projId, tasks] of Object.entries(tasksCache)) {
+    const nav = window.SynapseShellNav;
+    const scopedProject = nav?.workFilter?.project || '';
+    const allTasks = [];
+    for (const [projId, tasks] of Object.entries(cachedTasks())) {
+      if (scopedProject !== projId && workspace().model?.projectState?.(projId) !== 'active') continue;
       for (const t of tasks) {
         if (['done', 'completed', 'cancelled'].includes(t.status)) continue;
-        activeTasks.push({ ...t, _projId: projId });
+        allTasks.push({ ...t, _projId: projId });
       }
     }
+    const activeTasks = allTasks.filter(t => nav.taskInScope(t._projId, t));
+    if (activeTasks.length === 0) {
+      nav.renderWorkEmpty(tasksPanel, allTasks.length === 0
+        ? { title: 'No active tasks', sentence: 'Tasks appear here when a campaign is planned or a message is dispatched.', action: 'projects', label: 'Message the project' }
+        : { title: 'No tasks here', action: 'clear-filter', label: 'Show all work', filtered: true });
+    }
+    window.dispatchEvent(new CustomEvent('synapse:work-counts-changed', { detail: { kind: 'tasks', visible: activeTasks.length, total: allTasks.length } }));
     if (activeTasks.length === 0) return;
 
-    // Group tasks by campaignId. Tasks without a campaign go under
-    // '__standalone__' (rendered as a "Standalone" header at the bottom).
+    // One group per project AND campaign: ids repeat across projects, and each
+    // project keeps its own Standalone bucket.
     const groups = new Map();  // key → { title, projId, campaignId, tasks }
     for (const task of activeTasks) {
-      const key = task.campaignId || '__standalone__';
+      const key = JSON.stringify([task._projId, task.campaignId || null]);
       if (!groups.has(key)) {
-        let title;
-        if (task.campaignId) {
-          const looked = lookupCampaignTitle(task._projId, task.campaignId);
-          if (!looked && !requestedCampaignTitles.has(task.campaignId)
-              && window.SynapseCampaigns?.refreshCampaignList) {
-            requestedCampaignTitles.add(task.campaignId); // one refresh per campaign — no loops
-            window.SynapseCampaigns.refreshCampaignList(task._projId, () => renderTasks());
-          }
-          title = looked || `(campaign ${task.campaignId.slice(0, 12)}…)`;
-        } else {
-          title = 'Standalone';
-        }
         groups.set(key, {
-          title,
+          title: task.campaignId ? lookupCampaignTitle(task._projId, task.campaignId) || 'Campaign unavailable' : 'Standalone',
           projId: task._projId,
           campaignId: task.campaignId || null,
           tasks: [],
@@ -202,29 +204,28 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     header.innerHTML = `Tasks <span class="task-count">(${activeTasks.length})</span>`;
     tasksPanel.appendChild(header);
 
-    // Sort: campaigned groups first (alphabetical), '__standalone__' last
+    // Projects in sidebar order; campaigns by title, Standalone last.
+    const projectName = id => window.SynapseInput?.projects.find(p => p.id === id)?.displayName || id;
+    const order = Object.keys(cachedTasks());
     const sortedKeys = [...groups.keys()].sort((a, b) => {
-      if (a === '__standalone__') return 1;
-      if (b === '__standalone__') return -1;
-      return (groups.get(a).title || '').localeCompare(groups.get(b).title || '');
+      const x = groups.get(a), y = groups.get(b);
+      return order.indexOf(x.projId) - order.indexOf(y.projId) || !x.campaignId - !y.campaignId || x.title.localeCompare(y.title);
     });
 
     for (const key of sortedKeys) {
       const group = groups.get(key);
       const isCollapsed = collapsed.has(key);
-      const shortTitle = (group.title || '').length > 24
-        ? group.title.substring(0, 22) + '…' : group.title;
-
       const groupEl = document.createElement('div');
       groupEl.className = 'task-group';
       groupEl.dataset.groupId = key;
 
       const groupHeader = document.createElement('div');
       groupHeader.className = 'task-group-header' + (isCollapsed ? ' collapsed' : '');
-      groupHeader.title = group.title;
+      groupHeader.title = `${group.title} · ${projectName(group.projId)}`;
       groupHeader.innerHTML =
         `<span class="task-group-chevron">${isCollapsed ? '▶' : '▼'}</span>` +
-        `<span class="task-group-title">${esc(shortTitle)}</span>` +
+        `<span class="task-group-title" data-project="${esc(group.projId)}">${esc(group.title)}</span>` +
+        `<span class="task-group-project">${esc(projectName(group.projId))}</span>` +
         `<span class="task-group-count">${group.tasks.length}</span>`;
 
       const groupBody = document.createElement('div');
@@ -251,21 +252,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     }
 
     tasksPanel.querySelectorAll('.task-btn').forEach(btn => {
-      btn.onclick = async (e) => {
+      btn.onclick = (e) => {
         e.stopPropagation();
-        try {
-          const res = await window.SynapseWebSocket.authFetch(
-            `/api/projects/${btn.dataset.proj}/tasks/${btn.dataset.task}/${btn.dataset.action}`,
-            { method: 'POST' }
-          );
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err.error || 'HTTP ' + res.status);
-          }
-        } catch (err) {
-          window.SynapseMessages?.showToast?.(`Task ${btn.dataset.action} failed: ${err.message}`, 'error');
-        }
-        fetchAllTasks();
+        taskAction(btn.dataset.proj, btn.dataset.task, btn.dataset.action);
       };
     });
   }
@@ -286,8 +275,6 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       : task.status === 'queued' ? '\u23F8' : '\u2022';
 
     const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
-    const shortTitle = (task.title || '').length > 30
-      ? task.title.substring(0, 28) + '...' : (task.title || 'Untitled');
 
     let metaHtml = '';
     let btnHtml = '';
@@ -299,8 +286,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         metaHtml += `<span class="task-meta">${remaining}m</span>`;
       }
       if (task.daemon.paused) {
-        metaHtml += `<span class="task-meta" style="color:var(--danger)">PAUSED</span>`;
-        btnHtml = `<button class="task-btn" data-action="resume" data-proj="${esc(projectId)}" data-task="${esc(task.id)}">resume</button>`;
+        metaHtml += `<span class="task-meta">paused</span>`;
+        btnHtml = `<button class="task-btn work-primary-btn" data-action="resume" data-proj="${esc(projectId)}" data-task="${esc(task.id)}">resume</button>`;
       } else if (task.status !== 'failed') {
         btnHtml = `<button class="task-btn" data-action="pause" data-proj="${esc(projectId)}" data-task="${esc(task.id)}">pause</button>`;
       }
@@ -314,62 +301,61 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       if (total > 0) metaHtml = `<span class="task-meta">${done}/${total}</span>`;
     }
 
+    const isFailed = task.status === 'failed';
+    const isDismissed = isFailed && task.dismissed?.status === 'failed' && (task.dismissed.completedAt ?? null) === (task.completedAt ?? null);
+    if (isFailed) {
+      item.classList.add('is-failed');
+      if (isDismissed) {
+        item.classList.add('is-dismissed');
+        metaHtml += `<span class="task-meta task-dismissed" title="Failure acknowledged — no longer needs a decision">dismissed</span>`;
+      } else {
+        btnHtml += `<button type="button" class="task-btn task-dismiss-btn" data-action="dismiss" data-proj="${esc(projectId)}" data-task="${esc(task.id)}" aria-label="Dismiss failed task: ${esc(task.title || 'Untitled')}" title="Dismiss this failure (it no longer needs a decision)">Dismiss</button>`;
+      }
+    }
     if (task.threadId) {
       const unreadClass = unreadConversationThreads.has(task.threadId) ? ' conv-unread' : '';
       metaHtml += `<span class="task-thread-badge${unreadClass}" title="${unreadClass ? 'New messages' : 'Has conversation'}">💬</span>`;
     }
 
-    item.innerHTML = `<span class="task-icon">${icon}</span><span class="task-title" title="${esc(task.title || '')}">${esc(shortTitle)}</span>${metaHtml}${btnHtml}`;
+    item.innerHTML = `<span class="task-icon">${icon}</span><span class="task-title" title="${esc(task.title || '')}">${esc(task.title || 'Untitled')}</span>${metaHtml}${btnHtml}`;
     item.dataset.proj = projectId;
     item.dataset.taskId = task.id;
+    item.dataset.focusKey = projectId + '/' + task.id;
+    // Focusable so the detail overlay has somewhere to return focus to.
+    item.tabIndex = 0;
     item.addEventListener('click', () => openTaskDetail(projectId, task.id));
+    item.addEventListener('keydown', (e) => {
+      if (e.target !== item || (e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault();
+      openTaskDetail(projectId, task.id);
+    });
     return item;
   }
 
+
+  let detailReturnFocus = null;
 
   function closeTaskDetail() {
     const overlay = document.getElementById('task-detail-overlay');
     if (overlay) {
       overlay.classList.remove('visible');
     }
+    // Focus returns to the row that opened the overlay — unless another
+    // detail overlay is still up (the Escape ladder closes one at a time).
+    const otherOpen = !!document.querySelector('#campaign-detail-overlay.visible');
+    if (!otherOpen && detailReturnFocus && detailReturnFocus.isConnected) detailReturnFocus.focus();
+    detailReturnFocus = null;
   }
 
-  function openTaskDetail(projectId, taskId) {
-    const task = tasksCache[projectId]?.find(t => t.id === taskId) || null;
-
-    // A cached entry is not necessarily enough. The bulk poll caches SUMMARIES,
-    // which deliberately omit subtasks/reviewFindings — renderTaskDetail needs
-    // those arrays, and would silently draw an empty detail pane without them.
-    // Presence of a real `subtasks` array is what distinguishes a full task
-    // from a summary; fetchTaskDetail() replaces the cache entry with the full
-    // object, so this upgrade happens once per task, not once per open.
-    if (!task || !Array.isArray(task.subtasks)) {
-      fetchTaskDetail(projectId, taskId);
-      return;
-    }
-
-    renderTaskDetail(task, projectId);
-  }
-
-  async function fetchTaskDetail(projectId, taskId) {
-    try {
-      const resp = await window.SynapseWebSocket.authFetch(
-        `/api/projects/${projectId}/tasks/${taskId}`
-      );
-      if (resp.ok) {
-        const task = await resp.json();
-        if (!tasksCache[projectId]) tasksCache[projectId] = [];
-        const idx = tasksCache[projectId].findIndex(t => t.id === taskId);
-        if (idx >= 0) {
-          tasksCache[projectId][idx] = task;
-        } else {
-          tasksCache[projectId].push(task);
-        }
-        renderTaskDetail(task, projectId);
-      }
-    } catch (e) {
-      window.SynapseMessages?.appendSystem(`Error fetching task: ${e.message}`);
-    }
+  // The list holds summaries without subtasks or findings, so opening a task
+  // always fetches the full record. Only the last task asked for may open.
+  async function openTaskDetail(projectId, taskId) {
+    const request = ++detailRequest;
+    const detail = await workspace().loadDetail(projectId, taskId);
+    if (request !== detailRequest) return;
+    if (detail?.task && detail.status === 'ready') return renderTaskDetail(detail.task, projectId);
+    const why = detail?.status === 'missing' ? 'it no longer exists' : detail?.status === 'denied' ? 'you do not have access' : 'the server did not answer';
+    window.SynapseMessages?.showToast?.(`Could not open the task: ${why}`, 'error');
   }
 
   function renderTaskDetail(task, projectId) {
@@ -390,7 +376,12 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     }
     // Always set onclick — static HTML element won't have it from the if-branch
     overlay.onclick = (e) => { if (e.target === overlay) closeTaskDetail(); };
+    if (!overlay.classList.contains('visible')) detailReturnFocus = document.activeElement;
     overlay.classList.add('visible');
+    // Focus lands in the overlay, is trapped inside it, and returns to the
+    // task row that opened it (same trap the modals use).
+    overlay.setAttribute('aria-labelledby', 'td-title');
+    overlay.onkeydown = (e) => { if (e.key === 'Tab') window.SynapseModals?.focusTrap?.(e, overlay); };
 
     // Subtasks — use .td-subtask rows with colored dot icons
     let subtasksHtml = '';
@@ -481,7 +472,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     overlay.innerHTML = `
       <div id="task-detail-panel">
         <div class="td-header">
-          <div class="td-title">${title}</div>
+          <div class="td-title" id="td-title">${title}</div>
           <button class="td-close" data-task-action="close-detail">✕</button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
@@ -494,8 +485,11 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         ${metaHtml}
         ${actionsHtml}
         ${conversationBtnHtml}
-        <div id="conversation-panel"></div>
-      </div>`;
+      <div id="conversation-panel"></div>
+    </div>`;
+    if (document.activeElement !== overlay && !overlay.contains(document.activeElement)) {
+      (overlay.querySelector('.td-close') || overlay).focus();
+    }
 
     if (actionsHtml) {
       const btn = overlay.querySelector('.task-action-btn');
@@ -564,6 +558,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
     // Start polling
     if (tasksPanel) {
+      workspace().subscribe(() => nextFrame(renderTasks));
       refreshTasks();
       setInterval(refreshTasks, 30000);
     }
@@ -578,7 +573,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     renderTaskDetail,
     markConversationUnread,
     clearConversationUnread,
-    get tasksCache() { return tasksCache; },
+    taskAction,
+    get tasksCache() { return cachedTasks(); },
     init,
   };
 })();

@@ -13,6 +13,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, realpathSync, lstatSync } from 'fs';
 import { join, resolve as pathResolve, relative, sep, basename } from 'path';
 import { createLogger } from '../logger.js';
@@ -45,6 +46,522 @@ export function findProtectedVaultPaths(paths = []) {
 
 export function isEphemeralSubtaskBranch(branchName) {
   return typeof branchName === 'string' && SUBTASK_BRANCH_RE.test(branchName);
+}
+
+/**
+ * Instruction appended to an execution prompt when the agent is already
+ * checked out on an assigned task worktree. Commit there. Never create
+ * a separate feature branch inside that worktree.
+ */
+export function assignedWorktreeBranchInstruction(branchName) {
+  const branch = String(branchName || '').trim();
+  return [
+    '=== ASSIGNED WORKTREE BRANCH ===',
+    `You are already checked out on the assigned worktree branch \`${branch}\`.`,
+    'Commit directly on this assigned branch.',
+    'Do NOT create a separate feature branch. Do NOT run git checkout -b or git switch -c. Do NOT switch branches.',
+    'Commits on any other branch are not integrated. They are preserved as drift and will not be picked up.',
+    '=== END ASSIGNED WORKTREE BRANCH ===',
+  ].join('\n');
+}
+
+export function buildAssignedWorktreeExecutionPrompt(taskContext, worktreeInfo) {
+  const base = taskContext || '';
+  if (!worktreeInfo?.enabled || !worktreeInfo.subtaskBranch) return base;
+  return `${base}\n\n${assignedWorktreeBranchInstruction(worktreeInfo.subtaskBranch)}`;
+}
+
+/**
+ * Verbatim prompts bypass the appended execution wrapper. Prepend the same
+ * assigned-branch rule so a one-shot still cannot switch branches.
+ */
+export function prependAssignedWorktreeBranch(taskContext, worktreeInfo) {
+  const base = taskContext || '';
+  if (!worktreeInfo?.enabled || !worktreeInfo.subtaskBranch) return base;
+  return `${assignedWorktreeBranchInstruction(worktreeInfo.subtaskBranch)}\n\n${base}`;
+}
+
+const ASSIGNED_BRANCH_MARKER = 'synapse-assigned-branch';
+
+function worktreeGitDir(worktreePath) {
+  const raw = runGit(worktreePath, ['rev-parse', '--git-dir']);
+  return pathResolve(worktreePath, raw);
+}
+
+function writeAssignedBranchMarker(worktreePath, subtaskBranch) {
+  if (!worktreePath || !subtaskBranch) return;
+  const gitDir = worktreeGitDir(worktreePath);
+  writeFileSync(join(gitDir, ASSIGNED_BRANCH_MARKER), `${subtaskBranch}\n`, 'utf8');
+}
+
+function readAssignedBranchMarker(worktreePath) {
+  try {
+    const text = readFileSync(join(worktreeGitDir(worktreePath), ASSIGNED_BRANCH_MARKER), 'utf8').trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+function preservationDir(projectDir) {
+  const common = runGit(projectDir, ['rev-parse', '--git-common-dir']);
+  return join(pathResolve(projectDir, common), 'synapse-preservation');
+}
+
+function preservationBranchName(headSha) {
+  return `synapse/preserved-${String(headSha).slice(0, 12)}`;
+}
+
+/** Exact branch tip. Never an unqualified name — that can resolve a tag. */
+function headRef(name) {
+  const ref = String(name || '');
+  return ref.startsWith('refs/heads/') ? ref : `refs/heads/${ref}`;
+}
+
+/** Exact refs/heads tip. show-ref --verify ignores tags, even refs/tags/refs/heads/<name>. */
+function resolveCommit(projectDir, ref) {
+  if (!projectDir || !ref) return null;
+  try {
+    const sha = runGit(projectDir, ['show-ref', '--verify', '--hash', headRef(ref)]);
+    return FULL_SHA_RE.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Create refs/heads/<ref> at headSha. An existing branch that points elsewhere is left alone. */
+function pinPreservationRef(projectDir, ref, headSha) {
+  const existing = resolveCommit(projectDir, ref);
+  if (existing === headSha) return true;
+  if (existing) return false;
+  try {
+    runGit(projectDir, ['branch', ref, headSha]);
+  } catch {
+    if (resolveCommit(projectDir, ref) === headSha) return true;
+    if (resolveCommit(projectDir, ref)) return false;
+    try {
+      // A same-named tag can make `git branch` refuse. Create the branch ref
+      // only when it is absent — never force-move an existing ref.
+      runGit(projectDir, ['update-ref', headRef(ref), headSha, '0'.repeat(40)]);
+    } catch {
+      return resolveCommit(projectDir, ref) === headSha;
+    }
+  }
+  return resolveCommit(projectDir, ref) === headSha;
+}
+
+/** True when a durable refs/heads/synapse/preserved-* ref already pins headSha. */
+function isDriftAlreadyPinned(projectDir, headSha) {
+  if (!projectDir || !headSha) return false;
+  return preservationCandidates(headSha).some(name => resolveCommit(projectDir, name) === headSha);
+}
+
+/**
+ * Drifted worktrees whose pin was already announced in this process:
+ * `${projectDir}\n${worktreePath}\n${headSha}`. Prune runs every heartbeat;
+ * a commit that is durably pinned is a steady state, not a recurring error,
+ * so it is logged once at info and at debug afterwards.
+ */
+const announcedPinnedDrift = new Set();
+
+function preservationCandidates(headSha) {
+  const preferred = preservationBranchName(headSha);
+  const names = [preferred, `synapse/preserved-${headSha}`];
+  for (let n = 2; n <= 8; n++) names.push(`${preferred}-${n}`);
+  for (let i = 0; i < 4; i++) names.push(`${preferred}-${randomBytes(4).toString('hex')}`);
+  return names;
+}
+
+function writePreservationRecord(projectDir, record) {
+  try {
+    const dir = preservationDir(projectDir);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${record.headSha}.json`), JSON.stringify(record), 'utf8');
+  } catch (err) {
+    log.warn('Could not persist drift preservation record', { projectDir, headSha: record.headSha, error: err.message });
+  }
+}
+
+/**
+ * Pin a drifted HEAD on a durable branch and record the assigned/actual
+ * refs so later cleanup cannot be the last deleter of that commit.
+ * Never force-moves an existing preservation ref. Returns the ref only
+ * after refs/heads/<name> resolves to headSha. Still records actual/assigned
+ * names when every candidate is occupied, so prune can protect them.
+ */
+function recordDriftPreservation(projectDir, { headSha, actualBranch, assignedBranch } = {}) {
+  if (!projectDir || !headSha || !FULL_SHA_RE.test(headSha)) return null;
+  let preservationBranch = null;
+  for (const name of preservationCandidates(headSha)) {
+    if (pinPreservationRef(projectDir, name, headSha) && resolveCommit(projectDir, name) === headSha) {
+      preservationBranch = name;
+      break;
+    }
+  }
+  writePreservationRecord(projectDir, {
+    headSha,
+    actualBranch: actualBranch && actualBranch !== 'DETACHED' ? actualBranch : null,
+    assignedBranch: assignedBranch || null,
+    preservationBranch,
+  });
+  return preservationBranch;
+}
+
+export function loadPreservedBranchNames(projectDir) {
+  const names = new Set();
+  try {
+    const dir = preservationDir(projectDir);
+    if (!existsSync(dir)) return names;
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith('.json')) continue;
+      const rec = JSON.parse(readFileSync(join(dir, entry), 'utf8'));
+      for (const name of [rec.actualBranch, rec.assignedBranch, rec.preservationBranch]) {
+        if (name) names.add(name);
+      }
+    }
+  } catch { /* best-effort */ }
+  return names;
+}
+
+export function recordRetainedWorktree({
+  projectDir,
+  worktreePath = null,
+  assignedBranch = null,
+  actualBranch = null,
+  reason = 'salvage_incomplete',
+  lockWorktree = true,
+} = {}) {
+  if (!projectDir || !isGitRepo(projectDir)) return null;
+  const retainedWorktreeDir = worktreePath ? basename(pathResolve(worktreePath)) : null;
+  const safeName = sanitizeToken(retainedWorktreeDir || assignedBranch || `ret-${Date.now()}`, 64);
+  let locked = false;
+  if (lockWorktree && worktreePath && existsSync(worktreePath)) {
+    try {
+      const resolvedWt = realpathOrResolve(worktreePath);
+      const registered = listRegisteredWorktrees(projectDir).find(w => w.path === resolvedWt);
+      if (registered && !registered.locked) {
+        runGit(projectDir, ['worktree', 'lock', '--reason', String(reason || 'retained').slice(0, 120), resolvedWt]);
+      }
+      if (registered) locked = true;
+    } catch { /* best-effort; json record still protects from prune */ }
+  }
+  try {
+    const dir = preservationDir(projectDir);
+    mkdirSync(dir, { recursive: true });
+    const recPath = join(dir, `retained-${safeName}.json`);
+    writeFileSync(recPath, JSON.stringify({
+      retainedWorktreeDir,
+      worktreePath: worktreePath ? realpathOrResolve(worktreePath) : null,
+      assignedBranch: assignedBranch || null,
+      actualBranch: actualBranch && actualBranch !== 'DETACHED' ? actualBranch : null,
+      reason,
+      locked,
+      recordedAt: new Date().toISOString(),
+    }), 'utf8');
+    return recPath;
+  } catch (err) {
+    log.warn('Could not persist retained worktree record', { projectDir, worktreePath, error: err.message });
+    return null;
+  }
+}
+
+export function loadRetainedWorktreeState(projectDir) {
+  const retainedDirs = new Set();
+  const retainedBranches = new Set();
+  try {
+    const dir = preservationDir(projectDir);
+    if (!existsSync(dir)) return { retainedDirs, retainedBranches };
+    for (const entry of readdirSync(dir)) {
+      if (!entry.startsWith('retained-') || !entry.endsWith('.json')) continue;
+      const rec = JSON.parse(readFileSync(join(dir, entry), 'utf8'));
+      if (rec.retainedWorktreeDir) retainedDirs.add(rec.retainedWorktreeDir);
+      for (const name of [rec.actualBranch, rec.assignedBranch]) {
+        if (name) retainedBranches.add(name);
+      }
+    }
+  } catch { /* best-effort */ }
+  return { retainedDirs, retainedBranches };
+}
+
+/**
+ * A08: Before discarding a timed-out or signal-killed subtask worktree, salvage
+ * any uncommitted edits into a commit and pin non-base commits via
+ * recordDriftPreservation so long-running agent work is never silently wiped.
+ */
+const SALVAGE_SECRET_PATH_RE = /(?:^|\/)(\.env(?:\.[^/]+)?|auth\.json|\.?credentials[^/]*|.*\.(?:pem|key|p12|pfx))$/i;
+
+function listDirtyWorktreePaths(worktreePath) {
+  const dirty = new Set();
+  for (const args of [
+    ['diff', '--name-only', '-z'],
+    ['diff', '--cached', '--name-only', '-z'],
+    ['ls-files', '-z', '--others', '--exclude-standard'],
+  ]) {
+    const out = runGit(worktreePath, args);
+    for (const entry of nulFields(out)) {
+      const normalized = String(entry || '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      if (normalized) dirty.add(normalized);
+    }
+  }
+  return [...dirty];
+}
+
+export function preserveTimeoutWorktree({
+  projectDir,
+  worktreePath,
+  subtaskBranch = null,
+  baseSha = null,
+  subtaskId = null,
+} = {}) {
+  const finish = (res, reason = 'salvage_incomplete', actualBranch = null) => {
+    if (res.mustRetainWorktree || res.mustRetainBranch) {
+      recordRetainedWorktree({
+        projectDir,
+        worktreePath: res.mustRetainWorktree ? worktreePath : null,
+        assignedBranch: subtaskBranch || actualBranch || null,
+        actualBranch,
+        reason: res.blockedPaths?.length ? 'blocked_dirty_paths' : reason,
+        lockWorktree: Boolean(res.mustRetainWorktree),
+      });
+    }
+    return res;
+  };
+
+  const hasDir = Boolean(worktreePath && existsSync(worktreePath));
+  if (!projectDir || !hasDir || !isGitRepo(projectDir) || !isGitRepo(worktreePath)) {
+    return finish({
+      preserved: false,
+      salvagedUncommitted: false,
+      headSha: null,
+      preservationBranch: null,
+      mustRetainWorktree: hasDir,
+      mustRetainBranch: Boolean(subtaskBranch),
+      blockedPaths: [],
+    }, 'worktree_not_git_repo');
+  }
+
+  // B4: Confine salvage strictly to a registered isolated worktree directory
+  // (never fall through to a parent checkout if .git inside worktreePath was deleted).
+  try {
+    const confinedTarget = assertConfinedWorktreePath(projectDir, worktreePath);
+    const resolvedWt = realpathOrResolve(confinedTarget);
+    const resolvedProj = realpathOrResolve(projectDir);
+    const topLevel = realpathOrResolve(runGit(resolvedWt, ['rev-parse', '--show-toplevel']));
+    const registered = listRegisteredWorktrees(projectDir).find(w => w.path === resolvedWt);
+    if (
+      resolvedWt === resolvedProj
+      || topLevel !== resolvedWt
+      || !registered
+      || (registered.branch && !isEphemeralSubtaskBranch(registered.branch) && registered.branch !== subtaskBranch)
+    ) {
+      log.warn('Refusing timeout salvage: worktree failed confinement/registration check', {
+        projectDir, worktreePath, topLevel, registered: Boolean(registered),
+      });
+      return finish({
+        preserved: false,
+        salvagedUncommitted: false,
+        headSha: null,
+        preservationBranch: null,
+        mustRetainWorktree: true,
+        mustRetainBranch: Boolean(subtaskBranch),
+        blockedPaths: [],
+      }, 'confinement_failed', registered?.branch || null);
+    }
+  } catch (err) {
+    log.warn('Refusing timeout salvage: worktree confinement check errored', {
+      projectDir, worktreePath, error: err.message,
+    });
+    return finish({
+      preserved: false,
+      salvagedUncommitted: false,
+      headSha: null,
+      preservationBranch: null,
+      mustRetainWorktree: true,
+      mustRetainBranch: Boolean(subtaskBranch),
+      blockedPaths: [],
+    }, 'confinement_error');
+  }
+
+  let salvagedUncommitted = false;
+  let hadDirty = false;
+  let dirtyCommitFailed = false;
+  let blockedPaths = [];
+
+  try {
+    const status = runGit(worktreePath, ['status', '--porcelain']);
+    hadDirty = Boolean(status && status.trim());
+    if (hadDirty) {
+      const dirtyPaths = listDirtyWorktreePaths(worktreePath);
+      const protectedVault = findProtectedVaultPaths(dirtyPaths);
+      const secretPaths = dirtyPaths.filter(p => SALVAGE_SECRET_PATH_RE.test(p));
+      blockedPaths = [...new Set([...protectedVault, ...secretPaths])];
+      if (blockedPaths.length > 0) {
+        log.warn('Refusing to stage protected/secret dirty paths during timeout salvage — retaining worktree fail-closed', {
+          projectDir, worktreePath, blockedPaths,
+        });
+        dirtyCommitFailed = true;
+      } else {
+        runGit(worktreePath, ['add', '-A']);
+        runGit(worktreePath, [
+          '-c', 'core.hooksPath=/dev/null',
+          '-c', 'commit.gpgsign=false',
+          '-c', 'user.name=Synapse Salvage',
+          '-c', 'user.email=salvage@synapse.local',
+          'commit', '--no-verify', '-m',
+          `chore(salvage): preserve partial work on timeout (${subtaskId || 'subtask'})`,
+        ]);
+        salvagedUncommitted = true;
+      }
+    }
+  } catch (err) {
+    // P2-B2: fail closed on any git status/add/commit error (not just when hadDirty is already true)
+    dirtyCommitFailed = true;
+    log.warn('Failed to salvage uncommitted timeout edits', { projectDir, worktreePath, error: err.message });
+  }
+
+  let headSha = null;
+  let actualBranch = null;
+  try {
+    headSha = runGit(worktreePath, ['rev-parse', 'HEAD']);
+  } catch { headSha = null; }
+  try {
+    const b = runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    actualBranch = b && b !== 'HEAD' ? b : null;
+  } catch { actualBranch = null; }
+
+  if (!headSha || !FULL_SHA_RE.test(headSha)) {
+    return finish({
+      preserved: false,
+      salvagedUncommitted,
+      headSha: null,
+      preservationBranch: null,
+      mustRetainWorktree: Boolean(dirtyCommitFailed || hadDirty),
+      mustRetainBranch: Boolean(subtaskBranch),
+      blockedPaths,
+    }, 'invalid_head', actualBranch);
+  }
+  if (baseSha && headSha === baseSha) {
+    return finish({
+      preserved: false,
+      salvagedUncommitted: false,
+      headSha,
+      preservationBranch: null,
+      mustRetainWorktree: Boolean(dirtyCommitFailed),
+      mustRetainBranch: Boolean(dirtyCommitFailed && subtaskBranch),
+      blockedPaths,
+    }, 'dirty_commit_failed', actualBranch);
+  }
+
+  const preservationBranch = recordDriftPreservation(projectDir, {
+    headSha,
+    actualBranch: actualBranch || subtaskBranch || null,
+    assignedBranch: subtaskBranch || actualBranch || null,
+  });
+  const refPinned = Boolean(preservationBranch) && resolveCommit(projectDir, preservationBranch) === headSha;
+  return finish({
+    preserved: Boolean(refPinned && !dirtyCommitFailed),
+    salvagedUncommitted,
+    headSha,
+    preservationBranch: preservationBranch || null,
+    mustRetainWorktree: Boolean(dirtyCommitFailed),
+    mustRetainBranch: Boolean(dirtyCommitFailed || !refPinned),
+    blockedPaths,
+  }, dirtyCommitFailed ? 'dirty_commit_failed' : 'ref_pin_failed', actualBranch);
+}
+
+/**
+ * Detect a worktree that is no longer on its assigned branch.
+ * Compares the checked-out branch to the persisted assigned branch (or the
+ * caller-supplied name). Another synapse/subtask-* name is still drift.
+ * Does not delete anything. A known assigned branch that disagrees with
+ * HEAD is real drift even when the worktree has no marker file. Real drift
+ * pins a preservation ref so `git branch --contains` stays non-empty.
+ */
+export function describeWorktreeBranchDrift({ projectDir, worktreePath, subtaskBranch = null } = {}) {
+  if (!projectDir || !worktreePath || !existsSync(worktreePath) || !isGitRepo(projectDir)) {
+    return { drifted: false };
+  }
+  let actualBranch = null;
+  let headSha = null;
+  let markerBranch = null;
+  try {
+    const resolved = realpathOrResolve(worktreePath);
+    const registered = listRegisteredWorktrees(projectDir).find(entry => entry.path === resolved);
+    actualBranch = registered?.branch || null;
+    if (!actualBranch) {
+      try {
+        const name = runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+        actualBranch = name && name !== 'HEAD' ? name : null;
+      } catch { actualBranch = null; }
+    }
+    try { headSha = runGit(worktreePath, ['rev-parse', 'HEAD']); } catch { headSha = null; }
+    markerBranch = readAssignedBranchMarker(worktreePath);
+  } catch (err) {
+    return { drifted: false, error: err.message };
+  }
+  const expectedBranch = subtaskBranch || markerBranch || null;
+  const detached = !actualBranch;
+  const markerMismatch = Boolean(markerBranch) && actualBranch !== markerBranch;
+  const expectedMismatch = Boolean(expectedBranch) && actualBranch !== expectedBranch;
+  const switchedOffEphemeral = !expectedBranch && Boolean(actualBranch) && !isEphemeralSubtaskBranch(actualBranch);
+  const detachedFromAssignment = detached && Boolean(expectedBranch);
+  const drifted = markerMismatch || expectedMismatch || switchedOffEphemeral || detachedFromAssignment;
+  if (!drifted) return { drifted: false, actualBranch, headSha, expectedBranch, assignedBranch: markerBranch };
+  const knownAssignment = subtaskBranch || markerBranch || null;
+  const knownDisagrees = Boolean(knownAssignment) && actualBranch !== knownAssignment;
+  const realDrift = knownDisagrees || markerMismatch || switchedOffEphemeral;
+  let preservationBranch = null;
+  let preserved = false;
+  let alreadyPinned = false;
+  if (realDrift) {
+    alreadyPinned = isDriftAlreadyPinned(projectDir, headSha);
+    preservationBranch = alreadyPinned
+      ? preservationCandidates(headSha).find(name => resolveCommit(projectDir, name) === headSha) || null
+      : recordDriftPreservation(projectDir, {
+      headSha,
+      actualBranch: actualBranch || null,
+      assignedBranch: knownAssignment,
+    });
+    preserved = Boolean(preservationBranch) && resolveCommit(projectDir, preservationBranch) === headSha;
+    if (!preserved) {
+      preservationBranch = null;
+      if (knownAssignment) writeAssignedBranchMarker(worktreePath, knownAssignment);
+    }
+  }
+  let commits = [];
+  try {
+    const spec = actualBranch || 'HEAD';
+    const logOut = runGit(worktreePath, ['log', '--format=%H %s', '-n', '20', spec]);
+    commits = logOut ? logOut.split('\n').filter(Boolean) : [];
+  } catch { /* still report drift */ }
+  const outcome = preserved
+    ? `Preserving ${commits.length} commit(s) at ${headSha || 'unknown'}`
+    : `Preservation pin failed (preserved: false) for ${commits.length} commit(s) at ${headSha || 'unknown'}; retaining assignment marker`;
+  const message = `Branch drift: worktree "${worktreePath}" is on "${actualBranch || 'DETACHED'}" not assigned "${expectedBranch || '(ephemeral subtask branch)'}". ${outcome}; not integrating or pruning.`;
+  // A rescan of an already-pinned worktree is steady state: debug, not warn.
+  // The first pin (or a failed one) keeps the warn so it is visible once.
+  (preserved && alreadyPinned ? log.debug : log.warn).call(log, message, {
+    worktreePath,
+    actualBranch: actualBranch || 'DETACHED',
+    expectedBranch,
+    headSha,
+    preserved,
+    alreadyPinned,
+    preservationBranch,
+    commits: commits.slice(0, 5),
+  });
+  return {
+    drifted: true,
+    preserved,
+    alreadyPinned,
+    actualBranch: actualBranch || 'DETACHED',
+    expectedBranch,
+    assignedBranch: markerBranch || subtaskBranch || null,
+    headSha,
+    commits,
+    preservationBranch,
+    message,
+  };
 }
 
 /** @type {Map<string, Promise<any>>} per-repo async integration mutex */
@@ -296,6 +813,7 @@ export function createSubtaskWorktree({
 
   assertConfinedWorktreePath(projectDir, worktreePath, dirName);
   runGit(projectDir, ['worktree', 'add', '-b', subtaskBranch, worktreePath, startPoint]);
+  writeAssignedBranchMarker(worktreePath, subtaskBranch);
 
   const resolvedBaseSha = runGit(worktreePath, ['rev-parse', 'HEAD']);
   if (pinnedSha && resolvedBaseSha !== pinnedSha) {
@@ -346,15 +864,15 @@ export function discardSubtaskWorktree({ projectDir, worktreePath, subtaskBranch
       const registered = listRegisteredWorktrees(projectDir);
       const match = registered.find(w => w.path === resolvedTarget);
       if (match) {
-        // R1 #7 + R3 #9: Verify registered worktree is NOT detached and belongs to the expected ephemeral subtask branch
-        if (!match.branch || !isEphemeralSubtaskBranch(match.branch)) {
+        // Compare against the persisted assigned branch, not merely the
+        // synapse/subtask-* regex. Switching to synapse/subtask-other-* is drift.
+        const drift = describeWorktreeBranchDrift({ projectDir, worktreePath: resolvedTarget, subtaskBranch });
+        if (drift.drifted || !match.branch || !isEphemeralSubtaskBranch(match.branch) || (subtaskBranch && match.branch !== subtaskBranch)) {
+          const kept = drift.preserved
+            ? `Commits preserved at ${drift.headSha || 'unknown'}.`
+            : (drift.message || `Preservation pin failed (preserved: false) at ${drift.headSha || 'unknown'}.`);
           throw new Error(
-            `Refusing to remove worktree "${resolvedTarget}": branch "${match.branch || 'DETACHED'}" is not an ephemeral subtask branch`
-          );
-        }
-        if (subtaskBranch && match.branch !== subtaskBranch) {
-          throw new Error(
-            `Refusing to remove worktree "${resolvedTarget}": registered branch "${match.branch}" does not match expected "${subtaskBranch}"`
+            `Refusing to remove worktree "${resolvedTarget}": branch "${match.branch || 'DETACHED'}" does not match expected "${drift.expectedBranch || subtaskBranch || '(assigned)'}". ${kept}`
           );
         }
         // Registered git worktree: let Git enforce lock safety and preserve any refusal error!
@@ -464,6 +982,28 @@ export async function integrateSubtaskWorktree({
         fenced: false,
         merged: false,
         error: 'worktree_missing',
+        postIntegrationHeadSha: null,
+        changedFiles: [],
+      };
+    }
+
+    const drift = describeWorktreeBranchDrift({
+      projectDir,
+      worktreePath: canonicalWorktree || worktreePath,
+      subtaskBranch,
+    });
+    if (drift.drifted) {
+      return {
+        ok: false,
+        fenced: false,
+        merged: false,
+        branchDrift: true,
+        preserved: drift.preserved === true,
+        preservationBranch: drift.preservationBranch || null,
+        error: drift.message,
+        headSha: drift.headSha,
+        actualBranch: drift.actualBranch,
+        expectedBranch: drift.expectedBranch,
         postIntegrationHeadSha: null,
         changedFiles: [],
       };
@@ -673,13 +1213,22 @@ export async function integrateSubtaskWorktree({
       }
     } catch (mergeErr) {
       try { runGit(projectDir, ['merge', '--abort']); } catch { /* ignore if no merge in progress */ }
-      discardSubtaskWorktree({ projectDir, worktreePath, subtaskBranch, dirName });
+      const preservationBranch = recordDriftPreservation(projectDir, {
+        headSha: preparedCommitSha,
+        actualBranch: subtaskBranch,
+        assignedBranch: subtaskBranch,
+      });
+      const preserved = Boolean(preservationBranch);
+      discardSubtaskWorktree({ projectDir, worktreePath, subtaskBranch: preserved ? subtaskBranch : null, dirName });
       return {
         ok: false,
         fenced: false,
         conflict: true,
         merged: false,
-        error: `Merge conflict integrating ${subtaskBranch} into ${targetBranch}: ${mergeErr.message}`,
+        preparedCommitSha,
+        preserved,
+        preservationBranch,
+        error: `Merge conflict integrating ${subtaskBranch} into ${targetBranch}${preservationBranch ? ` (commit preserved on ${preservationBranch})` : ''}: ${mergeErr.message}`,
         postIntegrationHeadSha: null,
         changedFiles,
       };
@@ -722,7 +1271,7 @@ export async function integrateSubtaskWorktree({
 export function pruneOrphanedWorktrees(projectDir, activeAttemptIds = new Set(), dirName = '.synapse-worktrees') {
   assertNotRuntimeTree(projectDir, 'pruneOrphanedWorktrees');
   if (!projectDir || !isGitRepo(projectDir)) {
-    return { prunedWorktrees: [], prunedBranches: [], skippedLocked: [] };
+    return { prunedWorktrees: [], prunedBranches: [], skippedLocked: [], preservedDrifted: [] };
   }
 
   const activeSet = activeAttemptIds instanceof Set
@@ -733,12 +1282,58 @@ export function pruneOrphanedWorktrees(projectDir, activeAttemptIds = new Set(),
   const prunedWorktrees = [];
   const prunedBranches = [];
   const skippedLocked = [];
+  const preservedDrifted = [];
+  const protectedBranches = loadPreservedBranchNames(projectDir);
+  const retainedState = loadRetainedWorktreeState(projectDir);
+  for (const br of retainedState.retainedBranches) protectedBranches.add(br);
   const worktreeRoot = join(projectDir, dirName);
 
   if (existsSync(worktreeRoot)) {
     for (const entry of readdirSync(worktreeRoot)) {
       if (safeActiveDirs.has(entry)) continue;
+      if (retainedState.retainedDirs.has(entry)) continue;
       const fullPath = join(worktreeRoot, entry);
+      const drift = describeWorktreeBranchDrift({ projectDir, worktreePath: fullPath });
+      if (drift.drifted) {
+        const pinned = drift.preserved === true;
+        if (pinned) {
+          // Durable pin: not an error. Announce once per process, then debug —
+          // prune runs every heartbeat and this used to log ERROR each cycle
+          // (120 lines in one overnight dogfood run for worktrees already pinned).
+          const key = `${projectDir}\n${fullPath}\n${drift.headSha}`;
+          const firstSight = !announcedPinnedDrift.has(key);
+          if (firstSight) announcedPinnedDrift.add(key);
+          (firstSight ? log.info : log.debug).call(log, 'Preserving drifted worktree during prune (commit already pinned)', {
+            fullPath,
+            headSha: drift.headSha,
+            actualBranch: drift.actualBranch,
+            preserved: true,
+            preservationBranch: drift.preservationBranch || null,
+          });
+        } else {
+          log.error('Retaining drifted worktree during prune; preservation pin failed', {
+            fullPath,
+            headSha: drift.headSha,
+            actualBranch: drift.actualBranch,
+            preserved: false,
+            message: drift.message,
+          });
+        }
+        if (drift.actualBranch && drift.actualBranch !== 'DETACHED') protectedBranches.add(drift.actualBranch);
+        if (drift.assignedBranch) protectedBranches.add(drift.assignedBranch);
+        if (drift.expectedBranch) protectedBranches.add(drift.expectedBranch);
+        if (drift.preservationBranch) protectedBranches.add(drift.preservationBranch);
+        const markerBranch = readAssignedBranchMarker(fullPath);
+        if (markerBranch) protectedBranches.add(markerBranch);
+        preservedDrifted.push({
+          path: fullPath,
+          headSha: drift.headSha,
+          actualBranch: drift.actualBranch,
+          preserved: pinned,
+          message: drift.message,
+        });
+        continue;
+      }
       try {
         discardSubtaskWorktree({ projectDir, worktreePath: fullPath, subtaskBranch: null, dirName });
         prunedWorktrees.push(fullPath);
@@ -757,6 +1352,7 @@ export function pruneOrphanedWorktrees(projectDir, activeAttemptIds = new Set(),
     const branchesOut = runGit(projectDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/synapse/*']);
     const branches = branchesOut ? branchesOut.split('\n').map(s => s.trim()).filter(isEphemeralSubtaskBranch) : [];
     for (const br of branches) {
+      if (protectedBranches.has(br)) continue;
       const matchesActive = Array.from(activeSet).some(attId => {
         const shortAtt = sanitizeToken(String(attId || '').slice(-12), 16);
         return shortAtt && br.endsWith(`-${shortAtt}`);
@@ -770,7 +1366,7 @@ export function pruneOrphanedWorktrees(projectDir, activeAttemptIds = new Set(),
     }
   } catch { /* best-effort */ }
 
-  return { prunedWorktrees, prunedBranches, skippedLocked };
+  return { prunedWorktrees, prunedBranches, skippedLocked, preservedDrifted };
 }
 
 /**

@@ -140,6 +140,35 @@ test('P0 #2: an explicitly low-blast gate is resumed by ONE write, with the camp
   assert.equal(state(fx.campaignManager, second.id, b.id).milestone.status, 'waiting_approval');
 });
 
+test('§4 B5: a low-blast gate that opted into evidence approval is ESCALATED at timeout, never resumed by the clock', async (t) => {
+  const fx = setup(t);
+  const campaign = fx.campaignManager.createCampaign(PROJECT_ID, { title: 'Evidence gate', description: 'd' });
+  // The same shape as the template gates: a held self-review (CHECKER_NOT_INDEPENDENT) left for the operator.
+  const milestone = fx.campaignManager.addMilestone(PROJECT_ID, campaign.id, {
+    title: 'Build gate', requireApproval: true, blastClass: 'code_change', autoApproveOnEvidence: true, requiredAnchors: ['deterministic-verify'],
+  });
+  fx.campaignManager.updateMilestoneStatus(PROJECT_ID, campaign.id, milestone.id, 'active', 'activate', 'system');
+  fx.campaignManager.autoApproveMilestone(PROJECT_ID, campaign.id, milestone.id, {
+    verdict: 'passed', finalSha: 'a'.repeat(40), requiredAnchors: ['deterministic-verify', 'independent-review'], anchorSetSha256: 'b'.repeat(64),
+    anchors: [{ anchorId: 'deterministic-verify', outcome: 'passed', boundSha: 'a'.repeat(40) }],
+    checker: { agentId: 'builder', instanceId: 'builder/1', verdict: 'passed', boundSha: 'a'.repeat(40), reportSha256: 'c'.repeat(64), freshContext: true },
+    workerAgentIds: ['builder'], workerInstanceIds: ['t/s1'], workerlessGraph: false,
+  }, 'policy:auto-approval');
+  expire(fx.campaignManager, campaign.id, milestone.id);
+
+  await fx.watcher.scan();
+
+  const { campaign: after, milestone: ms } = state(fx.campaignManager, campaign.id, milestone.id);
+  assert.equal(ms.status, 'waiting_approval', 'an evidence gate must not be released by the clock');
+  assert.equal(ms.approvalState, 'pending');
+  assert.notEqual(ms.approverId, 'system:approval-timeout', 'the clock is never the approver of an evidence gate');
+  assert.equal(ms.approvalTimeout.resolution, 'escalated');
+  assert.equal(ms.approvalTimeout.autoApproveOnEvidence, true);
+  assert.equal(after.status, 'awaiting_approval');
+  assert.equal(fx.watcherEvents.filter(e => e.event === 'approval:timeout_autoresume').length, 0);
+  assert.ok(fx.watcherEvents.some(e => e.event === 'approval:timeout_escalated' && e.data.blastClass === 'code_change'));
+});
+
 test('P0 #2: the decision is rechecked on reload — a request answered between scan and write is skipped, not overwritten', async (t) => {
   const fx = setup(t);
   const campaign = fx.campaignManager.createCampaign(PROJECT_ID, { title: 'Race', description: 'd' });

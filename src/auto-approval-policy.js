@@ -67,7 +67,10 @@ function isId(value) {
  *     anchors: [{anchorId, outcome, boundSha}],
  *     checker: {agentId, instanceId, verdict, boundSha, reportSha256, freshContext},
  *     workerAgentIds: string[], workerInstanceIds: string[], workerlessGraph: boolean,
- *     sessionBinding: string|null }  `sessionBinding` (loop runs) is the first defect in the checker/worker
+ *     sessionBinding: string|null, hold: {code, detail}|null }  `hold` is the caller's own fail-closed
+ *   verdict on the work (campaign gates: unfinished, unattributed or unreadable work, a source tip the
+ *   proofs are not bound to); it decides before any proof is read.
+ *   `sessionBinding` (loop runs) is the first defect in the checker/worker
  *   session history, or null when complete; it is absent for gates whose caller evidence is trusted as-is.
  *   `anchorSetSha256` is the canonical digest over the selected anchor proofs
  *   (loop-evidence.js computeAnchorSetSha256); an offline verifier recomputes it from the packet.
@@ -90,9 +93,14 @@ export function evaluateAutoApprovalPolicy({
   const source = evidence && typeof evidence === 'object' && !Array.isArray(evidence) ? evidence : {};
   const {
     verdict, finalSha, requiredAnchors, anchors, anchorSetSha256, checker, workerAgentIds, workerInstanceIds, workerlessGraph,
-    sessionBinding,
+    sessionBinding, hold: callerHold,
   } = source;
 
+  // The caller's own fail-closed verdict on the work the evidence is about (unresolved, unfinished
+  // or unattributed work, a source tip the proofs are not bound to): final, never outvoted by proofs.
+  if (callerHold && typeof callerHold === 'object' && typeof callerHold.code === 'string') {
+    return hold(callerHold.code, typeof callerHold.detail === 'string' ? callerHold.detail : null);
+  }
   if (verdict !== 'passed') return hold('VERDICT_NOT_PASSED', `verdict is "${verdict}", not "passed"`);
   if (!isId(finalSha)) return hold('FINAL_SHA_MISSING', 'no final source SHA to bind proofs to');
   if (!GIT_SHA_RE.test(finalSha)) return hold('FINAL_SHA_INVALID', `final source SHA "${finalSha}" is not a 40-hex Git SHA`);

@@ -191,7 +191,7 @@ export class LlamaAgent {
     }, {
       agent: this.name, agentId: options.chatAgentId, provider: 'ollama',
       backend: backendKeyFor({ provider: 'ollama', model: this.model, backend: this.backend }),
-      taskId: options.taskId, maxLifetimeMs: options.timeoutMs,
+      taskId: options.taskId, maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
     });
 
     if (child && child.stdin && stdinMessage) {

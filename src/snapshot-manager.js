@@ -1,14 +1,14 @@
 // Project-local snapshot envelopes for campaign, task, and channel state.
 import {
   readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync,
-  openSync, readSync, closeSync,
+  openSync, readSync, writeSync, closeSync,
 } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertSafeProjectId } from './safe-id.js';
 import { assertRegularProjectFile, withProjectLocalDb } from './persistence/project-local-db.js';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execFile } from 'node:child_process';
 
 const STATE_FILES = [
   'config.json', 'campaigns.json', 'campaign-events.jsonl', 'tasks.json', 'task-events.jsonl',
@@ -23,6 +23,17 @@ const TRANSCRIPT = /^channels\/[a-zA-Z0-9_-]{1,100}\/transcript\.jsonl$/;
 const EDGE_READ_BYTES = 1024 * 1024;
 const DATA_KEY_MARKER = '\n  "data": ';
 const DATA_END_MARKER = '\n  ]';
+// Externalize large evidence attachments and data payloads into `<snapshotId>.blobs/`
+// so multi-hundred-megabyte git bundles, SQLite snapshots, and transcripts never
+// exceed V8's maximum string length (ERR_STRING_TOO_LONG, 0x1fffffe8) when
+// serializing or verifying the JSON envelope.
+const DEFAULT_INLINE_ATTACHMENT_BYTES = 1024 * 1024;
+const DEFAULT_INLINE_ATTACHMENT_TOTAL_BYTES = 4 * 1024 * 1024;
+const DEFAULT_INLINE_DATA_BYTES = 8 * 1024 * 1024;
+const DEFAULT_INLINE_DATA_TOTAL_BYTES = 32 * 1024 * 1024;
+const BLOB_CHUNK_BYTES = 1024 * 1024;
+const DEFAULT_BUNDLE_TIMEOUT_MS = 180_000;
+const BUNDLE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 function recoveryError(code, message, statusCode = 409) {
   return Object.assign(new Error(message), { code, statusCode });
@@ -154,6 +165,69 @@ function fileDigestMatches(path, expected) {
   return hash.digest('hex') === expected;
 }
 
+function hashAndCopyFile(srcPath, destPath) {
+  const hash = createHash('sha256');
+  const chunk = Buffer.alloc(BLOB_CHUNK_BYTES);
+  const tmp = destPath + '.tmp.' + randomUUID();
+  let srcFd = null;
+  let dstFd = null;
+  let total = 0;
+  try {
+    srcFd = openSync(srcPath, 'r');
+    dstFd = openSync(tmp, 'wx', 0o600);
+    for (;;) {
+      const n = readSync(srcFd, chunk, 0, chunk.length, null);
+      if (n === 0) break;
+      const slice = chunk.subarray(0, n);
+      hash.update(slice);
+      let written = 0;
+      while (written < n) {
+        written += writeSync(dstFd, slice, written, n - written);
+      }
+      total += n;
+    }
+    closeSync(dstFd);
+    dstFd = null;
+    renameSync(tmp, destPath);
+    return { size: total, sha256: hash.digest('hex') };
+  } catch (err) {
+    if (dstFd !== null) { try { closeSync(dstFd); } catch {} }
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  } finally {
+    if (srcFd !== null) { try { closeSync(srcFd); } catch {} }
+  }
+}
+
+function writeExternalTextBlob(destPath, text) {
+  const buf = Buffer.from(text, 'utf8');
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  atomicWrite(destPath, buf);
+  return { size: buf.length, sha256 };
+}
+
+function isSafeBlobPath(snapshotId, blobPath) {
+  if (typeof snapshotId !== 'string' || typeof blobPath !== 'string') return false;
+  if (!blobPath.startsWith(`${snapshotId}.blobs/`)) return false;
+  const leaf = blobPath.slice(`${snapshotId}.blobs/`.length);
+  return /^[a-zA-Z0-9_.-]{1,128}$/.test(leaf) && leaf !== '.' && leaf !== '..';
+}
+
+function verifyExternalBlob(snapDir, snapshotId, ref) {
+  if (!isSafeBlobPath(snapshotId, ref?.blobPath)) return false;
+  if (!Number.isSafeInteger(ref?.size) || ref.size < 0) return false;
+  if (typeof ref?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(ref.sha256)) return false;
+  const full = join(snapDir, ref.blobPath);
+  try {
+    if (!assertRecoveryFile(full)) return false;
+    const st = lstatSync(full);
+    if (!st.isFile() || st.isSymbolicLink() || st.size !== ref.size) return false;
+    return fileDigestMatches(full, ref.sha256);
+  } catch {
+    return false;
+  }
+}
+
 function parseObject(content) {
   let data;
   try { data = JSON.parse(content); } catch { throw unsafeSnapshot(); }
@@ -161,7 +235,19 @@ function parseObject(content) {
   return data;
 }
 
-export function createSnapshotManager({ stateManager, campaignManager, taskManager, listLiveAttempts = () => [] }) {
+export function createSnapshotManager({
+  stateManager,
+  campaignManager,
+  taskManager,
+  listLiveAttempts = () => [],
+  inlineAttachmentBytes = DEFAULT_INLINE_ATTACHMENT_BYTES,
+  inlineAttachmentTotalBytes = DEFAULT_INLINE_ATTACHMENT_TOTAL_BYTES,
+  inlineDataBytes = DEFAULT_INLINE_DATA_BYTES,
+  inlineDataTotalBytes = DEFAULT_INLINE_DATA_TOTAL_BYTES,
+  bundleTimeoutMs,
+  execFileImpl = execFile,
+}) {
+  const bundleTimeout = bundleTimeoutMs ?? DEFAULT_BUNDLE_TIMEOUT_MS;
   const managed = new Map([
     ['campaigns.json', { manager: campaignManager, key: 'campaigns' }],
     ['tasks.json', { manager: taskManager, key: 'tasks' }],
@@ -190,26 +276,52 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
       .filter(path => TRANSCRIPT.test(path));
   }
 
-  function captureFiles(projectId, paths) {
+  function captureFiles(projectId, paths, { blobDir = null, blobPrefix = null } = {}) {
     const projDir = projectDir(projectId);
     const data = [];
     const absentFiles = [];
+    let inlineDataTotal = 0;
     // Finish path validation before loading either state manager.
     for (const path of paths) assertEntry(projDir, path);
     for (const path of paths) {
       const entry = managed.get(path);
-      let content;
       if (entry?.manager) {
         const current = entry.manager.load(projectId);
         if (current?._loadFailed || !Array.isArray(current?.[entry.key])) {
           throw recoveryError('RECOVERY_BACKUP_FAILED', 'Project state could not be captured');
         }
-        content = JSON.stringify(current);
+        const content = JSON.stringify(current);
+        const byteLen = Buffer.byteLength(content, 'utf8');
+        if (blobDir && blobPrefix && (byteLen > inlineDataBytes || inlineDataTotal + byteLen > inlineDataTotalBytes)) {
+          mkdirSync(blobDir, { recursive: true, mode: 0o700 });
+          const blobName = `data_${data.length}.bin`;
+          const { size, sha256 } = writeExternalTextBlob(join(blobDir, blobName), content);
+          data.push({ path, blobPath: `${blobPrefix}/${blobName}`, size, sha256 });
+        } else {
+          inlineDataTotal += byteLen;
+          data.push({ path, content });
+        }
       } else {
-        content = readText(join(projDir, path));
+        const full = join(projDir, path);
+        if (!assertRecoveryFile(full)) {
+          absentFiles.push(path);
+          continue;
+        }
+        const st = lstatSync(full);
+        if (blobDir && blobPrefix && (st.size > inlineDataBytes || inlineDataTotal + st.size > inlineDataTotalBytes)) {
+          mkdirSync(blobDir, { recursive: true, mode: 0o700 });
+          const blobName = `data_${data.length}.bin`;
+          const { size, sha256 } = hashAndCopyFile(full, join(blobDir, blobName));
+          data.push({ path, blobPath: `${blobPrefix}/${blobName}`, size, sha256 });
+        } else {
+          const content = readText(full);
+          if (content === null) absentFiles.push(path);
+          else {
+            inlineDataTotal += Buffer.byteLength(content, 'utf8');
+            data.push({ path, content });
+          }
+        }
       }
-      if (content === null) absentFiles.push(path);
-      else data.push({ path, content });
     }
     return { data, absentFiles };
   }
@@ -246,20 +358,39 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     return metadata;
   }
 
-  function createProjectEvidence(projectId, { operationId, reason, kind, loopRuns = [], prs = [] }) {
+  async function createProjectEvidence(projectId, { operationId, reason, kind, loopRuns = [], prs = [] }) {
     const fixedId = 'snap_0_' + createHash('sha256').update(operationId).digest('hex').slice(0, 8);
     const previous = getSnapshot(projectId, fixedId);
     if (previous && previous.evidence?.operationId === operationId && verifyProjectEvidence(projectId, fixedId)) {
       return { snapshotId: fixedId, pinned: true };
     }
     const projDir = projectDir(projectId);
-    const { data, absentFiles } = captureFiles(projectId, [...STATE_FILES, ...discoverTranscripts(projDir)]);
-    const attachments = [];
-    const capture = (name, path) => {
-      if (!assertRegularProjectFile(path)) return;
-      const bytes = readFileSync(path);
-      attachments.push({ name, content: bytes.toString('base64'), sha256: createHash('sha256').update(bytes).digest('hex') });
-    };
+    const snapDir = snapshotsDir(projectId);
+    if (!directoryExists(projDir)) throw unsafeSnapshot();
+    if (!directoryExists(snapDir)) mkdirSync(snapDir, { recursive: true, mode: 0o700 });
+    if (!directoryExists(snapDir)) throw unsafeSnapshot();
+    const blobPrefix = `${fixedId}.blobs`;
+    const blobDir = join(snapDir, blobPrefix);
+    rmSync(blobDir, { recursive: true, force: true });
+    let committed = false;
+    try {
+      const { data, absentFiles } = captureFiles(projectId, [...STATE_FILES, ...discoverTranscripts(projDir)], { blobDir, blobPrefix });
+      const attachments = [];
+      let inlineAttTotal = 0;
+      const capture = (name, path) => {
+        if (!assertRegularProjectFile(path)) return;
+        const size = lstatSync(path).size;
+        if (size <= inlineAttachmentBytes && inlineAttTotal + size <= inlineAttachmentTotalBytes) {
+          const bytes = readFileSync(path);
+          inlineAttTotal += bytes.length;
+          attachments.push({ name, content: bytes.toString('base64'), sha256: createHash('sha256').update(bytes).digest('hex') });
+          return;
+        }
+        mkdirSync(blobDir, { recursive: true, mode: 0o700 });
+        const blobName = `att_${attachments.length}.bin`;
+        const hashed = hashAndCopyFile(path, join(blobDir, blobName));
+        attachments.push({ name, blobPath: `${blobPrefix}/${blobName}`, size: hashed.size, sha256: hashed.sha256 });
+      };
     const walk = (directory, name) => {
       let info;
       try { info = lstatSync(directory); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
@@ -275,6 +406,22 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     const git = (cwd, args) => execFileSync('git', ['--no-replace-objects', ...args], {
       cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
     }).trim();
+    const gitAsync = (cwd, args) => new Promise((resolve, reject) => {
+      execFileImpl('git', ['--no-replace-objects', ...args], {
+        cwd, encoding: 'utf8', timeout: bundleTimeout, maxBuffer: BUNDLE_MAX_BUFFER_BYTES,
+      }, (error, stdout, stderr) => {
+        if (!error) { resolve(String(stdout ?? '').trim()); return; }
+        const command = args.slice(0, 2).join(' ');
+        const detail = String(stderr || error.stderr || '').trim();
+        const timedOut = error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' &&
+          (error.code === 'ETIMEDOUT' || error.killed === true || Boolean(error.signal));
+        const mapped = timedOut
+          ? recoveryError('EVIDENCE_BUNDLE_TIMEOUT', `Git ${command} timed out after ${bundleTimeout}ms`, 504)
+          : recoveryError('EVIDENCE_BUNDLE_FAILED', `Git ${command} failed${detail ? `: ${detail}` : `: ${error.message || 'unknown error'}`}`, 500);
+        Object.assign(mapped, { controlPlane: true, cause: error });
+        reject(mapped);
+      });
+    });
     let gitRefs = {};
     let gitHead = null;
     try {
@@ -307,8 +454,8 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
           // Bundles from a shared repository would export unrelated projects.
           if (kind === 'archived' && !sharedRepo && (gitHead || refs)) {
             const bundle = join(temp, 'workspace.bundle');
-            git(canonical, ['bundle', 'create', bundle, '--all', ...(gitHead ? ['HEAD'] : [])]);
-            git(canonical, ['bundle', 'verify', bundle]);
+            await gitAsync(canonical, ['bundle', 'create', bundle, '--all', ...(gitHead ? ['HEAD'] : [])]);
+            await gitAsync(canonical, ['bundle', 'verify', bundle]);
             capture('workspace/workspace.bundle', bundle);
           }
         }
@@ -317,23 +464,39 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     } finally {
       rmSync(temp, { recursive: true, force: true });
     }
-    const evidence = { operationId, kind, attachments, gitRefs, gitHead,
-      loopRuns: loopRuns.map(({ runId, phase, pin }) => ({ runId, phase, pin })), prs };
-    evidence.sha256 = evidenceHash(data, absentFiles, evidence);
-    const metadata = writeSnapshot(projectId, { data, absentFiles, reason, verify: true, evidence, fixedId });
-    if (!verifyProjectEvidence(projectId, metadata.snapshotId)) throw recoveryError('EVIDENCE_VERIFICATION_FAILED', 'Project evidence could not be verified');
-    return metadata;
+      const evidence = { operationId, kind, attachments, gitRefs, gitHead,
+        loopRuns: loopRuns.map(({ runId, phase, pin }) => ({ runId, phase, pin })), prs };
+      evidence.sha256 = evidenceHash(data, absentFiles, evidence);
+      const metadata = writeSnapshot(projectId, { data, absentFiles, reason, verify: true, evidence, fixedId });
+      if (!verifyProjectEvidence(projectId, metadata.snapshotId)) throw recoveryError('EVIDENCE_VERIFICATION_FAILED', 'Project evidence could not be verified');
+      committed = true;
+      return metadata;
+    } finally {
+      if (!committed) rmSync(blobDir, { recursive: true, force: true });
+    }
   }
 
   function verifyProjectEvidence(projectId, snapshotId) {
-    try { return hasVerifiedEvidence(readEnvelope(projectId, snapshotId)); }
+    try { return hasVerifiedEvidence(readEnvelope(projectId, snapshotId), projectId); }
     catch { return false; }
   }
 
-  function hasVerifiedEvidence(snapshot) {
+  function hasVerifiedEvidence(snapshot, projectId = snapshot?.projectId) {
     if (!snapshot?.pinned || !snapshot.evidence) return false;
     const { sha256, ...evidence } = snapshot.evidence;
-    return sha256 === evidenceHash(snapshot.data, snapshot.absentFiles ?? [], evidence);
+    if (sha256 !== evidenceHash(snapshot.data, snapshot.absentFiles ?? [], evidence)) return false;
+    const snapDir = projectId ? snapshotsDir(projectId) : null;
+    for (const entry of snapshot.data ?? []) {
+      if (entry?.blobPath) {
+        if (!snapDir || !verifyExternalBlob(snapDir, snapshot.snapshotId, entry)) return false;
+      }
+    }
+    for (const att of snapshot.evidence.attachments ?? []) {
+      if (att?.blobPath) {
+        if (!snapDir || !verifyExternalBlob(snapDir, snapshot.snapshotId, att)) return false;
+      }
+    }
+    return true;
   }
 
   function assertEnvelopeIdentity(envelope, projectId, snapshotId) {
@@ -382,7 +545,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
   function getSnapshot(projectId, snapshotId) {
     try {
       const snapshot = readEnvelope(projectId, snapshotId);
-      if (snapshot?.pinned && !hasVerifiedEvidence(snapshot)) return null;
+      if (snapshot?.pinned && !hasVerifiedEvidence(snapshot, projectId)) return null;
       return snapshot;
     } catch { return null; }
   }
@@ -398,7 +561,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
         try {
           const header = readEnvelopeHeaderOrNull(projectId, snapshotId);
           // Pinned evidence is only listed when its full body still verifies.
-          if (!header || (header.pinned && !hasVerifiedEvidence(readEnvelope(projectId, snapshotId)))) return null;
+          if (!header || (header.pinned && !hasVerifiedEvidence(readEnvelope(projectId, snapshotId), projectId))) return null;
           return snapshotSummary(header);
         } catch { return null; }
       })
@@ -417,8 +580,13 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
       if (typeof createdAt !== 'string' || !Number.isFinite(Date.parse(createdAt)) || !Array.isArray(data) || !Array.isArray(absentFiles) ||
           !Array.isArray(files) || files.length !== data.length) throw unsafeSnapshot();
       for (const [i, entry] of data.entries()) {
-        const { path, content } = entry ?? {};
+        const { path } = entry ?? {};
         assertEntry(projDir, path);
+        let content = entry?.content;
+        if (typeof content !== 'string' && entry?.blobPath) {
+          if (!verifyExternalBlob(snapshotsDir(projectId), snapshotId, entry)) throw unsafeSnapshot();
+          content = readText(join(snapshotsDir(projectId), entry.blobPath));
+        }
         if (files[i] !== path || entries.has(path) || typeof content !== 'string') throw unsafeSnapshot();
         const parsed = path.endsWith('.json') ? parseObject(content) : null;
         const spec = managed.get(path);
@@ -526,6 +694,7 @@ export function createSnapshotManager({ stateManager, campaignManager, taskManag
     const path = join(snapshotsDir(projectId), `${snapshotId}.json`);
     try { unlinkSync(path); } catch { return false; }
     try { unlinkSync(digestSidecar(path)); } catch { /* no sidecar to remove */ }
+    try { rmSync(join(snapshotsDir(projectId), `${snapshotId}.blobs`), { recursive: true, force: true }); } catch { /* no blobs */ }
     return true;
   }
 

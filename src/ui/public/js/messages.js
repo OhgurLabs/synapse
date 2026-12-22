@@ -219,7 +219,6 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
 
   function appendMessage(msg) {
     if (!messagesEl) return;
-    removeEmptyState();
     const live = liveMessages.get(msg.turnId);
 
     const formatTimestamp = window.SynapseHealth?.formatTimestamp || ((t) => '');
@@ -229,6 +228,9 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     const isUser = msg.speaker === (window.SynapseOperatorName || 'operator');
     const isSystem = msg.speaker === 'System';
     if (isSystem) { appendSystem(msg.content, msg.threadId, { timestamp: msg.timestamp }); return; }
+    // System telemetry renders in #system-column only, so it must not clear
+    // the #messages placeholder — otherwise an empty channel becomes a void.
+    removeEmptyState();
 
     div.className = `message ${isUser ? 'user' : 'agent'}`;
     if (msg.id) div.dataset.msgId = msg.id;
@@ -400,11 +402,11 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     div.innerHTML =
       `<span class="system-msg-time">${time}</span>` +
       `<div class="system-msg-content">${renderMarkdown(text)}</div>`;
-    systemBody.appendChild(div);
+    systemBody.prepend(div);
     if (transientKey) transientSystemMessages.set(transientKey, div);
 
-    // Scroll the column to keep the newest message in view
-    systemBody.scrollTop = systemBody.scrollHeight;
+    // Newest-first: keep the latest entry at the top of the drawer
+    systemBody.scrollTop = 0;
 
     // Update the count badge
     updateSystemCount();
@@ -519,16 +521,14 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
       }
     } catch (_) {}
 
-    // Activity inspector defaults OPEN on desktop (>= 1280px) unless persisted as '1'.
+    // Closed until the operator opens it: the labelled tab carries the unread count.
     // Viewports <= 1024px always start closed and never overwrite desktop's persisted state.
     const syncSystemColumnForViewport = () => {
       try {
         if (window.innerWidth <= 1024) {
           document.body.classList.add('system-hidden');
         } else {
-          const savedHidden = localStorage.getItem(SYS_COL_HIDDEN_KEY);
-          const shouldHide = savedHidden === '1' || (savedHidden === null && window.innerWidth < 1280);
-          document.body.classList.toggle('system-hidden', shouldHide);
+          document.body.classList.toggle('system-hidden', localStorage.getItem(SYS_COL_HIDDEN_KEY) !== '0');
         }
       } catch (_) {}
       updateToggleButton();
@@ -585,11 +585,12 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     }
     const badge = document.getElementById('system-toggle-badge');
     const violationsCount = window.SynapseGuardrails?.getViolationCount?.() || 0;
-    const totalUnread = hidden ? (unreadActivityCount + violationsCount) : 0;
+    const alertsCount = (window._synapseAlerts || []).length;
+    const totalUnread = hidden ? (unreadActivityCount + violationsCount + alertsCount) : 0;
     if (badge) {
       badge.hidden = totalUnread <= 0;
       badge.textContent = totalUnread > 99 ? '99+' : String(totalUnread);
-      badge.classList.toggle('has-violations', violationsCount > 0);
+      badge.classList.toggle('has-violations', violationsCount + alertsCount > 0);
     }
     const titleSuffix = hidden && totalUnread > 0 ? ` (${totalUnread} unread)` : '';
     toggle.title = (hidden ? 'Show activity' : 'Hide activity') + titleSuffix;
@@ -673,8 +674,10 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
             + 'describe your goal here and Synapse will set it as the vision and plan a campaign to deliver it.</span>';
         }
       } catch { /* defensive — fall back to the generic prompt */ }
+      // On narrow screens the @agent sentence drops (`.wide-only`); the first
+      // clause stands on its own.
       div.innerHTML = '<strong>No messages yet</strong>'
-        + (continuousHint || 'Type below or use <code>@agent-name</code> to start a conversation.');
+        + (continuousHint || 'Type below <span class="wide-only">or use <code>@agent-name</code></span> to start a conversation.');
     }
     messagesEl.appendChild(div);
   }
@@ -764,8 +767,8 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
 
     toastContainer.appendChild(toast);
 
-    // Auto-dismiss after 4 seconds (or custom duration)
-    const duration = options.duration || 4000;
+    // Auto-dismiss after 3.5 seconds (or custom duration) — same as settings toasts
+    const duration = options.duration || 3500;
     setTimeout(() => {
       toast.classList.add('fade-out');
       setTimeout(() => {

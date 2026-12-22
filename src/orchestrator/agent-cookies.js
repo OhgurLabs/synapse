@@ -17,14 +17,16 @@
  * and reconciled from source of truth every heartbeat (30s) to catch any drift.
  */
 
+import { randomUUID } from 'crypto';
 import { createLogger } from '../logger.js';
+import { logHeartbeat } from './routine-log.js';
 import { getAgentCostTier } from '../tasks.js';
 
 const log = createLogger('agent-cookies');
 
 /**
  * @typedef {Object} Cookie
- * @property {'executing'|'planning'} type
+ * @property {'executing'|'planning'|'reviewing'} type
  * @property {string|null} projectId
  * @property {string|null} taskId
  * @property {string|null} subtaskId
@@ -71,27 +73,36 @@ export function createAgentCookies(deps) {
    * Called inline at dispatch time for immediate mutual exclusion.
    */
   function checkout(agentId, { type = 'executing', projectId = null, taskId = null, subtaskId = null, pid = null } = {}) {
+    const token = randomUUID();
+    const now = Date.now();
     cookies.set(agentId, {
       type,
       projectId,
       taskId,
       subtaskId,
-      since: Date.now(),
+      token,
+      since: now,
+      lastLiveAt: null,
       pid,
-      phase: type === 'executing' ? 'preparing' : 'running',
+      phase: (type === 'executing' || type === 'reviewing') ? 'preparing' : 'running',
     });
     log.info('Cookie checked out', { agentId, type, projectId, taskId, subtaskId });
+    return token;
   }
 
   /**
    * Mark the point immediately before agent.send(). This resets the short
    * process-spawn grace window after potentially slow pre-dispatch setup.
    */
-  function markDispatchStarted(agentId) {
+  function markDispatchStarted(agentId, opts = {}) {
     const cookie = cookies.get(agentId);
     if (!cookie || cookie.type !== 'executing') return false;
     cookie.phase = 'dispatching';
     cookie.since = Date.now();
+    const timeoutMs = Number(opts?.timeoutMs);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      cookie.timeoutMs = timeoutMs;
+    }
     return true;
   }
 
@@ -116,13 +127,14 @@ export function createAgentCookies(deps) {
    * Return a cookie — agent is done with work.
    * Called in finally block after execution completes.
    */
-  function checkin(agentId) {
+  function checkin(agentId, expectedToken = null) {
     const cookie = cookies.get(agentId);
-    if (cookie) {
-      const durationMs = Date.now() - cookie.since;
-      log.info('Cookie returned', { agentId, type: cookie.type, durationMs, taskId: cookie.taskId, subtaskId: cookie.subtaskId });
-    }
+    if (!cookie) return false;
+    if (expectedToken && cookie.token !== expectedToken) return false;
+    const durationMs = Date.now() - cookie.since;
+    log.info('Cookie returned', { agentId, type: cookie.type, durationMs, taskId: cookie.taskId, subtaskId: cookie.subtaskId });
     cookies.delete(agentId);
+    return true;
   }
 
   /**
@@ -220,7 +232,7 @@ export function createAgentCookies(deps) {
       since: Date.now(),
       costTier,
     });
-    log.info('Pickup slot acquired', { agentId, costTier, slotsInUse: pickupSlots.size });
+    logHeartbeat(log, 'Pickup slot acquired', { agentId, costTier, slotsInUse: pickupSlots.size });
     return true;
   }
 
@@ -234,7 +246,7 @@ export function createAgentCookies(deps) {
     if (pickupSlots.has(agentId)) {
       const slot = pickupSlots.get(agentId);
       const heldMs = Date.now() - slot.since;
-      log.info('Pickup slot released', { agentId, costTier: slot.costTier, heldMs });
+      logHeartbeat(log, 'Pickup slot released', { agentId, costTier: slot.costTier, heldMs });
       pickupSlots.delete(agentId);
     }
   }
@@ -287,11 +299,28 @@ export function createAgentCookies(deps) {
   /**
    * Get provider-specific execution timeout for an agent.
    */
-  function getProviderTimeout(agentId) {
-    const provider = agents[agentId]?.provider || agentId;
-    return config.tasks?.stuckSubtaskTimeoutMsByProvider?.[provider]
+  function getProviderTimeout(agentId, st = null, cachedCookie = null) {
+    const agent = agents[agentId];
+    const provider = agent?.provider || agentId;
+    const stuckConfigured = config.tasks?.stuckSubtaskTimeoutMsByProvider?.[provider]
       ?? config.tasks?.stuckSubtaskTimeoutMs
       ?? 600_000; // 10min default
+    const complexityScale = { low: 1, medium: 1.5, high: 2 }[st?.complexity] || 1;
+    const agentConfigured = [agent?._timeout, agent?.timeoutMs]
+      .map(v => Number(v))
+      .find(v => Number.isFinite(v) && v > 0) ?? null;
+    const hasExecutionTimeouts = Boolean(config.tasks?.executionTimeouts);
+    const execBase = hasExecutionTimeouts
+      ? (Number(config.tasks.executionTimeouts[provider]) || 600_000)
+      : null;
+    const derivedExecTimeout = agentConfigured
+      ?? (Number.isFinite(execBase) && execBase > 0 ? Math.round(execBase * complexityScale) : null);
+    const cookieTimeout = Number(cachedCookie?.timeoutMs);
+    return Math.max(
+      stuckConfigured,
+      derivedExecTimeout ? derivedExecTimeout + 60_000 : 0,
+      Number.isFinite(cookieTimeout) && cookieTimeout > 0 ? cookieTimeout : 0,
+    );
   }
 
   /**
@@ -314,12 +343,22 @@ export function createAgentCookies(deps) {
   function reconcile(isAgentPlanningNow = null) {
     const stats = { cleared: 0, orphansKilled: 0, stuckKilled: 0, processDeadRequeued: 0 };
 
-    // Build process liveness map from sandbox
+    function resolveCanonicalAgentId(rawKey) {
+      if (!rawKey) return null;
+      const lower = String(rawKey).toLowerCase();
+      const ids = Object.keys(agents || {});
+      const byId = ids.find(id => id.toLowerCase() === lower);
+      if (byId) return byId;
+      const byName = ids.find(id => typeof agents[id]?.name === 'string' && agents[id].name.toLowerCase() === lower);
+      return byName || lower;
+    }
+
+    // Build process liveness map from sandbox keyed by canonical agentId
     const liveProcesses = new Map();
     if (sandbox) {
       for (const proc of sandbox.getActiveProcesses()) {
-        const agentKey = proc.agentId || proc.agent;
-        if (agentKey) liveProcesses.set(agentKey.toLowerCase(), proc);
+        const canonical = resolveCanonicalAgentId(proc.agentId || proc.agent);
+        if (canonical) liveProcesses.set(canonical.toLowerCase(), { canonicalId: canonical, proc });
       }
     }
 
@@ -358,7 +397,7 @@ export function createAgentCookies(deps) {
           if (st.status !== 'claimed' && st.status !== 'executing') continue;
 
           const agentId = st.assignee;
-          const proc = liveProcesses.get(agentId.toLowerCase());
+          const proc = liveProcesses.get(agentId.toLowerCase())?.proc;
           const cachedCookie = cookies.get(agentId);
           const matchingCachedCookie = cachedCookie
             && cachedCookie.taskId === task.id
@@ -377,7 +416,7 @@ export function createAgentCookies(deps) {
           // build mid-run while dispatch allowed 24h).
           const providerTimeout = st.meta?.verbatim === true
             ? (config.tasks?.oneshotTimeoutMs ?? 86_400_000)
-            : getProviderTimeout(agentId);
+            : getProviderTimeout(agentId, st, matchingCachedCookie);
 
           const preProcessPhase = !proc && ['preparing', 'dispatching'].includes(matchingCachedCookie?.phase)
             ? matchingCachedCookie.phase
@@ -466,6 +505,7 @@ export function createAgentCookies(deps) {
           }
 
           // Step 3: Legitimate work — agent keeps the cookie
+          const preservedTimeoutMs = Number(matchingCachedCookie?.timeoutMs);
           fresh.set(agentId, preProcessPhase ? { ...matchingCachedCookie } : {
             type: 'executing',
             projectId: proj.id,
@@ -474,6 +514,7 @@ export function createAgentCookies(deps) {
             since: new Date(st.claimedAt || st.updatedAt || Date.now()).getTime(),
             pid: proc?.pid ?? null,
             phase: proc ? 'running' : 'dispatching',
+            ...(Number.isFinite(preservedTimeoutMs) && preservedTimeoutMs > 0 ? { timeoutMs: preservedTimeoutMs } : {}),
           });
         }
       }
@@ -488,11 +529,12 @@ export function createAgentCookies(deps) {
       }
     }
 
-    // Check for planning agents (have process but no executing subtask)
-    for (const [agentIdLower, proc] of liveProcesses) {
-      // Find the original-case agentId
-      const agentId = Object.keys(agents).find(id => id.toLowerCase() === agentIdLower) || agentIdLower;
+    const now = Date.now();
+
+    // Check for planning, probe, or reviewing agents (have process but no subtask row in tasks.json)
+    for (const [, { canonicalId: agentId, proc }] of liveProcesses) {
       if (!fresh.has(agentId)) {
+        const cachedReviewCookie = cookies.get(agentId);
         if (isAgentPlanningNow && isAgentPlanningNow(agentId)) {
           // Planning — legitimate, give it a cookie
           fresh.set(agentId, {
@@ -500,7 +542,7 @@ export function createAgentCookies(deps) {
             projectId: null,
             taskId: proc.taskId || null,
             subtaskId: null,
-            since: Date.now() - (proc.runningMs || 0),
+            since: now - (proc.runningMs || 0),
             pid: proc.pid,
           });
         } else if (proc.kind === 'probe') {
@@ -510,8 +552,30 @@ export function createAgentCookies(deps) {
           // making wizard validation fail whenever the sweep landed during
           // a canary. Probe timeouts have their own cleanup (killByAgent).
           continue;
+        } else if (cachedReviewCookie?.type === 'reviewing') {
+          // PR review dispatchers (pr-review-dispatcher.js) hold an in-memory 'reviewing'
+          // cookie with no backing subtask row. Preserve while alive within review timeout,
+          // and kill only if genuinely stuck past timeout.
+          const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
+          const reviewAge = proc.runningMs ?? (now - (cachedReviewCookie.since || now));
+          if (reviewAge > reviewTimeout) {
+            log.error('Reconcile: stuck PR review process, killing', {
+              agentId, pid: proc.pid, runningMs: proc.runningMs, reviewAgeMs: reviewAge, timeoutMs: reviewTimeout,
+            });
+            if (sandbox) {
+              try { sandbox.killProcess(proc.pid, 'stuck_cookie_timeout'); } catch { /* already dead */ }
+            }
+            stats.stuckKilled++;
+          } else {
+            fresh.set(agentId, {
+              ...cachedReviewCookie,
+              pid: proc.pid ?? cachedReviewCookie.pid ?? null,
+              phase: 'running',
+              lastLiveAt: now,
+            });
+          }
         } else {
-          // Orphan process — no cookie, not planning
+          // Orphan process — no valid cookie, not planning, not probe
           log.warn('Reconcile: orphan process (no cookie, not planning), killing', {
             agentId, pid: proc.pid, runningMs: proc.runningMs,
           });
@@ -519,6 +583,28 @@ export function createAgentCookies(deps) {
             try { sandbox.killProcess(proc.pid, 'orphan_no_cookie'); } catch { /* already dead */ }
           }
           stats.orphansKilled++;
+        }
+      }
+    }
+
+    // Preserve reviewing cookies during warm-OMP startup / pre-spawn ('preparing') or
+    // brief retry backoff after a process exit ('running' within postExitGraceMs);
+    // dead zombie cookies past grace are left out of fresh and cleared below.
+    for (const [agentId, cached] of cookies) {
+      if (cached?.type === 'reviewing' && !fresh.has(agentId)) {
+        const hasLiveProc = liveProcesses.has(agentId.toLowerCase());
+        if (!hasLiveProc) {
+          const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
+          const preparingGraceMs = Math.min(
+            reviewTimeout,
+            config.pr?.reviewPreparingGraceMs ?? config.tasks?.preparingGraceMs ?? 60_000,
+          );
+          const postExitGraceMs = config.pr?.reviewRetryGraceMs ?? 15_000;
+          const inPreparing = cached.phase === 'preparing' && (now - (cached.since || 0)) <= preparingGraceMs;
+          const inRetryGrace = cached.phase === 'running' && (now - (cached.lastLiveAt || cached.since || 0)) <= postExitGraceMs;
+          if (inPreparing || inRetryGrace) {
+            fresh.set(agentId, { ...cached });
+          }
         }
       }
     }

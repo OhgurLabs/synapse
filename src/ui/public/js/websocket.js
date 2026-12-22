@@ -160,7 +160,7 @@ import { renderDrainBanner } from './drain-banner.js';
           // Use switchChannel so the WebSocket subscribes and the
           // sidebar highlights the active row. Setting state directly
           // would skip both.
-          window.SynapseInput.switchChannel(proj, chan);
+          window.SynapseInput.switchChannel(proj, chan, { locate: false });
         } else {
           window.SynapseInput.activeProject = null;
           window.SynapseInput.activeChannel = null;

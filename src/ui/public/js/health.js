@@ -345,34 +345,32 @@
     });
   }
 
-  // Mark one alert read (identity key survives pattern-scan refires)
+  // Dismiss one alert (identity key survives pattern-scan refires)
   function ackAlert(key) {
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
     if (!authFetch || !key) return;
-    authFetch('/api/alerts/ack', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: key }),
-    }).then(function (r) {
+    authFetch('/api/alerts/' + encodeURIComponent(key) + '/dismiss', { method: 'POST' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       window._synapseAlerts = (window._synapseAlerts || []).filter(function (a) { return a._key !== key; });
       renderAlerts();
     }).catch(function (e) {
       if (window.SynapseMessages && window.SynapseMessages.showToast) {
-        window.SynapseMessages.showToast('Failed to mark read: ' + e.message, 'error');
+        window.SynapseMessages.showToast('Failed to dismiss alert: ' + e.message, 'error');
       }
     });
   }
 
-  // Mark everything currently visible read
+  // Dismiss everything currently visible
   function ackAllAlerts() {
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
     if (!authFetch) return;
-    authFetch('/api/alerts/ack-all', { method: 'POST' }).then(function (r) {
+    const alertsBefore = (window._synapseAlerts || []).length;
+    authFetch('/api/alerts/clear', { method: 'POST' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       window._synapseAlerts = [];
       renderAlerts();
       if (window.SynapseMessages && window.SynapseMessages.showToast) {
-        window.SynapseMessages.showToast('All alerts marked read', 'success');
+        window.SynapseMessages.showToast(alertsBefore ? 'Alerts cleared' : 'All alerts marked read', 'success');
       }
     }).catch(function (e) {
       if (window.SynapseMessages && window.SynapseMessages.showToast) {
@@ -387,13 +385,19 @@
     const panel = alertsPanel || document.getElementById('alerts-panel');
     if (!panel) return;
     const alerts = window._synapseAlerts || [];
+    // The section only exists while there is something to read; the Activity tab counts it too.
+    const section = document.getElementById('activity-alerts');
+    if (section) section.hidden = alerts.length === 0;
+    const count = document.getElementById('activity-alerts-count');
+    if (count) count.textContent = alerts.length;
+    window.SynapseMessages?.updateSystemToggleBadge?.();
     if (alerts.length === 0) {
       panel.innerHTML = '';
       return;
     }
 
     let html = '<div class="alerts-header">\u26A0 Alerts <span style="font-weight:400;opacity:0.6">(' + alerts.length + ')</span>' +
-      '<button id="alerts-ack-all-btn" title="Mark all alerts read" style="float:right;background:none;border:1px solid var(--border,#444);border-radius:4px;color:inherit;cursor:pointer;font-size:10px;padding:1px 6px;opacity:.8">clear all</button></div>';
+      '<button type="button" id="alerts-clear-btn" class="alerts-clear-btn" title="Dismiss every alert shown here">Clear alerts</button></div>';
     html += '<div class="alerts-grid">';
     const renderCount = Math.min(alerts.length, ALERTS_RENDER_CAP);
     for (let i = 0; i < renderCount; i++) {
@@ -404,7 +408,7 @@
       html += '<div class="alert-row severity-' + escapeHtml(sev) + '" data-key="' + escapeHtml(alert._key || '') + '">';
       html += '<span class="alert-severity-icon ' + escapeHtml(sev) + '">' + (sev === 'critical' ? '\uD83D\uDD34' : '\u26A0') + '</span>';
       html += '<span class="alert-title">' + escapeHtml(title) + '</span>';
-      html += '<button class="alert-ack-btn" title="Mark read" style="background:none;border:none;color:inherit;cursor:pointer;opacity:.5;font-size:11px;padding:0 2px">\u2715</button>';
+      html += '<button type="button" class="alert-ack-btn" title="Dismiss alert" aria-label="Dismiss alert: ' + escapeHtml(title) + '">\u2715<span class="alert-ack-label">Dismiss</span></button>';
       html += '<span class="alert-expand-chevron">\u25B6</span>';
       html += '</div>';
       if (detail) {
@@ -419,10 +423,10 @@
     html += '</div>';
     panel.innerHTML = html;
 
-    const ackAllBtn = panel.querySelector('#alerts-ack-all-btn');
+    const ackAllBtn = panel.querySelector('#alerts-clear-btn');
     if (ackAllBtn) ackAllBtn.addEventListener('click', function (e) { e.stopPropagation(); ackAllAlerts(); });
 
-    // Wire expand/collapse on each alert row; \u2715 marks read
+    // Wire expand/collapse on each alert row; the ✕ button dismisses
     const rows = panel.querySelectorAll('.alert-row');
     for (let i = 0; i < rows.length; i++) {
       (function (row) {

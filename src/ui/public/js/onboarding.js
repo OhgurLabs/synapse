@@ -258,6 +258,27 @@
     }
   }
 
+  /** The roster's live pause flag, as served by GET /api/agents. */
+  function isPausedAgent(agent) {
+    return !!(agent && agent.paused === true);
+  }
+
+  /** A validation the server skipped because the agent is paused. */
+  function isPausedSkip(result) {
+    return !!(result && result.skipped === true && result.paused === true);
+  }
+
+  /** Record a paused agent as skipped and re-run the completion gate. */
+  function settlePausedValidation(agentId, card) {
+    delete currentState.asyncValidationPromises[agentId];
+    delete currentState.inFlightValidations[agentId];
+    currentState.validationResults[agentId] = { agentId, status: 'skip', paused: true, complete: false };
+    updateValidationCard(card, { status: 'skipped (paused)' });
+    checkAllValidationsComplete();
+    renderProgressBar();
+    renderFooter();
+  }
+
   /**
    * Update a single validation card in the UI
    * @param {HTMLElement} card - The validation card element
@@ -1395,6 +1416,14 @@ Test Dispatch Result
       // failed" purely from the stampede. Setup is a one-time step;
       // one-at-a-time is slower but tells the truth.
       for (const agent of agents) {
+        // A paused agent (the roster's `paused` flag) is never validated here:
+        // validation is a real canary dispatch, and a parked GPU agent must
+        // stay parked. It settles as 'skip', which the completion gate accepts.
+        if (isPausedAgent(agent)) {
+          currentState.validationResults[agent.id] = { agentId: agent.id, status: 'skip', paused: true, complete: false };
+          updateValidationCard(dom.wizard?.querySelector(`[data-agent-id="${agent.id}"]`), { status: 'skipped (paused)' });
+          continue;
+        }
         currentState.inFlightValidations[agent.id] = true;
         updateValidationCard(dom.wizard?.querySelector(`[data-agent-id="${agent.id}"]`), { status: 'validating' });
 
@@ -1445,6 +1474,10 @@ Test Dispatch Result
 
       // Validation results will arrive via WebSocket validation:complete events
       // The handleValidationComplete function will update the UI in real-time
+      // (paused agents already settled above, so a roster of only paused
+      // agents completes right here).
+      checkAllValidationsComplete();
+      renderProgressBar();
 
     } catch (error) {
       console.error('Validation failed:', error);
@@ -1814,6 +1847,11 @@ Test Dispatch Result
           renderFooter();
           return;
         }
+        // A paused agent is not retried: the canary would wake it.
+        if (isPausedAgent(roster.find(a => a.id === agentId))) {
+          settlePausedValidation(agentId, dom.wizard?.querySelector(`[data-agent-id="${agentId}"]`));
+          return;
+        }
       }
     } catch { /* API hiccup — fall through to the plain retry */ }
 
@@ -1854,7 +1892,11 @@ Test Dispatch Result
       }
 
       // Store promise for WebSocket resolution
-      currentState.asyncValidationPromises[agentId] = response.json();
+      currentState.asyncValidationPromises[agentId] = response.json().then(result => {
+        // The server's pause guard answers 200 with a skip: settle it as such.
+        if (isPausedSkip(result)) settlePausedValidation(agentId, agentCard);
+        return result;
+      });
 
     } catch (error) {
       console.error(`Retry validation failed for ${agentId}:`, error);

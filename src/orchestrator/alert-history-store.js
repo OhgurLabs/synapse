@@ -4,8 +4,11 @@
  * Uses append + fsync pattern for durability.
  */
 
-import { readFileSync, appendFileSync, openSync, readSync, fsyncSync, closeSync, mkdirSync, statSync, existsSync } from 'fs';
+import { readFileSync, appendFileSync, openSync, readSync, writeFileSync, renameSync, unlinkSync, fsyncSync, closeSync, mkdirSync, statSync, existsSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { isUtf8 } from 'buffer';
 import { dirname } from 'path';
+import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
 import { createLogger } from '../logger.js';
 import { checkAndRotate } from './alert-rotation.js';
 import config from '../config.js';
@@ -14,27 +17,53 @@ const log = createLogger('alert-history-store');
 
 /**
  * Load alert history from a JSONL file.
+ * When a registry is supplied, filter stale anomalies and atomically remove only
+ * their raw lines. All retained bytes (including malformed lines) stay untouched.
+ * If rewriting fails, filtered reads still prevent stale alert restoration.
  * @param {string} filePath - path to the JSONL file
+ * @param {object} [options]
+ * @param {object} [options.agents] - registered agents, including paused agents
  * @returns {object[]} array of parsed alert objects, empty array if file missing/empty
  */
-export function loadAlertHistory(filePath) {
+export function loadAlertHistory(filePath, { agents } = {}) {
   try {
-    const content = readFileSync(filePath, 'utf8');
-    const lines = content.split('\n');
+    const content = readFileSync(filePath);
     const alerts = [];
+    let chunks = null;
+    let keptStart = 0;
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line === '') continue; // Skip empty lines
-
-      try {
-        const alert = JSON.parse(line);
-        alerts.push(alert);
-      } catch (parseErr) {
-        // Silently skip malformed lines
+    for (let start = 0; start < content.length;) {
+      const newline = content.indexOf(10, start);
+      const end = newline === -1 ? content.length : newline + 1;
+      const line = content.toString('utf8', start, end).trim();
+      let alert;
+      let parsed = false;
+      if (line) {
+        try {
+          alert = JSON.parse(line);
+          parsed = true;
+        } catch {
+          // Malformed lines are ignored by readers, but preserved on disk.
+        }
       }
+      if (parsed && isUnregisteredAgentAnomaly(alert, agents)) {
+        // Decoding invalid UTF-8 may produce parseable JSON, but it is not safe
+        // evidence for deleting the original malformed bytes. Filter only.
+        if (isUtf8(content.subarray(start, end))) {
+          chunks ??= [];
+          chunks.push(content.subarray(keptStart, start));
+          keptStart = end;
+        }
+      } else if (parsed) {
+        alerts.push(alert);
+      }
+      start = end;
     }
 
+    if (chunks) {
+      chunks.push(content.subarray(keptStart));
+      rewritePrunedHistory(filePath, chunks);
+    }
     return alerts;
   } catch (err) {
     if (err.code === 'ENOENT') {
@@ -43,6 +72,27 @@ export function loadAlertHistory(filePath) {
     }
     // Re-throw other errors (EACCES, etc.)
     throw err;
+  }
+}
+
+// Synchronous load/rewrite cannot interleave with this process's synchronous
+// appends. Write beside the source and rename only after fsync, so interruption
+// never leaves a partially rewritten ledger.
+function rewritePrunedHistory(filePath, chunks) {
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  let fd;
+  try {
+    fd = openSync(tmpPath, 'wx', statSync(filePath).mode);
+    writeFileSync(fd, Buffer.concat(chunks));
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    log.warn('Failed to prune stale anomaly history; using filtered reads', { filePath, error: err.message });
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    if (existsSync(tmpPath)) unlinkSync(tmpPath);
   }
 }
 

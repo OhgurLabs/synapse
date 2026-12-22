@@ -55,17 +55,17 @@
 .ac-list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
 .ac-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--text-soft); }
 .ac-type-icon { flex-shrink: 0; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; font-size: 14px; background: var(--surface-3); border-radius: 4px; border: 1px solid var(--border); }
-.ac-type-icon.exclude_agents { color: #ef4444; }
-.ac-type-icon.require_provider { color: #60a5fa; }
+.ac-type-icon.exclude_agents { color: var(--danger); }
+.ac-type-icon.require_provider { color: var(--accent); }
 .ac-type-icon.priority_override { color: var(--warning); }
-.ac-type-icon.max_concurrent { color: #a78bfa; }
-.ac-type-icon.time_window { color: #22c55e; }
+.ac-type-icon.max_concurrent { color: var(--provider-opencode); }
+.ac-type-icon.time_window { color: var(--success); }
 .ac-details { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ac-detail-primary { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-detail-secondary { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-detail-meta { font-size: 10px; color: var(--text-faint); }
 .ac-remove-btn { flex-shrink: 0; padding: 4px 10px; border-radius: 4px; border: 1px solid var(--danger); background: transparent; color: var(--danger); font-size: 11px; font-family: inherit; cursor: pointer; transition: background 0.15s, color 0.15s; }
-.ac-remove-btn:hover { background: var(--danger); color: #fff; }
+.ac-remove-btn:hover { background: var(--danger-solid); color: var(--on-primary); }
 .ac-remove-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .ac-empty { text-align: center; padding: 16px; color: var(--text-faint); font-size: 12px; }
 
@@ -84,10 +84,10 @@
 .rd-table tr:last-child td { border-bottom: none; }
 .rd-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px; background: var(--surface-3); border: 1px solid var(--border); font-size: 10px; color: var(--text-soft); white-space: nowrap; }
 .rd-chip.priority_override { border-color: var(--warning); color: var(--warning); background: rgba(245,158,11,0.08); }
-.rd-chip.exclude_agents { border-color: #ef4444; color: #ef4444; background: rgba(239,68,68,0.08); }
-.rd-chip.require_provider { border-color: #60a5fa; color: #60a5fa; background: rgba(96,165,250,0.08); }
-.rd-chip.max_concurrent { border-color: #a78bfa; color: #a78bfa; background: rgba(167,139,250,0.08); }
-.rd-chip.time_window { border-color: #22c55e; color: #22c55e; background: rgba(34,197,94,0.08); }
+.rd-chip.exclude_agents { border-color: var(--danger); color: var(--danger); background: rgba(239,68,68,0.08); }
+.rd-chip.require_provider { border-color: var(--accent); color: var(--accent); background: rgba(96,165,250,0.08); }
+.rd-chip.max_concurrent { border-color: var(--provider-opencode); color: var(--provider-opencode); background: rgba(167,139,250,0.08); }
+.rd-chip.time_window { border-color: var(--success); color: var(--success); background: rgba(34,197,94,0.08); }
 .rd-selected-agent { font-weight: 500; color: var(--accent); }
 .rd-empty { text-align: center; padding: 24px 16px; color: var(--text-faint); font-size: 12px; }
 .rd-loading { text-align: center; padding: 24px 16px; color: var(--text-muted); font-size: 12px; }
@@ -147,17 +147,17 @@
 .routing-rationale-panel .rr-constraints { display: flex; flex-direction: column; gap: 6px; }
 .routing-rationale-panel .rr-constraint-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--surface-3); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; color: var(--text-muted); }
 .routing-rationale-panel .rr-constraint-badge { display: inline-flex; align-items: center; justify-content: center; gap: 4px; font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; padding: 2px 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-soft); }
-.routing-rationale-panel .rr-constraint-badge.exclude_agents { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.4); color: #ef4444; }
-.routing-rationale-panel .rr-constraint-badge.require_provider { background: rgba(96,165,250,0.12); border-color: rgba(96,165,250,0.4); color: #60a5fa; }
+.routing-rationale-panel .rr-constraint-badge.exclude_agents { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.4); color: var(--danger); }
+.routing-rationale-panel .rr-constraint-badge.require_provider { background: rgba(96,165,250,0.12); border-color: rgba(96,165,250,0.4); color: var(--accent); }
 .routing-rationale-panel .rr-constraint-badge.priority_override { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); color: var(--warning); }
-.routing-rationale-panel .rr-constraint-badge.max_concurrent { background: rgba(167,139,250,0.12); border-color: rgba(167,139,250,0.4); color: #a78bfa; }
-.routing-rationale-panel .rr-constraint-badge.time_window { background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.4); color: #22c55e; }
+.routing-rationale-panel .rr-constraint-badge.max_concurrent { background: rgba(167,139,250,0.12); border-color: rgba(167,139,250,0.4); color: var(--provider-opencode); }
+.routing-rationale-panel .rr-constraint-badge.time_window { background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.4); color: var(--success); }
 .routing-rationale-panel .rr-constraint-agents { color: var(--text-muted); }
 
 .routing-rationale-panel .rr-confidence-badge { display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; padding: 3px 8px; border-radius: 4px; align-self: flex-start; }
-.routing-rationale-panel .rr-confidence-good { background: #052e16; color: #22c55e; border: 1px solid #16a34a; }
+.routing-rationale-panel .rr-confidence-good { background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }
 .routing-rationale-panel .rr-confidence-warn { background: var(--warning-bg); color: var(--warning); border: 1px solid var(--warning-border); }
-.routing-rationale-panel .rr-confidence-bad { background: #450a0a; color: #f87171; border: 1px solid #dc2626; }
+.routing-rationale-panel .rr-confidence-bad { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
 .routing-rationale-panel .rr-confidence-unknown { background: var(--surface-3); color: var(--text-muted); border: 1px solid var(--border); }
 
 .routing-rationale-panel .rr-selection-reason { font-size: 12px; color: var(--text); padding: 8px 10px; background: var(--surface-3); border-radius: 6px; border-left: 3px solid var(--accent); line-height: 1.4; }
@@ -196,7 +196,7 @@
 
 /* Retry button */
 .rr-retry { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 11px; font-family: inherit; cursor: pointer; transition: background 0.15s, color 0.15s; }
-.rr-retry:hover { background: var(--accent); color: #fff; }
+.rr-retry:hover { background: var(--primary); color: var(--on-primary); }
 
 /* Routing Decisions Audit Trail UI */
 .routing-decisions { display: flex; flex-direction: column; gap: 12px; }
@@ -207,7 +207,7 @@
 .routing-decisions-badge--simulated { background: rgba(245, 158, 11, 0.18); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.6); padding: 4px 10px; font-size: 11px; animation: rd-simulated-pulse 3s ease-in-out infinite; }
 .routing-decisions-badge--simulated::before { content: '\26A0'; font-size: 12px; line-height: 1; }
 @keyframes rd-simulated-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); } 50% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.15); } }
-.routing-decisions-badge--live { background: rgba(34, 197, 94, 0.12); color: #22c55e; border: 1px solid #22c55e; }
+.routing-decisions-badge--live { background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }
 .routing-decisions-badge--live::before { content: '\25CF'; font-size: 8px; }
 
 /* Simulated data banner - full-width warning strip */
@@ -218,7 +218,7 @@
 .routing-decisions-simulated-banner .banner-dismiss:hover { background: rgba(245, 158, 11, 0.15); }
 .routing-decisions-actions { display: flex; gap: 8px; }
 .routing-decisions-refresh { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 11px; font-family: inherit; cursor: pointer; transition: background 0.15s, color 0.15s; }
-.routing-decisions-refresh:hover { background: var(--accent); color: #fff; }
+.routing-decisions-refresh:hover { background: var(--primary); color: var(--on-primary); }
 .routing-decisions-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; padding: 12px; background: var(--surface-3); border-radius: 6px; border: 1px solid var(--border); }
 .routing-decisions-filter { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
 .routing-decisions-filter label { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-dim); }
@@ -228,9 +228,9 @@
 .routing-decisions-clear:hover { background: var(--surface-hover); color: var(--text); }
 .routing-decisions-status { font-size: 12px; color: var(--text-muted); min-height: 20px; }
 .routing-decisions-status.routing-decisions-loading { color: var(--text-soft); }
-.routing-decisions-status.routing-decisions-error { color: #ef4444; }
-.routing-decisions-retry { padding: 4px 10px; border-radius: 4px; border: 1px solid #ef4444; background: transparent; color: #ef4444; font-size: 10px; font-family: inherit; cursor: pointer; margin-left: 8px; }
-.routing-decisions-retry:hover { background: #ef4444; color: #fff; }
+.routing-decisions-status.routing-decisions-error { color: var(--danger); }
+.routing-decisions-retry { padding: 4px 10px; border-radius: 4px; border: 1px solid var(--danger-border); background: transparent; color: var(--danger); font-size: 10px; font-family: inherit; cursor: pointer; margin-left: 8px; }
+.routing-decisions-retry:hover { background: var(--danger-solid); color: var(--on-primary); }
 .routing-decisions-results-count { font-size: 11px; color: var(--text-muted); padding: 4px 8px; }
 .routing-decisions-list { display: flex; flex-direction: column; gap: 8px; max-height: 600px; overflow-y: auto; padding-right: 4px; }
 .routing-decisions-list::-webkit-scrollbar { width: 6px; }
@@ -246,9 +246,9 @@
 .routing-decision-agent { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 2px; }
 .routing-decision-meta { display: flex; gap: 12px; font-size: 11px; color: var(--text-muted); flex-wrap: wrap; }
 .routing-decision-meta .score { font-weight: 600; }
-.routing-decision-meta .score.score-high { color: #22c55e; }
+.routing-decision-meta .score.score-high { color: var(--success); }
 .routing-decision-meta .score.score-medium { color: var(--warning); }
-.routing-decision-meta .score.score-low { color: #ef4444; }
+.routing-decision-meta .score.score-low { color: var(--danger); }
 .routing-decision-toggle { font-size: 11px; color: var(--text-faint); font-weight: 500; }
 .routing-decision-toggle::before { content: '▼ '; }
 .routing-decision.expanded .routing-decision-toggle::before { content: '▲ '; }
@@ -264,9 +264,9 @@
 .routing-decision-score-item.selected { border-color: var(--accent-border); background: rgba(96, 165, 250, 0.08); }
 .routing-decision-score-agent { font-size: 11px; font-weight: 600; color: var(--text); }
 .routing-decision-score-value { font-size: 13px; font-weight: 700; }
-.routing-decision-score-value.score-high { color: #22c55e; }
+.routing-decision-score-value.score-high { color: var(--success); }
 .routing-decision-score-value.score-medium { color: var(--warning); }
-.routing-decision-score-value.score-low { color: #ef4444; }
+.routing-decision-score-value.score-low { color: var(--danger); }
 .routing-decision-score-bar { height: 4px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
 .routing-decision-score-bar-fill { height: 100%; border-radius: 2px; transition: width 0.3s ease; }
 .routing-decision-score-bar-fill.score-high { background: #22c55e; }

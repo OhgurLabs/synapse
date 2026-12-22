@@ -1557,6 +1557,48 @@
         }
       }
     },
+    "/api/projects/{projectId}/chat": {
+      "post": {
+        "summary": "Queue an operator chat turn",
+        "description": "Same handler and project RBAC as a WebSocket user_message. Returns when the turn is queued, not when the agent replies.",
+        "operationId": "postProjectChat",
+        "tags": ["Projects"],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                  "content": { "type": "string" },
+                  "channel": { "type": "string" },
+                  "mode": { "type": "string", "nullable": true },
+                  "conversation": { "type": "object", "nullable": true },
+                  "replyTo": { "type": "string", "nullable": true }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "Chat turn queued" },
+          "400": { "$ref": "#/components/responses/BadRequest400" },
+          "401": { "$ref": "#/components/responses/Unauthorized401" },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "404": { "$ref": "#/components/responses/NotFound404" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable503" }
+        }
+      }
+    },
     "/api/projects/{projectId}": {
       "patch": {
         "summary": "Update project",
@@ -14761,6 +14803,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "allocation": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Optional attention share, 0-100. Omitted means 0 so a new project does not seek work until allocation is set. Sealed projects are always 0."
           },
           "agents": {
             "description": "Agent roster: array of agent IDs, {agents,classes,roles} spec, or null for all agents.",

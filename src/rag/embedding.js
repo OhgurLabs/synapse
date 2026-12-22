@@ -7,6 +7,24 @@ import { guardedFetch } from '../guarded-fetch.js';
 
 const log = createLogger('rag/embedding');
 
+export function embedFailureLevel(err, { configured = true, paused = false } = {}) {
+  if (!configured || paused) return 'debug';
+  const name = err?.name || '';
+  const message = String(err?.message || '');
+  if (name === 'AbortError' || name === 'TimeoutError' || err?.code === 'ABORT_ERR' || /operation was aborted/i.test(message)) {
+    return 'warn';
+  }
+  return 'error';
+}
+
+export function logEmbedFailure(log, err, state = {}) {
+  const level = embedFailureLevel(err, state);
+  const payload = { error: err?.message || String(err) };
+  if (level === 'error') log.error('Embed failed', payload);
+  else if (level === 'warn') log.warn('Embed aborted', payload);
+  else log.debug('Embed skipped', payload);
+}
+
 const { endpoint, model, maxChars, timeoutMs, retries, retryDelays, maxConsecutiveFailures } = config.embeddings;
 
 // RAG is OPTIONAL: with no SYNAPSE_EMBED_ENDPOINT the feature is simply off.
@@ -118,7 +136,7 @@ export function embed(text) {
   if (queuePaused) return Promise.resolve(null);
 
   const p = pending.then(() => embedSingle(text)).catch(err => {
-    log.error('Embed failed', { error: err.message });
+    logEmbedFailure(log, err, { configured: ragConfigured, paused: queuePaused });
     return null;
   });
   pending = p.then(() => {}); // keep chain going even on failure

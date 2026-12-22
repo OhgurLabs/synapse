@@ -430,7 +430,7 @@ export function createSchedulerLoop(deps) {
 
     try {
       const stateManager = scheduleManager.stateManager;
-      stateManager?.projectLifecycle?.advancePending();
+      await stateManager?.projectLifecycle?.advancePending?.();
       stateManager?.providerQuotas?.tickAutoClaims?.();
       const isAdmitted = (id, now) => stateManager?.isProjectAdmittedForAutonomousWork?.(id, now) !== false;
       const due = scheduleManager.getDueSchedules();

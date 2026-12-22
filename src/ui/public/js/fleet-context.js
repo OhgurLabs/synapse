@@ -80,6 +80,20 @@ function renderBar(breakdown) {
   return bar;
 }
 
+function isHistoricalNode(node) {
+  const status = String(node?.status || '').toLowerCase();
+  const kind = String(node?.kind || '').toLowerCase();
+  // Running, executing, thinking, and idle nodes stay in the main list even
+  // when a stale-pressure flag is present.
+  if (status === 'running' || status === 'thinking' || status === 'executing' || status === 'idle') return false;
+  if (['completed', 'stopped', 'offline', 'retired', 'historical', 'done', 'cancelled', 'abandoned', 'inactive'].includes(status)) return true;
+  if (status === 'failed' && kind === 'task') return true;
+  if (node?.historical === true) return true;
+  if (node?.current === false) return true;
+  if (node?.contextPressure?.current === false) return true;
+  return false;
+}
+
 export function renderFleet(root, dag, state) {
   const data = dag && Array.isArray(dag.nodes) ? dag : emptyDag();
   const totals = data.totals || emptyDag().totals;
@@ -94,7 +108,7 @@ export function renderFleet(root, dag, state) {
   }
 
   const kpis = el('div', 'fleet-kpis');
-  for (const [key, label] of [['agents', 'Agents'], ['running', 'Running'], ['workItems', 'Work items'], ['messages', 'Messages']]) {
+  for (const [key, label] of [['agents', 'Registered'], ['running', 'Active'], ['workItems', 'Work items'], ['messages', 'Messages']]) {
     const card = el('div', 'fleet-kpi');
     card.dataset.kpi = key;
     card.appendChild(el('span', 'fleet-kpi-value', String(totals[key] ?? 0)));
@@ -117,15 +131,37 @@ export function renderFleet(root, dag, state) {
   graph.setAttribute('role', 'tree');
   graph.setAttribute('aria-label', 'Agent context graph');
   if (!data.nodes.length) {
-    graph.appendChild(el('div', 'fleet-empty', 'Fleet is idle. No agents are holding context.'));
+    const empty = el('div', 'fleet-empty', 'Fleet is idle. No agents are holding context.');
+    const work = window.SynapseShellNav?.counts?.() || { tasks: 0, campaigns: 0 };
+    if (work.tasks + work.campaigns > 0) {
+      const open = el('button', 'fleet-empty-action', 'Open Work');
+      open.type = 'button';
+      open.dataset.action = 'work';
+      empty.appendChild(open);
+    }
+    graph.appendChild(empty);
     root.appendChild(graph);
     return;
   }
 
   const byId = new Map(data.nodes.map(node => [node.id, node]));
-  const ordered = [...data.nodes].sort((a, b) => depthOf(a.id, byId) - depthOf(b.id, byId) || a.label.localeCompare(b.label));
+  const statusRank = node => {
+    const status = String(node?.status || '').toLowerCase();
+    if (status === 'running' || status === 'thinking' || status === 'executing') return 0;
+    if (status === 'paused') return 2;
+    return 1;
+  };
+  const compareNodes = (a, b) => {
+    const rankDiff = statusRank(a) - statusRank(b);
+    if (rankDiff) return rankDiff;
+    return depthOf(a.id, byId) - depthOf(b.id, byId)
+      || String(a.label || a.id).localeCompare(String(b.label || b.id));
+  };
+  const ordered = [...data.nodes].sort(compareNodes);
+  const activeNodes = ordered.filter(node => !isHistoricalNode(node));
+  const historicalNodes = ordered.filter(node => isHistoricalNode(node));
   const active = new Set(state.selected ? ancestors(state.selected, byId) : []);
-  for (const node of ordered) {
+  const nodeButton = node => {
     const depth = Math.min(depthOf(node.id, byId), 6);
     const button = el('button', 'fleet-node');
     button.type = 'button';
@@ -154,33 +190,31 @@ export function renderFleet(root, dag, state) {
       state.selected = state.selected === node.id ? null : node.id;
       renderFleet(root, data, state);
     });
-    graph.appendChild(button);
+    return button;
+  };
+  for (const node of activeNodes) graph.appendChild(nodeButton(node));
+  if (historicalNodes.length) {
+    const history = el('div', 'fleet-history');
+    const toggle = el('button', 'fleet-history-toggle', `Completed & historical items (${historicalNodes.length})`);
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!!state.historicalOpen));
+    toggle.addEventListener('click', () => {
+      state.historicalOpen = !state.historicalOpen;
+      renderFleet(root, data, state);
+    });
+    history.appendChild(toggle);
+    if (state.historicalOpen) {
+      const body = el('div', 'fleet-history-body');
+      for (const node of historicalNodes) body.appendChild(nodeButton(node));
+      history.appendChild(body);
+    }
+    graph.appendChild(history);
   }
   root.appendChild(graph);
 }
 
-function hidePeers() {
-  const ids = ['loops-view', 'prs-view', 'project-canvas-header', 'transcript-stage', 'messages', 'thread-filter-bar', 'input-area'];
-  for (const id of ids) {
-    const node = document.getElementById(id);
-    if (node) node.style.display = 'none';
-  }
-  for (const id of ['nav-tab-projects', 'nav-tab-loops', 'nav-tab-prs']) {
-    const tab = document.getElementById(id);
-    if (!tab) continue;
-    tab.classList.remove('active');
-    tab.setAttribute('aria-selected', 'false');
-  }
-}
-
-async function openFleet(root, state) {
-  hidePeers();
-  const tab = document.getElementById('nav-tab-fleet');
-  if (tab) {
-    tab.classList.add('active');
-    tab.setAttribute('aria-selected', 'true');
-  }
-  root.style.display = 'flex';
+// Tab/panel switching is owned by shell-nav; this module loads on the view event.
+async function loadFleet(root, state) {
   state.error = null;
   try {
     const res = await authFetch('/api/fleet/context');
@@ -207,12 +241,14 @@ function init() {
   const root = document.getElementById('fleet-view');
   const tab = document.getElementById('nav-tab-fleet');
   if (!root || !tab) return;
-  const state = { selected: null, dag: emptyDag() };
+  const state = { selected: null, historicalOpen: false, dag: emptyDag() };
   renderFleet(root, state.dag, state);
-  tab.addEventListener('click', () => { openFleet(root, state); });
+  window.addEventListener('synapse:view-changed', ev => {
+    if (ev?.detail?.view === 'fleet') void loadFleet(root, state);
+  });
   window.SynapseFleet = {
     init: () => {},
-    open: () => openFleet(root, state),
+    open: () => { window.SynapseShellNav?.show('fleet'); },
     render: dag => renderFleet(root, dag, state),
   };
 }

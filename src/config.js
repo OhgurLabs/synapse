@@ -6,8 +6,8 @@
 // ENV override convention: SYNAPSE_{CATEGORY}_{KEY} in SCREAMING_SNAKE_CASE
 // Example: SYNAPSE_SERVER_PORT=9090, SYNAPSE_ORCHESTRATOR_MAX_TOTAL_TURNS=30
 //
-// All ENV overrides (113):
-//   Server:      SYNAPSE_SERVER_PORT, SYNAPSE_PROJECT_DIR, SYNAPSE_KEEP_ALIVE_TIMEOUT_MS,
+// All ENV overrides (114):
+//   Server:      SYNAPSE_SERVER_PORT, SYNAPSE_BIND_HOST, SYNAPSE_PROJECT_DIR, SYNAPSE_KEEP_ALIVE_TIMEOUT_MS,
 //                SYNAPSE_HEADERS_TIMEOUT_MS, SYNAPSE_REQUEST_TIMEOUT_MS, SYNAPSE_SOCKET_TIMEOUT_MS
 //   Orchestrator: SYNAPSE_MAX_TOTAL_TURNS, SYNAPSE_BASE_TURN_BUDGET, SYNAPSE_REPETITION_THRESHOLD,
 //                 SYNAPSE_INFO_GAIN_THRESHOLD, SYNAPSE_REPETITION_PATIENCE, SYNAPSE_WRAP_UP_BUDGET,
@@ -85,6 +85,7 @@
 import { PROVIDER_DEFAULT_MODELS } from './model-defaults.js';
 import { knownProviderIds } from './harnesses/registry.js';
 import { localProviders } from './provider-inference.js';
+import { parseBindHost } from './bind-host.js';
 
 function envInt(key, fallback, min, max) {
   const v = process.env[key];
@@ -117,6 +118,17 @@ function envFloat(key, fallback, min, max) {
 
 function envStr(key, fallback) {
   return process.env[key] || fallback;
+}
+
+// Unset or blank keeps Node's historical listen(port) default. A non-empty
+// value must be a hostname or IP; invalid values throw so a typo cannot
+// silently widen the bind.
+function envBindHost(key) {
+  try {
+    return parseBindHost(process.env[key]);
+  } catch (err) {
+    throw new Error(`[config] ${err.message}`);
+  }
 }
 
 function envBool(key, fallback) {
@@ -364,6 +376,8 @@ const config = Object.freeze({
 
   server: Object.freeze({
     port:               envInt('SYNAPSE_SERVER_PORT', 8080, 1, 65535),
+    // null = server.listen(port) with no host argument (previous behaviour).
+    bindHost:           envBindHost('SYNAPSE_BIND_HOST'),
     projectDir:         envStr('SYNAPSE_PROJECT_DIR', process.cwd()),
     keepAliveTimeoutMs: envInt('SYNAPSE_KEEP_ALIVE_TIMEOUT_MS', 65000, 1),
     headersTimeoutMs:   envInt('SYNAPSE_HEADERS_TIMEOUT_MS', 66000, 1),

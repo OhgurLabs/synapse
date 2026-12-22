@@ -110,7 +110,7 @@ export class ProjectLifecycle {
       }) : [] };
   }
 
-  transition(id, { to, reason = '', expectedVersion, idempotencyKey = null, legacy = false, reviveCampaigns = true }, actor) {
+  async transition(id, { to, reason = '', expectedVersion, idempotencyKey = null, legacy = false, reviveCampaigns = true }, actor) {
     const lifecycle = this.info(id);
     if (typeof reason !== 'string' || reason.length > 4000) throw controlPlaneError(400, 'INVALID_REASON', 'Provide a reason of up to 4000 characters');
     reason = reason.trim();
@@ -125,7 +125,7 @@ export class ProjectLifecycle {
         if (prior.to !== to || prior.reason !== reason || (!legacy && prior.expectedVersion !== expectedVersion)) {
           throw conflict('IDEMPOTENCY_CONFLICT', 'Idempotency-Key already identifies a different transition');
         }
-        return this.advance(prior.id);
+        return await this.advance(prior.id);
       }
     }
     const superseded = failedBeforeEffects(lifecycle.operation) ? lifecycle.operation : null;
@@ -133,7 +133,7 @@ export class ProjectLifecycle {
       const current = lifecycle.operation;
       if (current.to === to && current.reason === reason && current.actor === actor &&
           (legacy || (!current.idempotencyKey && !idempotencyKey && current.expectedVersion === expectedVersion))) {
-        return this.advance(current.id);
+        return await this.advance(current.id);
       }
       if (!legacy && lifecycle.version !== expectedVersion) throw conflict('STALE_LIFECYCLE', 'The project lifecycle changed');
       throw conflict('TRANSITION_IN_PROGRESS', 'A lifecycle transition is in progress', [{ code: 'PENDING_TRANSITION', operationId: current.id }]);
@@ -168,14 +168,22 @@ export class ProjectLifecycle {
       setProjectRecord(state.projects, id, { ...lifecycleRecord(lifecycle), version: lifecycle.version + 1, operationId: operation.id });
     });
     this.notify(id);
-    return this.advance(operation.id);
+    return await this.advance(operation.id);
   }
 
-  advance(operationId) {
+  async advance(operationId) {
     const operation = this.operation(operationId);
     const { projectId: id, to, from, prior } = operation;
     const lifecycle = this.info(id);
-    if (['committed', 'superseded'].includes(operation.phase) || this.running.has(id)) return { lifecycle, operation, legacyResult: operation.legacyResult };
+    if (['committed', 'superseded'].includes(operation.phase)) return { lifecycle, operation, legacyResult: operation.legacyResult, pending: false };
+    if (this.running.has(id)) return { lifecycle, operation, legacyResult: operation.legacyResult,
+      pending: ['draining', 'applying'].includes(operation.phase) };
+    if (lifecycle.operationId && lifecycle.operationId !== operationId) {
+      throw conflict('TRANSITION_IN_PROGRESS', 'A lifecycle transition is in progress', [{ code: 'PENDING_TRANSITION', operationId: lifecycle.operationId }]);
+    }
+    if (!lifecycle.operationId && (lifecycle.state !== from || lifecycle.version !== operation.expectedVersion + 1)) {
+      throw conflict('STALE_LIFECYCLE', 'The project lifecycle changed');
+    }
     this.running.add(id);
     try {
       const { campaignManager, taskManager, snapshotManager, loopStore, scheduleManager } = this.services;
@@ -186,7 +194,10 @@ export class ProjectLifecycle {
       if (live.length || unresolved || this.services.isRepoBusy?.(id)) {
         return { lifecycle, operation, pending: true };
       }
-      this.updateOperation(operationId, { phase: 'applying', error: null });
+      this.store.transact(state => {
+        Object.assign(state.operations[operationId], { phase: 'applying', error: null });
+        if (state.projects[id]) state.projects[id].operationId = operationId;
+      });
       const track = (key, value) => this.store.transact(state => { state.operations[operationId].items[key] = value; });
       const deps = { campaignManager, taskManager, stateManager: this.stateManager };
       let legacyResult = operation.items.retirement;
@@ -231,11 +242,11 @@ export class ProjectLifecycle {
           const blockers = this.preview(id, to).blockers;
           if (blockers.length) throw conflict('LIFECYCLE_BLOCKED', 'The project has unresolved work', blockers);
         }
-        finalSnapshotId = operation.items.evidence ?? snapshotManager.createProjectEvidence(id, {
+        finalSnapshotId = operation.items.evidence ?? (await snapshotManager.createProjectEvidence(id, {
           reason: operation.reason || 'Project ' + to, operationId, kind: to,
           loopRuns: (loopStore?.listRuns?.() ?? []).filter(run => run.provenance?.scope?.projectId === id),
           prs: this.services.prStore?.listPRs?.(id) ?? [],
-        }).snapshotId;
+        })).snapshotId;
         if (!operation.items.evidence) track('evidence', finalSnapshotId);
       }
       if (from === 'archived' && !snapshotManager?.verifyProjectEvidence?.(id, finalSnapshotId)) {
@@ -254,7 +265,18 @@ export class ProjectLifecycle {
       this.notify(id);
       return { lifecycle: this.info(id), operation: this.operation(operationId), legacyResult };
     } catch (error) {
-      this.updateOperation(operationId, { phase: 'failed', error: { code: error.code || 'TRANSITION_FAILED', message: error.message } });
+      this.store.transact(state => {
+        const op = state.operations[operationId];
+        if (op) {
+          Object.assign(op, { phase: 'failed', error: { code: error.code || 'TRANSITION_FAILED', message: error.message } });
+          if (failedBeforeEffects(op) && state.projects[id]?.operationId === operationId) {
+            state.projects[id].operationId = null;
+          }
+        }
+      });
+      if (!error.controlPlane && Number.isInteger(error.statusCode) && error.statusCode >= 400 && error.statusCode < 500) {
+        error.controlPlane = true;
+      }
       throw error;
     } finally { this.running.delete(id); }
   }
@@ -268,10 +290,11 @@ export class ProjectLifecycle {
     this.store.transact(state => Object.assign(state.operations[id], patch));
   }
 
-  advancePending() {
-    for (const operation of Object.values(this.store.value.operations)) {
-      if (['draining', 'applying'].includes(operation.phase)) {
-        try { this.advance(operation.id); } catch (error) { this.services.onError?.(operation.projectId, error); }
+  async advancePending() {
+    for (const opId of Object.keys(this.store.value.operations)) {
+      const operation = this.operation(opId);
+      if (operation && ['draining', 'applying'].includes(operation.phase)) {
+        try { await this.advance(operation.id); } catch (error) { this.services.onError?.(operation.projectId, error); }
       }
     }
   }

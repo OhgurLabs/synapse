@@ -324,6 +324,20 @@ export function branchExists(projectDir, branchName) {
 }
 
 /**
+ * The commit `ref` points at in the project's working tree, or null when there is no such commit
+ * (no repository, a missing branch, a refused working directory). Read-only.
+ */
+export function resolveCommitSha(projectDir, cfg, ref) {
+  if (!projectDir || !isSafeBranchRef(ref)) return null;
+  try {
+    const sha = runGit(resolveGitWorkDir(projectDir, cfg, 'resolve a commit'), ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Create a per-campaign git branch in `projectDir`. The `repoConfig` argument
  * (optional, defaults to mode='local' with no auto-init) controls behavior:
  *

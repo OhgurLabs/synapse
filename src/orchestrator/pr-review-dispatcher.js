@@ -5,7 +5,7 @@
 // Listens for `pr:opened` events from PrStore. On each event:
 //   1. Pick an eligible reviewer agent (role=reviewer, id != PR.author,
 //      active, not busy/cooling, not author's own PR)
-//   2. Compute the diff: git diff <target>..<source> in projectDir
+//   2. Compute the diff: git diff <target>...<source> in projectDir
 //   3. Build a review prompt (similar shape to buildAuditPrompt)
 //   4. Dispatch via reviewer.send() with a turn limit + timeout
 //   5. Parse the response for VERDICT: APPROVED|CHANGES_REQUESTED|COMMENT
@@ -17,7 +17,7 @@
 //     is invoked as an internal orchestration call, not a discoverable subtask.
 //   - Verdict comes from STRUCTURED TEXT response parsing. Matches the existing
 //     audit/summary pattern. No new tool surface needed for v1.
-//   - Diff is INLINE in the prompt with 4000-char truncation. Phase 2.5 could
+//   - Diff is INLINE in the prompt with 24000-char default truncation. Phase 2.5 could
 //     switch to tool-call delivery for large diffs.
 //   - If no reviewer is available, log warn + post a chat notice. PR stays
 //     open; operator can review manually via the existing HTTP endpoints.
@@ -30,6 +30,7 @@ import { createLogger } from '../logger.js';
 import { rosterAllowsAgent } from '../roster.js';
 import { quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import { PrStore } from '../pr-store.js';
+import { isAgentPaused as defaultIsAgentPaused } from './agents.js';
 
 const log = createLogger('pr-review-dispatcher');
 
@@ -49,7 +50,7 @@ function validatedBranch(name, field) {
 }
 
 const DEFAULT_REVIEW_MAX_TURNS = 5;
-const DEFAULT_DIFF_BUDGET_CHARS = 4000;
+export const DEFAULT_DIFF_BUDGET_CHARS = 24000;
 const DEFAULT_REVIEW_TIMEOUT_MS = 5 * 60 * 1000; // 5 min hard cap
 
 // Verdict markers the reviewer agent must include at the end of their response.
@@ -94,7 +95,7 @@ export function computeDiff(projectDir, targetBranch, sourceBranch, budgetChars 
     // argv array — never shell. Range is a single git revspec argument.
     const diff = execFileSync(
       'git',
-      ['diff', '--no-color', `${target}..${source}`, '--'],
+      ['diff', '--no-color', `${target}...${source}`, '--'],
       {
         cwd: projectDir,
         encoding: 'utf8',
@@ -190,7 +191,8 @@ export function buildReviewPrompt(reviewerAgent, pr, diff, projectId) {
  * adding rotation is straightforward when we observe reviewer pile-up).
  */
 export function selectReviewer(deps, projectId, authorId, outMeta = null) {
-  const { getAgents, busyAgents, isAgentCoolingDown, stateManager, circuitBreaker, isPaceAllowed } = deps;
+  const { getAgents, busyAgents, isAgentCoolingDown, isAgentPaused, stateManager, circuitBreaker, isPaceAllowed } = deps;
+  const checkPaused = typeof isAgentPaused === 'function' ? isAgentPaused : defaultIsAgentPaused;
   const agents = getAgents();
   const authorProvider = authorId && agents[authorId] ? agents[authorId].provider : null;
   const projRoster = stateManager?.getProject?.(projectId)?.agents || null;
@@ -198,7 +200,10 @@ export function selectReviewer(deps, projectId, authorId, outMeta = null) {
 
   const isEligible = (id, agent) => {
     if (id === authorId) return false;
-    if (!agent || agent._status === 'inactive' || agent.status === 'inactive' || agent.status === 'failed' || agent.status === 'paused' || agent.paused === true) return false;
+    if (!agent) return false;
+    if (agent._status && agent._status !== 'active') return false;
+    if (agent.status === 'inactive' || agent.status === 'failed' || agent.status === 'paused' || agent.paused === true) return false;
+    if (checkPaused(id)) return false;
     if (agent.role === 'governor') return false;
     if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agent)) === false) return false;
     if (projRoster && !rosterAllowsAgent(projRoster, id, agent, 'reviewer')) return false;
@@ -263,79 +268,113 @@ export function createPrReviewDispatcher(deps) {
     PROJECT_DIR,
     busyAgents,
     isAgentCoolingDown,
+    isAgentPaused = defaultIsAgentPaused,
     withTimeout,
     config,
     circuitBreaker = null,
     isPaceAllowed = null,
     recordPaceDispatch = null,
   } = deps;
-  const paceRetryCounts = new Map();
+  const paceRetryCounts = new Map(); // prId -> { sha, count }
   const MAX_PACE_RETRIES = 3;
+  const inFlightPrs = new Set();
+  const pendingRereviewPrs = new Map();
+  const lastReviewedShaByPr = new Map();
 
   const reviewMaxTurns = config?.pr?.reviewMaxTurns || DEFAULT_REVIEW_MAX_TURNS;
   const reviewTimeoutMs = config?.pr?.reviewTimeoutMs || DEFAULT_REVIEW_TIMEOUT_MS;
   const diffBudget = config?.pr?.diffBudgetChars || DEFAULT_DIFF_BUDGET_CHARS;
 
   /**
-   * Core dispatch flow. Called from the pr:opened subscriber and
+   * Core dispatch flow. Called from pr:opened / pr:updated subscribers and
    * exposed for direct invocation (smoke tests, manual re-review).
    */
-  async function dispatchReview(pr) {
+  async function dispatchReview(pr, opts = {}) {
     if (!pr || !pr.projectId || !pr.id) {
       log.warn('dispatchReview: invalid pr payload', { pr });
       return { ok: false, reason: 'invalid_pr' };
     }
     const projectId = pr.projectId;
     if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) return { ok: false, reason: 'project_held' };
-    log.info('Dispatching review', { prId: pr.id, projectId, author: pr.author });
 
-    const selectMeta = { paceDeferred: false, nextFreeSec: 0 };
-    const reviewer = selectReviewer(
-      { getAgents, busyAgents, isAgentCoolingDown, stateManager, circuitBreaker, isPaceAllowed },
-      projectId,
-      pr.author,
-      selectMeta
-    );
-    if (!reviewer) {
-      if (selectMeta.paceDeferred) {
-        const retries = paceRetryCounts.get(pr.id) || 0;
-        if (retries < MAX_PACE_RETRIES) {
-          paceRetryCounts.set(pr.id, retries + 1);
-          const delayMs = Math.min(300_000, Math.max(30_000, (selectMeta.nextFreeSec || 60) * 1000));
-          log.info('PR review deferred by pace gate — scheduling bounded retry', {
-            prId: pr.id, projectId, retry: retries + 1, delayMs,
-          });
-          try {
-            addMessage(projectId, '#general', 'System',
-              `PR ${pr.id} review deferred by pace gate — retrying in ${Math.round(delayMs / 1000)}s (attempt ${retries + 1}/${MAX_PACE_RETRIES}).`,
-              'system', {});
-          } catch (_) { /* soft-fail */ }
-          const timer = setTimeout(() => {
-            const latest = prStore.getPR(projectId, pr.id);
-            if (latest && latest.status === 'open') {
-              dispatchReview(latest).catch(err => log.warn('Deferred PR review retry failed', { prId: pr.id, error: err.message }));
-            }
-          }, delayMs);
-          if (typeof timer.unref === 'function') timer.unref();
-        }
-        return { ok: false, reason: 'pace_limited', nextFreeSec: selectMeta.nextFreeSec };
-      }
-      log.warn('No eligible reviewer agent for PR', { prId: pr.id, projectId, author: pr.author });
-      try {
-        addMessage(projectId, '#general', 'System',
-          `PR ${pr.id} opened — no reviewer agent available (operator review required).`,
-          'system', {});
-      } catch (_) { /* addMessage soft-fail */ }
-      return { ok: false, reason: 'no_reviewer' };
+    if (inFlightPrs.has(pr.id)) {
+      if (opts.trigger === 'update') pendingRereviewPrs.set(pr.id, pr);
+      log.info('Skipping review dispatch — review already in flight for PR', { prId: pr.id, projectId });
+      return { ok: false, reason: 'review_in_flight' };
     }
-    paceRetryCounts.delete(pr.id);
 
     const projectDir = stateManager?.getProject?.(projectId)?.projectDir || PROJECT_DIR;
-    const diff = computeDiff(projectDir, pr.targetBranch, pr.sourceBranch, diffBudget);
+    // B1: Snapshot exact source SHA BEFORE computing diff, and diff against that pinned SHA
+    // so a concurrent branch integration cannot mix code between diff and approval binding.
+    let observedSourceSha = getSourceSha(projectDir, pr.sourceBranch);
+    const diffTargetRef = observedSourceSha || pr.sourceBranch;
+    let diff = computeDiff(projectDir, pr.targetBranch, diffTargetRef, diffBudget);
     if (diff === null) {
       log.warn('Diff computation failed; aborting review dispatch', { prId: pr.id });
       return { ok: false, reason: 'diff_failed' };
     }
+    if (!observedSourceSha) {
+      observedSourceSha = pr.headSha || null;
+    }
+    if (diff === '(no changes between branches)' || !diff.trim()) {
+      log.info('Skipping review dispatch — diff between branches is empty', {
+        prId: pr.id, projectId, sourceBranch: pr.sourceBranch, targetBranch: pr.targetBranch,
+      });
+      return { ok: false, reason: 'empty_diff' };
+    }
+
+    if (!opts.force && observedSourceSha && lastReviewedShaByPr.get(pr.id) === observedSourceSha) {
+      log.info('Skipping review dispatch — head SHA already reviewed', {
+        prId: pr.id, projectId, headSha: observedSourceSha,
+      });
+      return { ok: false, reason: 'already_reviewed_sha' };
+    }
+
+    inFlightPrs.add(pr.id);
+    try {
+      log.info('Dispatching review', { prId: pr.id, projectId, author: pr.author, headSha: observedSourceSha });
+
+      const selectMeta = { paceDeferred: false, nextFreeSec: 0 };
+      const reviewer = selectReviewer(
+        { getAgents, busyAgents, isAgentCoolingDown, isAgentPaused, stateManager, circuitBreaker, isPaceAllowed },
+        projectId,
+        pr.author,
+        selectMeta
+      );
+      if (!reviewer) {
+        if (selectMeta.paceDeferred) {
+          const prevRetry = paceRetryCounts.get(pr.id);
+          const retries = (prevRetry && prevRetry.sha === observedSourceSha) ? prevRetry.count : 0;
+          if (retries < MAX_PACE_RETRIES) {
+            paceRetryCounts.set(pr.id, { sha: observedSourceSha, count: retries + 1 });
+            const delayMs = Math.min(300_000, Math.max(30_000, (selectMeta.nextFreeSec || 60) * 1000));
+            log.info('PR review deferred by pace gate — scheduling bounded retry', {
+              prId: pr.id, projectId, retry: retries + 1, delayMs,
+            });
+            try {
+              addMessage(projectId, '#general', 'System',
+                `PR ${pr.id} review deferred by pace gate — retrying in ${Math.round(delayMs / 1000)}s (attempt ${retries + 1}/${MAX_PACE_RETRIES}).`,
+                'system', {});
+            } catch (_) { /* soft-fail */ }
+            const timer = setTimeout(() => {
+              const latest = prStore.getPR(projectId, pr.id);
+              if (latest && latest.status === 'open') {
+                dispatchReview(latest, opts).catch(err => log.warn('Deferred PR review retry failed', { prId: pr.id, error: err.message }));
+              }
+            }, delayMs);
+            if (typeof timer.unref === 'function') timer.unref();
+          }
+          return { ok: false, reason: 'pace_limited', nextFreeSec: selectMeta.nextFreeSec };
+        }
+        log.warn('No eligible reviewer agent for PR', { prId: pr.id, projectId, author: pr.author });
+        try {
+          addMessage(projectId, '#general', 'System',
+            `PR ${pr.id} opened — no reviewer agent available (operator review required).`,
+            'system', {});
+        } catch (_) { /* addMessage soft-fail */ }
+        return { ok: false, reason: 'no_reviewer' };
+      }
+      paceRetryCounts.delete(pr.id);
 
     const prompt = buildReviewPrompt(reviewer, pr, diff, projectId);
     log.info('Reviewer selected', { prId: pr.id, reviewerId: reviewer.id, reviewerName: reviewer.name ?? null, diffLen: diff.length });
@@ -349,14 +388,15 @@ export function createPrReviewDispatcher(deps) {
     }
 
     const markReviewerBusy = (agentId) => {
-      if (!busyAgents || !agentId) return;
-      if (typeof busyAgents.add === 'function') busyAgents.add(agentId);
-      else if (typeof busyAgents.checkout === 'function') busyAgents.checkout(agentId, { type: 'reviewing' });
+      if (!busyAgents || !agentId) return null;
+      if (typeof busyAgents.add === 'function') { busyAgents.add(agentId); return null; }
+      if (typeof busyAgents.checkout === 'function') return busyAgents.checkout(agentId, { type: 'reviewing' }) || null;
+      return null;
     };
-    const unmarkReviewerBusy = (agentId) => {
+    const unmarkReviewerBusy = (agentId, expectedToken = null) => {
       if (!busyAgents || !agentId) return;
       if (typeof busyAgents.delete === 'function') busyAgents.delete(agentId);
-      else if (typeof busyAgents.checkin === 'function') busyAgents.checkin(agentId);
+      else if (typeof busyAgents.checkin === 'function') busyAgents.checkin(agentId, expectedToken);
     };
 
     const controller = new AbortController();
@@ -368,7 +408,7 @@ export function createPrReviewDispatcher(deps) {
     if (typeof timer.unref === 'function') timer.unref();
 
     let rawResponse;
-    markReviewerBusy(reviewer.id);
+    const reviewToken = markReviewerBusy(reviewer.id);
     try {
       rawResponse = await race(
         reviewer.send(prompt, projectDir, { maxTurns: reviewMaxTurns, signal: controller.signal }),
@@ -382,7 +422,7 @@ export function createPrReviewDispatcher(deps) {
       return { ok: false, reason: isTimeout ? 'timeout' : 'send_failed', error: err.message };
     } finally {
       clearTimeout(timer);
-      unmarkReviewerBusy(reviewer.id);
+      unmarkReviewerBusy(reviewer.id, reviewToken);
     }
     if (timedOut && typeof rawResponse === 'undefined') {
       return { ok: false, reason: 'timeout' };
@@ -415,9 +455,34 @@ export function createPrReviewDispatcher(deps) {
       return { ok: false, reason: 'parse_failed' };
     }
 
-    // Bind approval to the current source HEAD SHA (Codex R2 invariant)
+    // B1 & B2: Verify source branch HEAD did NOT advance while reviewer.send() was in flight.
+    // Never bind approval of an older diff onto a newer unreviewed commit, and never let a stale
+    // CHANGES_REQUESTED overwrite 'open' and strand queued re-reviews.
+    const latestPrState = prStore?.getPR?.(projectId, pr.id) || null;
+    const liveBranchSha = getSourceSha(projectDir, pr.sourceBranch);
+    const currentTipSha = liveBranchSha || latestPrState?.headSha || null;
+    if (observedSourceSha && currentTipSha && currentTipSha !== observedSourceSha) {
+      const shortObs = observedSourceSha.slice(0, 9);
+      const shortCur = currentTipSha.slice(0, 9);
+      log.info('Discarding stale review status transition — branch head advanced during review', {
+        prId: pr.id, reviewer: reviewer.id, observedSourceSha, currentTipSha, verdict: parsed.status,
+      });
+      try {
+        prStore.addReview(projectId, pr.id, {
+          reviewer: reviewer.id,
+          status: 'commented',
+          summary: `[Stale review for ${shortObs}; branch advanced to ${shortCur}]\n${parsed.summary}`,
+          approvedSourceSha: null,
+        });
+      } catch (staleErr) {
+        log.warn('Stale review comment write failed', { prId: pr.id, error: staleErr.message });
+      }
+      return { ok: false, reason: 'stale_review', observedSourceSha, currentTipSha };
+    }
+
+    // Bind approval strictly to the exact SHA that was diffed & reviewed (never a fresh post-await read).
     const sourceSha = parsed.status === 'approved'
-      ? getSourceSha(projectDir, pr.sourceBranch)
+      ? (observedSourceSha || currentTipSha || null)
       : null;
 
     try {
@@ -427,6 +492,7 @@ export function createPrReviewDispatcher(deps) {
         summary: parsed.summary,
         approvedSourceSha: sourceSha,
       });
+      if (observedSourceSha) lastReviewedShaByPr.set(pr.id, observedSourceSha);
       log.info('Review submitted', {
         prId: pr.id, reviewer: reviewer.id, status: parsed.status,
         approvedSourceSha: sourceSha, newPrStatus: updated.status,
@@ -443,16 +509,37 @@ export function createPrReviewDispatcher(deps) {
       log.error('addReview failed', { prId: pr.id, reviewer: reviewer.id, error: err.message });
       return { ok: false, reason: 'addReview_failed', error: err.message };
     }
+    } finally {
+      inFlightPrs.delete(pr.id);
+      const queued = pendingRereviewPrs.get(pr.id);
+      if (queued) {
+        pendingRereviewPrs.delete(pr.id);
+        const latest = prStore?.getPR?.(projectId, pr.id) || queued;
+        const latestSha = latest?.headSha || getSourceSha(projectDir, latest.sourceBranch) || null;
+        const isTerminal = !latest || latest.status === 'merged' || latest.status === 'closed';
+        if (!isTerminal && (!latestSha || (latestSha !== observedSourceSha && lastReviewedShaByPr.get(pr.id) !== latestSha))) {
+          dispatchReview(latest, { trigger: 'update' }).catch(err => {
+            log.error('dispatchReview queued re-review error', { prId: pr?.id, error: err.message });
+          });
+        }
+      }
+    }
   }
 
-  // Subscribe to pr:opened — fire-and-forget so PrStore.openPR doesn't block.
+  // Subscribe to pr:opened and pr:updated — fire-and-forget so PrStore writes don't block.
   if (events?.on) {
     events.on('pr:opened', (pr) => {
-      dispatchReview(pr).catch(err => {
+      dispatchReview(pr, { trigger: 'open' }).catch(err => {
         log.error('dispatchReview async error', { prId: pr?.id, error: err.message });
       });
     });
-    log.info('PR review dispatcher subscribed to pr:opened');
+    events.on('pr:updated', (pr) => {
+      if (!pr || pr.status !== 'open' || pr.headChanged === false) return;
+      dispatchReview(pr, { trigger: 'update' }).catch(err => {
+        log.error('dispatchReview async update error', { prId: pr?.id, error: err.message });
+      });
+    });
+    log.info('PR review dispatcher subscribed to pr:opened and pr:updated');
   }
 
   return { dispatchReview };

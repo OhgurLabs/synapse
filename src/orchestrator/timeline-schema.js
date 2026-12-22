@@ -35,7 +35,13 @@
  *   error_propagation:     failedNodeId, errorChain (JSON), impactSummary
  *   deliberation_request:            sessionId, requesterId, taskId, taskCategory
  *   deliberation_feedback:           sessionId, reviewerId, feedbackText, approved
- *   deliberation_revision:           sessionId, executorId, revisionText
+ *   deliberation_revision:            sessionId, executorId, revisionText
+ *   context_channel_used:             channel (cold | memory | vault | resume)
+ *
+ * context_channel_used is an observability event: which context channel a
+ * dispatch actually used (formatContext → memory|cold, post-dispatch →
+ * resume|memory|cold, a vault.* tool call → vault). High volume, low operator
+ * value: the persistent store serves it only on an explicit type filter.
  */
 
 /** Canonical event type identifiers */
@@ -72,7 +78,11 @@ export const EVENT_TYPES = {
   NATIVE_TOOL_INVOCATION: 'native_tool_invocation',
   TOOL_INVOCATION: 'tool_invocation',
   MILESTONE_APPROVAL: 'milestone_approval',
+  CONTEXT_CHANNEL_USED: 'context_channel_used',
 };
+
+/** The four context channels a context_channel_used event may name. */
+export const CONTEXT_CHANNELS = Object.freeze(['cold', 'memory', 'vault', 'resume']);
 
 /** Set of all valid type strings for fast membership tests */
 export const VALID_EVENT_TYPES = new Set(Object.values(EVENT_TYPES));
@@ -136,6 +146,7 @@ const DATA_REQUIRED = {
   [EVENT_TYPES.NATIVE_TOOL_INVOCATION]: ['toolName', 'status', 'elapsedMs', 'agentId'],
   [EVENT_TYPES.TOOL_INVOCATION]: ['toolName', 'status', 'elapsedMs', 'agentId'],
   [EVENT_TYPES.MILESTONE_APPROVAL]: ['milestoneId', 'operatorId', 'status'],
+  [EVENT_TYPES.CONTEXT_CHANNEL_USED]: ['channel'],
 };
 
 /** Known correlation key names */
@@ -750,6 +761,11 @@ export function validateTimelineEvent(event) {
     }
   }
 
+  if (event.type === EVENT_TYPES.CONTEXT_CHANNEL_USED && event.data && typeof event.data === 'object' && !Array.isArray(event.data)) {
+    if (event.data.channel !== undefined && !CONTEXT_CHANNELS.includes(event.data.channel)) {
+      errors.push(`data.channel must be one of: ${CONTEXT_CHANNELS.join(', ')}; got "${event.data.channel}"`);
+    }
+  }
   if (event.type === EVENT_TYPES.MILESTONE_APPROVAL && event.data && typeof event.data === 'object' && !Array.isArray(event.data)) {
     if (event.data.status !== undefined && !MILESTONE_APPROVAL_STATUSES.includes(event.data.status)) {
       errors.push(`data.status must be one of: ${MILESTONE_APPROVAL_STATUSES.join(', ')}; got "${event.data.status}"`);
@@ -792,6 +808,7 @@ export default {
   VALID_EVENT_TYPES,
   MILESTONE_APPROVAL_STATUSES,
   MILESTONE_EVENT_TYPES,
+  CONTEXT_CHANNELS,
   CORRELATION_KEY_NAMES,
   TIMELINE_SCHEMA_VERSION,
   TIMELINE_MIGRATIONS_TABLE,

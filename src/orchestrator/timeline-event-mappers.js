@@ -2,6 +2,7 @@
 // Transforms dispatch_decisions, cb_transitions, anomaly alerts, and guardrail outcomes
 // into normalized envelopes conforming to the unified Operational Timeline schema.
 
+import { randomUUID } from 'crypto';
 import { loadAlertHistory } from './alert-history-store.js';
 
 function toIso(value) {
@@ -1261,6 +1262,34 @@ export function mapToolInvocationEvent(record) {
 }
 
 /**
+ * Map a context_channel_used record (context.js formatContext, lifecycle.js
+ * post-dispatch, mcp-server.js vault tool call) into a normalized timeline event.
+ * @param {Object} record - { channel, projectId, agentId, taskId, subtaskId, sessionId, tool?, skipped?, timestamp }
+ * @returns {{ id: string, type: 'context_channel_used', timestamp: string, summary: string, correlationKeys: Object, data: Object }}
+ */
+export function mapContextChannelUsedEvent(record) {
+  const source = record && typeof record === 'object' && !Array.isArray(record) ? record : {};
+  const channel = source.channel || 'cold';
+  const agentId = source.agentId || null;
+  const toolLabel = channel === 'vault' && source.tool ? ` (${source.tool})` : '';
+  return {
+    id: `context-channel-used-${channel}-${randomUUID()}`,
+    type: 'context_channel_used',
+    timestamp: toIso(source.timestamp) || new Date().toISOString(),
+    summary: `Context channel ${channel}${toolLabel} by @${agentId || 'unknown'}`,
+    correlationKeys: {
+      campaignId: source.campaignId ?? null,
+      taskId: source.taskId ?? null,
+      dispatchId: source.dispatchId ?? null,
+      traceId: source.traceId ?? null,
+      agentId,
+      provider: source.provider ?? null,
+    },
+    data: { ...source, channel, agentId },
+  };
+}
+
+/**
  * Map a tool invocation record into a normalized timeline event.
  * @param {Object} record - Tool invocation record with toolName, args, result, status, elapsedMs, timestamp
  * @returns {{ id: string, type: 'native_tool_invocation', timestamp: string, summary: string, correlationKeys: Object, data: Object }}
@@ -1359,6 +1388,7 @@ export default {
   mapToolInvocationErrorEvent,
   mapToolInvocationEvent,
   mapNativeToolInvocationEvent,
+  mapContextChannelUsedEvent,
   readDispatchEvents,
   readCbTransitionEvents,
   readAnomalyAlertEvents,

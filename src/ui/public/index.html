@@ -35,26 +35,33 @@
         </svg>
       </button>
       <div class="wordmark-lockup">
-        <h1 class="wordmark">Synapse</h1>
-        <div id="context-label" class="header-breadcrumb" aria-label="Current project and channel"></div>
+        <div class="wordmark-row">
+          <h1 class="wordmark">Synapse</h1>
+          <div id="budget-widget" class="budget-widget"></div>
+        </div>
+        <div class="header-status">
+          <span id="conn-status" class="disconnected"><span class="dot"></span><span class="label">Connecting...</span></span>
+          <div id="agents-status-pill" class="agents-status-pill" aria-live="polite">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="agents-pill-count">Agents</span>
+          </div>
+        </div>
       </div>
     </div>
     <div class="header-agents">
-      <div id="agents-status-pill" class="agents-status-pill" aria-live="polite">
-        <span class="dot" aria-hidden="true"></span>
-        <span id="agents-pill-count">Agents</span>
-      </div>
-      <div class="agent-strip" id="agent-badges" aria-label="Agent status strip"></div>
-    </div>
-    <div class="header-status">
-      <span id="conn-status" class="disconnected"><span class="dot"></span><span class="label">Connecting...</span></span>
-      <div id="budget-widget" class="budget-widget"></div>
+      <button id="agent-scroll-left" class="agent-strip-scroll" type="button" aria-label="Scroll agents left"><span aria-hidden="true">‹</span></button>
+      <div class="agent-strip" id="agent-badges" role="group" aria-label="Agent status strip"></div>
+      <button id="agent-scroll-right" class="agent-strip-scroll" type="button" aria-label="Scroll agents right"><span aria-hidden="true">›</span></button>
+      <span id="agent-overflow-count" class="agent-overflow-count"></span>
     </div>
     <div class="header-right">
       <button class="btn-icon-header btn-all-pause-header" id="btn-all-pause" type="button" title="Pause All Agents" data-action="pause" aria-label="Pause All Agents">Pause all</button>
-      <button class="btn-icon-header" id="btn-add-agent" type="button" title="Add Agent" aria-label="Add Agent">+ Add Agent</button>
       <button class="btn-icon-header" id="btn-settings" type="button" title="Settings" aria-label="Settings">Settings</button>
-      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Toggle theme">Theme</button>
+      <button class="btn-icon-header" id="btn-header-menu" type="button" title="Add agent and theme" aria-label="Add agent and theme" aria-expanded="false" aria-controls="header-menu"><span aria-hidden="true">⋯</span></button>
+      <div id="header-menu" class="header-menu" role="group" aria-label="Add agent and theme" hidden>
+        <button class="btn-icon-header" id="btn-add-agent" type="button" title="Add Agent" aria-label="Add Agent">+ Add Agent</button>
+        <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Toggle theme">Theme</button>
+      </div>
     </div>
   </header>
   <div id="mobile-drawer-backdrop" hidden></div>
@@ -65,61 +72,60 @@
     </div>
   </div>
   <nav id="sidebar" aria-label="Main navigation">
-    <div id="sidebar-resize-handle"></div>
-    <div id="sidebar-nav-tabs" class="sidebar-nav-tabs" role="tablist" aria-label="Top-level workspace views">
-      <button id="nav-tab-projects" class="sidebar-nav-tab active" type="button" role="tab" aria-selected="true" aria-controls="messages">Projects</button>
-      <button id="nav-tab-loops" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="loops-view">Loops</button>
-      <button id="nav-tab-prs" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="prs-view">PRs</button>
-      <button id="nav-tab-fleet" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="fleet-view">Fleet</button>
-    </div>
+    <div id="sidebar-resize-handle" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Sidebar width" aria-controls="sidebar" title="Drag, or use the arrow keys. Double-click to reset."></div>
+    <!-- Order matters: find, choose a view, read the tree. #project-tree is the
+         only thing in this rail that scrolls. -->
     <div class="project-tree-toolbar">
-      <input id="project-search" type="search" placeholder="Search projects" aria-label="Search projects">
-      <select id="project-status-filter" aria-label="Filter by lifecycle">
-        <option value="">All lifecycle states</option>
+      <input id="project-search" type="search" placeholder="Find work…" aria-label="Find projects, campaigns, tasks and channels" autocomplete="off">
+      <select id="project-status-filter" aria-label="Filter projects">
+        <option value="">All</option>
+        <option value="attention">Needs decision</option>
         <option value="active">Active</option>
         <option value="tabled">Tabled</option>
         <option value="completed">Completed</option>
         <option value="abandoned">Abandoned</option>
         <option value="archived">Archived</option>
       </select>
-      <button type="button" class="power-btn" id="project-new-project" hidden>New Project</button>
-      <button type="button" class="power-btn" id="project-new-folder" hidden>New Folder</button>
+      <button type="button" id="btn-tree-add" class="tree-add" aria-label="New project or folder" title="New project or folder" hidden><span aria-hidden="true">+</span></button>
+      <div id="tree-add-menu" class="header-menu" role="group" aria-label="New project or folder" hidden>
+        <button type="button" class="btn-icon-header" id="project-new-project" data-close-popover>New project</button>
+        <button type="button" class="btn-icon-header" id="project-new-folder" data-close-popover>New folder</button>
+      </div>
+    </div>
+    <div id="sidebar-nav-tabs" class="sidebar-nav-tabs" role="tablist" aria-label="Top-level workspace views">
+      <button id="nav-tab-projects" class="sidebar-nav-tab active" type="button" role="tab" aria-selected="true" aria-controls="messages">Chat</button>
+      <button id="nav-tab-work" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="work-view">Work<span class="nav-badge" hidden></span></button>
+      <button id="nav-tab-loops" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="loops-view">Loops</button>
+      <button id="nav-tab-prs" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="prs-view">PRs</button>
+      <button id="nav-tab-fleet" class="sidebar-nav-tab" type="button" role="tab" aria-selected="false" aria-controls="fleet-view">Fleet</button>
     </div>
     <div id="project-tree-status" class="project-tree-status" aria-live="polite"></div>
-    <div id="project-tree" role="tree" aria-label="Projects and channels"></div>
-    <div id="sidebar-tasks-resize" class="sidebar-h-resize" role="separator" aria-orientation="horizontal" title="Drag to resize tasks. Double-click to reset."></div>
-    <div id="tasks-panel"></div>
-    <div id="sidebar-campaigns-resize" class="sidebar-h-resize" role="separator" aria-orientation="horizontal" title="Drag to resize campaigns. Double-click to reset."></div>
-    <div id="campaigns-panel"></div>
-    <div id="alerts-panel"></div>
-    <div id="reviewer-metrics-panel"></div>
-
-    <div class="sidebar-actions">
-      <!-- + New Project / + New Channel removed (Block #21) — duplicated the
-           inline `+ Add Project` rendered per-project section in input.js.
-           Modal markup below still drives the inline path. -->
-      <button class="sidebar-btn" id="btn-webhooks" data-icon="🔗" style="font-size:11px" aria-label="Manage webhooks">🔗 Webhooks</button>
-      <!-- Credentials button hidden for v1 beta. The vault is used only by
-           workflows / triggers / MCP — none of which have UI consumers in
-           v1. Agents don't use credentials (they auth via their CLI harness
-           outside Synapse). Restore when workflows ships a UI in v1.1.
-           Modal markup retained for direct opening via CLI/REST/MCP. -->
-      <button class="sidebar-btn" id="btn-credentials" data-icon="🔑" style="font-size:11px;display:none" aria-label="Manage credentials">🔑 Credentials</button>
-      <!-- Workflows button hidden for v1 beta. Modal is read-only; create
-           path lives in CLI/REST only. Show button when UI supports
-           full CRUD (planned for v1.1). Modal markup retained for
-           direct opening via /workflow CLI integration. -->
-      <button class="sidebar-btn" id="btn-workflows" data-icon="⚙️" style="font-size:11px;display:none" aria-label="Manage workflows">⚙️ Workflows</button>
-    </div>
+    <div id="tree-focus-bar" class="tree-focus-bar" role="group" aria-label="Focused branch" hidden></div>
+    <p id="project-tree-empty" class="project-tree-empty" hidden></p>
+    <div id="project-tree" role="tree" aria-label="Workspace"></div>
   </nav>
   <main>
   <header id="project-canvas-header" class="project-canvas-header" hidden>
     <div class="project-canvas-title">
-      <h2 id="project-header-title"></h2>
+      <h2 id="project-header-title" class="sr-only"></h2>
+      <div id="context-label" class="header-breadcrumb" aria-label="Current project and channel"></div>
       <span id="project-header-lifecycle" class="lifecycle-badge" hidden></span>
       <span id="project-header-window" class="window-badge" hidden></span>
     </div>
-    <div id="project-header-actions" class="project-header-actions"></div>
+    <div class="project-header-actions">
+      <span id="project-header-allocation" class="project-allocation-chip" hidden></span>
+      <button type="button" id="btn-project-menu" class="btn-icon-header" aria-label="Project actions">Project <span aria-hidden="true">▾</span></button>
+      <div id="project-menu" class="header-menu project-menu" role="group" aria-label="Project actions" hidden>
+        <div id="project-controls" class="project-controls"></div>
+        <div id="project-header-actions" class="project-menu-actions"></div>
+        <button type="button" class="btn-icon-header" id="btn-webhooks" data-close-popover>Webhooks</button>
+        <!-- Credentials and Workflows stay hidden in v1: nothing in the UI consumes
+             credentials, and the workflows modal is read-only. Their modals open
+             from the CLI, REST and /workflow. -->
+        <button type="button" class="btn-icon-header" id="btn-credentials" style="display:none">Credentials</button>
+        <button type="button" class="btn-icon-header" id="btn-workflows" style="display:none">Workflows</button>
+      </div>
+    </div>
   </header>
   <div id="thread-filter-bar">
     <span>Thread:</span>
@@ -131,6 +137,39 @@
     <div id="live-activity" class="live-activity" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     <button type="button" id="jump-to-latest" class="jump-to-latest" hidden>Jump to latest</button>
   </div>
+  <!-- Work: campaigns and tasks at full height, both scoped by the same project and campaign. -->
+  <section id="work-view" class="work-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-work">
+    <div class="work-toolbar">
+      <h2>Work</h2>
+      <label class="work-project">Project <select id="work-project-filter"><option value="">All projects</option></select></label>
+      <button type="button" id="work-attention-toggle" class="work-chip" aria-pressed="false">Needs decision <span id="work-attention-count" class="work-count"></span></button>
+      <button type="button" id="work-clear-failed" class="work-chip work-clear-failed" title="Dismiss every failed task and failed campaign shown here" hidden>Clear failed <span id="work-clear-failed-count" class="work-count"></span></button>
+      <div class="work-segmented" role="tablist" aria-label="Work list">
+        <button type="button" role="tab" aria-selected="true" data-work-list="campaigns">Campaigns</button>
+        <button type="button" role="tab" aria-selected="false" data-work-list="tasks">Tasks</button>
+      </div>
+    </div>
+    <div id="work-scope" class="work-scope" role="status" hidden>
+      <span>Showing <strong id="work-scope-label"></strong></span>
+      <button type="button" id="work-scope-clear">Show all work</button>
+    </div>
+    <section id="work-queue" class="work-queue" aria-labelledby="work-queue-title" hidden>
+      <h3 id="work-queue-title">Waiting for you</h3>
+      <ul id="work-queue-list"></ul>
+      <button type="button" id="work-queue-more" class="work-queue-more" aria-controls="work-queue-list" aria-expanded="false" hidden></button>
+    </section>
+    <div class="work-columns">
+      <div class="work-col" data-work-col="campaigns">
+        <h3>Campaigns <span id="work-campaigns-count" class="work-count"></span></h3>
+        <div id="campaigns-panel"></div>
+      </div>
+      <div id="work-columns-resize" class="work-columns-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Campaigns column width" title="Drag, or use the arrow keys. Double-click to reset."></div>
+      <div class="work-col" data-work-col="tasks">
+        <h3>Tasks <span id="work-tasks-count" class="work-count"></span></h3>
+        <div id="tasks-panel"></div>
+      </div>
+    </div>
+  </section>
   <section id="loops-view" class="loops-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-loops" aria-label="Loops"></section>
   <section id="prs-view" class="prs-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-prs" aria-label="Pull Requests"></section>
   <section id="fleet-view" class="fleet-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-fleet" aria-label="Fleet Context"></section>
@@ -138,7 +177,7 @@
   <!-- System messages column. Direct child of body so grid-area: system
        places it in row 2 / column 3 (right of messages, above input bar).
        The toggle button floats so it stays reachable when column is hidden. -->
-  <button id="system-column-toggle" type="button" aria-label="Show activity inspector" title="Show activity"><span class="toggle-chevron">‹</span><span id="system-toggle-badge" class="toggle-badge" hidden></span></button>
+  <button id="system-column-toggle" type="button" aria-label="Show activity inspector" title="Show activity"><span class="toggle-chevron">‹</span><span class="toggle-label">Activity</span><span id="system-toggle-badge" class="toggle-badge" hidden></span></button>
   <aside id="system-column" class="activity-inspector" aria-label="Activity">
     <div id="system-column-resize" title="Drag to resize"></div>
     <div id="system-column-header" class="activity-inspector-header">
@@ -148,6 +187,10 @@
       <button id="system-column-clear" type="button" title="Clear from view (does not delete on server)">Clear</button>
     </div>
     <div class="activity-inspector-body">
+      <details class="activity-section" id="activity-alerts" open hidden>
+        <summary>Alerts <span id="activity-alerts-count" class="activity-count">0</span></summary>
+        <div id="alerts-panel"></div>
+      </details>
       <details class="activity-section" id="activity-logs" open>
         <summary>Logs <span id="activity-log-count" class="activity-count">0</span></summary>
         <div id="system-column-body" role="log" aria-live="polite"></div>
@@ -187,6 +230,10 @@
             </div>
           </div>
         </div>
+      </details>
+      <details class="activity-section" id="activity-reviews">
+        <summary>Reviews</summary>
+        <div id="reviewer-metrics-panel"></div>
       </details>
     </div>
   </aside>
@@ -380,12 +427,12 @@
        renders its own validation cards and posts skipCanary:false). -->
 
   <!-- Task detail overlay -->
-  <div id="task-detail-overlay" role="dialog" aria-modal="true" aria-label="Task details">
+  <div id="task-detail-overlay" role="dialog" aria-modal="true" aria-labelledby="td-title">
     <div id="task-detail-panel"></div>
   </div>
 
   <!-- Campaign detail overlay -->
-  <div id="campaign-detail-overlay" role="dialog" aria-modal="true" aria-label="Campaign details">
+  <div id="campaign-detail-overlay" role="dialog" aria-modal="true" aria-labelledby="cd-title">
     <div id="campaign-detail-panel"></div>
   </div>
 
@@ -621,23 +668,43 @@
   <div class="modal-overlay" id="modal-settings" role="dialog" aria-modal="true" aria-label="Synapse Settings">
     <div id="settings-panel" class="synapse-dialog">
       <div class="settings-header synapse-dialog-header">
+        <button id="settings-back-btn" class="settings-back" type="button" hidden>‹ Settings</button>
         <h2>Settings</h2>
         <button class="pace-save-btn" id="settings-logout-btn" title="Sign out" style="margin-right:8px">Sign out</button>
         <button class="settings-close" id="settings-close-btn" title="Close" aria-label="Close settings">&times;</button>
       </div>
-      <div class="settings-tabs">
-        <button class="settings-tab active" data-tab="projects">Projects</button>
-        <button class="settings-tab" data-tab="providers">Providers &amp; Quotas</button>
-        <button class="settings-tab" data-tab="chat">Chat &amp; Performance</button>
-        <button class="settings-tab" data-tab="pacing">Pacing</button>
-        <button class="settings-tab" data-tab="routing">Routing</button>
-        <button class="settings-tab" data-tab="circuitbreaker">Breaker</button>
-        <button class="settings-tab" data-tab="tasks">Tasks</button>
-        <button class="settings-tab" data-tab="escalation">Escalation</button>
-        <button class="settings-tab" data-tab="timezone">Time</button>
-        <button class="settings-tab" data-tab="apikeys">API Keys</button>
-        <button class="settings-tab" data-tab="access">Access Control</button>
-      </div>
+      <!-- Two-level nav: search + four groups. data-tab values are unchanged;
+           only labels, grouping, order and keywords are new. -->
+      <nav class="settings-nav" aria-label="Settings sections">
+        <input id="settings-search" type="search" placeholder="Find a setting…" aria-label="Find a setting" autocomplete="off">
+        <div class="settings-tabs">
+          <div class="settings-nav-group">
+            <h3>Workspace</h3>
+            <button type="button" class="settings-tab active" data-tab="projects" data-keywords="project repo repository git github vision review allocation mode folder layout">Projects &amp; Repos</button>
+            <button type="button" class="settings-tab" data-tab="tasks" data-keywords="task queue retry concurrency limits">Tasks</button>
+          </div>
+          <div class="settings-nav-group">
+            <h3>Orchestration</h3>
+            <button type="button" class="settings-tab" data-tab="routing" data-keywords="routing model provider priority fallback local-first rank">Routing</button>
+            <button type="button" class="settings-tab" data-tab="pacing" data-keywords="pacing rate limit budget tokens per minute bucket">Pacing</button>
+            <button type="button" class="settings-tab" data-tab="circuitbreaker" data-keywords="breaker circuit threshold cooldown trip">Circuit Breaker</button>
+            <button type="button" class="settings-tab" data-tab="escalation" data-keywords="escalation tier L1 L2 L3 consult">Escalation</button>
+          </div>
+          <div class="settings-nav-group">
+            <h3>Connections &amp; security</h3>
+            <button type="button" class="settings-tab" data-tab="providers" data-keywords="provider quota harness connection status">Providers &amp; Quotas</button>
+            <button type="button" class="settings-tab" data-tab="apikeys" data-keywords="api key token scoped credential revoke">API Keys</button>
+            <button type="button" class="settings-tab" data-tab="access" data-keywords="access user role admin operator viewer password permissions">Access Control</button>
+          </div>
+          <div class="settings-nav-group">
+            <h3>Preferences</h3>
+            <button type="button" class="settings-tab" data-tab="chat" data-keywords="chat performance timeout streaming history">Chat &amp; Performance</button>
+            <button type="button" class="settings-tab" data-tab="timezone" data-keywords="time zone timezone tz utc clock">Time Zone</button>
+          </div>
+        </div>
+        <p id="settings-search-empty" class="settings-search-empty" hidden></p>
+      </nav>
+      <p id="settings-panel-desc" class="settings-panel-desc"></p>
       <div class="settings-body synapse-dialog-body" id="settings-body">
         <div id="settings-panel-projects" class="settings-tab-panel"></div>
         <div id="settings-panel-providers" class="settings-tab-panel" style="display:none"></div>

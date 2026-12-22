@@ -693,3 +693,40 @@ export function observePromptContext(store, info) {
     });
   } catch { /* occupancy must not block the prompt */ }
 }
+
+/**
+ * Record the prompt a live dispatch actually sent, including chat-protocol
+ * turns that pass a prebuilt prompt and never call formatContext.
+ * messageDelta is the new messages this observation adds; token parts replace
+ * the current occupancy snapshot. Project id is stored so scoped reads stay isolated.
+ */
+export function recordDispatchOccupancy(store, info = {}) {
+  if (!store || typeof store.observe !== 'function' || !info?.agentId) return null;
+  const prompt = typeof info.prompt === 'string' ? info.prompt : '';
+  const reply = typeof info.assistantText === 'string' ? info.assistantText : '';
+  const inputTokens = Number.isFinite(info.inputTokens) && info.inputTokens > 0 ? Math.round(info.inputTokens) : null;
+  const outputTokens = Number.isFinite(info.outputTokens) && info.outputTokens > 0 ? Math.round(info.outputTokens) : null;
+  const hasBody = prompt.length > 0 || reply.length > 0 || inputTokens != null || outputTokens != null;
+  if (!hasBody) return null;
+  const messageCount = Number.isFinite(info.messageDelta)
+    ? Math.max(0, Math.round(info.messageDelta))
+    : (prompt || inputTokens != null ? 1 : 0) + (reply || outputTokens != null ? 1 : 0);
+  try {
+    return store.observe({
+      id: String(info.agentId),
+      projectId: info.projectId || null,
+      parentId: info.parentId || null,
+      label: info.label || String(info.agentId),
+      kind: info.parentId ? 'subagent' : 'agent',
+      status: info.status || undefined,
+      maxTokens: info.maxTokens,
+      messageCount,
+      parts: {
+        userMessages: inputTokens ?? prompt,
+        assistantMessages: outputTokens ?? reply,
+      },
+    });
+  } catch {
+    return null;
+  }
+}

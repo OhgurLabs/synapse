@@ -35,6 +35,7 @@ import {
   mapToolInvocationErrorEvent,
   mapToolInvocationEvent,
   mapNativeToolInvocationEvent,
+  mapContextChannelUsedEvent,
 } from './timeline-event-mappers.js';
 import { validateDispatchWindow } from './dispatch-window-validator.js';
 import { createCorrelationMetrics, FAILURE_REASONS } from './correlation-metrics.js';
@@ -94,6 +95,7 @@ const TYPE_ALIASES = new Map([
   ['native_tool_invocation', EVENT_TYPES.NATIVE_TOOL_INVOCATION],
   ['native:tool_invocation', EVENT_TYPES.NATIVE_TOOL_INVOCATION],
   ['tool_invocation', EVENT_TYPES.TOOL_INVOCATION],
+  ['context:channel_used', EVENT_TYPES.CONTEXT_CHANNEL_USED],
 ]);
 
 export const TIMELINE_EVENT_TYPES = Object.freeze(Object.values(EVENT_TYPES));
@@ -221,7 +223,9 @@ export class TimelineStore {
     const summary = payload.summary
       || payload.message
       || payload.detail
-      || `${type.replace(/_/g, ' ')} event`;
+      || (type === EVENT_TYPES.CONTEXT_CHANNEL_USED
+        ? mapContextChannelUsedEvent(payload).summary
+        : `${type.replace(/_/g, ' ')} event`);
 
     const data = payload && typeof payload === 'object' && !Array.isArray(payload)
       ? { ...payload }
@@ -495,6 +499,10 @@ export class TimelineStore {
 
   ingestNativeToolInvocation(record) {
     return this.ingestEvent(mapNativeToolInvocationEvent(record));
+  }
+
+  ingestContextChannelUsed(record) {
+    return this.ingestEvent(mapContextChannelUsedEvent(record));
   }
 
   ingestToolInvocation(record) {
@@ -803,6 +811,20 @@ export function bindTimelineIngest({ events, timelineStore, sqliteTimelineStore 
     unsubscribers.push(events.on('native_tool_invocation', (payload) => {
       timelineStore.ingestNativeToolInvocation(payload);
     }));
+
+    // Context channel observability. The three publishers (context.js
+    // formatContext, lifecycle.js post-dispatch, mcp-server.js vault tool
+    // call) already ingest the in-memory event directly and then emit this
+    // bus event (lifecycle.js via publishContextChannelUsed); the binding
+    // only adds persistence, so nothing is ingested twice. Replays:
+    // sqliteTimelineStore.query({ type: 'context_channel_used' }).
+    if (sqliteTimelineStore && typeof sqliteTimelineStore.appendContextChannelUsed === 'function') {
+      unsubscribers.push(events.on('context:channel_used', (payload) => {
+        try { sqliteTimelineStore.appendContextChannelUsed(payload); } catch (err) {
+          log.warn('Failed to persist context_channel_used event', { error: err.message, channel: payload?.channel ?? null });
+        }
+      }));
+    }
 
     // MCP Tool Invocation events.
     //

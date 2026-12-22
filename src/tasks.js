@@ -27,6 +27,33 @@ import { policyWithDefaults, tierForAgent } from './orchestrator/escalation-poli
 
 const log = createLogger('tasks');
 
+const NORMAL_RETRY_LIMIT = 3;
+const VERBATIM_RETRY_LIMIT = 1;
+const RETRY_BASE_BACKOFF_MS = 1000;
+const RETRY_MAX_BACKOFF_MS = 30000;
+
+/**
+ * Shared retry budget for execution failures and owned timeouts.
+ * Normal limit 3, verbatim limit 1. Exhausted is distinct from a stale fence.
+ */
+export function boundedRetryDecision(st, nowMs = Date.now()) {
+  const maxRetries = st?.meta?.verbatim === true ? VERBATIM_RETRY_LIMIT : NORMAL_RETRY_LIMIT;
+  const attempts = (st?.retryAttempts || 0) + 1;
+  if (attempts > maxRetries) {
+    return { outcome: 'exhausted', maxRetries, attempts: st?.retryAttempts || 0 };
+  }
+  const backoffMs = computeBackoffWithJitter(attempts - 1, RETRY_BASE_BACKOFF_MS, RETRY_MAX_BACKOFF_MS);
+  const lastRetryAt = new Date(nowMs).toISOString();
+  return {
+    outcome: 'retry',
+    maxRetries,
+    attempts,
+    backoffMs,
+    lastRetryAt,
+    nextRetryAt: new Date(nowMs + backoffMs).toISOString(),
+  };
+}
+
 const MAX_CAS_RETRIES = 3;
 const SUBTASK_COOLDOWN_MS = 300000; // 5 minute cooldown for failed agents
 const SCHEMA_VERSION = '1';
@@ -97,6 +124,12 @@ function validateTaskIntegrity(task) {
       delete st.claimedUntil;
     }
   }
+}
+
+/** A failure the operator acknowledged: bound to the failure it acknowledged (status + completion time). */
+export function isTaskDismissed(task) {
+  return Boolean(task?.dismissed) && task.dismissed.status === task.status
+    && (task.dismissed.completedAt ?? null) === (task.completedAt ?? null);
 }
 
 export const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
@@ -1400,16 +1433,55 @@ export class TaskManager {
         throw new Error(`Cannot add subtasks to terminal task (${task.status}): ${taskId}`);
       }
 
-      // Deduplicate incoming subtasks by text (case-insensitive)
+      // Deduplicate incoming subtasks by text (case-insensitive).
+      //
+      // Review-fix subtasks are the exception: they are identified by their
+      // finding (meta.reviewOf + meta.reviewFinding.findingId), not by text.
+      // Their text is `Fix <severity>: <first 150 chars of the issue>`, so two
+      // distinct findings whose issues differ only by case or after the 150th
+      // character used to collide here and the second finding was silently
+      // dropped — its fix was never created and the review gate had nothing to
+      // miss. For those rows the (review, finding) pair is the identity; a
+      // repeat of the same pair is still a duplicate.
       const seenTexts = new Set();
+      const seenFindings = new Set();
       const existingTexts = new Set(task.subtasks.map(s => s.text?.toLowerCase()));
+      const findingKey = st => (typeof st === 'object' && st?.meta?.reviewOf && st.meta.reviewFinding?.findingId)
+        ? `${st.meta.reviewOf}\u0000${st.meta.reviewFinding.findingId}`
+        : null;
+      const existingFindings = new Set(task.subtasks.map(findingKey).filter(Boolean));
       subtasks = subtasks.filter(st => {
+        const key = findingKey(st);
+        if (key) {
+          if (seenFindings.has(key) || existingFindings.has(key)) return false;
+          seenFindings.add(key);
+          return true;
+        }
         const text = (typeof st === 'string' ? st : st.text)?.toLowerCase();
         if (!text || seenTexts.has(text) || existingTexts.has(text)) return false;
         seenTexts.add(text);
         return true;
       });
       if (subtasks.length === 0) return d; // all filtered as duplicates
+
+      // Record on each rejecting review row the finding ids its fix round
+      // must contain, in the SAME write that inserts those rows. The
+      // review-verdict gate then requires a completed fix for every expected
+      // id, so a row that goes missing can never read as a finished round.
+      // Expected ids and fix rows land together or not at all.
+      const expectedByReview = new Map();
+      for (const key of seenFindings) {
+        const [reviewOf, findingId] = key.split('\u0000');
+        const review = task.subtasks.find(s => s.id === reviewOf);
+        const ids = expectedByReview.get(reviewOf)
+          || new Set(Array.isArray(review?.meta?.expectedFindingIds) ? review.meta.expectedFindingIds : []);
+        ids.add(findingId);
+        expectedByReview.set(reviewOf, ids);
+      }
+      for (const [reviewOf, ids] of expectedByReview) {
+        const review = task.subtasks.find(s => s.id === reviewOf);
+        if (review) review.meta = { ...(review.meta || {}), expectedFindingIds: [...ids] };
+      }
 
       const startId = task.subtasks.length + 1;
       for (let i = 0; i < subtasks.length; i++) {
@@ -1499,6 +1571,10 @@ export class TaskManager {
       }
       st.status = 'claimed';
       st.assignee = agentId;
+      // Append-only worker record: survives requeue, retry, escalation and terminalization
+      // so a prior worker can never return as an "independent" reviewer.
+      const history = Array.isArray(st.workerHistory) ? st.workerHistory : [];
+      if (agentId && !history.includes(agentId)) st.workerHistory = [...history, agentId];
       st.claimedUntil = new Date(Date.now() + timeoutMs).toISOString();
       // claimedAt persists via the subtask meta spillover (subtaskToRow) — stuck-cookie
       // detection and router duration metrics read it and previously always found nothing.
@@ -1706,7 +1782,8 @@ export class TaskManager {
       }
 
       const retryCount = (st.retryCount || 0) + 1;
-      if (retryCount > MAX_ESCALATIONS) { outcome = false; return d; }
+      const escalationCount = (st.escalationCount || 0) + 1;
+      if (escalationCount > MAX_ESCALATIONS) { outcome = false; return d; }
 
       const ESCALATION = ['low', 'medium', 'high'];
       const currentIdx = ESCALATION.indexOf(st.complexity || 'medium');
@@ -1731,6 +1808,7 @@ export class TaskManager {
       st.complexity = nextComplexity;
       st.failedProviders = failedProviders;
       st.retryCount = retryCount;
+      st.escalationCount = escalationCount;
       st.error = `Escalated: ${priorComplexity} → ${nextComplexity} (failed by ${failedAgentProvider}, retry ${retryCount})`;
       st.updatedAt = now;
       task.updatedAt = now;
@@ -1870,8 +1948,6 @@ export class TaskManager {
     // Same late-outcome CAS discipline as escalateSubtask (ownership + mutate
     // in one write so system requeue cannot clobber a successor claim).
     const MAX_RETRY_ATTEMPTS = 3;
-    const BASE_BACKOFF_MS = 1000;
-    const MAX_BACKOFF_MS = 30000;
 
     let outcome = false;
     let logCtx = null;
@@ -1902,14 +1978,9 @@ export class TaskManager {
         return d;
       }
 
-      const maxRetries = st.meta?.verbatim === true ? 1 : MAX_RETRY_ATTEMPTS;
-      const attempts = (st.retryAttempts || 0) + 1;
-      if (attempts > maxRetries) { outcome = false; return d; }
-
-      const backoffMs = computeBackoffWithJitter(attempts - 1, BASE_BACKOFF_MS, MAX_BACKOFF_MS);
-      const nowMs = Date.now();
-      const lastRetryAt = new Date(nowMs).toISOString();
-      const nextRetryAt = new Date(nowMs + backoffMs).toISOString();
+      const decision = boundedRetryDecision(st);
+      if (decision.outcome === 'exhausted') { outcome = false; return d; }
+      const { attempts, backoffMs, lastRetryAt, nextRetryAt } = decision;
       const ts = lastRetryAt;
 
       st.status = 'queued';
@@ -1950,6 +2021,175 @@ export class TaskManager {
 
     if (outcome === true) {
       this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId, reason: 'retrySubtask' });
+    }
+    return outcome;
+  }
+
+  /**
+   * Atomically requeue a timed-out subtask only when the persisted attempt id
+   * and fence token still match. A successor claim is left untouched.
+   * Returns true, 'exhausted' when the owned attempt was already settled
+   * (escalated or failed inside the same write), or 'stale' when ownership
+   * no longer matches. Do not call escalateSubtask or updateSubtask after
+   * 'exhausted' — the row is already settled.
+   */
+  requeueOwnedAttempt(projectId, taskId, subtaskId, spec = {}) {
+    const settled = this.settleOwnedTimeout(projectId, taskId, subtaskId, spec);
+    if (settled.outcome === 'retry') return true;
+    if (settled.outcome === 'stale') return 'stale';
+    return 'exhausted';
+  }
+
+  /**
+   * Settle retry, escalation, or terminal failure for one owned timeout
+   * inside a single versioned write. The write is a no-op unless status is
+   * executing, assignee is the agent, and attempt id plus fence still match.
+   * Returns { outcome: 'retry' | 'escalate' | 'fail' | 'stale' }.
+   * beforeTerminalWrite may replace ownership on the live row immediately
+   * before an escalate/fail mutation; the four fields are rechecked and a
+   * mismatch returns stale without applying that mutation.
+   */
+  settleOwnedTimeout(projectId, taskId, subtaskId, {
+    agentId, attemptId, fenceToken, reason, provider, beforeTerminalWrite,
+  } = {}) {
+    const owns = (st) => Boolean(st)
+      && st.status === 'executing'
+      && st.assignee === agentId
+      && st.meta?.attemptId === attemptId
+      && st.meta?.fenceToken === fenceToken;
+    let outcome = { outcome: 'stale' };
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task || TERMINAL_TASK_STATUSES.has(task.status)) {
+        outcome = { outcome: 'stale' };
+        return d;
+      }
+      const st = task.subtasks.find(s => s.id === subtaskId);
+      if (!owns(st)) {
+        log.info('Stale timeout settlement discarded — attempt fence no longer owns subtask', {
+          projectId, taskId, subtaskId, agentId, attemptId, fenceToken,
+          currentAssignee: st?.assignee ?? null,
+          currentStatus: st?.status ?? null,
+          currentAttemptId: st?.meta?.attemptId ?? null,
+          currentFenceToken: st?.meta?.fenceToken ?? null,
+        });
+        outcome = { outcome: 'stale' };
+        return d;
+      }
+      const decision = boundedRetryDecision(st);
+      const prevProviders = Array.isArray(st.failedProviders) ? st.failedProviders : [];
+      const nextFailedProviders = (provider && !prevProviders.includes(provider))
+        ? [...prevProviders, provider]
+        : prevProviders;
+      if (decision.outcome !== 'exhausted') {
+        const now = decision.lastRetryAt;
+        const retryCount = (st.retryCount || 0) + 1;
+        st.status = 'queued';
+        st.assignee = null;
+        st.claimedUntil = null;
+        st.completedAt = null;
+        delete st.claimedAt;
+        delete st.claimedBy;
+        st.meta = { ...(st.meta || {}), attemptId: null, fenceToken: null, lastTimeoutReason: reason || null };
+        st.retryAttempts = decision.attempts;
+        st.retryCount = retryCount;
+        st.failedProviders = nextFailedProviders;
+        st.lastRetryAt = decision.lastRetryAt;
+        st.nextRetryAt = decision.nextRetryAt;
+        st.backoffMs = decision.backoffMs;
+        st.error = reason || 'Timed out';
+        st.updatedAt = now;
+        task.updatedAt = now;
+        outcome = {
+          outcome: 'retry',
+          attempts: decision.attempts,
+          retryCount,
+          backoffMs: decision.backoffMs,
+          nextRetryAt: decision.nextRetryAt,
+        };
+        return d;
+      }
+      if (typeof beforeTerminalWrite === 'function') beforeTerminalWrite(st);
+      if (!owns(st)) {
+        outcome = { outcome: 'stale' };
+        return d;
+      }
+      const now = new Date().toISOString();
+      const verbatim = st.meta?.verbatim === true;
+      const retryCount = (st.retryCount || 0) + 1;
+      const escalationCount = (st.escalationCount || 0) + 1;
+      const ESCALATION = ['low', 'medium', 'high'];
+      const priorComplexity = st.complexity || 'medium';
+      const currentIdx = ESCALATION.indexOf(priorComplexity);
+      const nextComplexity = currentIdx < ESCALATION.length - 1 ? ESCALATION[currentIdx + 1] : priorComplexity;
+      if (!verbatim && escalationCount <= 3 && nextComplexity !== priorComplexity) {
+        st.status = 'queued';
+        st.assignee = null;
+        st.meta = { ...(st.meta || {}), attemptId: null, fenceToken: null, lastTimeoutReason: reason || null };
+        st.claimedUntil = null;
+        st.completedAt = null;
+        delete st.claimedAt;
+        delete st.claimedBy;
+        st.complexity = nextComplexity;
+        st.failedProviders = [];
+        st.retryCount = retryCount;
+        st.escalationCount = escalationCount;
+        st.error = `Escalated: ${priorComplexity} → ${nextComplexity} (failed by ${provider || agentId}, retry ${retryCount})`;
+        st.updatedAt = now;
+        task.updatedAt = now;
+        outcome = { outcome: 'escalate', retryCount, escalationCount, complexity: nextComplexity };
+        return d;
+      }
+      const finalError = verbatim
+        ? `${reason || 'Timed out'} — verbatim retry-once-then-flag exhausted`
+        : `${reason || 'Timed out'} — retry budget exhausted`;
+      st.status = 'failed';
+      st.completedAt = now;
+      st.error = finalError;
+      st.updatedAt = now;
+      task.updatedAt = now;
+      outcome = { outcome: 'fail', failed: true, error: finalError };
+      return d;
+    });
+    if (outcome.outcome === 'retry') {
+      this._appendEvent(projectId, {
+        action: 'subtask_retried',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: reason || 'Timed out',
+      });
+      log.info('Timed-out subtask requeued', { projectId, taskId, subtaskId, attemptId, fenceToken, reason });
+      this._renderTodoMd(projectId);
+      this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId, reason: reason || 'timeout' });
+    } else if (outcome.outcome === 'escalate') {
+      this._appendEvent(projectId, {
+        action: 'subtask_escalated',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: `Escalated after ${provider || agentId} timeout (retry ${outcome.retryCount})`,
+      });
+      log.warn('Subtask escalated', {
+        projectId, taskId, subtaskId,
+        retryCount: outcome.retryCount,
+        complexity: outcome.complexity,
+        failedProvider: provider || agentId,
+        failedRunAgent: agentId,
+      });
+      this._renderTodoMd(projectId);
+      this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId, reason: 'settleOwnedTimeout' });
+    } else if (outcome.outcome === 'fail') {
+      this._appendEvent(projectId, {
+        action: 'subtask_updated',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: 'Status → failed',
+        patch: { status: 'failed', error: outcome.error },
+      });
+      log.error('Subtask failed', { projectId, taskId, subtaskId, agent: 'system', error: outcome.error });
+      this._renderTodoMd(projectId);
     }
     return outcome;
   }
@@ -2320,6 +2560,47 @@ export class TaskManager {
       agent: 'system',
       reason: 'Resumed by user',
     });
+  }
+
+  /**
+   * Dismiss failed tasks: the operator has seen the failure. A dismissal is
+   * an acknowledgement, not a status change — the task stays `failed`, and
+   * the record binds it to that status so a task that is later requeued and
+   * fails again is a fresh, undismissed failure. Nothing is written for a
+   * task that is not `failed` or was already dismissed for its current status.
+   * @returns {{ dismissed: string[], skipped: { id: string, status: string }[] }}
+   */
+  dismissTasks(projectId, taskIds, { userId = null, reason = 'Failure acknowledged by operator' } = {}) {
+    const wanted = new Set((Array.isArray(taskIds) ? taskIds : [taskIds]).filter(Boolean));
+    const now = new Date().toISOString();
+    const dismissed = [];
+    const skipped = [];
+    this._saveWithRetry(projectId, (d) => {
+      dismissed.length = 0;
+      skipped.length = 0;
+      for (const task of d.tasks) {
+        if (!wanted.has(task.id)) continue;
+        if (task.status !== 'failed' || isTaskDismissed(task)) {
+          skipped.push({ id: task.id, status: task.status });
+          continue;
+        }
+        task.dismissed = { at: now, status: task.status, completedAt: task.completedAt ?? null, by: userId || 'system' };
+        dismissed.push(task.id);
+      }
+      return d;
+    });
+    for (const taskId of wanted) {
+      if (!dismissed.includes(taskId) && !skipped.some(s => s.id === taskId)) skipped.push({ id: taskId, status: 'missing' });
+    }
+    if (dismissed.length) {
+      this._appendEvent(projectId, {
+        action: 'tasks_dismissed',
+        taskIds: [...dismissed],
+        agent: userId || 'system',
+        reason,
+      });
+    }
+    return { dismissed, skipped };
   }
 
   /**

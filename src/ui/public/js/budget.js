@@ -182,12 +182,14 @@
     const cloud = Object.values(quotas).filter(quota => quota.metering !== 'electricity');
     if (cloud.length) {
       const remaining = cloud.flatMap(quota => quota.windows || []).map(window => window.remainingPct).filter(Number.isFinite);
-      budgetWidget.textContent = remaining.length ? Math.min(...remaining).toFixed(0) + '% quota' : 'Quota unknown';
+      budgetWidget.textContent = remaining.length ? Math.min(...remaining).toFixed(0) + '% quota' : '';
       budgetWidget.title = available + ' agents ready';
     } else if (Object.keys(quotas).length) {
       budgetWidget.textContent = 'Local';
       budgetWidget.title = available + ' agents ready';
-    } else budgetWidget.textContent = `${available} ready`;
+    } else budgetWidget.textContent = '';
+    // Readiness has one home, the roster summary. This chip only carries quota.
+    budgetWidget.hidden = !budgetWidget.textContent;
   }
 
   /**

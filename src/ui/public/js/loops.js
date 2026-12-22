@@ -18,6 +18,8 @@
   let activeView = 'projects'; // 'projects' | 'loops'
   let scopeFilter = '';        // '' = all, '__global__' = global, else projectId
   let loopsList = [];
+  let loopsLoading = false;
+  let loopsError = null;
   let projectsList = [];
   let selectedLoopId = null;
   let selectedLoopDetail = null;
@@ -26,9 +28,13 @@
   let selectedRun = null;
   let proofSummary = null;
   let runRequest = 0;
+  let refreshSeq = 0;
   let statusNotice = '';
   let stickyNotice = '';
   let scheduleDraft = null;
+  // A failed save/arm stays in render state until the next successful save or
+  // an edit — a list refresh must never wipe it (audit P1-07).
+  let pendingNotice = null;
   let runsPollTimer = null;
   const RUN_POLL_MS = 3000;
 
@@ -206,90 +212,81 @@
     return `${passed}/${anchors.length} passed${failed ? `, ${failed} failed` : ''}${indet ? `, ${indet} indet` : ''}`;
   }
 
+  // Tab/panel switching is owned by shell-nav; this module only reacts.
   function setActiveView(view) {
-    activeView = view === 'loops' ? 'loops' : 'projects';
-    const tabProjects = document.getElementById('nav-tab-projects');
-    const tabLoops = document.getElementById('nav-tab-loops');
-    const tabPrs = document.getElementById('nav-tab-prs');
-    const loopsView = document.getElementById('loops-view');
-    const prsView = document.getElementById('prs-view');
-    const projectHeader = document.getElementById('project-canvas-header');
-    const transcriptStage = document.getElementById('transcript-stage');
-    const messagesEl = document.getElementById('messages');
-    const threadBar = document.getElementById('thread-filter-bar');
-    const inputArea = document.getElementById('input-area');
+    window.SynapseShellNav?.show(view === 'loops' ? 'loops' : 'projects');
+  }
 
-    if (tabProjects) {
-      tabProjects.classList.toggle('active', activeView === 'projects');
-      tabProjects.setAttribute('aria-selected', String(activeView === 'projects'));
-    }
-    if (tabLoops) {
-      tabLoops.classList.toggle('active', activeView === 'loops');
-      tabLoops.setAttribute('aria-selected', String(activeView === 'loops'));
-    }
-    if (tabPrs) {
-      tabPrs.classList.remove('active');
-      tabPrs.setAttribute('aria-selected', 'false');
-    }
-    const tabFleet = document.getElementById('nav-tab-fleet');
-    const fleetView = document.getElementById('fleet-view');
-    if (tabFleet) {
-      tabFleet.classList.remove('active');
-      tabFleet.setAttribute('aria-selected', 'false');
-    }
-    if (fleetView) fleetView.style.display = 'none';
-    if (prsView) prsView.style.display = 'none';
-    if (window.SynapsePrs && typeof window.SynapsePrs.close === 'function') window.SynapsePrs.close();
-    if (loopsView) loopsView.style.display = activeView === 'loops' ? 'flex' : 'none';
-    if (projectHeader) projectHeader.style.display = activeView === 'loops' ? 'none' : '';
-    if (transcriptStage) transcriptStage.style.display = activeView === 'loops' ? 'none' : '';
-    if (messagesEl) messagesEl.style.display = activeView === 'loops' ? 'none' : '';
-    if (threadBar) threadBar.style.display = activeView === 'loops' ? 'none' : '';
-    if (inputArea) inputArea.style.display = activeView === 'loops' ? 'none' : '';
-
-    if (activeView === 'loops') {
-      refreshAll();
-    } else {
-      stopRunsPoll();
-    }
+  function onViewChanged(ev) {
+    activeView = ev?.detail?.view === 'loops' ? 'loops' : 'projects';
+    if (activeView === 'loops') refreshAll();
+    else stopRunsPoll();
   }
 
   async function refreshAll(opts = {}) {
     if (opts.clearNotice) clearStickyNotice();
     const preserved = stickyNotice;
     if (preserved) statusNotice = preserved;
+    // Paint the toolbar + loading shell synchronously before the first await
+    // so #loops-view never sits blank while the fetches are in flight.
+    const seq = ++refreshSeq;
+    loopsLoading = true;
+    loopsError = null;
+    render();
     try {
       const [projRes, loopsRes] = await Promise.all([
-        apiFetch('/api/projects'),
+        apiFetch('/api/projects').catch(() => null),
         apiFetch(buildLoopsQueryUrl()),
       ]);
+      // A scope change or Refresh during loading starts a newer request; the
+      // older response must not clear the shell or overwrite newer state.
+      if (seq !== refreshSeq) return;
       if (projRes && projRes.ok) {
-        const pData = await projRes.json();
-        projectsList = Array.isArray(pData) ? pData : (pData.projects || []);
+        try {
+          const pData = await projRes.json();
+          if (seq !== refreshSeq) return;
+          projectsList = Array.isArray(pData) ? pData : (pData.projects || []);
+        } catch { /* non-fatal: scope filter still works without project list */ }
       }
       if (loopsRes && loopsRes.ok) {
         const lData = await loopsRes.json();
+        if (seq !== refreshSeq) return;
         loopsList = Array.isArray(lData?.loops) ? lData.loops : [];
-      } else if (!preserved) {
-        const errText = loopsRes ? await loopsRes.text() : 'request failed';
-        statusNotice = `Failed to load loops: ${errText}`;
-      }
-      if (selectedLoopId && !loopsList.some(l => l.loopId === selectedLoopId)) {
-        selectedLoopId = loopsList[0]?.loopId || null;
-        selectedLoopDetail = null;
-      } else if (!selectedLoopId && loopsList.length > 0) {
-        selectedLoopId = loopsList[0].loopId;
-      }
-      if (selectedLoopId) {
-        await loadLoopDetail(selectedLoopId);
+        if (selectedLoopId && !loopsList.some(l => l.loopId === selectedLoopId)) {
+          selectedLoopId = loopsList[0]?.loopId || null;
+          selectedLoopDetail = null;
+        } else if (!selectedLoopId && loopsList.length > 0) {
+          selectedLoopId = loopsList[0].loopId;
+        }
+        loopsLoading = false;
+        render();
+        if (selectedLoopId) {
+          await loadLoopDetail(selectedLoopId);
+          if (seq !== refreshSeq) return;
+        } else {
+          selectedLoopDetail = null;
+        }
       } else {
+        loopsList = [];
+        selectedLoopId = null;
         selectedLoopDetail = null;
+        const errText = loopsRes ? await readApiError(loopsRes) : 'request failed';
+        if (seq !== refreshSeq) return;
+        loopsError = `Failed to load loops: ${errText}`;
       }
     } catch (err) {
-      if (!preserved) statusNotice = `Error loading loops: ${err.message}`;
+      if (seq !== refreshSeq) return;
+      loopsList = [];
+      selectedLoopId = null;
+      selectedLoopDetail = null;
+      loopsError = `Error loading loops: ${err.message}`;
+    } finally {
+      if (seq === refreshSeq) {
+        loopsLoading = false;
+        if (preserved) statusNotice = preserved;
+        render();
+      }
     }
-    if (preserved) statusNotice = preserved;
-    render();
   }
 
   function buildLoopsQueryUrl() {
@@ -520,6 +517,14 @@
   function renderDetailPane() {
     const d = selectedLoopDetail;
     if (!d) {
+      if (loopsLoading) {
+        return `<div class="loops-card loops-loading" aria-busy="true">
+          <span class="loops-skeleton-line loops-skeleton-line--title"></span>
+          <span class="loops-skeleton-line"></span>
+          <span class="loops-skeleton-line"></span>
+          <span class="loops-skeleton-line loops-skeleton-line--short"></span>
+        </div>`;
+      }
       return `<div class="loops-card"><p style="margin:0;color:var(--text-muted)">Select a Loop to inspect its frozen DAG, schedule, runs, and evidence packets.</p></div>`;
     }
 
@@ -612,13 +617,20 @@
         <pre class="loops-pre">${esc(JSON.stringify(inspectedEvidence.evidencePacket || {}, null, 2))}</pre>
       </div>` : '';
 
-    const tzShown = scheduleDraft && scheduleDraft.loopId === d.loopId
-      ? scheduleDraft.timezone
-      : (sched.timezone || manifest.schedule?.timezone || 'UTC');
+    // A rejected Save & Arm keeps the submitted schedule on screen (400s are
+    // usually one bad field); the draft is dropped once the operator edits.
+    const draft = scheduleDraft && scheduleDraft.loopId === d.loopId ? scheduleDraft.values : null;
+    const field = (draftKey, fallback) => (draft && draft[draftKey] != null ? draft[draftKey] : fallback);
+    const presetShown = draft ? draft.preset : currentPreset;
+    const tzShown = field('timezone', sched.timezone || manifest.schedule?.timezone || 'UTC');
+    const notice = pendingNotice && pendingNotice.loopId === d.loopId
+      ? `<p id="loop-notice" class="loop-notice loop-notice--error" role="alert">${esc(pendingNotice.text)}</p>`
+      : '';
 
     return `
       <div class="loops-detail">
         <div class="loops-card">
+          ${notice}
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div>
               <h3 style="margin:0">${esc(d.title || d.loopId)} <span class="loop-badge">v${esc(d.currentVersion)}</span></h3>
@@ -645,24 +657,24 @@
           <div class="loops-form-grid">
             <label>Cadence preset
               <select id="sched-preset">
-                <option value="hourly" ${currentPreset === 'hourly' ? 'selected' : ''}>Hourly</option>
-                <option value="daily-at" ${currentPreset === 'daily-at' ? 'selected' : ''}>Daily at</option>
-                <option value="weekdays-at" ${currentPreset === 'weekdays-at' ? 'selected' : ''}>Weekdays at</option>
-                <option value="weekly-at" ${currentPreset === 'weekly-at' ? 'selected' : ''}>Weekly at</option>
-                <option value="cron" ${currentPreset === 'cron' ? 'selected' : ''}>Raw cron</option>
+                <option value="hourly" ${presetShown === 'hourly' ? 'selected' : ''}>Hourly</option>
+                <option value="daily-at" ${presetShown === 'daily-at' ? 'selected' : ''}>Daily at</option>
+                <option value="weekdays-at" ${presetShown === 'weekdays-at' ? 'selected' : ''}>Weekdays at</option>
+                <option value="weekly-at" ${presetShown === 'weekly-at' ? 'selected' : ''}>Weekly at</option>
+                <option value="cron" ${presetShown === 'cron' ? 'selected' : ''}>Raw cron</option>
               </select>
             </label>
             <label>Minute (hourly)
-              <input id="sched-minute" type="number" min="0" max="59" value="${esc(schedCadence.minute ?? 0)}">
+              <input id="sched-minute" type="number" min="0" max="59" value="${esc(field('minute', schedCadence.minute ?? 0))}">
             </label>
             <label>Time HH:MM (daily/weekly)
-              <input id="sched-time" type="text" value="${esc(schedCadence.time || '09:00')}" placeholder="09:00">
+              <input id="sched-time" type="text" value="${esc(field('time', schedCadence.time || '09:00'))}" placeholder="09:00">
             </label>
             <label>Day 0-6 Sun-Sat (weekly)
-              <input id="sched-day" type="number" min="0" max="6" value="${esc(schedCadence.day ?? 1)}">
+              <input id="sched-day" type="number" min="0" max="6" value="${esc(field('day', schedCadence.day ?? 1))}">
             </label>
             <label>Raw cron (5 fields)
-              <input id="sched-cron" type="text" value="${esc(schedCadence.cron || sched.cron || '')}" placeholder="0 9 * * 1-5">
+              <input id="sched-cron" type="text" value="${esc(field('cron', schedCadence.cron || sched.cron || ''))}" placeholder="0 9 * * 1-5">
             </label>
             <label>Timezone (IANA)
               <input id="sched-tz" type="text" value="${esc(tzShown)}">
@@ -683,6 +695,7 @@
           </div>
           <div class="loops-actions">
             <button class="loops-btn loops-btn-primary" id="btn-sched-save">Save &amp; Arm Schedule</button>
+            <button class="loops-btn" id="btn-loops-tz" type="button" title="Open the instance time zone setting">Time zone…</button>
             ${sched.enabled ? `<button class="loops-btn" id="btn-sched-disarm">Disarm</button>` : ''}
             ${sched.cron ? `<span style="font-size:11px;color:var(--text-muted)">Compiled cron: <code>${esc(sched.cron)}</code> (${esc(sched.timezone || 'UTC')})</span>` : ''}
           </div>
@@ -734,9 +747,30 @@
     const form = snapshotLoopsForm();
     const sameLoop = formLoop === (selectedLoopId || '');
 
-    const listHtml = loopsList.length === 0
-      ? '<div class="loops-card"><p style="margin:0;font-size:12px;color:var(--text-muted)">No Loops published for this scope yet. Publish via <code>POST /api/loops</code> or MCP <code>loop.publish</code>.</p></div>'
-      : loopsList.map(lp => `
+    const loadingHtml = `<div class="loops-card loops-loading" data-loops-loading aria-busy="true">
+      <span class="loops-skeleton-line loops-skeleton-line--title"></span>
+      <span class="loops-skeleton-line"></span>
+      <span class="loops-skeleton-line loops-skeleton-line--short"></span>
+    </div>`;
+    const errorHtml = `<div class="loops-card loops-card--error" role="alert">
+      <strong>Failed to load loops</strong>
+      <p>${esc(loopsError || 'Loops could not be loaded.')}</p>
+      <button type="button" class="loops-btn" id="btn-loops-retry">Retry</button>
+    </div>`;
+    // The publish recipe stays available, just not in the default read.
+    const listHtml = (loopsLoading && loopsList.length === 0)
+      ? loadingHtml
+      : loopsError
+        ? errorHtml
+        : loopsList.length === 0
+          ? `<div class="loops-card loops-card--empty">
+              <strong>No loops in this scope yet</strong>
+              <p>Loops are published from the API or MCP.</p>
+              <details class="loops-card-help"><summary>How do I publish a loop?</summary>
+                <p>Publish via <code>POST /api/loops</code> or MCP <code>loop.publish</code>.</p>
+              </details>
+            </div>`
+          : loopsList.map(lp => `
           <div class="loop-list-item ${lp.loopId === selectedLoopId ? 'selected' : ''}" data-select-loop="${esc(lp.loopId)}">
             <div class="loop-list-head">
               <strong>${esc(lp.title || lp.loopId)}</strong>
@@ -779,19 +813,28 @@
     if (scopeSel) {
       scopeSel.addEventListener('change', () => {
         scopeFilter = scopeSel.value;
+        loopsList = [];
+        selectedLoopId = null;
+        selectedLoopDetail = null;
         refreshAll({ clearNotice: true });
       });
     }
     const refBtn = container.querySelector('#btn-loops-refresh');
     if (refBtn) refBtn.addEventListener('click', () => refreshAll({ clearNotice: true }));
+    const retryBtn = container.querySelector('#btn-loops-retry');
+    if (retryBtn) retryBtn.addEventListener('click', () => refreshAll({ clearNotice: true }));
     const dismissNotice = container.querySelector('#btn-dismiss-notice');
     if (dismissNotice) {
       dismissNotice.addEventListener('click', () => {
+        clearPendingNotice();
         stickyNotice = '';
         statusNotice = '';
         render();
       });
     }
+    // Editing the form retires a rejected save's notice and draft together.
+    container.addEventListener('input', clearPendingNotice);
+    container.addEventListener('change', clearPendingNotice);
 
     container.querySelectorAll('[data-select-loop]').forEach(el => {
       el.addEventListener('click', async () => {
@@ -850,12 +893,17 @@
         } else {
           cadence = { preset, time: (container.querySelector('#sched-time')?.value || '09:00').trim() };
         }
-        const payload = {
-          cadence,
+        const draftValues = {
+          preset,
+          minute: container.querySelector('#sched-minute')?.value,
+          time: container.querySelector('#sched-time')?.value,
+          day: container.querySelector('#sched-day')?.value,
+          cron: container.querySelector('#sched-cron')?.value,
           timezone: (container.querySelector('#sched-tz')?.value || 'UTC').trim(),
           overlap: container.querySelector('#sched-overlap')?.value || 'skip',
           missedRun: container.querySelector('#sched-missed')?.value || 'skip',
         };
+        const payload = { cadence, timezone: draftValues.timezone, overlap: draftValues.overlap, missedRun: draftValues.missedRun };
         const res = await apiFetch(`/api/loops/${encodeURIComponent(selectedLoopDetail.loopId)}/schedules`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -863,11 +911,16 @@
         });
         if (res && res.ok) {
           const out = await res.json();
-          scheduleDraft = null;
+          clearPendingNotice();
           setStickyNotice(`Armed schedule v${out.loopVersion} (${out.cron} ${out.timezone})`);
         } else {
-          scheduleDraft = { loopId: selectedLoopDetail.loopId, timezone: payload.timezone };
-          setStickyNotice(`Schedule update failed: ${await readApiError(res)}`);
+          // Same path for every rejection, including the 409 LOOP_ALREADY_ACTIVE.
+          scheduleDraft = { loopId: selectedLoopDetail.loopId, values: draftValues };
+          stickyNotice = statusNotice = '';
+          pendingNotice = {
+            loopId: selectedLoopDetail.loopId,
+            text: `Schedule update failed: ${await readApiError(res)} · time zone ${draftValues.timezone}`,
+          };
         }
         await refreshAll();
       });
@@ -929,6 +982,8 @@
       });
     });
 
+    // The instance time zone lives in Settings; link there instead of repeating it.
+    container.querySelector('#btn-loops-tz')?.addEventListener('click', () => window.SynapseSettings?.openTo('timezone'));
     const closeEv = container.querySelector('#btn-close-evidence');
     if (closeEv) {
       closeEv.addEventListener('click', () => {
@@ -973,11 +1028,16 @@
     setActiveView('loops');
   }
 
+  function clearPendingNotice() {
+    if (!pendingNotice && !scheduleDraft) return;
+    pendingNotice = null;
+    scheduleDraft = null;
+    document.getElementById('loop-notice')?.remove();
+  }
+
   function init() {
-    const tabProjects = document.getElementById('nav-tab-projects');
-    const tabLoops = document.getElementById('nav-tab-loops');
-    if (tabProjects) tabProjects.addEventListener('click', () => setActiveView('projects'));
-    if (tabLoops) tabLoops.addEventListener('click', () => setActiveView('loops'));
+    // Tab clicks are bound by shell-nav; this module follows the view event.
+    window.addEventListener('synapse:view-changed', onViewChanged);
 
     window.addEventListener('synapse:open-loops', (ev) => {
       openLoopsForScope(ev?.detail?.projectId || '');

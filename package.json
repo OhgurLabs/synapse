@@ -1,7 +1,7 @@
 {
   "name": "synapse",
-  "version": "0.1.0-beta.26",
-  "description": "The nervous system between AI agent ecosystems \u2014 any harness, any provider, subscription or API, local or cloud. Agent-agnostic multi-agent orchestrator.",
+  "version": "0.1.0-beta.27",
+  "description": "The nervous system between AI agent ecosystems — any harness, any provider, subscription or API, local or cloud. Agent-agnostic multi-agent orchestrator.",
   "homepage": "https://github.com/ohgurlabs/synapse#readme",
   "repository": {
     "type": "git",
@@ -27,7 +27,9 @@
     "verify:tasks": "bash scripts/verify-task-claims.sh",
     "verify:runtime-guardrails": "node scripts/runtime-guardrails.js",
     "validate:openapi": "node scripts/validate-openapi.mjs",
-    "check:openapi-completeness": "node scripts/check-openapi-completeness.mjs"
+    "check:openapi-completeness": "node scripts/check-openapi-completeness.mjs",
+    "test:gate": "node scripts/pre-push-feature-gate.mjs --mode=push",
+    "test:release": "node scripts/pre-push-feature-gate.mjs --mode=release"
   },
   "files": [
     "src",
@@ -86,7 +88,9 @@
     "scripts/kill-orphans.sh",
     "scripts/release-gate.mjs",
     "scripts/verify-loop-evidence.mjs",
-    "examples/swarm-demo"
+    "examples/swarm-demo",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml"
   ],
   "type": "module",
   "license": "Apache-2.0",

@@ -16,6 +16,7 @@ import { randomUUID } from 'crypto';
 import Database from '../persistence/sqlite-provider.js';
 import { mkdirSync, existsSync, readFileSync, renameSync } from 'fs';
 import { dirname } from 'path';
+import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
 
 const log = createLogger('anomaly-history-store');
 
@@ -268,6 +269,45 @@ export class AnomalyHistoryStore {
       severity,
       ...entry
     };
+  }
+
+  /**
+   * Remove only explicitly identified anomalies for agents absent from the
+   * registry. Scan independently of query() pagination and leave retained rows,
+   * including malformed or ambiguous data, untouched.
+   * @param {Object} agents - Current agent registry (paused agents are members)
+   * @returns {number} Number of deleted rows
+   */
+  pruneUnregisteredAgentAnomalies(agents) {
+    if (!agents) return 0;
+
+    return this.db.transaction(() => {
+      const staleIds = [];
+      const candidates = this.db.prepare(`
+        SELECT id, agentId, data FROM anomaly_history
+        WHERE agentId IS NOT NULL AND agentId != ''
+      `);
+      for (const row of candidates.iterate()) {
+        let data;
+        try {
+          data = JSON.parse(row.data);
+        } catch {
+          // Corrupt data cannot establish an anomaly condition.
+          continue;
+        }
+        if (isUnregisteredAgentAnomaly({ agentId: row.agentId, condition: data?.condition }, agents)) {
+          staleIds.push(row.id);
+        }
+      }
+
+      // Finish the scan before deleting so modifying the table cannot affect
+      // which rows the cursor visits. Retained records are never rewritten.
+      if (staleIds.length) {
+        const remove = this.db.prepare('DELETE FROM anomaly_history WHERE id = ?');
+        for (const id of staleIds) remove.run(id);
+      }
+      return staleIds.length;
+    })();
   }
 
   /**

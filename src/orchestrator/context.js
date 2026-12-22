@@ -8,7 +8,6 @@
 // Re-export context utilities so consumers can import from either location
 export { parseMentions, parseDirectedSegments, escapeRegExp } from '../context.js';
 import { createLogger } from '../logger.js';
-import { observePromptContext } from '../fleet-context.js';
 
 const log = createLogger('context');
 
@@ -29,7 +28,7 @@ const log = createLogger('context');
  * @param {Object}  deps.agentMemoryStore - AgentMemoryStore instance for retrieving agent memories
  */
 export function createContextSystem(deps) {
-  const { getAgents, stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused, config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore = null, eventBus = null, fleetContext = null } = deps;
+  const { getAgents, stateManager, agendaManager, getVectorStore, ragSearch, embedIsPaused, config, timeSince, PROJECT_DIR, toolDistributionService, agentMemoryStore, timelineStore = null, eventBus = null } = deps;
 
   function agentSystemPrompt(forAgent, projectId, channelId, threadLabel = null, routingSuffix = '', chatOnly = false) {
     const agents = getAgents();
@@ -291,19 +290,7 @@ export function createContextSystem(deps) {
       }
     }
 
-    const joined = lines.join('\n');
-    const agentRecord = getAgents()?.[String(forAgent || '').toLowerCase()];
-    observePromptContext(fleetContext, {
-      agentId: forAgent,
-      projectId,
-      parentId: agentRecord?.parentId || null,
-      label: agentRecord?.name || forAgent,
-      status: agentRecord?._status || null,
-      systemText,
-      userText: directedSegment || userMessage || '',
-      joined,
-    });
-    return joined;
+    return lines.join('\n');
   }
 
   // Lightweight prompt for follow-up rounds — just new messages since last round
