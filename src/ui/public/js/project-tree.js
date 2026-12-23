@@ -83,6 +83,34 @@ export function projectState(project) {
   return projectRuntime(project.id)?.lifecycle?.state ?? (project.retired ? 'abandoned' : 'active');
 }
 
+export function isTreeNodeExpanded(key, defaultOpen = false) {
+  return disclosure[key] ?? defaultOpen;
+}
+
+export function isProjectExpandedInTree(project, activeId) {
+  if (!project?.id) return false;
+  const projectKey = 'project:' + project.id;
+  const focusedEntry = focusStack.length ? focusStack[focusStack.length - 1] : null;
+  if (focusedEntry && (focusedEntry.key === projectKey || focusedEntry.project?.key === projectKey)) {
+    return true;
+  }
+  const state = projectState(project);
+  if (state !== 'active' && !isTreeNodeExpanded('state:' + state, false)) return false;
+  if (!isTreeNodeExpanded(projectKey, project.id === activeId && state === 'active')) return false;
+  // Folder groups only render active projects; non-active projects render
+  // directly under state:<state> even if layout.placements kept a groupId.
+  if (state === 'active' && layout.revision) {
+    const { parentByNode } = getIndexes();
+    let parent = parentByNode.get(projectKey);
+    while (parent) {
+      const groupKey = 'group:' + parent;
+      if (!isTreeNodeExpanded(groupKey, false)) return false;
+      parent = parentByNode.get(groupKey);
+    }
+  }
+  return true;
+}
+
 export function setProjectTreePrincipal(id) {
   const nextPrincipal = id || 'default';
   if (principal === nextPrincipal) return;

@@ -25,7 +25,7 @@
 //   Threading:   SYNAPSE_JACCARD_THRESHOLD, SYNAPSE_MIN_TOKEN_LENGTH, SYNAPSE_THREAD_LABEL_MAX,
 //                 SYNAPSE_THREAD_LABEL_OVERFLOW, SYNAPSE_DYNAMIC_KEYWORDS_CAP
 //   Tasks:       SYNAPSE_TASK_HEARTBEAT_MS, SYNAPSE_HEARTBEAT_STALL_MS, SYNAPSE_TASK_MAX_REQUEUES, SYNAPSE_TASK_PLANNING_MAX_TURNS,
-//                 SYNAPSE_TASK_PLANNING_TIMEOUT_MS, SYNAPSE_TASK_EXEC_MAX_TURNS,
+//                 SYNAPSE_TASK_PLANNING_TIMEOUT_MS, SYNAPSE_TASK_PLANNING_THINKING, SYNAPSE_TASK_EXEC_MAX_TURNS,
 //                 SYNAPSE_TASK_TIMEOUT_CLAUDE_MS, SYNAPSE_TASK_TIMEOUT_CODEX_MS,
 //                 SYNAPSE_TASK_TIMEOUT_GEMINI_MS, SYNAPSE_TASK_TIMEOUT_OLLAMA_MS,
 //                 SYNAPSE_AUDIT_INTERVAL, SYNAPSE_AUDIT_ON_FAILURE,
@@ -421,6 +421,7 @@ const config = Object.freeze({
   rateLimit: Object.freeze({
     enabled: envBool('SYNAPSE_RATE_LIMIT', true),
     maxRequests: envInt('SYNAPSE_RATE_LIMIT_MAX', 120, 1, 10000),  // per window
+    readMaxRequests: envInt('SYNAPSE_READ_RATE_LIMIT_MAX', 600, 1, 50000),
     loginMaxRequests: envInt('SYNAPSE_LOGIN_RATE_LIMIT_MAX', 10, 1, 1000),
     windowMs: envInt('SYNAPSE_RATE_LIMIT_WINDOW_MS', 60000, 1000, 3600000),  // 1 min default
     // Forwarded addresses are trusted only when the immediate peer is listed.
@@ -635,7 +636,11 @@ const config = Object.freeze({
     })),
     // Autonomous task execution — agents need room to work
     planningMaxTurns:    envInt('SYNAPSE_TASK_PLANNING_MAX_TURNS', 30),
-    planningTimeoutMs:   envInt('SYNAPSE_TASK_PLANNING_TIMEOUT_MS', 600000),  // 10 min (architect explores code before planning)
+    // 8 min wall for JSON decomposition. A local xhigh planner previously held
+    // a slot for 16-19m and starved the other 50% project. Env still overrides.
+    planningTimeoutMs:   envInt('SYNAPSE_TASK_PLANNING_TIMEOUT_MS', 480000),
+    // Never inherit harness thinking (xhigh's 60m local budget) for planning.
+    planningThinking:    envStr('SYNAPSE_TASK_PLANNING_THINKING', 'low'),
     executionMaxTurns:   envInt('SYNAPSE_TASK_EXEC_MAX_TURNS', 50),           // 50 turns per subtask
     auditMaxTurns:       envInt('SYNAPSE_TASK_AUDIT_MAX_TURNS', 40),          // 40 turns for post-task audit review
     // Verbatim one-shot dispatches (A/B parity mode): the outside one-shot
@@ -644,15 +649,37 @@ const config = Object.freeze({
     // dispatch also passes this as the sandbox per-process lifetime so the
     // 45-min reaper default doesn't kill a long build mid-run.
     oneshotTimeoutMs:    envInt('SYNAPSE_ONESHOT_TIMEOUT_MS', 86400000),
-    executionTimeouts: Object.freeze(withLocalAliases({
-      claude:      envInt('SYNAPSE_TASK_TIMEOUT_CLAUDE_MS', 600000),       // 10 min
-      codex:       envInt('SYNAPSE_TASK_TIMEOUT_CODEX_MS', 600000),        // 10 min
-      gemini:      envInt('SYNAPSE_TASK_TIMEOUT_GEMINI_MS', 1800000),      // 30 min (capacity/long-context planner/research runs)
-      antigravity: envInt('SYNAPSE_TASK_TIMEOUT_ANTIGRAVITY_MS', 900000),  // 15 min (Argon/Opus/Flash via Antigravity)
-      grok:        envInt('SYNAPSE_TASK_TIMEOUT_GROK_MS', 600000),         // 10 min
-      glm:         envInt('SYNAPSE_TASK_TIMEOUT_GLM_MS',   600000),        // 10 min
-      ollama:      envInt('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS', 2400000),      // 40 min (local qwen via opencode/llama.cpp)
-    })),
+    inactivityTimeoutMs:      envInt('SYNAPSE_TASK_INACTIVITY_TIMEOUT_MS', 900000, 1000, 86400000),
+    localInactivityTimeoutMs: envInt('SYNAPSE_TASK_LOCAL_INACTIVITY_TIMEOUT_MS', 1500000, 1000, 86400000),
+    hardCeilingMs:            envInt('SYNAPSE_TASK_HARD_CEILING_MS', 3600000, 1000, 86400000),
+    hardCeilingConfigured:    envIntOverride('SYNAPSE_TASK_HARD_CEILING_MS', 1000, 86400000) !== undefined,
+    globalExecutionTimeoutMs: envIntOverride('SYNAPSE_TASK_TIMEOUT_MS', 1000, 86400000) ?? null,
+    explicitExecutionTimeouts: Object.freeze(withLocalAliases((() => {
+      const g = envIntOverride('SYNAPSE_TASK_TIMEOUT_MS', 1000, 86400000) !== undefined;
+      const has = (k) => g || envIntOverride(k, 1000, 86400000) !== undefined;
+      return {
+        claude: has('SYNAPSE_TASK_TIMEOUT_CLAUDE_MS'),
+        codex: has('SYNAPSE_TASK_TIMEOUT_CODEX_MS'),
+        gemini: has('SYNAPSE_TASK_TIMEOUT_GEMINI_MS'),
+        antigravity: has('SYNAPSE_TASK_TIMEOUT_ANTIGRAVITY_MS'),
+        grok: has('SYNAPSE_TASK_TIMEOUT_GROK_MS'),
+        glm: has('SYNAPSE_TASK_TIMEOUT_GLM_MS'),
+        ollama: has('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS'),
+      };
+    })())),
+    executionTimeouts: Object.freeze(withLocalAliases((() => {
+      const globalTimeout = envIntOverride('SYNAPSE_TASK_TIMEOUT_MS', 1000, 86400000);
+      const resolveTimeout = (key, fallback) => envIntOverride(key, 1000, 86400000) ?? globalTimeout ?? fallback;
+      return {
+        claude:      resolveTimeout('SYNAPSE_TASK_TIMEOUT_CLAUDE_MS', 600000),
+        codex:       resolveTimeout('SYNAPSE_TASK_TIMEOUT_CODEX_MS', 600000),
+        gemini:      resolveTimeout('SYNAPSE_TASK_TIMEOUT_GEMINI_MS', 1800000),
+        antigravity: resolveTimeout('SYNAPSE_TASK_TIMEOUT_ANTIGRAVITY_MS', 900000),
+        grok:        resolveTimeout('SYNAPSE_TASK_TIMEOUT_GROK_MS', 600000),
+        glm:         resolveTimeout('SYNAPSE_TASK_TIMEOUT_GLM_MS', 600000),
+        ollama:      resolveTimeout('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS', 2400000),
+      };
+    })())),
     // Audit: periodically dispatch a reviewer to check completed work
     audit: Object.freeze({
       interval:    envInt('SYNAPSE_AUDIT_INTERVAL', 1, 1, 100),    // audit every task (was 3 — too lax for unattended)
@@ -895,7 +922,10 @@ const config = Object.freeze({
     maxOutputBytes:        envInt('SYNAPSE_SANDBOX_MAX_OUTPUT', 10 * 1024 * 1024),  // 10MB default
     maxConcurrentProcesses: envInt('SYNAPSE_SANDBOX_MAX_PROCS', 20),        // pull model: all non-gov agents can run concurrently (15 non-gov + headroom)
     envFilter:             process.env.SYNAPSE_SANDBOX_ENV_FILTER !== 'false',  // strip sensitive env vars
-    maxProcessLifetimeMs:  envInt('SYNAPSE_SANDBOX_MAX_LIFETIME_MS', 2700000),   // 45 min — must exceed longest execution timeout (ollama 40 min)
+    maxProcessLifetimeMs:  Math.max(
+      envInt('SYNAPSE_SANDBOX_MAX_LIFETIME_MS', 4200000),
+      envInt('SYNAPSE_TASK_HARD_CEILING_MS', 3600000, 1000, 86400000) + 300000
+    ),
     // Per-provider concurrency caps
     // ENV override: SYNAPSE_SANDBOX_MAX_PER_PROVIDER_OLLAMA=2
     maxPerProvider: Object.freeze(withLocalAliases({

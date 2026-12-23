@@ -3,7 +3,7 @@
 // Supports running multiple campaigns in parallel across different projects and monitoring state leakage
 
 import { strict as assert } from 'assert';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { StateManager } from '../../src/state.js';
@@ -161,6 +161,145 @@ function createTestMilestone(projectEnv, campaignId, milestoneConfig = {}) {
  * @param {Object} options - Execution options
  * @returns {Promise<Object>} Execution results with isolation report
  */
+
+/**
+ * Write a file to a project's workspace directory
+ * @param {string} projectDir - The project workspace directory
+ * @param {string} filename - The file name to write
+ * @param {Object} data - The JSON data to write
+ */
+function writeProjectFile(projectDir, filename, data) {
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, filename), JSON.stringify(data, null, 2), 'utf8');
+}
+
+
+/**
+ * Concurrent campaign runner that includes file operations
+ */
+async function runConcurrentCampaignsWithFileOps(projectEnvs, campaignSpecs, options = {}) {
+  const { durationMs = 10000, monitorIntervalMs = 1000 } = options;
+  const results = {
+    campaigns: new Map(),
+    writtenFiles: [],
+    startTime: Date.now(),
+    endTime: null,
+    isolationViolations: [],
+    completed: false,
+  };
+
+  const promises = [];
+
+  for (const spec of campaignSpecs) {
+    const { projectId, campaignConfig, milestones, fileWrite } = spec;
+    const env = projectEnvs.get(projectId);
+    if (!env) throw new Error(`Project environment not found: ${projectId}`);
+
+    const campaignPromise = (async () => {
+      await env.isolationMonitor.startMonitoring();
+      try {
+        const campaign = createTestCampaign(env, campaignConfig);
+        results.campaigns.set(campaign.id, { campaignId: campaign.id, projectId, status: 'created', milestones: [] });
+        if (milestones) {
+          for (const msConfig of milestones) {
+            const milestone = createTestMilestone(env, campaign.id, msConfig);
+            results.campaigns.get(campaign.id).milestones.push({ milestoneId: milestone.id, status: milestone.status });
+          }
+        }
+        
+        if (fileWrite) {
+          const wsDir = env.workspaceDir || join(env.testDir, 'workspace', projectId);
+          mkdirSync(wsDir, { recursive: true });
+          const fname = fileWrite.filename;
+          const fpath = join(wsDir, fname);
+          writeFileSync(fpath, JSON.stringify(fileWrite.data), 'utf8');
+          results.writtenFiles.push({ projectId, campaignId: campaign.id, path: fpath, workspaceDir: wsDir, expectedData: fileWrite.data });
+        }
+
+        results.campaigns.get(campaign.id).status = 'completed';
+        return campaign;
+      } catch (err) {
+        results.campaigns.forEach(c => { if (c.projectId === projectId) { c.status = 'failed'; c.error = err.message; } });
+        throw err;
+      } finally {
+        const violations = await env.isolationMonitor.stopMonitoring();
+        if (violations.length > 0) results.isolationViolations.push({ projectId, violations, timestamp: new Date().toISOString() });
+      }
+    })();
+    promises.push(campaignPromise);
+  }
+
+  const monitoringPromise = (async () => {
+    const startTime = Date.now();
+    while (Date.now() - startTime < durationMs) {
+      await new Promise(r => setTimeout(r, monitorIntervalMs));
+      for (const [projectId, env] of projectEnvs) {
+        const snapshot = env.isolationMonitor.captureSnapshot();
+        const violations = env.isolationMonitor.detectLeakage(snapshot);
+        if (violations.length > 0) results.isolationViolations.push({ projectId, violations, timestamp: new Date().toISOString() });
+      }
+    }
+  })();
+
+  await Promise.all([...promises, monitoringPromise]);
+  results.endTime = Date.now();
+  results.completed = true;
+  return results;
+}
+
+
+/**
+ * Verify files did not leak across projects
+ */
+function verifyFileIsolation(results) {
+  for (const fileRec of results.writtenFiles) {
+    const { projectId, campaignId, path, expectedData } = fileRec;
+    try {
+      const data = JSON.parse(readFileSync(path, 'utf8'));
+      if (data.projectId !== projectId) throw new Error(`File ${path} contains foreign projectId ${data.projectId}`);
+      if (data.campaignId !== campaignId) throw new Error(`File ${path} contains foreign campaignId ${data.campaignId}`);
+    } catch(err) {
+      console.error(err);
+      return false;
+    }
+  }
+  return true;
+}
+
+
+/**
+ * Verify campaign state isolation
+ */
+function verifyCampaignStateIsolation(projectEnvs, results) {
+  // validates that recorded campaigns are only visible in their owning project,
+  // foreign campaign IDs are not retrievable, persisted campaign projectIds do not reference other projects.
+  
+  for (const [projectId, env] of projectEnvs) {
+    const cm = env.campaignManager;
+    const projectCampaigns = Array.from(results.campaigns.values()).filter(c => c.projectId === projectId);
+    const foreignCampaigns = Array.from(results.campaigns.values()).filter(c => c.projectId !== projectId);
+    
+    // Check owning campaigns
+    for (const c of projectCampaigns) {
+      const stored = cm.getCampaign(projectId, c.campaignId);
+      if (!stored) {
+        console.error(`Campaign ${c.campaignId} not found in owning project ${projectId}`);
+        return false;
+      }
+    }
+    
+    // Check foreign campaigns
+    for (const c of foreignCampaigns) {
+      const leaked = cm.getCampaign(projectId, c.campaignId);
+      if (leaked) {
+        console.error(`Foreign campaign ${c.campaignId} leaked into project ${projectId}`);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 async function runConcurrentCampaigns(projectEnvs, campaignSpecs, options = {}) {
   const {
     durationMs = 60000,
@@ -596,6 +735,10 @@ async function runTests() {
 // ─── Exports for use in other test files ───────────────────────────────
 
 export {
+  writeProjectFile,
+  runConcurrentCampaignsWithFileOps,
+  verifyFileIsolation,
+  verifyCampaignStateIsolation,
   createIsolatedProjectEnv,
   createMultiProjectEnvs,
   createTestCampaign,

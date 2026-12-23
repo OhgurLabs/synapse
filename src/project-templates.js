@@ -1224,6 +1224,33 @@ function containsToken(value, token) {
   return false;
 }
 
+const PREVIEW_BIND_TAGS = new Set(['web', 'game', 'showcase']);
+
+function starterPreviewBinding(template, files) {
+  const tags = Array.isArray(template?.tags) ? template.tags : [];
+  const tagged = tags.some(tag => PREVIEW_BIND_TAGS.has(tag));
+  const html = Array.isArray(files)
+    ? files.find(file => typeof file?.path === 'string' && file.path.endsWith('.html'))
+    : null;
+  if (!tagged && !html) return null;
+  return {
+    url: null,
+    port: null,
+    entryFile: html ? html.path : 'index.html',
+    autoOpen: false,
+    autoRefreshOnCommit: true,
+    allowPopout: true,
+    viewportPresets: ['desktop', 'mobile', 'fill'],
+  };
+}
+
+function bindStarterPreview(stateManager, projectId, template, files) {
+  if (typeof stateManager?.setProjectPreview !== 'function') return;
+  const preview = starterPreviewBinding(template, files);
+  if (!preview) return;
+  stateManager.setProjectPreview(projectId, preview);
+}
+
 export class TemplateStore {
   constructor(dataDir) {
     if (typeof dataDir !== 'string' || !dataDir || dataDir.includes('\0')) {
@@ -1533,6 +1560,7 @@ export class TemplateStore {
       agents: null,
       repoConfig: { mode: 'local', branch: preview.project.defaultBranch, defaultBranch: preview.project.defaultBranch },
     });
+    bindStarterPreview(stateManager, projectId, template, files);
     if (typeof stateManager.setProjectAllocation === 'function' && preview.project.allocation !== created.allocation) {
       stateManager.setProjectAllocation(projectId, preview.project.allocation);
     }

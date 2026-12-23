@@ -542,16 +542,18 @@ function templateRoster(template, changes = {}) {
     operationIds: [defaults.operationId], workItemIds: [defaults.workItemId], targets: [defaults.target],
     agents: template.rosterSpec.roles.map((role, index) => ({ id: role, role, provider: 'provider-' + index })),
     registries: createTemplateRegistries({
-      operations: { 'capture-pr-source@1': () => {}, 'read-verified-health@1': () => {} },
+      operations: { 'capture-pr-source@1': () => {}, 'read-verified-health@1': () => {},
+        'read-health-watch@1': () => {}, 'list-stale-prs@1': () => {}, 'read-campaign-progress@1': () => {} },
     }),
     ...changes,
   };
 }
 
-test('All four frozen template packs publish with closed schemas, registered components and disarmed schedules', async () => {
+test('All seven frozen template packs publish with closed schemas, registered components and disarmed schedules', async () => {
   assert.strictEqual(listLoopTemplates(), LOOP_TEMPLATES);
   assert.deepEqual(LOOP_TEMPLATES.map(({ id }) => id), ['multi-model-pr-review-council', 'model-benchmark-suite',
-    'daily-verified-ops-loop', 'hardened-feature-pipeline']);
+    'daily-verified-ops-loop', 'hardened-feature-pipeline', 'health-watch', 'stale-pr-nudge',
+    'campaign-progress-digest']);
   assert.equal(getLoopTemplate('daily-verified-ops-loop', '9.0.0'), null);
   const idempotencyStore = createMemoryTemplateIdempotencyStore();
   for (const template of listLoopTemplates()) {
@@ -582,9 +584,19 @@ test('All four frozen template packs publish with closed schemas, registered com
       assert.ok(roleSpec.registries.anchors[anchor.runnerId].runnerPath.endsWith('loop-templates.js'));
       assert.equal(anchor.implementationDigest, roleSpec.registries.anchors[anchor.runnerId].digest);
     }
+    if (['health-watch', 'stale-pr-nudge', 'campaign-progress-digest'].includes(template.id)) {
+      assert.ok(result.loop.manifest.schedule);
+    }
     if (result.loop.manifest.schedule) {
       assert.equal(result.loop.manifest.schedule.overlap, 'skip');
       assert.equal(result.loop.manifest.schedule.missedRun, 'skip');
+    }
+    if (template.defaults.operationId !== undefined) {
+      const unregistered = await instantiateLoopFromTemplate({ templateId: template.id, projectId: PROJECT,
+        name: template.title, requestId: template.id + '-unregistered',
+        params: { ...template.defaults, operationId: 'unregistered' }, rosterSpec: roleSpec, idempotencyStore,
+        publishLoop: (input) => input });
+      assert.equal(unregistered.code, 'TEMPLATE_SCOPE_INVALID');
     }
   }
 });
@@ -668,6 +680,27 @@ test('Template reducers and Anchors exercise deterministic fixtures and bind bot
   artifacts.set('health', JSON.stringify(health.response));
   assert.deepEqual(JSON.parse(reducers[healthReducer.transformId].execute({ node: healthReducer,
     inputs: [{ nodeId: 'read-health', outputs: [{ sha256: 'health' }] }] })[0].content), health.response);
+  const staleReducer = getLoopTemplate('stale-pr-nudge').manifest.nodes.find((entry) => entry.kind === 'reduce');
+  artifacts.set('stale-prs', JSON.stringify({ observedAt, prs: [{ prId: 'pr-b', ageHours: 48 }, { prId: 'pr-a', ageHours: 24 }] }));
+  const staleNudge = JSON.parse(reducers[staleReducer.transformId].execute({ node: staleReducer,
+    inputs: [{ nodeId: 'list-stale-prs', outputs: [{ sha256: 'stale-prs' }] }] })[0].content);
+  assert.deepEqual(staleNudge.prs.map(({ prId }) => prId), ['pr-a', 'pr-b']);
+  const staleInput = { list: { observedAt, prs: staleNudge.prs }, nudge: staleNudge,
+    nowMs: Date.parse(observedAt) + 1, maxAgeMs: 20, limit: 2 };
+  assert.ok(evaluateTemplateAnchor('verify-stale-pr-nudge@1', staleInput).assertions.every(({ passed }) => passed));
+  assert.equal(evaluateTemplateAnchor('verify-stale-pr-nudge@1', { ...staleInput, limit: 1 }).assertions[0].passed, false);
+  const digestReducer = getLoopTemplate('campaign-progress-digest').manifest.nodes.find((entry) => entry.kind === 'reduce');
+  artifacts.set('progress', JSON.stringify({ observedAt, campaigns: [
+    { campaignId: 'camp-b', status: 'active', doneTasks: 1, totalTasks: 2 },
+    { campaignId: 'camp-a', status: 'paused', doneTasks: 0, totalTasks: 1 }] }));
+  const digest = JSON.parse(reducers[digestReducer.transformId].execute({ node: digestReducer,
+    inputs: [{ nodeId: 'read-campaign-progress', outputs: [{ sha256: 'progress' }] }] })[0].content);
+  assert.deepEqual(digest.campaigns.map(({ campaignId }) => campaignId), ['camp-a', 'camp-b']);
+  const digestInput = { progress: { observedAt, campaigns: digest.campaigns }, digest,
+    nowMs: Date.parse(observedAt) + 1, maxAgeMs: 20 };
+  assert.ok(evaluateTemplateAnchor('verify-campaign-digest@1', digestInput).assertions.every(({ passed }) => passed));
+  assert.equal(evaluateTemplateAnchor('verify-campaign-digest@1', { ...digestInput, nowMs: Date.parse(observedAt) + 21 })
+    .assertions[0].passed, false);
   for (const runnerId of ['verify-pr-source@1', 'verify-integrated-source@1']) {
     const verifySubject = (sha) => sha === HEAD_A;
     assert.ok(evaluateTemplateAnchor(runnerId, { expectedSha: HEAD_A, subjectSha: HEAD_A }, { verifySubject })
@@ -1084,6 +1117,8 @@ test('Release gate scans actual npm tar members even when the dry-run manifest h
 import http from 'node:http';
 import { createHandleApi } from './api.js';
 import { StateManager } from '../state.js';
+import { CampaignManager } from '../campaigns.js';
+import { createMetaAutonomyOperations } from '../templates/meta-autonomy-operations.js';
 import { createPrStore } from '../pr-store.js';
 import { createLoopStore, canonicalJson } from '../loop-store.js';
 import { exportEvidencePacket, verifyEvidencePacketSnapshot, computeAnchorSetSha256 } from '../loop-evidence.js';
@@ -1529,7 +1564,7 @@ test('curated-template-packs', async (t) => {
     headers: { authorization: 'Bearer tok-op' },
   });
   assert.equal(list.status, 200);
-  assert.equal(list.json.templates.length, 4);
+  assert.equal(list.json.templates.length, 7);
 
   const viewerDenied = await sendRawHttp(srv.baseUrl, 'POST', '/api/loops/from-template', {
     headers: { authorization: 'Bearer tok-viewer', 'content-type': 'application/json' },
@@ -1909,13 +1944,13 @@ test('R2-3 (P1 #3 + Golden F-1): Production buildActiveProofForPr publishes clea
   assert.equal(gh.settings.statuses.length, 1);
 });
 
-test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publishes all 4 packs with real LoopService and durable replay', async (t) => {
+test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publishes all 7 packs with real LoopService and durable replay', async (t) => {
   const dir = await scratch(t);
   const sm = new StateManager(dir);
   sm.createProject(PROJECT, { displayName: 'Project One' });
   sm.createProject('child-a', { displayName: 'Child A' });
   sm.createProject('child-b', { displayName: 'Child B' });
-  Object.assign(sm.getProject(PROJECT), { benchmarkSuites: ['suite-1'], verifiedOperations: ['service-health'], targets: ['default'], subProjects: ['child-a', 'child-b'] });
+  Object.assign(sm.getProject(PROJECT), { benchmarkSuites: ['suite-1'], verifiedOperations: ['service-health', 'health-watch', 'stale-prs', 'campaign-progress'], targets: ['default'], subProjects: ['child-a', 'child-b'] });
   Object.assign(sm.getProject('child-a'), { parentProjectId: PROJECT });
   Object.assign(sm.getProject('child-b'), { parentProjectId: PROJECT });
   const prStore = createPrStore(join(dir, '.synapse'));
@@ -1923,12 +1958,18 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
   const taskManager = new TaskManager(sm);
   const task = taskManager.createTask(PROJECT, 'general', { title: 'Feature work item' });
   const loopStore = createLoopStore(join(dir, '.synapse'));
+  const campaignManager = new CampaignManager(sm);
+  const liveReads = createMetaAutonomyOperations({ stateManager: sm, prStore, campaignManager, taskManager, loopStore });
   const tplRegs = createTemplateRegistries({
     operations: {
       'capture-pr-source@1': async () => ({ prId: pr.id }),
       'read-verified-health@1': async () => ({ observedAt: new Date().toISOString(), healthy: true, measurements: {} }),
+      ...liveReads,
     },
   });
+  assert.equal(tplRegs.operations['read-health-watch@1'].execute, liveReads['read-health-watch@1']);
+  assert.equal(tplRegs.operations['list-stale-prs@1'].execute, liveReads['list-stale-prs@1']);
+  assert.equal(tplRegs.operations['read-campaign-progress@1'].execute, liveReads['read-campaign-progress@1']);
   const agents = {
     dev1: { role: 'developer', provider: 'openai', paused: false },
     rev1: { role: 'reviewer', provider: 'anthropic', paused: false },
@@ -1961,6 +2002,9 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
     ['model-benchmark-suite', 'req-live-2', { suiteId: 'suite-1', childProjectIds: ['child-a', 'child-b'], caseCount: 2 }],
     ['daily-verified-ops-loop', 'req-live-3', { operationId: 'service-health', time: '09:00', timezone: 'Etc/UTC' }],
     ['hardened-feature-pipeline', 'req-live-4', { workItemId: task.id, target: 'default' }],
+    ['health-watch', 'req-live-5', { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' }],
+    ['stale-pr-nudge', 'req-live-6', { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 }],
+    ['campaign-progress-digest', 'req-live-7', { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' }],
   ];
   for (const [templateId, requestId, params] of cases) {
     const res = await sendRawHttp(srv.baseUrl, 'POST', '/api/loops/from-template', {
@@ -1968,6 +2012,44 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
     });
     assert.equal(res.status, 201, templateId + ': ' + JSON.stringify(res.json));
     assert.equal(res.json.loop.scheduleEnabled, false);
+    if (res.json.loop.manifest?.schedule) {
+      assert.equal(res.json.loop.manifest.schedule.overlap, 'skip', templateId);
+      assert.equal(res.json.loop.manifest.schedule.missedRun, 'skip', templateId);
+      assert.equal(res.json.loop.manifest.scheduleEnabled, false, templateId);
+    }
+  }
+  const denied = await sendRawHttp(srv.baseUrl, 'POST', '/api/loops/from-template', {
+    headers, body: JSON.stringify({
+      templateId: 'health-watch', projectId: PROJECT, name: 'Denied health',
+      params: { operationId: 'not-listed', time: '09:00', timezone: 'Etc/UTC' },
+      requestId: 'req-live-denied',
+    }),
+  });
+  assert.equal(denied.status, 422, JSON.stringify(denied.json));
+  assert.equal(denied.json.code, 'TEMPLATE_SCOPE_INVALID');
+
+  // api.js fallback registries (no injected templateRegistries) must instantiate the same three packs.
+  const fallbackApi = createHandleApi({
+    stateManager: sm, agents, config: { operator: { name: 'operator' }, orchestrator: {} },
+    PORT: 8080, auth: makeMockApiAuth(), prStore, taskManager, campaignManager, loopStore, loopEngine, loopService,
+    templateIdempotencyStore: sqliteIdemStore,
+    events: { emit: async () => {}, on: () => {} },
+    addMessage: () => {}, queueTurn: () => {}, handleUserMessage: () => {},
+  });
+  const srvFallback = await startApiServer(fallbackApi);
+  t.after(() => srvFallback.close());
+  for (const [templateId, requestId, params] of [
+    ['health-watch', 'req-fallback-1', { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' }],
+    ['stale-pr-nudge', 'req-fallback-2', { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 }],
+    ['campaign-progress-digest', 'req-fallback-3', { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' }],
+  ]) {
+    const res = await sendRawHttp(srvFallback.baseUrl, 'POST', '/api/loops/from-template', {
+      headers, body: JSON.stringify({ templateId, projectId: PROJECT, name: 'Fallback ' + templateId, params, requestId }),
+    });
+    assert.equal(res.status, 201, 'fallback ' + templateId + ': ' + JSON.stringify(res.json));
+    assert.equal(res.json.loop.scheduleEnabled, false);
+    assert.equal(res.json.loop.manifest.schedule.overlap, 'skip');
+    assert.equal(res.json.loop.manifest.schedule.missedRun, 'skip');
   }
 
   const srv2 = await makeSrv();

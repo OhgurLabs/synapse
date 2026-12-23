@@ -63,12 +63,13 @@ export function paintTask(row, task) {
     element('span', { class: 'tree-meta', text: `${total ? `${done}/${total} · ` : ''}${state.word}` }));
 }
 
-function taskSpec(node, ctx) {
+function taskSpec(node, ctx, { keyPrefix = '' } = {}) {
   const { task, projectId, campaignId } = node;
   const total = task.subtaskCount ?? task.subtasks?.length ?? 0;
   const detail = ctx.detail(projectId, task.id);
+  const baseKey = taskNodeKey(projectId, campaignId, task.id);
   return {
-    key: taskNodeKey(projectId, campaignId, task.id), kind: 'task', label: task.title || 'Untitled',
+    key: keyPrefix ? `${keyPrefix}${baseKey}` : baseKey, kind: 'task', label: task.title || 'Untitled',
     fp: [task.title, task.status, task.paused, task.daemon?.paused, task.assignee, task.error, total, task.subtasksDone],
     dataset: { project: projectId, taskId: task.id, campaignId: campaignId || '' },
     expandable: total > 0,
@@ -171,13 +172,17 @@ function campaignChildren(node, ctx) {
     activate: () => ctx.openCampaign(projectId, id),
   }));
   const tasks = [...node.tasks].sort(byRank(t => TASK_RANK[t.task.status] ?? 6)).map(t => taskSpec(t, ctx));
-  // A referenced id that is not in the open list is finished or out of reach:
-  // counted, never given a title.
-  const absent = new Set(node.milestones.flatMap(m => m.unavailable)).size;
+  const completedById = new Map((ctx.completedTasksOf?.(projectId) || [])
+    .filter(c => c.campaignId === id)
+    .map(c => [c.task.id, c]));
+  const completedInCampaign = [...completedById.values()].map(c => taskSpec(c, ctx));
+  // A referenced id that is not in the open list AND not in known completed tasks
+  // is genuinely unavailable: counted, never given a title.
+  const absent = new Set(node.milestones.flatMap(m => m.unavailable).filter(tid => !completedById.has(tid))).size;
   const waiting = node.milestones.filter(m => m.milestone.status === 'pending' && milestoneBlockers(node.campaign, m.milestone).length).length;
   const rest = [absent && `${plural(absent, 'task')} finished or unavailable`, waiting && `${plural(waiting, 'milestone')} waiting on earlier work`].filter(Boolean).join(' · ');
-  const out = [...gates, ...tasks];
-  if (!tasks.length && !(node.progress.total === 0 && node.progress.completed === 0)) out.push(noteSpec(`note:tasks:${enc(projectId)}/${enc(id)}`, 'No open tasks'));
+  const out = [...gates, ...tasks, ...completedInCampaign];
+  if (!tasks.length && !completedInCampaign.length && !(node.progress.total === 0 && node.progress.completed === 0)) out.push(noteSpec(`note:tasks:${enc(projectId)}/${enc(id)}`, 'No open tasks'));
   if (rest) out.push(noteSpec(`note:rest:${enc(projectId)}/${enc(id)}`, rest));
   return out;
 }
@@ -214,6 +219,9 @@ export function projectWork(node, ctx) {
     }
   }
   if (node.standalone.length) out.push(groupSpec(`standalone:${p}`, 'Standalone', node.standalone.length, () => node.standalone.map(t => taskSpec(t, ctx))));
+  if (node.completedTasks?.length) {
+    out.push(groupSpec(`completed:${p}`, 'Completed', node.completedTasks.length, () => node.completedTasks.map(t => taskSpec(t, ctx, { keyPrefix: 'completed-' })), { open: false }));
+  }
   if (node.history.length) {
     out.push(groupSpec(`history:${p}`, 'History', node.history.length, () => node.history.map(c => ({
       key: campaignNodeKey(projectId, c.id), kind: 'past', label: c.title, fp: [c.title, c.status], dataset: { project: projectId, campaignId: c.id },

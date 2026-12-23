@@ -175,7 +175,7 @@ header h1 { font-size: 20px; font-weight: 650; letter-spacing: -0.03em; color: v
 .agent-badge[class*='provider-'] { border-left-color: var(--provider); }
 .badge-text { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; min-width: 0; gap: 1px; line-height: 1.15; }
 .badge-text .badge-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 12px; font-weight: 600; letter-spacing: -0.025em; line-height: 14px; color: var(--text-strong); }
-.badge-text .badge-model { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 550; letter-spacing: -0.025em; line-height: 12px; color: color-mix(in srgb, var(--provider, var(--text-soft)) 78%, var(--text-strong)); }
+.badge-text .badge-model { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; width: 100%; font-size: 11px; font-weight: 550; letter-spacing: -0.025em; line-height: 12px; color: color-mix(in srgb, var(--provider, var(--text-soft)) 78%, var(--text-strong)); }
 /* Amber and orange have no mid-tone token that holds 3:1 in light, so they are
    mixed from the warning token. Label cues repeat the state without colour. */
 /* Fixed 9px slot keeps every card the exact same height across state changes. */

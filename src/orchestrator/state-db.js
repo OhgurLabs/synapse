@@ -139,6 +139,22 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS steering_directives (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('project', 'campaign', 'task')),
+  target_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('soft', 'interrupt')),
+  text TEXT NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 1,
+  active INTEGER NOT NULL DEFAULT 1,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  author TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  acknowledged_by TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE INDEX IF NOT EXISTS idx_campaigns_project ON campaigns(project_id);
 CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
@@ -148,6 +164,8 @@ CREATE INDEX IF NOT EXISTS idx_subtasks_task ON subtasks(task_id);
 CREATE INDEX IF NOT EXISTS idx_subtasks_assignee ON subtasks(assignee);
 CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(project_id, channel);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_steering_project ON steering_directives(project_id, active);
+CREATE INDEX IF NOT EXISTS idx_steering_scope ON steering_directives(project_id, scope, target_id);
 `;
 
 const dbs = new Map();

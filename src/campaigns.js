@@ -4,6 +4,7 @@ import { classifyCbFailureReason } from './orchestrator/agent-interaction.js';
 // Direct delegation model: architect decomposes, agents execute. No roundtable.
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync, copyFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
@@ -17,6 +18,7 @@ import {
   canonicalExactCallPayload, computeExactCallHash, createFrozenConsent, createMemoryConsumeStore,
   exactCallConsumeKey, verifyAndConsumeExactCallConsent,
 } from './exact-call-consent.js';
+import { TaskManager } from './tasks.js';
 
 const log = createLogger('campaigns');
 
@@ -50,6 +52,44 @@ export function gateWaitsAfterWork(milestone, milestoneTasks = []) {
   const decidedAt = Date.parse(milestone.approvalDecidedAt ?? '');
   return !Number.isFinite(decidedAt)
     || milestoneTasks.some(t => t && Date.parse(t.completedAt ?? '') > decidedAt);
+}
+
+/** A milestone held at its boundary gate blocks only its own transitions. */
+export function isBoundaryHeld(milestone) {
+  return milestone?.metadata?.boundaryGate?.held === true;
+}
+
+// Guard refusals that are an expected outcome of a post-release transition attempt,
+// not a storage or version-conflict failure. Anything else must be logged and reported.
+const EXPECTED_BOUNDARY_TRANSITION_REFUSAL_CODES = new Set([
+  'MILESTONE_BOUNDARY_HELD',
+  'INVALID_MILESTONE_TRANSITION',
+  'OWNERSHIP_DENIED',
+  'APPROVAL_REQUEST_DRIFT',
+  'APPROVAL_FREEZE_INCOMPLETE',
+  'LEGACY_UNBOUND_CONSENT',
+  'EXACT_CALL_HASH_MISMATCH',
+  'CONSENT_EXPIRED',
+  'CONSENT_ALREADY_CONSUMED',
+  'CONSENT_MISSING_OPERATOR',
+  'CONSENT_RECORD_INVALID',
+  'EXACT_CALL_DESCRIPTOR_INVALID',
+  'CONSENT_EXPIRY_INVALID',
+]);
+
+/** Refusals that are an expected outcome of a post-release transition attempt, not a failure. */
+function isExpectedBoundaryTransitionRefusal(err) {
+  if (!err) return false;
+  if (EXPECTED_BOUNDARY_TRANSITION_REFUSAL_CODES.has(err.code)) return true;
+  return typeof err.message === 'string' && /^Invalid milestone transition/.test(err.message);
+}
+
+/** Stable, serializable summary of an unexpected post-release transition failure. */
+function boundaryReleaseError(err) {
+  return {
+    code: err?.code ?? null,
+    message: err?.message ?? String(err),
+  };
 }
 
 /** Transitive upstream dependencies and their linked tasks for a gate, sorted canonically. */
@@ -924,8 +964,10 @@ export class CampaignManager {
     // and lands in the "[ZOMBIE STATE DETECTED]" shape -- milestones being
     // written into a campaign the operator believes is held.
     //
-    // Only 'paused' is honoured. Anything else is ignored rather than trusted,
-    // so a caller cannot conjure a 'completed'/'failed' campaign at creation.
+    // 'paused' is honoured; 'active' follows the computed path below (still
+    // subject to maxActive queueing and socratic 'created'). Anything else is
+    // ignored rather than trusted, so a caller cannot conjure a
+    // 'completed'/'failed' campaign at creation.
     //
     // Safe because both downstream gates already check status:
     //   - orchestrator.js `campaign:created` decomposes only when status is
@@ -940,7 +982,7 @@ export class CampaignManager {
       if (initialStatus === 'paused') {
         campaignStatus = 'paused';
         log.info('Campaign created in operator-gated paused state', { campaignId, projectId });
-      } else {
+      } else if (initialStatus !== 'active') {
         log.warn('Ignoring unsupported initialStatus on campaign creation', {
           campaignId, projectId, initialStatus, honoured: 'paused',
         });
@@ -2730,7 +2772,7 @@ export class CampaignManager {
    * it is never resumed by the clock alone. The returned milestone carries `approvalTimeoutResult`
    * ('resumed' | 'escalated' | 'skipped') so the caller announces only what was persisted.
    */
-  updateMilestoneStatus(projectId, campaignId, milestoneId, newStatus, reason, userId = null, { approvalTimeout = null } = {}) {
+  updateMilestoneStatus(projectId, campaignId, milestoneId, newStatus, reason, userId = null, { approvalTimeout = null, taskManager = null } = {}) {
     let previousStatus = null;
     let milestoneTitle = null;
     let campaignTraceContext = null;
@@ -2802,9 +2844,35 @@ export class CampaignManager {
         }
       }
 
+      if (isBoundaryHeld(milestone)) {
+        const err = new Error(`Milestone ${milestoneId} is held at its boundary gate; release the boundary before transitioning (${milestone.status} → ${next})`);
+        err.code = 'MILESTONE_BOUNDARY_HELD';
+        throw err;
+      }
+
+      // D06 / A13 fail-closed approval integrity: a milestone requiring human
+      // approval cannot be marked completed while unapproved (or stale after new work).
+      if (next === 'completed' && milestone.requireApproval === true) {
+        const approvedByState = milestone.approvalState === 'approved' || milestone.approvalState === 'timeout';
+        let needsApproval = !approvedByState;
+        if (!needsApproval && isAfterWorkGate(milestone)) {
+          const tm = taskManager || this.taskManager || (this.stateManager ? new TaskManager(this.stateManager) : null);
+          const linkedTasks = tm ? this._linkedMilestoneTasks(tm, projectId, campaignId, milestone) : [];
+          if (gateWaitsAfterWork(milestone, linkedTasks)) needsApproval = true;
+        }
+        if (needsApproval) {
+          const err = new Error(`Milestone ${milestoneId} requires approval before completion`);
+          err.code = 'MILESTONE_APPROVAL_REQUIRED';
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
       const allowed = MILESTONE_TRANSITIONS[milestone.status];
       if (!allowed || !allowed.includes(next)) {
-        throw new Error(`Invalid milestone transition: ${milestone.status} → ${next}`);
+        const err = new Error(`Invalid milestone transition: ${milestone.status} → ${next}`);
+        err.code = 'INVALID_MILESTONE_TRANSITION';
+        throw err;
       }
 
       // Auto-pause interception: if transitioning to 'active' and milestone requires approval,
@@ -2999,6 +3067,288 @@ export class CampaignManager {
     return milestone;
   }
 
+  /**
+   * Hold a milestone at its boundary gate. Only this milestone's transitions in
+   * updateMilestoneStatus are blocked: campaign status, project allocation and
+   * sibling milestones/tasks stay untouched and runnable.
+   */
+  holdMilestoneBoundary(projectId, campaignId, milestoneId, { reason = null, actor = 'system' } = {}) {
+    const now = new Date().toISOString();
+    const heldBy = actor || 'system';
+    this._saveWithRetryScoped(projectId, actor || null,
+      (d) => d.campaigns.find(c => c.id === campaignId),
+      (d) => {
+        const campaign = d.campaigns.find(c => c.id === campaignId);
+        if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+        const milestone = campaign.milestones.find(m => m.id === milestoneId);
+        if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
+        if (['completed', 'failed', 'skipped'].includes(milestone.status)) {
+          throw new Error(`Cannot hold milestone ${milestoneId} at its boundary: milestone is already ${milestone.status}`);
+        }
+        if (isBoundaryHeld(milestone)) {
+          const err = new Error(`Milestone ${milestoneId} boundary is already held`);
+          err.code = 'MILESTONE_BOUNDARY_ALREADY_HELD';
+          throw err;
+        }
+        milestone.metadata = {
+          ...(milestone.metadata && typeof milestone.metadata === 'object' ? milestone.metadata : {}),
+          boundaryGate: {
+            held: true,
+            heldAt: now,
+            heldBy,
+            reason: reason ?? null,
+            releasedAt: null,
+            releasedBy: null,
+            releaseReason: null,
+          },
+        };
+        milestone.updatedAt = now;
+        campaign.updatedAt = now;
+        return d;
+      });
+
+    this._appendEvent(projectId, {
+      action: 'milestone_boundary_held',
+      campaignId,
+      milestoneId,
+      agent: heldBy,
+      reason: reason || 'Milestone boundary held',
+    });
+    if (this._onEvent) this._onEvent('campaign:milestone_boundary_held', { projectId, campaignId, milestoneId, actor: heldBy, reason });
+    this._renderCampaignMd(projectId);
+    return this.load(projectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId) || null;
+  }
+
+  /** Tasks linked to a milestone either by milestone.tasks or by task.campaignId/milestoneId. */
+  _linkedMilestoneTasks(taskManager, projectId, campaignId, milestone) {
+    if (!taskManager || !milestone) return [];
+    const byId = new Map();
+    if (typeof taskManager.listTasks === 'function') {
+      for (const t of taskManager.listTasks(projectId) || []) {
+        if (t?.id) byId.set(t.id, t);
+      }
+    }
+    for (const taskId of milestone.tasks || []) {
+      if (byId.has(taskId)) continue;
+      const t = typeof taskManager.getTask === 'function' ? taskManager.getTask(projectId, taskId) : null;
+      if (t) byId.set(t.id, t);
+    }
+    const linked = [];
+    for (const t of byId.values()) {
+      const listed = (milestone.tasks || []).includes(t.id);
+      const tagged = t.milestoneId === milestone.id && (!t.campaignId || t.campaignId === campaignId);
+      if (listed || tagged) linked.push(t);
+    }
+    return linked;
+  }
+
+  /** Merged/done evidence on a task: valid 7-40 hex commitSha or server-recorded merged flag. */
+  _taskMergedEvidence(task) {
+    const meta = task?.metadata && typeof task.metadata === 'object' ? task.metadata : {};
+    const rawSha = typeof meta.commitSha === 'string' && meta.commitSha.trim()
+      ? meta.commitSha.trim()
+      : (typeof task?.commitSha === 'string' && task.commitSha.trim() ? task.commitSha.trim() : null);
+    const commitSha = rawSha && /^[0-9a-f]{7,40}$/i.test(rawSha) ? rawSha : null;
+    const merged = meta.merged === true || task?.merged === true || meta.prMerged === true || task?.prMerged === true;
+    const summary = typeof meta.summary === 'string' ? meta.summary : (typeof task?.summary === 'string' ? task.summary : null);
+    return { commitSha, merged, summary, hasEvidence: Boolean(commitSha) || merged };
+  }
+
+  _verifyCommitAncestry(projectId, campaign, commitSha) {
+    if (!commitSha || !/^[0-9a-f]{7,40}$/i.test(commitSha)) return false;
+    const projectDir = this.stateManager?.getProject?.(projectId)?.projectDir || null;
+    if (!projectDir || !existsSync(join(projectDir, '.git'))) return false;
+    const candidates = [campaign?.branch, 'HEAD', 'main', 'master'].filter(Boolean);
+    for (const ref of candidates) {
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: projectDir, stdio: 'ignore' });
+      } catch {
+        continue;
+      }
+      try {
+        execFileSync('git', ['merge-base', '--is-ancestor', commitSha, ref], { cwd: projectDir, stdio: 'ignore' });
+        return true;
+      } catch {
+        // Check next candidate ref or fall through to false
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Release a milestone boundary hold. Linked tasks carrying merged/done evidence
+   * are auto-completed, and when the released milestone's work is complete the
+   * next unblocked pending milestone is advanced to active. Approval gates and
+   * exact-call consent consumption remain fail-closed: a gate waiting for approval
+   * is never bypassed by a release.
+   */
+  releaseMilestoneBoundary(projectId, campaignId, milestoneId, { actor = 'system', reason = null, taskManager = null } = {}) {
+    const now = new Date().toISOString();
+    const releasedBy = actor || 'system';
+    this._saveWithRetryScoped(projectId, actor || null,
+      (d) => d.campaigns.find(c => c.id === campaignId),
+      (d) => {
+        const campaign = d.campaigns.find(c => c.id === campaignId);
+        if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+        const milestone = campaign.milestones.find(m => m.id === milestoneId);
+        if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
+        if (!isBoundaryHeld(milestone)) {
+          const err = new Error(`Milestone ${milestoneId} boundary is not held`);
+          err.code = 'MILESTONE_BOUNDARY_NOT_HELD';
+          throw err;
+        }
+        milestone.metadata = {
+          ...(milestone.metadata && typeof milestone.metadata === 'object' ? milestone.metadata : {}),
+          boundaryGate: {
+            ...milestone.metadata.boundaryGate,
+            held: false,
+            releasedAt: now,
+            releasedBy,
+            releaseReason: reason ?? null,
+          },
+        };
+        milestone.updatedAt = now;
+        campaign.updatedAt = now;
+        return d;
+      });
+
+    this._appendEvent(projectId, {
+      action: 'milestone_boundary_released',
+      campaignId,
+      milestoneId,
+      agent: releasedBy,
+      reason: reason || 'Milestone boundary released',
+    });
+    if (this._onEvent) this._onEvent('campaign:milestone_boundary_released', { projectId, campaignId, milestoneId, actor: releasedBy, reason });
+    this._renderCampaignMd(projectId);
+
+    const tm = taskManager || this.taskManager || (this.stateManager ? new TaskManager(this.stateManager) : null);
+    const campaignAfterRelease = this.getCampaign(projectId, campaignId);
+    const milestoneAfterRelease = campaignAfterRelease?.milestones.find(m => m.id === milestoneId) || null;
+    const linkedTasks = this._linkedMilestoneTasks(tm, projectId, campaignId, milestoneAfterRelease);
+    const completedTaskIds = [];
+    const skippedTasks = [];
+
+    for (const task of linkedTasks) {
+      if (task.status === 'done') continue;
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        skippedTasks.push({ taskId: task.id, reason: `terminal status ${task.status}` });
+        continue;
+      }
+      const evidence = this._taskMergedEvidence(task);
+      if (!evidence.hasEvidence) {
+        skippedTasks.push({ taskId: task.id, reason: 'no merged/done evidence' });
+        continue;
+      }
+      if (!evidence.merged && evidence.commitSha && !this._verifyCommitAncestry(projectId, campaignAfterRelease, evidence.commitSha)) {
+        skippedTasks.push({ taskId: task.id, reason: `commitSha ${evidence.commitSha} is not an ancestor of campaign/base branch` });
+        continue;
+      }
+      try {
+        if (tm && typeof tm.reconcileTask === 'function') {
+          tm.reconcileTask(projectId, task.id, {
+            status: 'done',
+            campaignId: task.campaignId || campaignId,
+            milestoneId: task.milestoneId || milestoneId,
+            commitSha: evidence.commitSha,
+            summary: evidence.summary,
+            actor: releasedBy,
+            reason: reason || 'Milestone boundary released',
+          });
+        } else if (tm && typeof tm.updateTaskStatus === 'function') {
+          tm.updateTaskStatus(projectId, task.id, 'done', releasedBy, reason || 'Milestone boundary released');
+        } else {
+          skippedTasks.push({ taskId: task.id, reason: 'task manager unavailable' });
+          continue;
+        }
+        completedTaskIds.push(task.id);
+      } catch (err) {
+        skippedTasks.push({ taskId: task.id, reason: err.message });
+      }
+    }
+
+    let completedMilestone = false;
+    let activatedMilestone = null;
+    let completionError = null;
+    let activationError = null;
+    const latestCampaign = this.getCampaign(projectId, campaignId);
+    const latestMilestone = latestCampaign?.milestones.find(m => m.id === milestoneId);
+    if (latestCampaign && latestMilestone && latestCampaign.status === 'active') {
+      const freshTasks = this._linkedMilestoneTasks(tm, projectId, campaignId, latestMilestone);
+      const total = freshTasks.length;
+      const done = freshTasks.filter(t => t.status === 'done' || t.status === 'completed').length;
+      const approvalAllowsCompletion = latestMilestone.requireApproval !== true
+        ? true
+        : (isAfterWorkGate(latestMilestone)
+          ? !gateWaitsAfterWork(latestMilestone, freshTasks)
+          : (latestMilestone.approvalState === 'approved' || latestMilestone.approvalState === 'timeout'));
+      const canComplete = latestMilestone.status === 'active' && total > 0 && done === total && approvalAllowsCompletion;
+      if (canComplete) {
+        try {
+          this.updateMilestoneStatus(projectId, campaignId, milestoneId, 'completed',
+            `Boundary released: ${done}/${total} linked tasks complete`, releasedBy);
+          completedMilestone = true;
+        } catch (err) {
+          // Approval/transition guards still apply; the release itself already committed.
+          // Storage and version-conflict failures are real failures: log and report them.
+          if (isExpectedBoundaryTransitionRefusal(err)) {
+            log.debug('Milestone completion refused by boundary guard after release', {
+              projectId, campaignId, milestoneId, code: err.code ?? null, error: err.message,
+            });
+          } else {
+            completionError = boundaryReleaseError(err);
+            log.warn('Failed to complete milestone after boundary release', {
+              projectId, campaignId, milestoneId, code: err.code ?? null, error: err.message,
+            });
+          }
+        }
+      }
+      const reloaded = this.getCampaign(projectId, campaignId);
+      const reloadedMilestone = reloaded?.milestones.find(m => m.id === milestoneId);
+      const anyActive = reloaded?.milestones.some(m => m.status === 'active');
+      const shouldAdvance = completedMilestone || (reloadedMilestone?.status === 'pending' && !anyActive);
+      if (shouldAdvance && reloaded?.status === 'active') {
+        const nextMs = this.getNextUnblockedMilestone(projectId, campaignId);
+        if (nextMs) {
+          try {
+            activatedMilestone = this.updateMilestoneStatus(projectId, campaignId, nextMs.id, 'active',
+              'Unblocked — milestone boundary released', releasedBy);
+          } catch (err) {
+            // A held sibling or an approval interception keeps the persisted state.
+            // Storage and version-conflict failures are real failures: log and report them.
+            if (isExpectedBoundaryTransitionRefusal(err)) {
+              log.debug('Milestone activation refused by boundary guard after release', {
+                projectId, campaignId, milestoneId: nextMs.id, code: err.code ?? null, error: err.message,
+              });
+            } else {
+              activationError = boundaryReleaseError(err);
+              log.warn('Failed to activate next milestone after boundary release', {
+                projectId, campaignId, milestoneId: nextMs.id, code: err.code ?? null, error: err.message,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const finalMilestone = this.getCampaign(projectId, campaignId)?.milestones.find(m => m.id === milestoneId) || milestoneAfterRelease;
+    return {
+      ...finalMilestone,
+      boundaryRelease: {
+        releasedBy,
+        releasedAt: now,
+        reason: reason ?? null,
+        completedTaskIds,
+        skippedTasks,
+        completedMilestone,
+        completionError,
+        activatedMilestoneId: activatedMilestone?.id ?? null,
+        activatedMilestoneStatus: activatedMilestone?.status ?? null,
+        activationError,
+      },
+    };
+  }
+
   requestApproval(projectId, campaignId, milestoneId, reason, userId = null) {
     const now = new Date().toISOString();
     let previousStatus = null;
@@ -3012,12 +3362,20 @@ export class CampaignManager {
         const milestone = campaign.milestones.find(m => m.id === milestoneId);
         if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
 
+        if (isBoundaryHeld(milestone)) {
+          const err = new Error(`Milestone ${milestoneId} is held at its boundary gate; release the boundary before requesting approval`);
+          err.code = 'MILESTONE_BOUNDARY_HELD';
+          throw err;
+        }
+
         if (!milestone.requireApproval) {
           throw new Error(`Milestone ${milestoneId} does not require approval`);
         }
 
         if (milestone.status !== 'waiting_approval' && !MILESTONE_TRANSITIONS[milestone.status]?.includes('waiting_approval')) {
-          throw new Error(`Invalid milestone transition: ${milestone.status}`);
+          const err = new Error(`Invalid milestone transition: ${milestone.status}`);
+          err.code = 'INVALID_MILESTONE_TRANSITION';
+          throw err;
         }
 
         previousStatus = milestone.status;
@@ -3168,6 +3526,12 @@ export class CampaignManager {
 
         const milestone = campaign.milestones.find(m => m.id === milestoneId);
         if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
+
+        if (isBoundaryHeld(milestone)) {
+          const err = new Error(`Milestone ${milestoneId} is held at its boundary gate; release the boundary before approval`);
+          err.code = 'MILESTONE_BOUNDARY_HELD';
+          throw err;
+        }
 
         if (milestone.status !== 'waiting_approval') {
           throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
@@ -3406,6 +3770,12 @@ export class CampaignManager {
          const milestone = campaign.milestones.find(m => m.id === milestoneId);
          if (!milestone) throw new Error(`Milestone not found: ${milestoneId}`);
 
+         if (isBoundaryHeld(milestone)) {
+           const err = new Error(`Milestone ${milestoneId} is held at its boundary gate; release the boundary before rejecting approval`);
+           err.code = 'MILESTONE_BOUNDARY_HELD';
+           throw err;
+         }
+
          if (milestone.status !== 'waiting_approval') {
            throw new Error(`Milestone ${milestoneId} is not waiting for approval (current status: ${milestone.status})`);
          }
@@ -3473,6 +3843,20 @@ export class CampaignManager {
     return this.getCampaign(projectId, campaignId)?.milestones.find(m => m.id === milestoneId);
   }
 
+  /** Persist milestone stall-recovery metadata across daemon restarts. */
+  setMilestoneRecoveryFlags(projectId, campaignId, milestoneId, { autoRedecomposeAttemptedAt, cancelledStallWarnedAt } = {}) {
+    this._saveWithRetry(projectId, (d) => {
+      const campaign = d.campaigns.find(c => c.id === campaignId);
+      if (!campaign) return d;
+      const milestone = campaign.milestones.find(m => m.id === milestoneId);
+      if (!milestone) return d;
+      if (autoRedecomposeAttemptedAt !== undefined) milestone.autoRedecomposeAttemptedAt = autoRedecomposeAttemptedAt;
+      if (cancelledStallWarnedAt !== undefined) milestone.cancelledStallWarnedAt = cancelledStallWarnedAt;
+      milestone.updatedAt = new Date().toISOString();
+      return d;
+    });
+  }
+
   linkTaskToMilestone(projectId, campaignId, milestoneId, taskId) {
     this._saveWithRetry(projectId, (d) => {
       const campaign = d.campaigns.find(c => c.id === campaignId);
@@ -3499,6 +3883,74 @@ export class CampaignManager {
     });
   }
 
+  /**
+   * Make a task's milestone membership match its new link in one write: list it on the
+   * target milestone and drop it from every other one. Scans all campaigns in the project
+   * rather than trusting the task's previous link, so stale duplicate listings are repaired too.
+   *
+   * @param {object} link
+   * @param {string|null} [link.campaignId] campaign of the target milestone
+   * @param {string|null} [link.milestoneId] target milestone; null leaves the task on none
+   * @param {string|null} [link.keepCampaignId] with no target milestone, keep listings inside this
+   *   campaign (only the campaign link changed, so they are still valid)
+   * @returns {{ linked: boolean, unlinkedFrom: Array<{campaignId: string, milestoneId: string}> }}
+   */
+  moveTaskToMilestone(projectId, taskId, { campaignId = null, milestoneId = null, keepCampaignId = null, actor = 'system' } = {}) {
+    let linked = false;
+    let unlinkedFrom = [];
+    this._saveWithRetry(projectId, (d) => {
+      // Reset per attempt: the mutator re-runs on a CAS conflict.
+      linked = false;
+      unlinkedFrom = [];
+      const now = new Date().toISOString();
+      let target = null;
+      if (milestoneId) {
+        const campaign = d.campaigns.find(c => c.id === campaignId);
+        if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+        target = campaign.milestones.find(m => m.id === milestoneId);
+        if (!target) throw new Error(`Milestone not found: ${milestoneId}`);
+        if (!target.tasks.includes(taskId)) {
+          target.tasks.push(taskId);
+          target.updatedAt = now;
+          campaign.updatedAt = now;
+          linked = true;
+        }
+      }
+      for (const campaign of d.campaigns) {
+        if (!target && keepCampaignId && campaign.id === keepCampaignId) continue;
+        for (const milestone of campaign.milestones) {
+          if (milestone === target || !milestone.tasks.includes(taskId)) continue;
+          milestone.tasks = milestone.tasks.filter(id => id !== taskId);
+          milestone.updatedAt = now;
+          campaign.updatedAt = now;
+          unlinkedFrom.push({ campaignId: campaign.id, milestoneId: milestone.id });
+        }
+      }
+      return d;
+    });
+
+    for (const from of unlinkedFrom) {
+      this._appendEvent(projectId, {
+        action: 'task_unlinked',
+        ...from,
+        taskId,
+        agent: actor || 'system',
+        reason: `Task ${taskId} unlinked from milestone ${from.milestoneId}`,
+      });
+    }
+    if (linked) {
+      this._appendEvent(projectId, {
+        action: 'task_linked',
+        campaignId,
+        milestoneId,
+        taskId,
+        agent: actor || 'system',
+        reason: `Task ${taskId} linked to milestone ${milestoneId}`,
+      });
+    }
+    return { linked, unlinkedFrom };
+  }
+
   // --- Progress Tracking ---
 
   /**
@@ -3512,26 +3964,28 @@ export class CampaignManager {
     const milestone = campaign.milestones.find(m => m.id === milestoneId);
     if (!milestone) return null;
 
-    let total = 0, done = 0, failed = 0, executing = 0;
+    let total = 0, done = 0, failed = 0, executing = 0, cancelled = 0;
     for (const taskId of milestone.tasks) {
       const task = taskManager.getTask(projectId, taskId);
       if (!task) continue;
       total++;
       if (task.status === 'done' || task.status === 'completed') done++;
       else if (task.status === 'failed') failed++;
+      else if (task.status === 'cancelled') cancelled++;
       else if (['queued', 'planning', 'executing', 'reviewing'].includes(task.status)) executing++;
     }
 
-    return { total, done, failed, executing };
+    return { total, done, failed, executing, cancelled };
   }
 
   /**
-   * Check if a milestone is complete (all linked tasks done).
+   * Check if a milestone is complete (at least one task done and all remaining
+   * tasks either done or cancelled — cancelled duplicates do not deadlock).
    */
   isMilestoneComplete(projectId, campaignId, milestoneId, taskManager) {
     const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager);
     if (!progress || progress.total === 0) return false;
-    return progress.done === progress.total;
+    return progress.done > 0 && (progress.done + progress.cancelled) === progress.total;
   }
 
   /**
@@ -3541,7 +3995,7 @@ export class CampaignManager {
     const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager);
     if (!progress) return false;
     // Failed if all tasks are terminal and some failed
-    const allTerminal = (progress.done + progress.failed) === progress.total;
+    const allTerminal = (progress.done + progress.failed + progress.cancelled) === progress.total;
     return allTerminal && progress.failed > 0;
   }
 
@@ -3579,7 +4033,7 @@ export class CampaignManager {
 
     // Sort by order, then by creation time
     const pending = campaign.milestones
-      .filter(m => m.status === 'pending')
+      .filter(m => m.status === 'pending' && !isBoundaryHeld(m))
       .sort((a, b) => (a.order - b.order) || (new Date(a.createdAt) - new Date(b.createdAt)));
 
     for (const ms of pending) {

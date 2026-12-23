@@ -28,6 +28,7 @@ import { buildPrlimitSpawn, filterEnv } from '../sandbox.js';
 import { terminateProcessGroup } from './process-abort.js';
 import { createLogger } from '../logger.js';
 import globalConfig from '../config.js';
+import { createActivityWatchdog } from '../orchestrator/activity-watchdog.js';
 
 const log = createLogger('omp-rpc-pool');
 
@@ -61,13 +62,16 @@ function _armExitHook(pool) {
 /**
  * Stable fingerprint of everything about an agent that shapes its warm
  * session but is not already part of the pool key: persona, system
- * instructions, harness options and the provider endpoint. Object key order
- * never matters, so editing an agent mid-thread (same instance, new values)
- * changes the fingerprint and invalidates its warm worker immediately.
+ * instructions, harness options, the provider endpoint, and the steering
+ * rev. Object key order never matters, so editing an agent mid-thread
+ * (same instance, new values) changes the fingerprint and invalidates its
+ * warm worker immediately. Omitted and null steeringRev hash the same;
+ * a rev change does not. This pool still speaks only {type:'prompt'} and
+ * {type:'abort'} — steering never adds an RPC type.
  */
-export function buildWarmOmpFingerprint({ persona, systemInstructions, harnessOptions, baseUrl, endpoint } = {}) {
+export function buildWarmOmpFingerprint({ persona, systemInstructions, harnessOptions, baseUrl, endpoint, steeringRev } = {}) {
   const material = JSON.stringify(
-    [persona ?? null, systemInstructions ?? null, harnessOptions ?? null, baseUrl ?? null, endpoint ?? null],
+    [persona ?? null, systemInstructions ?? null, harnessOptions ?? null, baseUrl ?? null, endpoint ?? null, steeringRev ?? null],
     (_key, value) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
       return Object.keys(value).sort().reduce((sorted, k) => { sorted[k] = value[k]; return sorted; }, {});
@@ -85,6 +89,7 @@ export function warmFingerprintFor(agent) {
     harnessOptions: agent.harnessOptions,
     baseUrl: agent.baseUrl,
     endpoint: agent.endpoint,
+    steeringRev: agent.steeringRev ?? null,
   });
 }
 
@@ -269,9 +274,11 @@ export class OmpRpcPool {
       sandbox: params.sandbox ?? this.sandbox ?? null,
       slotId: null,
       timer: null,
+      watchdog: null,
       onAbortListener: null,
       onDelta: typeof params.onDelta === 'function' ? params.onDelta : null,
       onChatMark: typeof params.onChatMark === 'function' ? params.onChatMark : null,
+      onActivity: typeof params.onActivity === 'function' ? params.onActivity : null,
       signal: params.signal ?? null,
       text: '',
       fallbackText: '',
@@ -397,9 +404,18 @@ export class OmpRpcPool {
       }
     }
 
-    // Turn timeout
+    // Turn timeout (activity-resetting watchdog when inactivity/ceiling given)
     const timeoutMs = Number(params.timeoutMs);
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    const inactivityMs = Number(params.inactivityTimeoutMs);
+    const ceilingMs = Number(params.hardCeilingMs);
+    if ((Number.isFinite(inactivityMs) && inactivityMs > 0) || (Number.isFinite(ceilingMs) && ceilingMs > 0)) {
+      turn.watchdog = createActivityWatchdog({
+        inactivityTimeoutMs: Number.isFinite(inactivityMs) && inactivityMs > 0 ? inactivityMs : null,
+        hardCeilingMs: Number.isFinite(ceilingMs) && ceilingMs > 0 ? ceilingMs : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null),
+        label: scope.agentId || 'omp rpc',
+        onTimeout: (err) => this._abortTurn(turn, err),
+      });
+    } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       turn.timer = setTimeout(() => {
         this._abortTurn(turn, new Error('omp rpc turn timed out'));
       }, timeoutMs);
@@ -539,10 +555,16 @@ export class OmpRpcPool {
         this._handleReady(worker);
         continue;
       }
+      const evtType = String(event?.type || '').toLowerCase();
+      const isKeepalive = evtType === 'ping' || evtType === 'heartbeat' || evtType === 'keepalive';
       const turn = worker.turn;
-      if (turn && !turn.settled && !turn.firstByte) {
-        turn.firstByte = true;
-        try { turn.onChatMark?.('t_first_byte'); } catch { /* marks must never break the stream */ }
+      if (turn && !turn.settled && !isKeepalive) {
+        turn.watchdog?.touch(line.length);
+        try { turn.onActivity?.(line.length); } catch { /* activity hook must never break stream */ }
+        if (!turn.firstByte) {
+          turn.firstByte = true;
+          try { turn.onChatMark?.('t_first_byte'); } catch { /* marks must never break the stream */ }
+        }
       }
       if (event && typeof event === 'object') this._handleEvent(worker, event);
     }
@@ -680,6 +702,7 @@ export class OmpRpcPool {
     if (turn.settled) return;
     turn.settled = true;
     if (turn.timer) { clearTimeout(turn.timer); turn.timer = null; }
+    if (turn.watchdog) { turn.watchdog.stop(); turn.watchdog = null; }
     if (turn.signal && turn.onAbortListener) {
       try { turn.signal.removeEventListener('abort', turn.onAbortListener); } catch { /* already removed */ }
       turn.onAbortListener = null;

@@ -429,11 +429,22 @@ function isAdminSession() {
   return !(auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin');
 }
 
+const HARNESS_PIN_TOOLS = ['omp', 'claude', 'codex', 'grok', 'opencode', 'agy'];
+
 function renderHarnessVersionsCard() {
   const statusEl = element('p', { class: 'settings-hint', text: 'Check installed harness binaries or preview a dry-run update plan (read-only).' });
   const output = element('div', { id: 'harness-versions-output', 'aria-live': 'polite' });
   const checkBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-check-btn', text: 'Check versions' });
   const dryRunBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-dryrun-btn', text: 'Dry-run preview' });
+  const pinStatus = element('p', { class: 'settings-hint', id: 'harness-pins-status', 'aria-live': 'polite', text: 'Loading reviewed pins…' });
+  const pinList = element('div', { id: 'harness-pins-list' });
+  const pinTool = element('select', { id: 'harness-pin-tool' }, ...HARNESS_PIN_TOOLS.map(tool => option(tool, tool)));
+  const pinVersion = element('input', { id: 'harness-pin-version', placeholder: 'e.g. 1.2.3', autocomplete: 'off' });
+  const pinSha = element('input', { id: 'harness-pin-sha256', placeholder: '64 hex characters', autocomplete: 'off' });
+  const pinAsset = element('input', { id: 'harness-pin-asset', placeholder: 'optional, e.g. omp-linux-x64', autocomplete: 'off' });
+  const pinSaveBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-pin-save-btn', text: 'Save reviewed pin', disabled: true });
+  let pinsLoadedOk = false;
+  let pinEntries = [];
 
   const renderTable = (data) => {
     const rows = Array.isArray(data?.harnesses) ? data.harnesses : [];
@@ -482,6 +493,112 @@ function renderHarnessVersionsCard() {
   checkBtn.addEventListener('click', () => runAction('check'));
   dryRunBtn.addEventListener('click', () => runAction('dry-run'));
 
+  const renderPinList = () => {
+    if (!pinEntries.length) {
+      pinList.replaceChildren(element('p', { class: 'settings-hint', text: 'No reviewed pins saved yet.' }));
+      return;
+    }
+    const thead = element('thead', {}, element('tr', {},
+      element('th', { text: 'Harness' }),
+      element('th', { text: 'Version' }),
+      element('th', { text: 'SHA-256' }),
+      element('th', { text: 'Asset' }),
+      element('th', { text: '' }),
+    ));
+    const tbody = element('tbody', {}, ...pinEntries.map(entry => {
+      const editBtn = element('button', { type: 'button', class: 'pace-save-btn', text: 'Edit' });
+      editBtn.addEventListener('click', () => {
+        pinTool.value = entry.tool;
+        pinVersion.value = entry.version;
+        pinSha.value = entry.sha256;
+        pinAsset.value = entry.asset || '';
+        pinStatus.textContent = `Editing ${entry.tool} pin — change fields and save.`;
+        pinVersion.focus();
+      });
+      return element('tr', {},
+        element('td', { text: entry.tool }),
+        element('td', { text: entry.version }),
+        element('td', { text: entry.sha256 }),
+        element('td', { text: entry.asset || '—' }),
+        element('td', {}, editBtn),
+      );
+    }));
+    pinList.replaceChildren(element('table', { class: 'settings-pace-table settings-table' }, thead, tbody));
+  };
+
+  const loadPins = async () => {
+    pinSaveBtn.disabled = true;
+    pinsLoadedOk = false;
+    try {
+      const data = await settingsRequest('/api/admin/harnesses/pins');
+      pinEntries = Array.isArray(data?.entries) ? data.entries : [];
+      pinsLoadedOk = true;
+      pinSaveBtn.disabled = false;
+      renderPinList();
+      pinStatus.textContent = pinEntries.length
+        ? `${pinEntries.length} reviewed pin${pinEntries.length === 1 ? '' : 's'} loaded${data?.exists === false ? ' (no pin file yet)' : ''}.`
+        : 'No reviewed pins saved yet.';
+    } catch (error) {
+      pinSaveBtn.disabled = true;
+      pinStatus.textContent = error.message || 'Could not load harness pins';
+    }
+  };
+
+  const savePin = async () => {
+    const tool = pinTool.value;
+    const version = pinVersion.value.trim();
+    const sha256 = pinSha.value.trim();
+    const asset = pinAsset.value.trim();
+    if (!HARNESS_PIN_TOOLS.includes(tool)) {
+      pinStatus.textContent = 'Choose an allowlisted harness tool.';
+      return;
+    }
+    if (!version) {
+      pinStatus.textContent = 'Version is required (for example 1.2.3).';
+      return;
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(sha256)) {
+      pinStatus.textContent = 'SHA-256 must be exactly 64 hexadecimal characters.';
+      return;
+    }
+    const nextEntry = { tool, version, sha256: sha256.toLowerCase(), ...(asset ? { asset } : {}) };
+    const existing = pinEntries.findIndex(entry => entry.tool === tool);
+    const entries = existing >= 0
+      ? pinEntries.map((entry, index) => (index === existing ? nextEntry : entry))
+      : [...pinEntries, nextEntry];
+    pinSaveBtn.disabled = true;
+    pinStatus.textContent = 'Saving reviewed pin…';
+    try {
+      await settingsRequest('/api/admin/harnesses/pins', 'PUT', { entries });
+      const readback = await settingsRequest('/api/admin/harnesses/pins');
+      pinEntries = Array.isArray(readback?.entries) ? readback.entries : [];
+      renderPinList();
+      pinStatus.textContent = `Saved ${tool} pin and verified API readback (${pinEntries.length} entr${pinEntries.length === 1 ? 'y' : 'ies'}).`;
+    } catch (error) {
+      pinStatus.textContent = error.message || 'Save failed';
+    } finally {
+      pinSaveBtn.disabled = !pinsLoadedOk;
+    }
+  };
+
+  pinSaveBtn.addEventListener('click', savePin);
+  const pinsSection = element(
+    'section',
+    { id: 'harness-pins-section' },
+    element('h4', { text: 'Reviewed Harness Pins' }),
+    element('p', { class: 'settings-hint', text: 'Save a reviewed version and SHA-256 for an allowlisted harness. Saving validates the pin through the updater script and never runs --apply.' }),
+    element('div', { class: 'settings-inline-form' },
+      field('Tool', pinTool),
+      field('Version', pinVersion),
+      field('SHA-256', pinSha),
+      field('Asset (optional)', pinAsset),
+      pinSaveBtn,
+    ),
+    pinStatus,
+    pinList,
+  );
+  loadPins();
+
   return element(
     'article',
     { class: 'v7-card', id: 'settings-harness-versions-card' },
@@ -489,6 +606,7 @@ function renderHarnessVersionsCard() {
     statusEl,
     row(checkBtn, dryRunBtn),
     output,
+    pinsSection,
   );
 }
 

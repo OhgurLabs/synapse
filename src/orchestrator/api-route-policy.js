@@ -16,7 +16,15 @@ export function mutationActionForRoute(method, path) {
   if (/^\/api\/projects\/[^/]+\/swarms$/.test(path) || /^\/api\/swarms\/[^/]+(?:\/|$)/.test(path)) return 'swarm_peer_action';
   if (path === '/api/auth/rotate') return 'auth_token_rotate';
   if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/pause$/.test(path)) return 'campaign_pause';
+  if (method === 'POST' && /^\/api\/projects\/[^/]+\/tasks$/.test(path)) return 'task_create';
+  if (method === 'POST' && /^\/api\/tasks\/[^/]+\/complete$/.test(path)) return 'task_complete';
+  if (method === 'PATCH' && /^\/api\/projects\/[^/]+\/tasks\/[^/]+$/.test(path)) return 'task_update';
+  if (method === 'PATCH' && /^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/milestones\/[^/]+$/.test(path)) return 'milestone_status_update';
+  if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/milestones\/[^/]+\/boundary\/hold$/.test(path)) return 'milestone_boundary_hold';
+  if (/^\/api\/projects\/[^/]+\/campaigns\/[^/]+\/milestones\/[^/]+\/boundary\/release$/.test(path)) return 'milestone_boundary_release';
   if (path === '/api/routing-recommendations') return 'routing_recommendation';
+  // In-flight directives. Do not match POST .../dispatches/:dispatchId/steer.
+  if (/^\/api\/projects\/[^/]+\/steering(?:\/[^/]+)?$/.test(path)) return 'dispatch_steer';
   if (path === '/api/admin/drain' || path === '/api/admin/drain/cancel' || path === '/api/admin/harnesses/update') return 'control_plane_mutation';
   return 'control_plane_mutation';
 }

@@ -96,6 +96,39 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     return renderSafeMarkdown(text);
   }
 
+  // Verdict envelopes arrive in #general as a JSON object whose status is
+  // exactly approved or rejected and whose findings field is an array. Render
+  // them as a card instead of dumping raw JSON; malformed JSON, non-general
+  // channels and ordinary markdown stay on the sanitizer path.
+  function verdictEnvelopeFor(msg) {
+    if ((msg.channelId ?? window.SynapseInput?.activeChannel) !== 'general') return null;
+    if (typeof msg.content !== 'string') return null;
+    const trimmed = msg.content.trim();
+    if (!trimmed.startsWith('{')) return null;
+    let parsed;
+    try { parsed = JSON.parse(trimmed); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (parsed.status !== 'approved' && parsed.status !== 'rejected') return null;
+    if (!Array.isArray(parsed.findings)) return null;
+    return parsed;
+  }
+
+  function renderVerdictCard(envelope) {
+    const status = envelope.status;
+    const summary = typeof envelope.summary === 'string' && envelope.summary.trim()
+      ? `<div class="verdict-summary">${escapeHtml(envelope.summary.trim())}</div>`
+      : '';
+    const findings = envelope.findings.map((finding) => {
+      const text = typeof finding === 'string' ? finding : JSON.stringify(finding);
+      return `<li>${escapeHtml(text === undefined ? String(finding) : text)}</li>`;
+    }).join('');
+    return `<div class="verdict-card verdict-card--${escapeHtml(status)}">` +
+      `<div class="verdict-status">${escapeHtml(status)}</div>` +
+      summary +
+      `<ul class="verdict-findings">${findings}</ul>` +
+      `</div>`;
+  }
+
   function speakerInitials(name) {
     const parts = String(name || '').trim().split(/[\s._-]+/).filter(Boolean);
     const letters = parts.length >= 2 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2);
@@ -227,7 +260,12 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     const div = document.createElement('div');
     const isUser = msg.speaker === (window.SynapseOperatorName || 'operator');
     const isSystem = msg.speaker === 'System';
-    if (isSystem) { appendSystem(msg.content, msg.threadId, { timestamp: msg.timestamp }); return; }
+    if (isSystem) {
+      appendSystem(msg.content, msg.threadId, { timestamp: msg.timestamp });
+      const completedEvt = parseTaskCompletedNotice(msg.content, msg);
+      if (completedEvt) appendTaskCompletedCard(completedEvt);
+      return;
+    }
     // System telemetry renders in #system-column only, so it must not clear
     // the #messages placeholder — otherwise an empty channel becomes a void.
     removeEmptyState();
@@ -311,7 +349,13 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
       && !msg.replyTo);
     if (grouped) div.classList.add('message-grouped');
     div.dataset.speaker = msg.speaker || '';
-    const contentHtml = isUser ? escapeHtml(msg.content) : renderMarkdown(msg.content);
+    let contentHtml;
+    if (isUser) {
+      contentHtml = escapeHtml(msg.content);
+    } else {
+      const envelope = verdictEnvelopeFor(msg);
+      contentHtml = envelope ? renderVerdictCard(envelope) : renderMarkdown(msg.content);
+    }
     inner += `<div class="msg-row"><span class="msg-avatar" aria-hidden="true">${escapeHtml(speakerInitials(msg.speaker))}</span><div class="msg-main"><div class="speaker" style="color: ${color}"><span class="speaker-name">${escapeHtml(msg.speaker)}</span>${modelTag}${threadLabelHtml}${tsTag}</div><div class="content">${contentHtml}</div></div></div>`;
 
     // Reply action button
@@ -371,6 +415,64 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
   // message" tedious. Move semantics: system messages now go ONLY to the
   // right column, never to #messages. The right column resets on channel
   // switch via clearMessages() so each channel has its own scrollback.
+  function parseTaskCompletedNotice(text, fallback = {}) {
+    if (typeof text !== 'string') return null;
+    if (!/^Task completed successfully[^!\n]*!/i.test(text.trim())) return null;
+    const idMatch = text.match(/\bID:\s*`([^`\n]+)`/);
+    if (!idMatch) return null;
+    const titleMatch = text.match(/^\*\*(.+?)\*\*$/m);
+    const projMatch = text.match(/^Project:\s*([^#\s\n]+)#([^\s\n]+)/m);
+    const subLines = text.match(/^\d+\.\s+\[[ x~!>]\]/gm) || [];
+    const doneLines = text.match(/^\d+\.\s+\[x\]/gmi) || [];
+    const input = window.SynapseInput;
+    return {
+      taskId: idMatch[1].trim(),
+      title: titleMatch ? titleMatch[1].trim() : idMatch[1].trim(),
+      projectId: projMatch ? projMatch[1].trim() : (fallback.projectId || fallback.project || input?.activeProject || null),
+      channel: projMatch ? projMatch[2].trim() : (fallback.channel || fallback.channelId || input?.activeChannel || 'general'),
+      subtaskCount: subLines.length,
+      subtasksDone: doneLines.length,
+      threadId: fallback.threadId || null,
+    };
+  }
+
+  function appendTaskCompletedCard(evt) {
+    if (!messagesEl || !evt?.taskId) return;
+    const input = window.SynapseInput;
+    if (!input?.activeProject || !evt.projectId || evt.projectId !== input.activeProject) return;
+    if ((evt.channel || 'general') !== (input.activeChannel || 'general')) return;
+    if (messagesEl.querySelector(`.task-complete-card[data-task-id="${CSS.escape(String(evt.taskId))}"]`)) return;
+    removeEmptyState();
+    const total = Number(evt.subtaskCount) || 0;
+    const done = Number(evt.subtasksDone ?? total) || 0;
+    const countText = total > 0 ? `${done}/${total} subtasks` : 'All subtasks complete';
+    const card = document.createElement('div');
+    card.className = 'message system-card task-complete-card';
+    card.dataset.taskId = String(evt.taskId);
+    card.dataset.projectId = String(evt.projectId);
+    if (evt.threadId) card.dataset.threadId = String(evt.threadId);
+    if (activeThreadFilter && evt.threadId && evt.threadId !== activeThreadFilter) {
+      card.classList.add('thread-hidden');
+    }
+    card.innerHTML =
+      `<div class="task-complete-card-head">` +
+        `<span class="task-complete-badge">✓ Task Completed</span>` +
+        `<span class="task-complete-meta">${escapeHtml(countText)}</span>` +
+      `</div>` +
+      `<div class="task-complete-title">${escapeHtml(evt.title || evt.taskId)}</div>` +
+      (evt.projectId
+        ? `<div class="task-complete-actions"><button type="button" class="task-complete-view-btn">View task</button></div>`
+        : '');
+    const viewBtn = card.querySelector('.task-complete-view-btn');
+    if (viewBtn) {
+      viewBtn.addEventListener('click', () => {
+        window.SynapseTasks?.openTaskDetail?.(evt.projectId, evt.taskId);
+      });
+    }
+    messagesEl.appendChild(card);
+    followLatest();
+  }
+
   function appendSystem(text, threadId, opts = {}) {
     const systemBody = document.getElementById('system-column-body');
     if (!systemBody) return;
@@ -835,6 +937,7 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     appendDelta,
     endDelta,
     clearDeltas,
+    appendTaskCompletedCard,
     appendSystem,
     dismissSystem,
     appendVoteResult,

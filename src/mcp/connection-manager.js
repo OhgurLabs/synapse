@@ -335,7 +335,7 @@ export class McpConnectionManager {
         healthCheckInterval: null // Added for health monitoring
       });
 
-      log.debug({ serverId: serverConfig.id, transport: serverConfig.transport, enabled: serverConfig.enabled }, 'Initialized connection state');
+      log.debug('Initialized connection state', { serverId: serverConfig.id, transport: serverConfig.transport, enabled: serverConfig.enabled });
     }
   }
 
@@ -476,13 +476,13 @@ export class McpConnectionManager {
    * @returns {Promise<Object>} Summary of connection attempts
    */
   async connectAll() {
-    log.info({ count: this.servers.length }, 'Connecting to all enabled MCP servers');
+    log.info('Connecting to all enabled MCP servers', { count: this.servers.length });
 
     const results = [];
 
     for (const serverConfig of this.servers) {
       if (serverConfig.enabled === false) {
-        log.debug({ serverId: serverConfig.id }, 'Skipping disabled server');
+        log.debug('Skipping disabled server', { serverId: serverConfig.id });
         results.push({ id: serverConfig.id, skipped: true });
         continue;
       }
@@ -491,7 +491,7 @@ export class McpConnectionManager {
         await this.connect(serverConfig.id);
         results.push({ id: serverConfig.id, success: true });
       } catch (err) {
-        log.error({ serverId: serverConfig.id, err }, 'Failed to connect');
+        log.error('Failed to connect', { serverId: serverConfig.id, err });
         results.push({ id: serverConfig.id, success: false, error: err.message });
       }
     }
@@ -500,7 +500,7 @@ export class McpConnectionManager {
     const failed = results.filter(r => r.success === false).length;
     const skipped = results.filter(r => r.skipped).length;
 
-    log.info({ successful, failed, skipped, total: this.servers.length }, 'Connection batch complete');
+    log.info('Connection batch complete', { successful, failed, skipped, total: this.servers.length });
 
     return { successful, failed, skipped, results };
   }
@@ -527,13 +527,13 @@ export class McpConnectionManager {
 
     // Already connected
     if (state.status === 'connected' && state.client) {
-      log.debug({ serverId }, 'Already connected');
+      log.debug('Already connected', { serverId });
       return;
     }
 
     // Already connecting
     if (state.status === 'connecting') {
-      log.debug({ serverId }, 'Connection already in progress');
+      log.debug('Connection already in progress', { serverId });
       return;
     }
 
@@ -544,7 +544,7 @@ export class McpConnectionManager {
     }
 
     state.status = 'connecting';
-    log.info({ serverId, transport: state.config.transport }, 'Connecting to MCP server');
+    log.info('Connecting to MCP server', { serverId, transport: state.config.transport });
 
     try {
       // Instantiate MCPClient
@@ -589,7 +589,7 @@ export class McpConnectionManager {
         // Record success in circuit breaker
         state.circuitBreaker.recordSuccess(serverId);
 
-        log.info({ serverId, transport: state.config.transport }, 'MCP server connected');
+        log.info('MCP server connected', { serverId, transport: state.config.transport });
 
         // Auto-discover tools
         await this._discoverTools(serverId);
@@ -598,7 +598,7 @@ export class McpConnectionManager {
         this._startHealthCheck(serverId);
 
      } catch (err) {
-       log.error({ serverId, err }, 'Connection failed');
+       log.error('Connection failed', { serverId, err });
 
        state.status = 'error';
        state.failureCount++;
@@ -628,7 +628,7 @@ export class McpConnectionManager {
 
       try {
         const timeoutMs = state.config.timeout || 30000;
-        log.info({ serverId, timeoutMs }, 'Starting tool auto-discovery');
+        log.info('Starting tool auto-discovery', { serverId, timeoutMs });
 
         const registeredTools = await discoverAndRegister(
           state.client,
@@ -638,9 +638,9 @@ export class McpConnectionManager {
           { timeoutMs }
         );
 
-        log.info({ serverId, count: registeredTools.length }, 'Tool auto-discovery complete');
+        log.info('Tool auto-discovery complete', { serverId, count: registeredTools.length });
       } catch (err) {
-        log.warn({ serverId, err }, 'Tool discovery failed (server remains connected)');
+        log.warn('Tool discovery failed (server remains connected)', { serverId, err });
         // Don't throw - connection is still valid even if discovery fails
       }
     }
@@ -654,20 +654,20 @@ export class McpConnectionManager {
      _setupClientEventListeners(serverId, client) {
        const state = this._connections.get(serverId);
        if (!state) {
-         log.warn({ serverId }, 'Cannot set up event listeners - state not found');
+         log.warn('Cannot set up event listeners - state not found', { serverId });
          return;
        }
 
         // Handle disconnect events from the client
         const disconnectHandler = (data) => {
-          log.info({ serverId, reason: data?.reason }, 'Client disconnect event received');
+          log.info('Client disconnect event received', { serverId, reason: data?.reason });
           this._handleUnexpectedDisconnect(serverId, data).catch(err => {
-            log.error({ serverId, err }, 'Error handling server disconnect');
+            log.error('Error handling server disconnect', { serverId, err });
           });
         };
 
        const heartbeatFailureHandler = (data) => {
-         log.warn({ serverId, error: data?.error?.message }, 'Client heartbeat failure');
+         log.warn('Client heartbeat failure', { serverId, error: data?.error?.message });
          // Record failure in circuit breaker
          const currentState = this._connections.get(serverId);
          if (currentState?.circuitBreaker) {
@@ -677,7 +677,7 @@ export class McpConnectionManager {
 
        const clientErrorHandler = () => {
          // Log client errors but don't trigger unregistration
-         log.debug({ serverId }, 'Client error event received');
+         log.debug('Client error event received', { serverId });
        };
        client.on(MCPClientEvents.DISCONNECT, disconnectHandler);
        client.on(MCPClientEvents.HEARTBEAT_FAILURE, heartbeatFailureHandler);
@@ -723,7 +723,7 @@ export class McpConnectionManager {
 
      // Check if max attempts exhausted
      if (state.reconnectAttempt >= this.reconnectPolicy.maxAttempts) {
-       log.error({ serverId, attempts: state.reconnectAttempt, lastError: state.lastError }, 'Max reconnect attempts exhausted');
+       log.error('Max reconnect attempts exhausted', { serverId, attempts: state.reconnectAttempt, lastError: state.lastError });
        state.status = 'error';
        
        // Invoke failure callback if provided
@@ -732,7 +732,7 @@ export class McpConnectionManager {
          try {
            this.onMaxRetriesExhausted(serverId, error, state.reconnectAttempt);
          } catch (callbackErr) {
-           log.error({ serverId, err: callbackErr }, 'Error in onMaxRetriesExhausted callback');
+           log.error('Error in onMaxRetriesExhausted callback', { serverId, err: callbackErr });
          }
        }
        return;
@@ -758,7 +758,7 @@ export class McpConnectionManager {
       try {
         await this.connect(serverId);
       } catch (err) {
-        log.error({ serverId, attempt: state.reconnectAttempt, err }, 'Reconnect attempt failed');
+        log.error('Reconnect attempt failed', { serverId, attempt: state.reconnectAttempt, err });
         // connect() schedules the next attempt only on its internal failure path.
         // Circuit-open / non-retryable ConnectionError throws before that path,
         // so without re-scheduling here the reconnect loop stalls forever and
@@ -781,7 +781,7 @@ export class McpConnectionManager {
       return;
     }
 
-    log.debug({ serverId, intervalMs: this.healthCheckConfig.intervalMs }, 'Starting health checks');
+    log.debug('Starting health checks', { serverId, intervalMs: this.healthCheckConfig.intervalMs });
 
     state.healthCheckInterval = setInterval(async () => {
       await this._performHealthCheck(serverId);
@@ -806,15 +806,15 @@ export class McpConnectionManager {
         // A more robust solution might involve a dedicated ping method on MCPClient.
         await state.client.listTools();
         state.circuitBreaker.recordSuccess(serverId);
-        log.debug({ serverId }, 'Health check successful');
+        log.debug('Health check successful', { serverId });
       } catch (err) {
         state.circuitBreaker.recordFailure(serverId);
-        log.warn({ serverId, err: err.message }, 'Health check failed');
+        log.warn('Health check failed', { serverId, err: err.message });
 
         // Check if circuit breaker has tripped due to repeated failures
         const circuitState = state.circuitBreaker.getState(serverId);
         if (circuitState === 'open') {
-          log.error({ serverId }, 'Circuit breaker opened due to health check failures');
+          log.error('Circuit breaker opened due to health check failures', { serverId });
           // Transition state to error immediately (within health check interval)
           state.status = 'error';
           state.lastError = err.message;
@@ -856,7 +856,7 @@ export class McpConnectionManager {
       throw new Error(`Server not found: ${serverId}`);
     }
 
-    log.info({ serverId }, 'Disconnecting from MCP server');
+    log.info('Disconnecting from MCP server', { serverId });
 
     // 1. Clear reconnect timer to prevent reconnection attempts
     if (state.reconnectTimer) {
@@ -880,7 +880,7 @@ export class McpConnectionManager {
        try {
          await this._disconnectClient(state.client, serverId);
        } catch (err) {
-         log.warn({ serverId, err }, 'Error during client disconnect');
+         log.warn('Error during client disconnect', { serverId, err });
        }
        state.client = null;
      }
@@ -891,7 +891,7 @@ export class McpConnectionManager {
      // 5. Handle server disconnect - unregister tools
      await this._handleServerDisconnect(serverId);
 
-    log.info({ serverId }, 'Disconnected');
+    log.info('Disconnected', { serverId });
   }
 
   /**
@@ -908,12 +908,12 @@ export class McpConnectionManager {
     if (!state) {
       throw new Error(`Server not found: ${serverId}`);
     }
-    log.info({ serverId, previousStatus: state.status }, 'Operator reconnect requested');
+    log.info('Operator reconnect requested', { serverId, previousStatus: state.status });
     try {
       await this.disconnect(serverId);
     } catch (err) {
       // A half-dead client may fail teardown — proceed with a fresh connect
-      log.warn({ serverId, err: err.message }, 'Teardown before reconnect failed, continuing');
+      log.warn('Teardown before reconnect failed, continuing', { serverId, err: err.message });
     }
     this.resetCircuit(serverId);
     await this.connect(serverId);
@@ -942,14 +942,14 @@ export class McpConnectionManager {
     try {
       await Promise.race([disconnectPromise, timeoutPromise]);
     } catch (err) {
-      log.warn({ serverId, err: err.message }, 'Graceful disconnect failed, forcing cleanup');
+      log.warn('Graceful disconnect failed, forcing cleanup', { serverId, err: err.message });
 
       // Force-kill stdio child process if still alive
       if (client._process && !client._process.killed) {
         try {
           client._process.kill('SIGKILL');
         } catch (killErr) {
-          log.warn({ serverId, err: killErr.message }, 'Force kill failed');
+          log.warn('Force kill failed', { serverId, err: killErr.message });
         }
       }
 
@@ -958,7 +958,7 @@ export class McpConnectionManager {
         try {
           client._sseConnection.destroy();
         } catch (sseErr) {
-          log.warn({ serverId, err: sseErr.message }, 'SSE destroy failed');
+          log.warn('SSE destroy failed', { serverId, err: sseErr.message });
         }
       }
     } finally {
@@ -973,7 +973,7 @@ export class McpConnectionManager {
    * @returns {Promise<void>}
    */
   async disconnectAll() {
-    log.info({ count: this._connections.size }, 'Disconnecting all MCP servers');
+    log.info('Disconnecting all MCP servers', { count: this._connections.size });
 
     // Phase 1: Synchronously clear all timers/intervals to prevent
     // any new reconnect or health check from firing during teardown
@@ -994,7 +994,7 @@ export class McpConnectionManager {
     for (const serverId of this._connections.keys()) {
       disconnectPromises.push(
         this.disconnect(serverId).catch(err => {
-          log.error({ serverId, err }, 'Error during disconnectAll');
+          log.error('Error during disconnectAll', { serverId, err });
         })
       );
     }
@@ -1091,7 +1091,7 @@ export class McpConnectionManager {
     for (const [serverId, state] of this._connections.entries()) {
       // Skip non-connected servers
       if (state.status !== 'connected' || !state.client) {
-        log.debug({ serverId, status: state.status }, 'Skipping non-connected server');
+        log.debug('Skipping non-connected server', { serverId, status: state.status });
         continue;
       }
 
@@ -1102,7 +1102,7 @@ export class McpConnectionManager {
           : await state.client.listTools();
 
         if (!tools || !Array.isArray(tools)) {
-          log.warn({ serverId }, 'Invalid listTools response');
+          log.warn('Invalid listTools response', { serverId });
           continue;
         }
 
@@ -1111,7 +1111,7 @@ export class McpConnectionManager {
         // Process each tool
         for (const tool of tools) {
           if (!tool || !tool.name) {
-            log.warn({ serverId, tool }, 'Skipping tool with missing name');
+            log.warn('Skipping tool with missing name', { serverId, tool });
             continue;
           }
 
@@ -1146,10 +1146,10 @@ export class McpConnectionManager {
         // Store server's tools
         byServer.set(serverId, serverTools);
 
-        log.debug({ serverId, count: serverTools.length }, 'Added tools from server to catalog');
+        log.debug('Added tools from server to catalog', { serverId, count: serverTools.length });
 
       } catch (err) {
-        log.error({ serverId, err }, 'Failed to list tools from server');
+        log.error('Failed to list tools from server', { serverId, err });
         // Continue with other servers
       }
     }
@@ -1157,7 +1157,7 @@ export class McpConnectionManager {
     const totalTools = allTools.length;
     const connectedServers = byServer.size;
 
-    log.info({ totalTools, connectedServers }, 'Tool catalog built');
+    log.info('Tool catalog built', { totalTools, connectedServers });
 
     return {
       tools: allTools,
@@ -1363,7 +1363,7 @@ export class McpConnectionManager {
          // Check if circuit should now be open
          const updatedState = this.toolCircuitBreaker.getState(toolKey);
          if (updatedState.state === STATES.OPEN) {
-           log.info({ toolKey, failureCount: updatedState.failureCount }, 'Tool circuit breaker opened');
+           log.info('Tool circuit breaker opened', { toolKey, failureCount: updatedState.failureCount });
          }
 
          return result;
@@ -1423,7 +1423,7 @@ export class McpConnectionManager {
          try {
            await this._disconnectClient(client, serverId);
          } catch (err) {
-           log.warn({ serverId, err }, 'Failed to close unhealthy MCP client');
+           log.warn('Failed to close unhealthy MCP client', { serverId, err });
          }
        }
 
@@ -1449,7 +1449,7 @@ export class McpConnectionManager {
        const state = this._connections.get(serverId);
        // Prevent duplicate unregistration calls
        if (state && state._unregistrationInProgress) {
-         log.debug({ serverId }, 'Unregistration already in progress, skipping');
+         log.debug('Unregistration already in progress, skipping', { serverId });
          return;
        }
        if (state) state._unregistrationInProgress = true;
@@ -1458,14 +1458,14 @@ export class McpConnectionManager {
          // Unregister tools using registration service (thread-safe with cache cleanup)
          try {
            const result = await this.registrationService.unregisterServerTools(serverId);
-           log.info({ serverId, deletedCount: result.deletedCount }, 'Tools unregistered from registry');
+           log.info('Tools unregistered from registry', { serverId, deletedCount: result.deletedCount });
          } catch (err) {
-           log.error({ serverId, err }, 'Failed to unregister tools during disconnect');
+           log.error('Failed to unregister tools during disconnect', { serverId, err });
            // Fallback to direct registry removal
            try {
              this.toolRegistry.removeToolsBySource(`mcp:${serverId}`);
            } catch (fallbackErr) {
-             log.error({ serverId, err: fallbackErr }, 'Fallback tool removal also failed');
+             log.error('Fallback tool removal also failed', { serverId, err: fallbackErr });
            }
          }
 
@@ -1473,9 +1473,9 @@ export class McpConnectionManager {
          if (this._toolDistributionService) {
            try {
              await this._toolDistributionService.distributeToAllAgents();
-             log.info({ serverId }, 'Tool distribution updated after server disconnect');
+             log.info('Tool distribution updated after server disconnect', { serverId });
            } catch (err) {
-             log.error({ serverId, err }, 'Failed to update tool distribution after disconnect');
+             log.error('Failed to update tool distribution after disconnect', { serverId, err });
            }
          }
        } finally {

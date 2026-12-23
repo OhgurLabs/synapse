@@ -106,12 +106,25 @@ function matchesFlat(flat, agentId, agentDef) {
  * decision (subtask.suggestedRole, 'architect' for planning, 'reviewer' for
  * review selection); pass null when no role applies.
  */
+const ROSTER_ROLE_ALIASES = Object.freeze({
+  implementer: 'developer',
+  executor: 'developer',
+  strategist: 'architect',
+});
+
+export function toRosterRoleKey(role) {
+  if (typeof role !== 'string' || !role.trim()) return null;
+  const norm = role.trim().toLowerCase();
+  return ROSTER_ROLE_ALIASES[norm] || norm;
+}
+
 export function rosterAllowsAgent(spec, agentId, agentDef, role = null) {
   // Tolerate un-migrated legacy arrays reaching the predicate directly.
   if (Array.isArray(spec)) spec = spec.length ? { agents: spec, classes: null, roles: null } : null;
   if (!spec) return true; // null spec = ALL agents
-  if (role && spec.roles && spec.roles[role]) {
-    return matchesFlat(spec.roles[role], agentId, agentDef);
+  const roleKey = toRosterRoleKey(role);
+  if (roleKey && spec.roles && spec.roles[roleKey]) {
+    return matchesFlat(spec.roles[roleKey], agentId, agentDef);
   }
   return matchesFlat(spec, agentId, agentDef);
 }

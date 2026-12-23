@@ -22,6 +22,8 @@
   <link rel="stylesheet" href="./css/loops.css">
   <link rel="stylesheet" href="./css/prs.css">
   <link rel="stylesheet" href="./css/fleet-context.css">
+  <link rel="stylesheet" href="./css/steering.css">
+  <link rel="stylesheet" href="./css/viewer.css">
 </head>
 <body>
   <a href="#messages" class="skip-to-content">Skip to main content</a>
@@ -117,7 +119,9 @@
       <button type="button" id="btn-project-menu" class="btn-icon-header" aria-label="Project actions">Project <span aria-hidden="true">▾</span></button>
       <div id="project-menu" class="header-menu project-menu" role="group" aria-label="Project actions" hidden>
         <div id="project-controls" class="project-controls"></div>
-        <div id="project-header-actions" class="project-menu-actions"></div>
+        <div id="project-header-actions" class="project-menu-actions">
+          <button type="button" id="btn-steer" class="btn-icon-header steer-open steer-primary" data-close-popover aria-label="Steer">Steer</button>
+        </div>
         <button type="button" class="btn-icon-header" id="btn-webhooks" data-close-popover>Webhooks</button>
         <!-- Credentials and Workflows stay hidden in v1: nothing in the UI consumes
              credentials, and the workflows modal is read-only. Their modals open
@@ -132,10 +136,14 @@
     <strong id="thread-filter-label"></strong>
     <span class="close-filter" id="close-thread-filter" role="button" tabindex="0" aria-label="Clear thread filter">Show all</span>
   </div>
-  <div id="transcript-stage" class="transcript-stage">
-    <div id="messages"></div>
-    <div id="live-activity" class="live-activity" role="status" aria-live="polite" aria-atomic="true" hidden></div>
-    <button type="button" id="jump-to-latest" class="jump-to-latest" hidden>Jump to latest</button>
+  <div id="chat-viewer-split" class="chat-viewer-split">
+    <div id="transcript-stage" class="transcript-stage">
+      <div id="messages"></div>
+      <div id="live-activity" class="live-activity" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+      <button type="button" id="jump-to-latest" class="jump-to-latest" hidden>Jump to latest</button>
+    </div>
+    <div id="viewer-resizer" class="viewer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize preview pane" tabindex="0" hidden></div>
+    <aside id="project-viewer-pane" class="project-viewer-pane" role="region" aria-label="Project preview" hidden></aside>
   </div>
   <!-- Work: campaigns and tasks at full height, both scoped by the same project and campaign. -->
   <section id="work-view" class="work-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-work">

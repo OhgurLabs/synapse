@@ -620,7 +620,7 @@ function passedTestNames(report) {
 const RENDER_DEFAULTS = `
 import { LOOP_TEMPLATES, createTemplateRegistries, createMemoryTemplateIdempotencyStore,
   instantiateLoopFromTemplate, validateTemplateParams } from './src/templates/loop-templates.js';
-if (!Array.isArray(LOOP_TEMPLATES) || LOOP_TEMPLATES.length !== 4) process.exit(1);
+if (!Array.isArray(LOOP_TEMPLATES) || LOOP_TEMPLATES.length !== 7) process.exit(1);
 const rendered = [];
 for (const template of LOOP_TEMPLATES) {
   const defaults = template.defaults;
@@ -635,6 +635,7 @@ for (const template of LOOP_TEMPLATES) {
       agents: template.rosterSpec.roles.map((role, index) => ({ role, id: role, provider: 'provider-' + index })),
       registries: createTemplateRegistries({ operations: {
         'capture-pr-source@1': () => {}, 'read-verified-health@1': () => {},
+        'read-health-watch@1': () => {}, 'list-stale-prs@1': () => {}, 'read-campaign-progress@1': () => {},
       } }),
     },
     idempotencyStore: createMemoryTemplateIdempotencyStore(),
@@ -652,7 +653,7 @@ import { verifyGitHubWebhookSignature, renderPublicGitHubEvidence } from './src/
 import { LOOP_TEMPLATES, listLoopTemplates, validateTemplateParams, createTemplateRegistries,
   createMemoryTemplateIdempotencyStore, instantiateLoopFromTemplate, evaluateTemplateAnchor } from './src/templates/loop-templates.js';
 
-assert.equal(listLoopTemplates().length, 4);
+assert.equal(listLoopTemplates().length, 7);
 assert.equal(LOOP_TEMPLATES.every((t) => t.manifest.scheduleEnabled === false), true);
 const badParam = validateTemplateParams(LOOP_TEMPLATES[0], { prId: 'pr-1', unknownKey: 1 });
 assert.equal(badParam.valid, false);
@@ -938,7 +939,7 @@ export async function runReleaseGate({ target, policyPath, skipNpm = false, allo
     ensure(rendered.status === 0, 'TEMPLATE_DEFAULTS_INVALID');
     try {
       const manifests = JSON.parse(rendered.stdout);
-      ensure(Array.isArray(manifests) && manifests.length === 4, 'TEMPLATE_DEFAULTS_INVALID');
+      ensure(Array.isArray(manifests) && manifests.length === 7, 'TEMPLATE_DEFAULTS_INVALID');
     } catch { throw new GateError('TEMPLATE_DEFAULTS_INVALID'); }
     defaults.findings = leakFindings('rendered-template-defaults', rendered.stdout, compiled);
     ensure(!defaults.findings.length, 'TEMPLATE_DEFAULTS_LEAKS');

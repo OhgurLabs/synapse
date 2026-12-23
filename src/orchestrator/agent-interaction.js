@@ -16,7 +16,9 @@ import { validateConsultResponse } from './consult-protocol.js';
 import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { createChatSessions, isChatResumeFailure } from './chat-session.js';
 import { getOmpRpcPool, hasActiveOmpRpcPool, warmFingerprintFor } from '../agents/omp-rpc-pool.js';
+import { readSteeringRev } from './steering-delivery.js';
 import { recordDispatchOccupancy } from '../fleet-context.js';
+import { createActivityWatchdog } from './activity-watchdog.js';
 
 export { providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
 
@@ -1446,13 +1448,14 @@ export function createAgentInteraction(deps) {
     return (provider && AGENT_TIMEOUTS[provider]) || AGENT_TIMEOUTS[agentId] || 90000;
   }
 
-  function withTimeout(promise, ms, label, cancel = null) {
-    let timer;
+  function withTimeout(promise, ms, label, cancel = null, watchdogOpts = null) {
+    let settled = false;
+    let timer = null;
+    let watchdog = null;
     const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        const error = new Error(`${label} timed out after ${ms / 1000}s`);
-        error.code = 'AGENT_TIMEOUT';
-        error.timeoutMs = ms;
+      const triggerTimeout = (error) => {
+        if (settled) return;
+        settled = true;
         // Reject first so Promise.race keeps the timeout reason even if cancel
         // synchronously rejects the in-flight send. Then abort the child.
         reject(error);
@@ -1464,9 +1467,31 @@ export function createAgentInteraction(deps) {
         catch (abortError) {
           log.warn('Could not abort timed-out agent promise', { agent: label, error: abortError.message });
         }
-      }, ms);
+      };
+      if (watchdogOpts && (watchdogOpts.inactivityTimeoutMs || watchdogOpts.hardCeilingMs)) {
+        watchdog = createActivityWatchdog({
+          inactivityTimeoutMs: watchdogOpts.inactivityTimeoutMs ?? null,
+          hardCeilingMs: watchdogOpts.hardCeilingMs ?? ms,
+          label,
+          checkActivity: watchdogOpts.checkActivity || null,
+          onTimeout: triggerTimeout,
+        });
+        watchdogOpts.onWatchdog?.(watchdog);
+      } else {
+        timer = setTimeout(() => {
+          const error = new Error(`${label} timed out after ${ms / 1000}s`);
+          error.code = 'AGENT_TIMEOUT';
+          error.timeoutMs = ms;
+          triggerTimeout(error);
+        }, ms);
+        timer.unref?.();
+      }
     });
-    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      settled = true;
+      if (timer) clearTimeout(timer);
+      watchdog?.stop();
+    });
   }
 
   function getChatTurnTimeout(agentId, agent, threadMeta) {
@@ -1767,6 +1792,7 @@ export function createAgentInteraction(deps) {
 
     const project = stateManager.getProject(projectId);
     const workingDir = project?.projectDir || PROJECT_DIR;
+    const steeringRev = readSteeringRev(workingDir, projectId);
     const chatMode = threadMeta.chatMode || 'solo';
     const sessionScope = threadMeta.chatOnly && !threadMeta.sealed && !crossRef &&
       (chatMode === 'solo' || chatMode === 'discussion') ? {
@@ -1821,6 +1847,7 @@ export function createAgentInteraction(deps) {
           sendOptions.chatOnly = true;
           sendOptions.noTools = true;
           sendOptions.chatScope = { agentId: name, projectId, channelId, threadId: threadMeta.threadId || null };
+          sendOptions.steeringRev = steeringRev;
           sendOptions.sealed = !!threadMeta.sealed;
           if ((agent.descriptor?.id || agent.provider) === 'omp') {
             if (isLocalInference(agent)) {
@@ -1841,7 +1868,7 @@ export function createAgentInteraction(deps) {
             model: agent.model,
             thinking: sendOptions.thinking ?? agent.harnessOptions?.thinking ?? null,
             cwd: workingDir,
-            fingerprint: warmFingerprintFor(agent),
+            fingerprint: warmFingerprintFor(steeringRev == null ? agent : { ...agent, steeringRev }),
           }) : null;
           warmHit = warmWorkerId !== null;
         }

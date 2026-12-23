@@ -79,6 +79,7 @@ import { countLabel } from './workspace-model.js';
 
   const branchContext = {
     projectLabel: projectId => projects.find(p => p.id === projectId)?.displayName || projectId,
+    completedTasksOf: projectId => nodes.get(projectId)?.completedTasks ?? [],
     detail: (projectId, taskId) => workspace().detail(projectId, taskId),
     loadDetail: (projectId, taskId) => workspace().loadDetail(projectId, taskId),
     openTask: (projectId, taskId) => window.SynapseTasks?.openTaskDetail(projectId, taskId),
@@ -149,6 +150,12 @@ import { countLabel } from './workspace-model.js';
         ...(revivable ? [{ label: 'Revive project', run: () => reviveProject(proj.id) }] : []),
         ...(!sealed && status === 'active' ? [{ label: 'New channel…', run: () => openChannelModal(proj) }] : []),
       ],
+      onExpand: sealed ? null : () => {
+        const store = workspace();
+        if (!store) return;
+        return store.ensureCampaigns(proj.id, { visible: true })
+          .then(() => window.SynapseCampaigns?.backfillCheckpointsForProject?.(proj.id));
+      },
       children: () => [channelsSpec(proj, status), ...(node ? projectWork(node, branchContext) : [])],
     };
   }

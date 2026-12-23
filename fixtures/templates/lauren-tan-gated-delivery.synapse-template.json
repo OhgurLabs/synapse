@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 1,
+  "id": "lauren-tan-gated-delivery",
+  "name": "Lauren Tan Gated & Audited Delivery DAG",
+  "description": "Six-stage gated and audited delivery pipeline for {{feature_name}}. Stages form a linear DAG; each starter task names its upstream stage in its title and description (dependsOn). A stage may start only when every upstream stage has met its acceptance criteria. Implementation, review, audit and release are separate roles; no stage reviews its own work. Gate policy: supervised. Stop as soon as the stop condition is met and hand back to the operator.",
+  "category": "custom",
+  "tags": [
+    "delivery",
+    "gated",
+    "audited",
+    "dag",
+    "review-quorum",
+    "auto-approval"
+  ],
+  "version": "1.2.0",
+  "author": "ohgur-labs",
+  "license": "MIT",
+  "updatedAt": "2026-12-21T00:00:00.000Z",
+  "variables": [
+    {
+      "name": "feature_name",
+      "label": "Feature name",
+      "required": false,
+      "default": "unnamed-feature",
+      "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$",
+      "description": "Short slug of the feature being delivered. Defaults to unnamed-feature so a dry run needs no variables."
+    },
+    {
+      "name": "stop_condition",
+      "label": "Stop condition",
+      "required": false,
+      "default": "two consecutive fix loops fail their own tests, or any gate is rejected twice",
+      "description": "Condition that halts the DAG and returns control to the operator."
+    },
+    {
+      "name": "review_quorum",
+      "label": "Review quorum",
+      "required": false,
+      "default": "3",
+      "pattern": "^[1-9][0-9]?$",
+      "description": "Number of independent fresh-session reviewers that must approve Stage 4."
+    }
+  ],
+  "projectConfig": {
+    "descriptionTemplate": "Gated and audited delivery DAG for {{feature_name}}. Linear dependency chain: scope-and-contract -> implement -> deterministic-anchor -> independent-review-gate -> evidence-audit-and-policy -> ship-and-post-canary. Stop condition: {{stop_condition}}.",
+    "governanceMode": "supervised",
+    "defaultBranch": "main",
+    "allocationDefault": 25,
+    "roles": [
+      "architect",
+      "builder",
+      "verifier",
+      "auditor",
+      "releaser"
+    ]
+  },
+  "starterTasks": [
+    {
+      "title": "Stage 1 (scope-and-contract) - dependsOn: []",
+      "description": "DAG entry. Owner role: architect. Write the scope of {{feature_name}}, the numbered acceptance criteria with exact pass/fail wording, the explicit stop condition ({{stop_condition}}), the list of out-of-scope items, and the contract for what counts as evidence at every later gate. No code is written in this stage. Gate: the operator approves the scope and acceptance criteria before Stage 2 is picked up.",
+      "role": "architect",
+      "priority": "high",
+      "acceptanceCriteria": "Scope document lists numbered, testable acceptance criteria; the stop condition is written verbatim; out-of-scope list exists; evidence contract for Stages 3-5 is defined; operator approval is recorded.",
+      "key": "scope-and-contract",
+      "dependsOn": []
+    },
+    {
+      "title": "Stage 2 (implement) - dependsOn: [scope-and-contract]",
+      "description": "DAG edge: implement dependsOn scope-and-contract; do not start until Stage 1 acceptance criteria are met and approved. Owner role: builder. Create an isolated worktree and feature branch for {{feature_name}}. Work Red then Green: write a failing test for each acceptance criterion first (Red), then the smallest implementation that turns each test green (Green). Refactor only with a green suite. Commit in small steps on the feature branch only; never merge here.",
+      "role": "builder",
+      "priority": "high",
+      "acceptanceCriteria": "Isolated worktree and feature branch exist; every acceptance criterion maps to a test that was observed failing before its implementation; the full test suite passes; nothing is merged to the default branch.",
+      "key": "implement",
+      "dependsOn": [
+        "scope-and-contract"
+      ]
+    },
+    {
+      "title": "Stage 3 (deterministic-anchor) - dependsOn: [implement]",
+      "description": "DAG edge: deterministic-anchor dependsOn implement. Owner role: verifier. Anchor the Stage 2 result with evidence that does not depend on opinion: (1) run the deterministic test suite twice from a clean checkout and compare results; (2) run the Playwright visual comparison against the approved baseline and attach the screenshots; (3) run the release gate and the leak scan on the branch and attach the output. Any nondeterministic test, visual diff or gate failure sends the work back to Stage 2 with a written defect list.",
+      "role": "verifier",
+      "priority": "high",
+      "acceptanceCriteria": "Two clean-checkout test runs are identical and green; Playwright visual run attached with no unapproved diff; release gate and leak scan output attached and clean; or a defect list was returned to Stage 2.",
+      "key": "deterministic-anchor",
+      "dependsOn": [
+        "implement"
+      ]
+    },
+    {
+      "title": "Stage 4 (independent-review-gate) - dependsOn: [deterministic-anchor]",
+      "description": "DAG edge: independent-review-gate dependsOn deterministic-anchor. Reviewers: a quorum of {{review_quorum}} fresh-session reviewers. Each reviewer must be a different agent from the Stage 2 builder, must start from a fresh session with no prior context of the implementation, and reviews only the diff plus the Stage 3 evidence. Section 4 review: code review (correctness, security, maintainability) and visual review. Each reviewer runs three challenge passes: pass 1 correctness against the acceptance criteria, pass 2 adversarial edge cases and failure paths, pass 3 visual and UX against the approved baseline. Bounded fix loop: a reviewer with findings returns them to Stage 2 for one fix round, then re-reviews; exit criteria are (a) at least {{review_quorum}} approvals from fresh sessions, or (b) two fix rounds completed without approval, which triggers the stop condition ({{stop_condition}}) and hands back to the operator.",
+      "role": "verifier",
+      "priority": "high",
+      "acceptanceCriteria": "At least {{review_quorum}} fresh-session reviewers approved, none of them the builder; three challenge passes per reviewer are recorded; the fix loop stayed within two rounds; or the stop condition fired and the DAG halted.",
+      "key": "independent-review-gate",
+      "dependsOn": [
+        "deterministic-anchor"
+      ]
+    },
+    {
+      "title": "Stage 5 (evidence-audit-and-policy) - dependsOn: [independent-review-gate]",
+      "description": "DAG edge: evidence-audit-and-policy dependsOn independent-review-gate. Owner role: auditor, not the builder and not a Stage 4 reviewer. Audit the evidence packet: every artifact from Stages 1-4 is present, attributable to its stage and author, reproducible (hashes or run ids match the branch tip), and unedited. Audit policy and rollback: confirm the delivery complies with repository policy and governance mode, the release gate result is still valid for the branch tip, and a tested rollback plan exists. Any missing, mismatched or unreproducible evidence is a gate rejection.",
+      "role": "auditor",
+      "priority": "high",
+      "acceptanceCriteria": "Evidence packet checklist is complete and every artifact matches the branch tip; policy and release-gate results are valid for the tip; rollback plan is written and tested; or the gate is rejected with the reason recorded.",
+      "key": "evidence-audit-and-policy",
+      "dependsOn": [
+        "independent-review-gate"
+      ]
+    },
+    {
+      "title": "Stage 6 (ship-and-post-canary) - dependsOn: [evidence-audit-and-policy]",
+      "description": "DAG edge: ship-and-post-canary dependsOn evidence-audit-and-policy. Owner role: releaser. Controlled merge of the feature branch into the default branch with the operator approving the merge. Run the post-merge health check immediately after deploy. Then run the post-deploy canary verification for {{feature_name}} and record its result. If the health check or canary fails, execute the Stage 5 rollback plan and halt. Close the DAG with a short delivery record linking every stage's evidence.",
+      "role": "releaser",
+      "priority": "high",
+      "acceptanceCriteria": "Operator-approved merge completed; health check passed; post-deploy canary verification passed and recorded; or rollback was executed and the failure recorded; delivery record links all stage evidence.",
+      "key": "ship-and-post-canary",
+      "dependsOn": [
+        "evidence-audit-and-policy"
+      ]
+    }
+  ],
+  "starterLoops": [
+    {
+      "title": "Post-ship audit for {{feature_name}}",
+      "id": "lauren-tan-post-ship-audit",
+      "description": "Optional recurring audit of the shipped {{feature_name}} canary results. Disarmed on import and instantiate; the operator arms it deliberately.",
+      "role": "auditor",
+      "schedule": null
+    }
+  ],
+  "starterFiles": [
+    {
+      "path": "LAUREN-TAN-DAG.md",
+      "content": "# Lauren Tan Gated & Audited Delivery DAG\n\nFeature: {{feature_name}}\n\nStop condition: {{stop_condition}}\n\n## DAG\n\n```\nscope-and-contract\n  -> implement\n  -> deterministic-anchor\n  -> independent-review-gate\n  -> evidence-audit-and-policy\n  -> ship-and-post-canary\n```\n\n| Stage | Slug | dependsOn | Role |\n|---|---|---|---|\n| 1 | scope-and-contract | (none) | architect |\n| 2 | implement | scope-and-contract | builder |\n| 3 | deterministic-anchor | implement | verifier |\n| 4 | independent-review-gate | deterministic-anchor | verifier quorum, fresh sessions, not the builder |\n| 5 | evidence-audit-and-policy | independent-review-gate | auditor |\n| 6 | ship-and-post-canary | evidence-audit-and-policy | releaser |\n\n## Rules\n\n- A stage starts only when every stage in its dependsOn list has met its acceptance criteria.\n- The builder never reviews its own work. Stage 4 reviewers start from fresh sessions.\n- Stage 4 needs a quorum of {{review_quorum}} approvals; the fix loop is bounded to two rounds.\n- The stop condition halts the DAG and returns control to the operator.\n"
+    }
+  ],
+  "starterMilestones": [
+    {
+      "key": "scope-and-contract",
+      "title": "Scope & contract",
+      "description": "Operator approves the scope, acceptance criteria and evidence contract before any build starts.",
+      "doneCriteria": "Gate \"Scope & contract\" decided: approved by the operator, or by the auto-approval policy on recorded evidence.",
+      "blockedBy": [],
+      "requireApproval": true,
+      "tasks": [
+        "scope-and-contract"
+      ],
+      "approvalPoint": "after_work",
+      "autoApproveOnEvidence": false
+    },
+    {
+      "key": "implement",
+      "title": "Build gate",
+      "description": "Routine build. Auto-approves only on a passing deterministic-verify anchor plus an independent Tier-1 review bound to the same source SHA; otherwise held for the operator.",
+      "doneCriteria": "Gate \"Build gate\" decided: approved by the operator, or by the auto-approval policy on recorded evidence.",
+      "blockedBy": [
+        "scope-and-contract"
+      ],
+      "requireApproval": true,
+      "tasks": [
+        "implement"
+      ],
+      "approvalPoint": "after_work",
+      "blastClass": "code_change",
+      "autoApproveOnEvidence": true,
+      "requiredAnchors": [
+        "deterministic-verify"
+      ]
+    },
+    {
+      "key": "deterministic-anchor",
+      "title": "Deterministic anchor gate",
+      "description": "Verification gate: two clean-checkout runs, visual comparison, release gate and leak scan recorded as the deterministic-verify anchor.",
+      "doneCriteria": "Gate \"Deterministic anchor gate\" decided: approved by the operator, or by the auto-approval policy on recorded evidence.",
+      "blockedBy": [
+        "implement"
+      ],
+      "requireApproval": true,
+      "tasks": [
+        "deterministic-anchor"
+      ],
+      "approvalPoint": "after_work",
+      "blastClass": "tests",
+      "autoApproveOnEvidence": true,
+      "requiredAnchors": [
+        "deterministic-verify"
+      ]
+    },
+    {
+      "key": "independent-review-gate",
+      "title": "Independent review gate",
+      "description": "Quorum of fresh-session reviewers recorded as the review-quorum anchor; a reviewer that also implemented the work holds the gate (self-review).",
+      "doneCriteria": "Gate \"Independent review gate\" decided: approved by the operator, or by the auto-approval policy on recorded evidence.",
+      "blockedBy": [
+        "deterministic-anchor"
+      ],
+      "requireApproval": true,
+      "tasks": [
+        "independent-review-gate"
+      ],
+      "approvalPoint": "after_work",
+      "blastClass": "analysis",
+      "autoApproveOnEvidence": true,
+      "requiredAnchors": [
+        "review-quorum"
+      ]
+    },
+    {
+      "key": "evidence-audit-and-policy",
+      "title": "Evidence audit & policy gate",
+      "description": "Audit of the evidence packet recorded as the evidence-packet anchor.",
+      "doneCriteria": "Gate \"Evidence audit & policy gate\" decided: approved by the operator, or by the auto-approval policy on recorded evidence.",
+      "blockedBy": [
+        "independent-review-gate"
+      ],
+      "requireApproval": true,
+      "tasks": [
+        "evidence-audit-and-policy"
+      ],
+      "approvalPoint": "after_work",
+      "blastClass": "analysis",
+      "autoApproveOnEvidence": true,
+      "requiredAnchors": [
+        "evidence-packet"
+      ]
+    },
+    {
+      "key": "ship-and-post-canary",
+      "title": "Ship & post-canary",
+      "description": "Merge to the default branch, deploy and canary. Always operator-approved: main merge is a protected, high-blast target.",
+      "doneCriteria": "Gate \"Ship & post-canary\" approved by the operator; the ship task is not dispatched before that.",
+      "blockedBy": [
+        "evidence-audit-and-policy"
+      ],
+      "requireApproval": true,
+      "tasks": [
+        "ship-and-post-canary"
+      ],
+      "blastClass": "main_merge",
+      "autoApproveOnEvidence": false,
+      "protectedTarget": true
+    }
+  ],
+  "createdAt": "2026-12-20T00:00:00.000Z"
+}

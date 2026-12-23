@@ -87,7 +87,7 @@
     },
     {
       "name": "Operator Controls",
-      "description": "Operator steering controls including SSE event streams, guard action replay, and real-time dispatch intervention"
+      "description": "Operator steering controls including in-flight project directives, SSE event streams, guard action replay, and real-time dispatch intervention"
     },
     {
       "name": "Preferences",
@@ -1562,13 +1562,17 @@
         "summary": "Queue an operator chat turn",
         "description": "Same handler and project RBAC as a WebSocket user_message. Returns when the turn is queued, not when the agent replies.",
         "operationId": "postProjectChat",
-        "tags": ["Projects"],
+        "tags": [
+          "Projects"
+        ],
         "parameters": [
           {
             "name": "projectId",
             "in": "path",
             "required": true,
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -1577,25 +1581,52 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["content"],
+                "required": [
+                  "content"
+                ],
                 "properties": {
-                  "content": { "type": "string" },
-                  "channel": { "type": "string" },
-                  "mode": { "type": "string", "nullable": true },
-                  "conversation": { "type": "object", "nullable": true },
-                  "replyTo": { "type": "string", "nullable": true }
+                  "content": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "nullable": true
+                  },
+                  "conversation": {
+                    "type": "object",
+                    "nullable": true
+                  },
+                  "replyTo": {
+                    "type": "string",
+                    "nullable": true
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "202": { "description": "Chat turn queued" },
-          "400": { "$ref": "#/components/responses/BadRequest400" },
-          "401": { "$ref": "#/components/responses/Unauthorized401" },
-          "403": { "$ref": "#/components/responses/Forbidden403" },
-          "404": { "$ref": "#/components/responses/NotFound404" },
-          "503": { "$ref": "#/components/responses/ServiceUnavailable503" }
+          "202": {
+            "description": "Chat turn queued"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden403"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable503"
+          }
         }
       }
     },
@@ -2076,6 +2107,9 @@
                     "status": {
                       "type": "string",
                       "example": "decomposing"
+                    },
+                    "milestoneId": {
+                      "type": "string"
                     }
                   }
                 }
@@ -2087,6 +2121,33 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound404"
+          },
+          "409": {
+            "description": "Conflict \u2014 campaign/milestone is not active, uses declared tasks, or has non-cancelled tasks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "milestoneId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional active milestone ID to re-decompose when all existing tasks are cancelled (or none exist)."
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -3182,6 +3243,99 @@
             }
           }
         }
+      },
+      "post": {
+        "summary": "Create a task linked to a campaign milestone",
+        "operationId": "createProjectTask",
+        "tags": [
+          "Tasks"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "doneCriteria": {
+                    "type": "string"
+                  },
+                  "context": {
+                    "type": "string"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": "general"
+                  },
+                  "campaignId": {
+                    "type": "string"
+                  },
+                  "milestoneId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "campaignId",
+                  "milestoneId"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Task created and linked to milestone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          },
+          "409": {
+            "description": "Project is not workable (PROJECT_NOT_WORKABLE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "PROJECT_NOT_WORKABLE"
+                      ]
+                    },
+                    "needsProject": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/projects/{projectId}/tasks/{taskId}": {
@@ -3209,6 +3363,53 @@
                 }
               }
             }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Reconcile or update a task",
+        "description": "Relink a task to a campaign/milestone, record commitSha and summary in task.metadata, and optionally reconcile its status. Marking done from a non-terminal state requires all subtasks to be terminal unless reconcileSubtasks is true.",
+        "operationId": "updateProjectTask",
+        "tags": [
+          "Tasks"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          },
+          {
+            "$ref": "#/components/parameters/TaskIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskReconcileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Task reconciled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskReconcileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "403": {
+            "description": "Forbidden: task_update permission required"
           },
           "404": {
             "$ref": "#/components/responses/NotFound404"
@@ -7817,6 +8018,189 @@
         }
       }
     },
+    "/api/projects/{projectId}/campaigns/{campaignId}/milestones/{milestoneId}": {
+      "patch": {
+        "summary": "Update milestone status",
+        "description": "Updates a milestone status. Supports completed, active, pending, or paused (which holds the milestone at its boundary gate without pausing the campaign). A held milestone refuses active and completed with 409 MILESTONE_BOUNDARY_HELD until the boundary is released.",
+        "operationId": "updateMilestoneStatus",
+        "tags": [
+          "Campaigns"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          },
+          {
+            "$ref": "#/components/parameters/CampaignIdParam"
+          },
+          {
+            "name": "milestoneId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Milestone ID"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MilestoneStatusUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Milestone status updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MilestoneStatusUpdateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden403"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          },
+          "409": {
+            "$ref": "#/components/responses/MilestoneBoundaryConflict409"
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/campaigns/{campaignId}/milestones/{milestoneId}/boundary/hold": {
+      "post": {
+        "summary": "Hold a milestone boundary",
+        "description": "Holds only the milestone's transition at its boundary gate while keeping the campaign active, project allocation untouched, and sibling work runnable. A second hold returns 409 MILESTONE_BOUNDARY_ALREADY_HELD.",
+        "operationId": "holdMilestoneBoundary",
+        "tags": [
+          "Campaigns"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          },
+          {
+            "$ref": "#/components/parameters/CampaignIdParam"
+          },
+          {
+            "name": "milestoneId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Milestone ID"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MilestoneBoundaryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Milestone boundary held",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MilestoneBoundaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden403"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          },
+          "409": {
+            "$ref": "#/components/responses/MilestoneBoundaryConflict409"
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/campaigns/{campaignId}/milestones/{milestoneId}/boundary/release": {
+      "post": {
+        "summary": "Release a milestone boundary",
+        "description": "Releases a held milestone boundary, auto-completes linked tasks with merged/done evidence, and advances the next pending milestone to active. Releasing a milestone that is not held returns 409 MILESTONE_BOUNDARY_NOT_HELD.",
+        "operationId": "releaseMilestoneBoundary",
+        "tags": [
+          "Campaigns"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          },
+          {
+            "$ref": "#/components/parameters/CampaignIdParam"
+          },
+          {
+            "name": "milestoneId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Milestone ID"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MilestoneBoundaryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Milestone boundary released",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MilestoneBoundaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden403"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          },
+          "409": {
+            "$ref": "#/components/responses/MilestoneBoundaryConflict409"
+          }
+        }
+      }
+    },
     "/api/projects/{projectId}/campaigns/{campaignId}/reroute": {
       "post": {
         "summary": "Reroute a campaign task",
@@ -8079,6 +8463,199 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/projects/{projectId}/steering": {
+      "get": {
+        "summary": "List in-flight steering directives",
+        "description": "Lists project, campaign, and task steering directives. Requires dispatch_steer (operator or admin). Viewer and agent_operator are denied. Does not match POST /api/projects/{projectId}/dispatches/{id2}/steer.",
+        "operationId": "listProjectSteering",
+        "tags": ["Operator Controls"],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectIdParam" },
+          {
+            "name": "scope",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["project", "campaign", "task"] }
+          },
+          {
+            "name": "targetId",
+            "in": "query",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "active",
+            "in": "query",
+            "schema": { "type": "boolean" },
+            "description": "Omit to include retired directives. true = active only, false = retired only."
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["soft", "interrupt"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Steering directives for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["directives"],
+                  "properties": {
+                    "directives": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/SteeringDirective" }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest400" },
+          "403": { "$ref": "#/components/responses/Forbidden403" }
+        }
+      },
+      "post": {
+        "summary": "Create an in-flight steering directive",
+        "description": "Persists a directive and emits operator_action_events action_type=steer plus a steering_updated WebSocket event. author is taken from the credential, never the body. Text is capped at 2000 characters.",
+        "operationId": "createProjectSteering",
+        "tags": ["Operator Controls"],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectIdParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["scope", "text"],
+                "properties": {
+                  "scope": { "type": "string", "enum": ["project", "campaign", "task"] },
+                  "targetId": { "type": ["string", "null"] },
+                  "mode": { "type": "string", "enum": ["soft", "interrupt"], "default": "soft" },
+                  "text": { "type": "string", "maxLength": 2000 },
+                  "pinned": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Directive created at rev 1",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SteeringDirective" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest400" },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "404": { "$ref": "#/components/responses/NotFound404" }
+        }
+      }
+    },
+    "/api/projects/{projectId}/steering/{steerId}": {
+      "get": {
+        "summary": "Get a steering directive",
+        "description": "Returns an active or retired directive. Requires dispatch_steer.",
+        "operationId": "getProjectSteering",
+        "tags": ["Operator Controls"],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectIdParam" },
+          {
+            "name": "steerId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Steering directive",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SteeringDirective" }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "404": { "$ref": "#/components/responses/NotFound404" }
+        }
+      },
+      "patch": {
+        "summary": "Update a steering directive",
+        "description": "Updates text, mode, pinned, or active and increments rev. Does not accept author, scope, or targetId from the body.",
+        "operationId": "updateProjectSteering",
+        "tags": ["Operator Controls"],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectIdParam" },
+          {
+            "name": "steerId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "text": { "type": "string", "maxLength": 2000 },
+                  "mode": { "type": "string", "enum": ["soft", "interrupt"] },
+                  "pinned": { "type": "boolean" },
+                  "active": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Directive updated; rev incremented",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SteeringDirective" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest400" },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "404": { "$ref": "#/components/responses/NotFound404" }
+        }
+      },
+      "delete": {
+        "summary": "Soft-retire a steering directive",
+        "description": "Sets active=0 and keeps the row for audit. Emits action_type=steer and steering_updated.",
+        "operationId": "retireProjectSteering",
+        "tags": ["Operator Controls"],
+        "parameters": [
+          { "$ref": "#/components/parameters/ProjectIdParam" },
+          {
+            "name": "steerId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Directive retired; row retained",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SteeringDirective" }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden403" },
+          "404": { "$ref": "#/components/responses/NotFound404" }
         }
       }
     },
@@ -13155,6 +13732,52 @@
         }
       }
     },
+    "/api/tasks/{taskId}/complete": {
+      "post": {
+        "summary": "Complete a task from external evidence",
+        "description": "Resolve the task across projects (or via body.projectId), mark it done, optionally re-link campaignId/milestoneId, and record commitSha and summary in task.metadata.",
+        "operationId": "completeTask",
+        "tags": [
+          "Tasks"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskReconcileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Task completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskReconcileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest400"
+          },
+          "403": {
+            "description": "Forbidden: task_complete permission required"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound404"
+          }
+        }
+      }
+    },
     "/api/tasks/{taskId}/consult": {
       "post": {
         "summary": "Record a compact L1 \u2192 L2 consult without moving ownership",
@@ -13968,6 +14591,16 @@
           }
         }
       },
+      "MilestoneBoundaryConflict409": {
+        "description": "Milestone boundary gate conflict. code is MILESTONE_BOUNDARY_HELD (release the boundary before changing status), MILESTONE_BOUNDARY_ALREADY_HELD, or MILESTONE_BOUNDARY_NOT_HELD. The error string is a fixed public message and does not include the exception text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/MilestoneBoundaryConflict"
+            }
+          }
+        }
+      },
       "TooManyRequests429": {
         "description": "Rate limit exceeded",
         "content": {
@@ -14004,6 +14637,70 @@
         "type": "object",
         "description": "OpenAPI 3.1 specification"
       },
+      "SteeringDirective": {
+        "type": "object",
+        "description": "Versioned in-flight steering directive. author is the authenticated principal and is never taken from the request body. DELETE soft-retires (active=false); the row is kept.",
+        "required": ["id", "projectId", "scope", "mode", "text", "rev", "active", "pinned", "author", "createdAt", "updatedAt", "acknowledgedBy"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "steer_<timestamp>_<hex>"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["project", "campaign", "task"]
+          },
+          "targetId": {
+            "type": ["string", "null"],
+            "description": "Null for project scope; campaign or task id otherwise"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["soft", "interrupt"]
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "rev": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "author": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "acknowledgedBy": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "agentId": { "type": "string" },
+                "subtaskId": { "type": "string" },
+                "rev": { "type": "integer" },
+                "at": { "type": "string" },
+                "method": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
       "Agent": {
         "type": "object",
         "properties": {
@@ -14024,6 +14721,14 @@
           },
           "status": {
             "type": "string"
+          },
+          "activeTaskShortname": {
+            "type": ["string", "null"],
+            "description": "Leading milestone token, or a 16-character title, while planning or executing. Null when idle, paused, or reviewing."
+          },
+          "activeTaskTitle": {
+            "type": ["string", "null"],
+            "description": "Full task title while planning or executing. Null when idle, paused, or reviewing."
           },
           "permissions": {
             "type": "array",
@@ -14923,6 +15628,15 @@
           "approvalReason": {
             "type": "string",
             "nullable": true
+          },
+          "metadata": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "boundaryGate": {
+                "$ref": "#/components/schemas/MilestoneBoundaryGate"
+              }
+            }
           }
         }
       },
@@ -14964,6 +15678,190 @@
           "description": "Add OAuth2 login flow",
           "doneCriteria": "All auth tests pass",
           "requireApproval": false
+        }
+      },
+      "MilestoneStatusUpdate": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "active",
+              "pending",
+              "paused"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "commitSha": {
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Optional evidence payload for the status transition"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "MilestoneStatusUpdateResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "projectId",
+          "campaignId",
+          "milestoneId",
+          "milestone"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "campaignId": {
+            "type": "string"
+          },
+          "milestoneId": {
+            "type": "string"
+          },
+          "milestone": {
+            "$ref": "#/components/schemas/Milestone"
+          }
+        }
+      },
+      "MilestoneBoundaryGate": {
+        "type": "object",
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "heldAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "heldBy": {
+            "type": "string",
+            "nullable": true
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "releasedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "releasedBy": {
+            "type": "string",
+            "nullable": true
+          },
+          "releaseReason": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "MilestoneBoundaryRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "MilestoneBoundaryConflict": {
+        "type": "object",
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Fixed public message. Does not echo the exception text."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "MILESTONE_BOUNDARY_HELD",
+              "MILESTONE_BOUNDARY_ALREADY_HELD",
+              "MILESTONE_BOUNDARY_NOT_HELD"
+            ]
+          }
+        }
+      },
+      "MilestoneBoundaryResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "projectId",
+          "campaignId",
+          "milestoneId",
+          "milestone"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "campaignId": {
+            "type": "string"
+          },
+          "milestoneId": {
+            "type": "string"
+          },
+          "milestone": {
+            "$ref": "#/components/schemas/Milestone"
+          },
+          "boundaryRelease": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "releasedBy": {
+                "type": "string"
+              },
+              "releasedAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "reason": {
+                "type": "string",
+                "nullable": true
+              },
+              "completedTaskIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "completedMilestone": {
+                "type": "boolean"
+              },
+              "activatedMilestoneId": {
+                "type": "string",
+                "nullable": true
+              },
+              "activatedMilestoneStatus": {
+                "type": "string",
+                "nullable": true
+              }
+            }
+          }
         }
       },
       "ChannelCreateResponse": {
@@ -15026,7 +15924,43 @@
             "type": "integer"
           },
           "agents": {
-            "type": "object"
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "currentProject": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Project id from a live agent cookie, or null when idle."
+                },
+                "currentTask": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Task/subtask from a live agent cookie, or null when idle.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "subtaskId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           },
           "sessionMessages": {
             "type": "integer"
@@ -16232,6 +17166,14 @@
               "normal"
             ],
             "default": "normal"
+          },
+          "initialStatus": {
+            "type": "string",
+            "enum": [
+              "active",
+              "paused"
+            ],
+            "description": "Optional creation status; 'paused' holds the campaign without decomposition, 'active' uses the normal computed path."
           }
         },
         "required": [
@@ -16941,6 +17883,85 @@
         },
         "required": [
           "status"
+        ]
+      },
+      "TaskReconcileRequest": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "nullable": true,
+            "description": "Project ID for the project-agnostic POST /api/tasks/{taskId}/complete route; omitted to resolve across projects."
+          },
+          "status": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "queued",
+              "planning",
+              "executing",
+              "reviewing",
+              "done",
+              "sleeping",
+              "failed",
+              "deferred",
+              "cancelled",
+              "completed"
+            ],
+            "description": "Target status. \"completed\" is accepted as an alias for \"done\". Omit to leave status unchanged."
+          },
+          "campaignId": {
+            "type": "string",
+            "nullable": true,
+            "description": "Attach or re-link the task to a campaign; null clears it."
+          },
+          "milestoneId": {
+            "type": "string",
+            "nullable": true,
+            "description": "Attach or re-link the task to a milestone; null clears it."
+          },
+          "commitSha": {
+            "type": "string",
+            "nullable": true,
+            "description": "Commit SHA recorded in task.metadata.commitSha."
+          },
+          "summary": {
+            "type": "string",
+            "nullable": true,
+            "description": "Completion summary recorded in task.metadata.summary."
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "Audit reason for the reconciliation."
+          },
+          "reconcileSubtasks": {
+            "type": "boolean",
+            "description": "Explicitly terminalize non-terminal subtasks when marking the task done."
+          }
+        }
+      },
+      "TaskReconcileResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "task": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "projectId",
+          "taskId",
+          "task"
         ]
       },
       "TaskStatusResponse": {
@@ -19483,28 +20504,57 @@
       "SwarmSliceCreate": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "title": { "type": "string" },
-          "files": { "type": "array", "items": { "type": "string" } },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "dependsOn": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "Upstream slice IDs that must be completed before claim. Default []. Deduplicated. Self-edges and unknown IDs are rejected. Cycles fail closed with 400 SWARM_DAG_CYCLE."
           },
           "visibility": {
             "type": "string",
-            "enum": ["board", "blind"],
+            "enum": [
+              "board",
+              "blind"
+            ],
             "default": "board",
             "description": "blind owners cannot read the board while the slice is claimed. Operators bypass."
           },
           "stage": {
             "description": "Pipeline stage label (string or integer). Default null.",
-            "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }]
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
-          "roleType": { "type": "string", "description": "Short role label. Default null." },
+          "roleType": {
+            "type": "string",
+            "description": "Short role label. Default null."
+          },
           "quorumFrom": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "Upstream ballot slice IDs. Validated to exist and merged into dependsOn before cycle detection."
           },
           "quorumThreshold": {
@@ -19517,65 +20567,159 @@
       "SwarmCreate": {
         "type": "object",
         "properties": {
-          "goal": { "type": "string" },
+          "goal": {
+            "type": "string"
+          },
           "template": {
             "type": "string",
             "description": "Built-in template id. Instantiates slices when slices is omitted or empty. Unknown template is 400 SWARM_UNKNOWN_TEMPLATE."
           },
-          "roster": { "type": "array", "items": { "type": "string" } },
-          "externalPeers": { "type": "array", "items": { "type": "string" } },
-          "maxHops": { "type": "integer" },
-          "slices": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmSliceCreate" } }
+          "roster": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "externalPeers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "maxHops": {
+            "type": "integer"
+          },
+          "slices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SwarmSliceCreate"
+            }
+          }
         },
-        "required": ["goal"]
+        "required": [
+          "goal"
+        ]
       },
       "SwarmSliceComplete": {
         "type": "object",
         "properties": {
-          "expectedGeneration": { "type": "integer" },
-          "summary": { "type": "string" },
-          "verification": { "type": "string" },
-          "artifactRef": { "type": "string" },
+          "expectedGeneration": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "verification": {
+            "type": "string"
+          },
+          "artifactRef": {
+            "type": "string"
+          },
           "verdict": {
             "type": "string",
             "maxLength": 128,
             "description": "Optional immutable ballot. Trimmed, max 128 characters. Appended to the completion board entry as [verdict=...]."
           },
-          "opId": { "type": "string" }
+          "opId": {
+            "type": "string"
+          }
         },
-        "required": ["expectedGeneration"]
+        "required": [
+          "expectedGeneration"
+        ]
       },
       "SwarmQuorum": {
         "type": "object",
         "description": "Deterministic tally. reached is true only when every quorumFrom slice is completed and one non-empty verdict has count >= threshold and strictly beats second place.",
         "properties": {
-          "counts": { "type": "object", "additionalProperties": { "type": "integer" } },
-          "totalBallots": { "type": "integer" },
-          "completedBallots": { "type": "integer" },
-          "threshold": { "type": "integer" },
-          "reached": { "type": "boolean" },
-          "winner": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
-          "winningSlices": { "type": "array", "items": { "type": "string" } }
+          "counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "totalBallots": {
+            "type": "integer"
+          },
+          "completedBallots": {
+            "type": "integer"
+          },
+          "threshold": {
+            "type": "integer"
+          },
+          "reached": {
+            "type": "boolean"
+          },
+          "winner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "winningSlices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["counts", "totalBallots", "completedBallots", "threshold", "reached", "winner", "winningSlices"]
+        "required": [
+          "counts",
+          "totalBallots",
+          "completedBallots",
+          "threshold",
+          "reached",
+          "winner",
+          "winningSlices"
+        ]
       },
       "SwarmTemplate": {
         "type": "object",
         "properties": {
-          "id": { "type": "string" },
-          "title": { "type": "string" },
-          "description": { "type": "string" },
-          "sliceCount": { "type": "integer" },
-          "slices": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmSliceCreate" } }
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "sliceCount": {
+            "type": "integer"
+          },
+          "slices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SwarmSliceCreate"
+            }
+          }
         },
-        "required": ["id", "title", "description", "sliceCount", "slices"]
+        "required": [
+          "id",
+          "title",
+          "description",
+          "sliceCount",
+          "slices"
+        ]
       },
       "SwarmTemplateList": {
         "type": "object",
         "properties": {
-          "templates": { "type": "array", "items": { "$ref": "#/components/schemas/SwarmTemplate" } }
+          "templates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SwarmTemplate"
+            }
+          }
         },
-        "required": ["templates"]
+        "required": [
+          "templates"
+        ]
       }
     }
   }

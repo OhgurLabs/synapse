@@ -18,6 +18,7 @@
   let pendingForce = null;
   let openView = false;
   let message = '';
+  let listError = '';
   let navigationTab;
   let ownedView;
 
@@ -63,7 +64,15 @@
     try { return id && host.sessionStorage?.getItem(selectionKey(id)); } catch { return null; }
   }
   const idOf = (pr) => pr?.id ?? pr?.prId;
-  const currentHead = (pr) => pr?.currentHeadSha ?? null;
+  // Live currentHeadSha wins when it is a real HEAD. Index listings only carry
+  // headSha, so a valid stored head is used before falling through.
+  const currentHead = (pr) => {
+    const live = pr?.currentHeadSha;
+    if (typeof live === 'string' && SHA.test(live)) return live;
+    const stored = pr?.headSha;
+    if (typeof stored === 'string' && SHA.test(stored)) return stored;
+    return live ?? stored ?? null;
+  };
   const approvedSha = (pr) => pr?.approvedSourceSha ?? pr?.lastApprovedSourceSha ?? pr?.evidence?.approvedSourceSha ??
     pr?.verificationProof?.approvedSourceSha ?? null;
 
@@ -96,16 +105,27 @@
     cancel(listRequest);
     const request = startRequest();
     listRequest = request;
+    listError = '';
     render();
     try {
       const response = await authFetch(collectionUrl(request.projectId), { signal: request.controller.signal });
       const data = await responseData(response);
       if (listRequest !== request || request.projectId !== projectId) return;
-      if (!response.ok) throw new Error('Unable to load pull requests.');
+      if (!response.ok) {
+        const reason = response.status === 429
+          ? 'Rate limit exceeded (HTTP 429). Try again in a moment.'
+          : 'Request failed (HTTP ' + response.status + ').';
+        throw new Error(reason);
+      }
       items = (Array.isArray(data) ? data : Array.isArray(data.prs) ? data.prs : []).filter((pr) =>
         typeof idOf(pr) === 'string' && idOf(pr));
-    } catch {
-      if (listRequest === request && !request.controller.signal.aborted) message = 'Unable to load pull requests.';
+      listError = '';
+      if (message === 'Unable to load pull requests.') message = '';
+    } catch (err) {
+      if (listRequest === request && !request.controller.signal.aborted) {
+        listError = err?.message || 'Network or server error.';
+        if (items.length > 0) message = 'Unable to load pull requests.';
+      }
     } finally {
       if (listRequest === request) {
         listRequest = null;
@@ -189,6 +209,7 @@
     detail = draftEditor = null;
     items = [];
     message = '';
+    listError = '';
     render();
     if (openView && projectId) return Promise.all([loadPrList(), loadPrDetail()]);
   }
@@ -276,6 +297,7 @@
     const head = currentHead(pr);
     const approved = approvedSha(pr);
     if (formatPublicSha(head) === 'Unknown HEAD') return 'Unknown HEAD';
+    if ((pr.state ?? pr.status) === 'changes-requested') return 'Changes requested';
     if (pr.approvalFreshness === 'stale' || pr.approvalStale === true || (approved && approved !== head)) return 'Stale approval';
     return approved ? 'Current approval' : 'Awaiting approval';
   }
@@ -700,17 +722,24 @@
     list.append(element('h2', 'Pull requests'));
     if (!projectId) list.append(element('p', 'Select a project.'));
     else if (listRequest) list.append(element('p', 'Loading pull requests…'));
-    else if (!items.length) {
+    else if (!items.length && listError) {
+      const errBox = element('div', null, 'prs-empty prs-error');
+      errBox.setAttribute('role', 'alert');
+      errBox.append(element('strong', 'Failed to load pull requests'), element('span', listError), button('Retry', () => { loadPrList(); }));
+      list.append(errBox);
+    } else if (!items.length) {
       const empty = element('p', null, 'prs-empty');
       empty.append(element('strong', 'No pull requests'), element('span', 'PRs appear here once a project has a Git remote and merged work.'));
       list.append(empty);
     }
     for (const pr of items) {
       const id = idOf(pr);
-      const item = button(pr.title || id, () => selectPr(id));
+      const title = pr.title ? String(pr.title) : '(untitled PR)';
+      const item = button(title, () => selectPr(id));
       item.className = 'prs-list-item';
       item.setAttribute('aria-pressed', String(id === selectedId));
-      item.append(element('span', (pr.sourceRef ?? pr.sourceBranch ?? '—') + ' → ' + (pr.targetRef ?? pr.targetBranch ?? '—')),
+      item.append(element('code', id, 'prs-id'),
+        element('span', (pr.sourceRef ?? pr.sourceBranch ?? '—') + ' → ' + (pr.targetRef ?? pr.targetBranch ?? '—')),
         badge(pr.state ?? pr.status ?? 'Unknown'), badge(freshness(pr)));
       list.append(item);
     }
@@ -730,7 +759,9 @@
       renderActions(detail, panel);
       hasPanelContent = true;
     } else if (projectId && items.length > 0 && !selectedId) {
-      panel.append(element('p', 'Select a pull request.'));
+      const empty = element('div', 'Select a pull request.', 'prs-detail-empty');
+      empty.setAttribute('role', 'status');
+      panel.append(empty);
       hasPanelContent = true;
     }
     if (message) {

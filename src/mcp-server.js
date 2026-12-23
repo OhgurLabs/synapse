@@ -83,6 +83,38 @@ function httpPost(path, body) {
   });
 }
 
+function httpPatch(path, body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, SYNAPSE_URL);
+    const payload = JSON.stringify(body);
+    const reqHeaders = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) };
+    if (AUTH_TOKEN) reqHeaders['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+    const req = getTransport(url).request(url, {
+      method: 'PATCH',
+      headers: reqHeaders,
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        // Non-2xx MUST reject, not resolve: handleTool wraps whatever this
+        // resolves into successful tool content, so an HTTP 401 previously
+        // reached the model as {"error":"Unauthorized"} with isError unset -
+        // a failed call indistinguishable from success. Rejecting here lets
+        // the tools/call catch set isError:true for every tool at once.
+        if (res.statusCode >= 400) {
+          reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
+          return;
+        }
+        try { resolve(JSON.parse(data)); }
+        catch { resolve(data); }
+      });
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 function httpDelete(path) {
   return new Promise((resolve, reject) => {
     const url = new URL(path, SYNAPSE_URL);
@@ -304,6 +336,46 @@ const TOOLS = [
       required: ['projectId', 'channelId', 'title'],
     },
   },
+  {
+    name: 'synapse_complete_task',
+    description: 'Mark a task done and reconcile its campaign/milestone links, recording commit SHA and summary in task metadata. Task is resolved across projects unless projectId is given.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Task ID' },
+        projectId: { type: 'string', description: 'Optional project ID (task is resolved across projects when omitted)' },
+        campaignId: { type: 'string', description: 'Optional campaign ID to link or re-link' },
+        milestoneId: { type: 'string', description: 'Optional milestone ID to link or re-link' },
+        commitSha: { type: 'string', description: 'Optional commit SHA for the completed task' },
+        summary: { type: 'string', description: 'Optional completion summary' },
+        status: { type: 'string', enum: ['done', 'completed'], description: 'Terminal status to set (default done)' },
+        reason: { type: 'string', description: 'Optional reason recorded in the audit log' },
+      },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'synapse_update_task',
+    description: 'Update a task status and/or campaign/milestone links, commit SHA, and summary without raw SQL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID' },
+        taskId: { type: 'string', description: 'Task ID' },
+        campaignId: { type: 'string', description: 'Optional campaign ID to link or re-link' },
+        milestoneId: { type: 'string', description: 'Optional milestone ID to link or re-link' },
+        commitSha: { type: 'string', description: 'Optional commit SHA' },
+        summary: { type: 'string', description: 'Optional task summary' },
+        status: {
+          type: 'string',
+          enum: ['queued', 'planning', 'executing', 'reviewing', 'done', 'sleeping', 'failed', 'deferred', 'cancelled', 'completed'],
+          description: 'Optional new task status',
+        },
+        reason: { type: 'string', description: 'Optional reason recorded in the audit log' },
+      },
+      required: ['projectId', 'taskId'],
+    },
+  },
   // --- Campaign tools ---
   {
     name: 'synapse_list_campaigns',
@@ -375,6 +447,52 @@ const TOOLS = [
         campaignId: { type: 'string', description: 'Campaign ID' },
       },
       required: ['projectId', 'campaignId'],
+    },
+  },
+  // --- Milestone tools ---
+  {
+    name: 'synapse_update_milestone_status',
+    description: 'Update a campaign milestone status (completed, active, pending, or paused). Paused holds the milestone at its boundary gate without pausing the campaign.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID' },
+        campaignId: { type: 'string', description: 'Campaign ID' },
+        milestoneId: { type: 'string', description: 'Milestone ID' },
+        status: { type: 'string', enum: ['completed', 'active', 'pending', 'paused'], description: 'New milestone status' },
+        summary: { type: 'string', description: 'Optional summary for the status transition' },
+        commitSha: { type: 'string', description: 'Optional commit SHA associated with the transition' },
+        evidence: { description: 'Optional evidence payload for the status transition (string or object)' },
+      },
+      required: ['projectId', 'campaignId', 'milestoneId', 'status'],
+    },
+  },
+  {
+    name: 'synapse_hold_milestone_boundary',
+    description: 'Hold a milestone at its boundary gate, blocking only that milestone transition while keeping the campaign active and sibling work runnable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID' },
+        campaignId: { type: 'string', description: 'Campaign ID' },
+        milestoneId: { type: 'string', description: 'Milestone ID' },
+        reason: { type: 'string', description: 'Optional reason for holding the boundary' },
+      },
+      required: ['projectId', 'campaignId', 'milestoneId'],
+    },
+  },
+  {
+    name: 'synapse_release_milestone_boundary',
+    description: 'Release a held milestone boundary, auto-completing merged linked tasks and advancing the next pending milestone to active.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID' },
+        campaignId: { type: 'string', description: 'Campaign ID' },
+        milestoneId: { type: 'string', description: 'Milestone ID' },
+        reason: { type: 'string', description: 'Optional reason for releasing the boundary' },
+      },
+      required: ['projectId', 'campaignId', 'milestoneId'],
     },
   },
   // --- Workflow tools ---
@@ -740,20 +858,61 @@ async function handleTool(name, args) {
     }
 
     case 'synapse_create_task': {
-      // Create task via posting a /task create command through WS
       const title = args.title;
-      const desc = args.description ? ` --desc "${args.description}"` : '';
-      const done = args.doneCriteria ? ` --done "${args.doneCriteria}"` : '';
-      const ctx = args.context ? ` --context "${args.context}"` : '';
+      if (args.campaignId && args.milestoneId) {
+        const body = {
+          title,
+          campaignId: args.campaignId,
+          milestoneId: args.milestoneId,
+          channel: args.channelId || 'general',
+        };
+        if (args.description !== undefined) body.description = args.description;
+        if (args.doneCriteria !== undefined) body.doneCriteria = args.doneCriteria;
+        if (args.context !== undefined) body.context = args.context;
+        const resp = await httpPost(`/api/projects/${enc(args.projectId)}/tasks`, body);
+        return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
+      }
+      // Create standalone task via posting a /task create command through WS
+      const content = formatSynapseTaskCreateCommand({
+        title,
+        description: args.description,
+        doneCriteria: args.doneCriteria,
+        context: args.context,
+      });
       wsSend({
         type: 'user_message',
-        content: `/task create ${title}${done}${ctx}`,
+        content,
         project: args.projectId,
         channel: args.channelId,
       });
       return {
         content: [{ type: 'text', text: `Task creation requested: "${title}" in ${args.projectId}#${args.channelId}. The heartbeat will pick it up and begin planning. Use synapse_list_tasks to check status.` }],
       };
+    }
+
+    // --- Task reconciliation handlers ---
+    case 'synapse_complete_task': {
+      const body = {};
+      if (args.projectId !== undefined) body.projectId = args.projectId;
+      if (args.status !== undefined) body.status = args.status;
+      if (args.campaignId !== undefined) body.campaignId = args.campaignId;
+      if (args.milestoneId !== undefined) body.milestoneId = args.milestoneId;
+      if (args.commitSha !== undefined) body.commitSha = args.commitSha;
+      if (args.summary !== undefined) body.summary = args.summary;
+      if (args.reason !== undefined) body.reason = args.reason;
+      const resp = await httpPost(`/api/tasks/${enc(args.taskId)}/complete`, body);
+      return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
+    }
+    case 'synapse_update_task': {
+      const body = {};
+      if (args.status !== undefined) body.status = args.status;
+      if (args.campaignId !== undefined) body.campaignId = args.campaignId;
+      if (args.milestoneId !== undefined) body.milestoneId = args.milestoneId;
+      if (args.commitSha !== undefined) body.commitSha = args.commitSha;
+      if (args.summary !== undefined) body.summary = args.summary;
+      if (args.reason !== undefined) body.reason = args.reason;
+      const resp = await httpPatch(`/api/projects/${enc(args.projectId)}/tasks/${enc(args.taskId)}`, body);
+      return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
     }
 
     // --- Campaign handlers ---
@@ -781,6 +940,28 @@ async function handleTool(name, args) {
     }
     case 'synapse_get_campaign_closeout': {
       const resp = await httpGet(`/api/projects/${enc(args.projectId)}/campaigns/${enc(args.campaignId)}/closeout`);
+      return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
+    }
+
+    // --- Milestone handlers ---
+    case 'synapse_update_milestone_status': {
+      const body = { status: args.status };
+      if (args.summary !== undefined) body.summary = args.summary;
+      if (args.commitSha !== undefined) body.commitSha = args.commitSha;
+      if (args.evidence !== undefined) body.evidence = args.evidence;
+      const resp = await httpPatch(`/api/projects/${enc(args.projectId)}/campaigns/${enc(args.campaignId)}/milestones/${enc(args.milestoneId)}`, body);
+      return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
+    }
+    case 'synapse_hold_milestone_boundary': {
+      const body = {};
+      if (args.reason !== undefined) body.reason = args.reason;
+      const resp = await httpPost(`/api/projects/${enc(args.projectId)}/campaigns/${enc(args.campaignId)}/milestones/${enc(args.milestoneId)}/boundary/hold`, body);
+      return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
+    }
+    case 'synapse_release_milestone_boundary': {
+      const body = {};
+      if (args.reason !== undefined) body.reason = args.reason;
+      const resp = await httpPost(`/api/projects/${enc(args.projectId)}/campaigns/${enc(args.campaignId)}/milestones/${enc(args.milestoneId)}/boundary/release`, body);
       return { content: [{ type: 'text', text: JSON.stringify(resp, null, 2) }] };
     }
 
@@ -967,5 +1148,20 @@ export function startMcpStdioServer() {
 const isDirectEntry = process.argv[1]
   && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isDirectEntry) startMcpStdioServer();
+
+function escapeTaskCreateFlag(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, '\\n');
+}
+
+export function formatSynapseTaskCreateCommand({ title, description, doneCriteria, context }) {
+  const safeTitle = String(title || '').replace(/\r?\n/g, ' ').trim();
+  const desc = description ? ` --desc "${escapeTaskCreateFlag(description)}"` : '';
+  const done = doneCriteria ? ` --done "${escapeTaskCreateFlag(doneCriteria)}"` : '';
+  const ctx = context ? ` --context "${escapeTaskCreateFlag(context)}"` : '';
+  return `/task create ${safeTitle}${desc}${done}${ctx}`;
+}
 
 export { TOOLS };

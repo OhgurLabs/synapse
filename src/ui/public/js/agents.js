@@ -8,7 +8,8 @@
  * @exports {
  *   initAgentBadges(agentList: Object[]): void,
  *   refreshAgentHealth(): void,
- *   updateAgentStatus(speaker: string, status: string): void,
+ *   updateAgentStatus(speaker: string, status: string, taskLabels?: object): void,
+ *   TASK_PILL_MS: 3750,
  *   updateBadgeModel(agentName: string, newModel: string): void,
  *   shortModel(model: string): string,
  *   openAgentSettings(agent: Object): void,
@@ -68,6 +69,12 @@
   let badgesEl = null;
   let contextLabel = null;
   let agentsList = [];
+  // Busy pills alternate short model ↔ task shortname on one shared interval.
+  const TASK_PILL_MS = 3750;
+  let pillTimer = null;
+  const taskLabels = new WeakMap();
+  let motionList = null;
+  let motionBound = false;
 
   // Agent settings modal state
   let currentAgentId = null;
@@ -129,6 +136,8 @@
     badgesEl.classList.toggle('very-dense', n > 72);
 
     const focusedId = document.activeElement?.closest?.('.agent-badge')?.dataset.agentId ?? null;
+    // Drop the previous interval before the nodes it painted are replaced.
+    stopPillTimer();
     badgesEl.replaceChildren();
 
     for (const a of agentList) {
@@ -144,9 +153,11 @@
       text.append(badgePart('badge-name', a.name), badgePart('status-bar'),
         badgePart('badge-model', shortModel(a.model, a.provider, a.displayModel)));
       badge.append(text);
+      writeTaskLabels(badge, a);
+      bindPillHold(badge);
       // First paint: /api/agents.status is the lifecycle _status (api.js:1578).
       // paintBadgeState() is the only classifier, so the next health tick agrees.
-      paintBadgeState(badge, a, { _status: a.status, status: 'idle', model: a.model, lastValidationError: a.lastValidationError });
+      paintBadgeState(badge, a, { _status: a.paused === true ? 'paused' : a.status, status: 'idle', model: a.model, lastValidationError: a.lastValidationError });
 
       badge.addEventListener('click', () => openAgentSettings(a));
       badge.addEventListener('contextmenu', (e) => { e.preventDefault(); showBadgeMenu(e, a); });
@@ -172,6 +183,7 @@
     }
     // A roster refresh must not drop the operator's place in the strip.
     if (focusedId) document.getElementById(`badge-${focusedId}`)?.focus({ preventScroll: true });
+    ensurePillTimer();
     updateStripOverflow();
     updateAgentsSummaryPill(agentList);
     refreshAgentHealth();
@@ -231,11 +243,186 @@
   }
 
   // Hover and assistive text carry everything the small tiers cannot show.
+  // aria-label always names the model (U03), even while the pill shows a task.
   function describeBadge(badge, name) {
+    syncBadgeTitle(badge, name);
+  }
+
+  function hasOwn(obj, key) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function normalizeTaskLabel(value) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length ? trimmed : null;
+  }
+
+  function readTaskLabels(badge) {
+    return taskLabels.get(badge) || { shortname: null, title: null };
+  }
+
+  // Present keys update storage; null/blank clears. Absent keys keep the stored pair.
+  function writeTaskLabels(badge, patch) {
+    if (!badge || !patch) return;
+    const hasShort = hasOwn(patch, 'activeTaskShortname');
+    const hasTitle = hasOwn(patch, 'activeTaskTitle');
+    if (!hasShort && !hasTitle) return;
+    const prev = readTaskLabels(badge);
+    taskLabels.set(badge, {
+      shortname: hasShort ? normalizeTaskLabel(patch.activeTaskShortname) : prev.shortname,
+      title: hasTitle ? normalizeTaskLabel(patch.activeTaskTitle) : prev.title,
+    });
+  }
+
+  function modelLabelFor(badge, name) {
+    const model = badge.dataset.model || '';
+    const provider = badge.dataset.provider || '';
+    const id = badge.dataset.agentId || '';
+    const who = name || badge.querySelector('.badge-name')?.textContent || '';
+    const displayModel = agentDisplayModels[id]
+      || agentDisplayModels[who]
+      || agentDisplayModels[String(who).toLowerCase()]
+      || null;
+    return shortModel(model, provider, displayModel);
+  }
+
+  function isBusyRuntime(badge) {
+    const life = badge.dataset.lifecycle;
+    if (life === 'inactive' || life === 'failed' || life === 'paused' || life === 'registered') return false;
+    const bar = badge.querySelector('.status-bar');
+    if (!bar) return false;
+    return bar.classList.contains('thinking') || bar.classList.contains('executing');
+  }
+
+  function badgeQualifies(badge) {
+    if (!isBusyRuntime(badge)) return false;
+    const short = readTaskLabels(badge).shortname;
+    return typeof short === 'string' && short.length > 0;
+  }
+
+  function pillHeld(badge) {
+    const hold = badge._pillHold;
+    if (hold && (hold.hover || hold.focus)) return true;
+    if (typeof badge.matches !== 'function') return false;
+    try {
+      return badge.matches(':hover') || badge.matches(':focus') || badge.matches(':focus-within');
+    } catch {
+      return false;
+    }
+  }
+
+  function bindPillHold(badge) {
+    const hold = { hover: false, focus: false };
+    badge._pillHold = hold;
+    badge.addEventListener('mouseenter', () => { hold.hover = true; });
+    badge.addEventListener('mouseleave', () => { hold.hover = false; });
+    badge.addEventListener('focusin', () => { hold.focus = true; });
+    badge.addEventListener('focusout', () => { hold.focus = false; });
+  }
+
+  function liveBadges() {
+    if (!badgesEl || !badgesEl.children) return [];
+    const out = [];
+    for (const el of badgesEl.children) {
+      if (el && el.classList && el.classList.contains('agent-badge')) out.push(el);
+    }
+    return out;
+  }
+
+  function setTextIfChanged(el, text) {
+    if (!el || el.textContent === text) return;
+    el.textContent = text;
+  }
+
+  function paintPill(badge) {
+    const span = badge.querySelector('.badge-model');
+    if (!span) return;
+    const modelText = modelLabelFor(badge);
+    const qualify = badgeQualifies(badge) && !prefersReducedMotion();
+    if (!qualify) {
+      badge._pillShowTask = false;
+      setTextIfChanged(span, modelText);
+      return;
+    }
+    // Phase flips only on an unheld tick, so hover/focus keeps this side.
+    const labels = readTaskLabels(badge);
+    setTextIfChanged(span, badge._pillShowTask ? labels.shortname : modelText);
+  }
+
+  function syncBadgeTitle(badge, name) {
     const { model = '', provider = '', spoken = '', lifecycle = 'active' } = badge.dataset;
-    const short = badge.querySelector('.badge-model')?.textContent || '';
-    badge.title = `${name} — ${model} — ${spoken}`;
-    badge.setAttribute('aria-label', [name, provider, short && short !== model ? `${short} (${model})` : model, spoken, `lifecycle ${lifecycle}`].filter(Boolean).join(', '));
+    const who = name || badge.querySelector('.badge-name')?.textContent || badge.dataset.agentId || '';
+    const modelText = modelLabelFor(badge, who);
+    const labels = readTaskLabels(badge);
+    if (isBusyRuntime(badge) && labels.title) {
+      badge.title = `${modelText} - ${labels.title}`;
+    } else {
+      badge.title = `${who} — ${model} — ${spoken}`;
+    }
+    const ariaModel = modelText && modelText !== model ? `${modelText} (${model})` : model;
+    badge.setAttribute('aria-label', [who, provider, ariaModel, spoken, `lifecycle ${lifecycle}`].filter(Boolean).join(', '));
+  }
+
+  function motionQuery() {
+    if (motionList) return motionList;
+    if (typeof window.matchMedia !== 'function') return null;
+    try {
+      motionList = window.matchMedia('(prefers-reduced-motion: reduce)');
+    } catch {
+      motionList = null;
+    }
+    if (motionList && !motionBound) {
+      motionBound = true;
+      const onChange = () => {
+        if (prefersReducedMotion()) {
+          stopPillTimer();
+          for (const badge of liveBadges()) paintPill(badge);
+          return;
+        }
+        ensurePillTimer();
+      };
+      if (typeof motionList.addEventListener === 'function') motionList.addEventListener('change', onChange);
+      else if (typeof motionList.addListener === 'function') motionList.addListener(onChange);
+    }
+    return motionList;
+  }
+
+  function prefersReducedMotion() {
+    const mq = motionQuery();
+    return !!(mq && mq.matches);
+  }
+
+  function stopPillTimer() {
+    if (pillTimer != null) {
+      clearInterval(pillTimer);
+      pillTimer = null;
+    }
+    for (const badge of liveBadges()) badge._pillShowTask = false;
+  }
+
+  function onPillTick() {
+    if (prefersReducedMotion()) {
+      stopPillTimer();
+      for (const badge of liveBadges()) paintPill(badge);
+      return;
+    }
+    for (const badge of liveBadges()) {
+      if (badgeQualifies(badge) && !pillHeld(badge)) badge._pillShowTask = !badge._pillShowTask;
+      paintPill(badge);
+    }
+    if (!liveBadges().some(badgeQualifies)) stopPillTimer();
+  }
+
+  function ensurePillTimer() {
+    motionQuery();
+    const want = !prefersReducedMotion() && liveBadges().some(badgeQualifies);
+    if (!want) {
+      stopPillTimer();
+      return;
+    }
+    if (pillTimer != null) return;
+    pillTimer = setInterval(onPillTick, TASK_PILL_MS);
   }
 
   // ── Strip overflow: visible controls and a count, never a silent clip ──
@@ -294,7 +481,7 @@
     }
     // One denominator: the cards in the strip. Ready = active lifecycle and not
     // waiting out a limit; every other state is named in the title.
-    const lifecycle = a => a._status || (['inactive', 'failed', 'paused', 'registered'].includes(a.status) ? a.status : 'active');
+    const lifecycle = a => (a.paused === true ? 'paused' : (a._status || (['inactive', 'failed', 'paused', 'registered'].includes(a.status) ? a.status : 'active')));
     const count = state => list.filter(a => lifecycle(a) === state).length;
     const paused = count('paused');
     const inactive = count('inactive');
@@ -420,6 +607,7 @@
       const res = await authFetch('/api/health');
       if (!res.ok) return;
       const health = await res.json();
+      window.SynapseWebSocket?.renderDrainBanner?.(health.drain || { draining: false });
       if (!health.agents) return;
 
       // Sync the header Pause All / Resume All toggle with reality — it
@@ -437,9 +625,13 @@
       for (const [id, info] of Object.entries(health.agents)) {
         const badge = document.getElementById(`badge-${id}`);
         if (!badge) continue;
+        // Keys absent on a health tick keep stored labels; null clears them.
+        writeTaskLabels(badge, info);
         // The display name, not the lowercased route id (Block #18).
         paintBadgeState(badge, agentsList.find(a => a.id === id) || { id }, info);
+        paintPill(badge);
       }
+      ensurePillTimer();
 
       // Sandbox info
       if (health.sandbox && health.sandbox.enabled) {
@@ -492,14 +684,15 @@
   function updateBadgeModel(agentName, newModel, newProvider, newDisplayModel) {
     const badge = agentBadges[agentName] || agentBadges[agentName.toLowerCase()];
     if (!badge) return;
-    // Fall back to cached displayModel/provider when the caller (e.g. `routing` WebSocket event)
-    // only passes (agentName, model). Without this, cached displayModel overrides like
-    // "MyLocal-27B" get clobbered by the raw-model regex chain on every routing update.
-    const displayModel = newDisplayModel ?? agentDisplayModels[agentName] ?? agentDisplayModels[agentName.toLowerCase()] ?? null;
+    // Routing events pass (agentName, model) only. Leave a cached displayModel
+    // override ("MyLocal-27B") in place unless the caller sent a new one —
+    // otherwise the raw-model regex chain clobbers the pill on every routing tick.
     const provider = newProvider ?? agentProviders[agentName] ?? agentProviders[agentName.toLowerCase()] ?? null;
-    const modelSpan = badge.querySelector('.badge-model');
-    if (modelSpan) {
-      modelSpan.textContent = shortModel(newModel, provider, displayModel);
+    if (newDisplayModel !== undefined) {
+      const shown = newDisplayModel || null;
+      agentDisplayModels[agentName] = shown;
+      agentDisplayModels[agentName.toLowerCase()] = shown;
+      if (badge.dataset.agentId) agentDisplayModels[badge.dataset.agentId] = shown;
     }
     if (provider) {
       badge.classList.remove(...Object.values(PROVIDER_COLORS));
@@ -507,24 +700,31 @@
       badge.dataset.provider = provider;
     }
     badge.dataset.model = newModel || '';
-    describeBadge(badge, badge.querySelector('.badge-name')?.textContent || agentName);
     agentModels[agentName] = newModel;
     agentModels[agentName.toLowerCase()] = newModel;
+    // Same visible label must not assign textContent again (health and routing ticks).
+    paintPill(badge);
+    describeBadge(badge, badge.querySelector('.badge-name')?.textContent || agentName);
   }
 
-  function updateAgentStatus(speaker, status) {
+  function updateAgentStatus(speaker, status, taskLabels) {
     const appendSystem = getAppendSystem();
     const dismissSystem = getDismissSystem();
     const badge = agentBadges[speaker] || agentBadges[speaker.toLowerCase()];
     if (!badge) return;
     const transientKey = `agent-status:${speaker.toLowerCase()}`;
+    writeTaskLabels(badge, taskLabels);
 
     // Live events repaint the same bar the health poll does. A paused or failed
     // agent keeps saying so.
     const lifecycle = badge.dataset.lifecycle || 'active';
     if (!['inactive', 'failed', 'paused'].includes(lifecycle)) {
       paintBadgeState(badge, { name: badge.querySelector('.badge-name')?.textContent || speaker }, { _status: lifecycle, status, model: badge.dataset.model });
+    } else {
+      describeBadge(badge, badge.querySelector('.badge-name')?.textContent || speaker);
     }
+    paintPill(badge);
+    ensurePillTimer();
 
     if (status === 'thinking') {
       if (appendSystem) appendSystem(`${speaker} is thinking...`, null, { transientKey });
@@ -1687,6 +1887,7 @@
     shortModel,
     updateBadgeModel,
     updateAgentStatus,
+    TASK_PILL_MS,
     openAgentSettings,
     populateAgentSettingsPanel,
     addSkillTag,

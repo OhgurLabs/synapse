@@ -1050,7 +1050,7 @@ Test Dispatch Result
   async function chooseTemplate(idx) {
     const t = (currentState.projectTemplates || [])[idx];
     if (!t) return;
-    await createFirstProject(t.id, t.title, t.vision);
+    await createFirstProject(t.id, t.title, t.vision, t.id);
   }
 
   async function createCustomProject() {
@@ -1062,11 +1062,18 @@ Test Dispatch Result
     await createFirstProject(id, name, vision);
   }
 
-  async function createFirstProject(baseId, displayName, vision) {
+  async function createFirstProject(baseId, displayName, vision, onboardingTemplateId) {
     try {
       // Create (suffix the id on collision) then set the vision.
       let id = baseId, resp, attempt = 0;
       for (;;) {
+        // Starter cards pass the template id so the server copies that
+        // starter's preview. The custom-vision path omits the field and
+        // must not send a client preview object.
+        const payload = { id, displayName, mode: 'continuous', firstBuildHold: true, agents: null };
+        if (typeof onboardingTemplateId === 'string' && onboardingTemplateId) {
+          payload.onboardingTemplateId = onboardingTemplateId;
+        }
         resp = await fetch('/api/projects', {
           method: 'POST',
           headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -1082,7 +1089,7 @@ Test Dispatch Result
           // agents: null = explicitly ALL agents — the wizard's step-1 roster
           // IS the whole install, so the first project belongs to all of it.
           // (Roster choice is required at creation; see operator ruling.)
-          body: JSON.stringify({ id, displayName, mode: 'continuous', firstBuildHold: true, agents: null }),
+          body: JSON.stringify(payload),
         });
         if (resp.status !== 400 || attempt >= 3) break;
         const errBody = await resp.json().catch(() => ({}));

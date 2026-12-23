@@ -79,7 +79,9 @@ import { createLoopService, resolvePolicyAutoApproveOption } from './loop-servic
 import { createCouncilStore } from './orchestrator/council-store.js';
 import { createCouncilService } from './orchestrator/council.js';
 import { createGitHubBridge, createFileGitHubBridgeStore, buildActiveProofForPr, resolveConfiguredGitHubHook } from './orchestrator/github-bridge.js';
-import { createTemplateRegistries, createSqliteTemplateIdempotencyStore } from './templates/loop-templates.js';
+import { createTemplateRegistries, createSqliteTemplateIdempotencyStore, readLoopArtifact } from './templates/loop-templates.js';
+import { createProductionAnchorArgsBuilder } from './orchestrator/anchor-args.js';
+import { createMetaAutonomyOperations } from './templates/meta-autonomy-operations.js';
 import { TemplateStore } from './project-templates.js';
 import { resolveEvidencePrivatePaths } from './loop-evidence.js';
 import { createDefaultNativeProcessRunner, createDefaultVerifiedRuntimeResolver } from './orchestrator/native-delegation.js';
@@ -1230,7 +1232,7 @@ function resolveExactProjectBranchHead(projDir, branch) {
 }
 
 const defaultTemplateRegistries = createTemplateRegistries({
-  readArtifactBytes: (digest) => loopStore.readArtifactByDigest?.(digest) ?? null,
+  readArtifactBytes: (digest) => readLoopArtifact(loopStore, digest),
   operations: {
     'capture-pr-source@1': async ({ params, scope }) => {
       const pid = scope?.projectId;
@@ -1271,6 +1273,8 @@ const defaultTemplateRegistries = createTemplateRegistries({
         },
       };
     },
+    // Disarmed meta-autonomy packs. Fail closed unless params.operationId is on the project.
+    ...createMetaAutonomyOperations({ stateManager, prStore, campaignManager, taskManager, loopStore }),
   },
 });
 Object.assign(loopAnchorRunners, defaultTemplateRegistries.anchors);
@@ -1304,18 +1308,14 @@ const loopEngine = createLoopEngine({
     const projDir = (scopeProjId && stateManager.resolveGitRepoRoot(scopeProjId)) || PROJECT_DIR;
     return {
       projectDir: projDir,
-      anchorArgsBuilder: ({ spec, run: r, subjectDir, upstreamReceipts }) => {
-        if (spec?.runnerId === 'checkout-boundaries@1') {
-          return [join(subjectDir, 'checkout.mjs'), String(r?.pin?.params?.flatShippingCents ?? 299)];
-        }
-        if (spec?.runnerId === HYGIENE_AUDIT_ANCHOR.runnerId) {
-          // The anchor reruns ONLY the pinned installed audit, and must reproduce the exact stdout digest of the
-          // committed hygiene-shell receipt that the engine hands over with the upstream receipts.
-          const bound = (upstreamReceipts || []).find(r => r.nodeId === spec.receiptNodeId) || null;
-          return [HYGIENE_AUDIT_EFFECT.executablePath, HYGIENE_AUDIT_EFFECT.digest, bound?.stdoutSha256 || '', 'live'];
-        }
-        return [];
-      },
+      anchorArgsBuilder: createProductionAnchorArgsBuilder({
+        readArtifactBytes: (digest) => readLoopArtifact(loopStore, digest),
+        hygiene: {
+          runnerId: HYGIENE_AUDIT_ANCHOR.runnerId,
+          executablePath: HYGIENE_AUDIT_EFFECT.executablePath,
+          digest: HYGIENE_AUDIT_EFFECT.digest,
+        },
+      }),
     };
   },
 });
@@ -1352,6 +1352,8 @@ const commandHandlers = createCommandHandlers({
   auth,
   operatorAuditStore,
   approvalAuditTrail,
+  timelineStore: sqliteTimelineStore,
+  deliverSteering: (args) => lifecycle.applySteeringDelivery(args),
 });
 
 // ─── Dispatch System ─────────────────────────────────────────────
@@ -1472,7 +1474,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   exportJobQueue,
   githubBridge, templateIdempotencyStore, templateRegistries: defaultTemplateRegistries, poolArbiter: sharedPoolArbiter,
   prefsManager, agendaManager, getSessionMessageCount,
-  strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
+  strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
   addMessage, SERVER_START_TIME, getCloudBudgetStatus, getVectorStore,
   getPaceGateStatus: lifecycle.getPaceGateStatus,
   wakePacedAgents: lifecycle.wakePacedAgents,
@@ -1496,6 +1498,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
     toolDistributionService,
     traceStore,
    agentCookies: lifecycle.getAgentCookies(),
+   deliverSteering: (args) => lifecycle.applySteeringDelivery(args),
 });
 
 // ─── WebSocket Delta Server ─────────────────────────────────────

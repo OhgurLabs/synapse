@@ -3,7 +3,7 @@
  * Drives campaigns through: active → milestone decomposition → task creation → milestone completion.
  */
 import { createLogger } from '../logger.js';
-import { gateWaitsAfterWork } from '../campaigns.js';
+import { gateWaitsAfterWork, isBoundaryHeld } from '../campaigns.js';
 import { filterEligibleAgentEntries, isAgentEligibleNow } from './agent-availability.js';
 import { parseStructuredJson } from './structured-json.js';
 import { ingestCampaignPerformance } from '../closeout-pipeline.js';
@@ -826,6 +826,9 @@ export function createStrategistSystem(deps) {
       const milestoneHasRunnable = milestoneStatuses.some(s =>
         s === 'queued' || s === 'planning' || s === 'executing' || s === 'reviewing' || s === 'sleeping'
       );
+      if (milestoneHasRunnable && activeMilestone.cancelledStallWarnedAt) {
+        campaignManager.setMilestoneRecoveryFlags?.(projectId, campaignId, activeMilestone.id, { cancelledStallWarnedAt: null });
+      }
       const milestoneFailedDeferredIdle = milestoneHasFailed && milestoneHasDeferred && !milestoneHasRunnable;
 
       // Active milestone with zero tasks — needs decomposition
@@ -836,6 +839,10 @@ export function createStrategistSystem(deps) {
         await strategistDecompose(projectId, campaignId, activeMilestone.id);
         continue;
       }
+
+      // A boundary-held milestone keeps its status: skip its completion and
+      // after-work approval transitions, but keep evaluating siblings.
+      if (isBoundaryHeld(activeMilestone)) continue;
 
       if (campaignManager.isMilestoneComplete(projectId, campaignId, activeMilestone.id, taskManager)) {
         // An after-work gate is decided once its work is complete, not before it starts: it waits
@@ -850,10 +857,12 @@ export function createStrategistSystem(deps) {
           broadcastToChannel(projectId, channelId, { type: 'campaign_milestone_awaiting_approval', campaignId, milestoneId: activeMilestone.id });
           continue;
         }
-        campaignManager.updateMilestoneStatus(projectId, campaignId, activeMilestone.id, 'completed',
-          `All ${progress.total} tasks completed`);
+        const doneSummary = progress.cancelled > 0
+          ? `${progress.done}/${progress.total} tasks completed (${progress.cancelled} cancelled)`
+          : `All ${progress.total} tasks completed`;
+        campaignManager.updateMilestoneStatus(projectId, campaignId, activeMilestone.id, 'completed', doneSummary);
         addMessage(projectId, channelId, 'System',
-          `Campaign milestone completed: **${activeMilestone.title}** (${progress.done}/${progress.total} tasks done)`, 'system');
+          `Campaign milestone completed: **${activeMilestone.title}** (${doneSummary})`, 'system');
         // Vault: record milestone completion
         if (vaultWriter) {
           try {
@@ -1007,6 +1016,40 @@ export function createStrategistSystem(deps) {
           campaignManager.updateCampaignReview(projectId, campaignId, {
             lastReviewSummary: `Milestone "${activeMilestone.title}" has failures: ${progress.failed}/${progress.total} tasks failed.`,
             nextAction: `User intervention needed. ${activeMilestone.contingency || 'Define contingency plan.'}`,
+          });
+        }
+      } else if (!milestoneHasRunnable && !milestoneHasDeferred && progress.total > 0 && progress.cancelled === progress.total) {
+        if (!activeMilestone.autoRedecomposeAttemptedAt && activeMilestone.tasksDeclared !== true) {
+          log.warn('Active milestone has only cancelled tasks and no runnable work — triggering recovery re-decomposition', {
+            projectId, campaignId, milestoneId: activeMilestone.id, title: activeMilestone.title,
+            cancelled: progress.cancelled, total: progress.total,
+          });
+          addMessage(projectId, channelId, 'System',
+            `Campaign milestone **${activeMilestone.title}** stalled with ${progress.cancelled}/${progress.total} cancelled task(s) and no active work — re-decomposing milestone tasks...`, 'system');
+          campaignManager.updateCampaignReview(projectId, campaignId, {
+            lastReviewSummary: `Milestone "${activeMilestone.title}" stalled (${progress.cancelled}/${progress.total} cancelled) — auto-redecomposing.`,
+            nextAction: `Re-decomposing milestone: ${activeMilestone.title}`,
+          });
+          const createdCount = await strategistDecompose(projectId, campaignId, activeMilestone.id);
+          if (createdCount > 0) {
+            campaignManager.setMilestoneRecoveryFlags?.(projectId, campaignId, activeMilestone.id, {
+              autoRedecomposeAttemptedAt: new Date().toISOString(),
+              cancelledStallWarnedAt: null,
+            });
+          }
+        } else if (!activeMilestone.cancelledStallWarnedAt) {
+          campaignManager.setMilestoneRecoveryFlags?.(projectId, campaignId, activeMilestone.id, {
+            cancelledStallWarnedAt: new Date().toISOString(),
+          });
+          log.warn('Active milestone stalled with all tasks cancelled — awaiting re-decomposition or intervention', {
+            projectId, campaignId, milestoneId: activeMilestone.id, title: activeMilestone.title,
+            cancelled: progress.cancelled, total: progress.total,
+          });
+          addMessage(projectId, channelId, 'System',
+            `Campaign milestone **${activeMilestone.title}** is stalled: all ${progress.cancelled}/${progress.total} task(s) were cancelled and no active work remains. Use **Re-decompose** in Campaign Detail or \`/campaign inject ${campaignId} <guidance>\` to continue.`, 'system');
+          campaignManager.updateCampaignReview(projectId, campaignId, {
+            lastReviewSummary: `Milestone "${activeMilestone.title}" stalled: ${progress.cancelled}/${progress.total} task(s) cancelled.`,
+            nextAction: `Re-decompose milestone "${activeMilestone.title}" or inject guidance.`,
           });
         }
       }
@@ -1400,19 +1443,26 @@ export function createStrategistSystem(deps) {
     return true;
   }
 
-  /** Architect decomposes a milestone into concrete tasks. */
+  /** Architect decomposes a milestone into concrete tasks. Returns created task count. */
   async function strategistDecompose(projectId, campaignId, milestoneId) {
-    if (isProjectHeld(stateManager.getProject?.(projectId))) return;
+    if (isProjectHeld(stateManager.getProject?.(projectId))) return 0;
     if (decomposingMilestones.has(milestoneId)) {
       log.debug('Milestone decomposition already in progress, skipping', { milestoneId });
-      return;
+      return 0;
     }
     const campaign = campaignManager.getCampaign(projectId, campaignId);
-    if (!campaign) return;
+    if (!campaign || campaign.status !== 'active') return 0;
     const milestone = campaign.milestones.find(m => m.id === milestoneId);
-    if (!milestone) return;
+    if (!milestone || milestone.status !== 'active') return 0;
     // A milestone that ships with its tasks (a project template) is never decomposed.
-    if (milestone.tasksDeclared === true) return;
+    if (milestone.tasksDeclared === true) return 0;
+    const existingProgress = campaignManager.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager);
+    if (existingProgress && existingProgress.total > 0 && existingProgress.cancelled !== existingProgress.total) {
+      log.warn('Skipping milestone decomposition — milestone already has non-cancelled tasks', {
+        projectId, campaignId, milestoneId, progress: existingProgress,
+      });
+      return 0;
+    }
     decomposingMilestones.add(milestoneId);
     try {
 
@@ -1570,8 +1620,10 @@ export function createStrategistSystem(deps) {
       broadcastToChannel(projectId, channelId, {
         type: 'campaign_milestone_decomposed', campaignId, milestoneId, taskCount: createdTasks.length,
       });
+      return createdTasks.length;
     } catch (err) {
       addMessage(projectId, channelId, 'System', `Milestone decomposition error: ${err.message}`, 'system');
+      return 0;
     }
 
     } finally {
@@ -1701,9 +1753,16 @@ export function createStrategistSystem(deps) {
           // If 1 active + 0 queued: don't auto-generate a second — let Campaign 1 finish first.
         }
 
-        // Evaluate all active campaigns (milestone completion, time-gate checks, task decomposition)
+        // Evaluate all active campaigns (milestone completion, time-gate checks, task decomposition).
+        // Isolate failures per campaign so one broken campaign cannot skip siblings or later projects.
         for (const campaign of campaignManager.listCampaigns(proj.id, 'active')) {
-          await strategistEvaluate(proj.id, campaign.id);
+          try {
+            await strategistEvaluate(proj.id, campaign.id);
+          } catch (err) {
+            log.error('Campaign evaluation error', {
+              projectId: proj.id, campaignId: campaign.id, error: err.message,
+            });
+          }
         }
 
         // Resume approved cycling (evergreen) campaigns

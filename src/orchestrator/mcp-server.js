@@ -543,6 +543,9 @@ export function createMcpServer(deps) {
           credentialId, name,
           role: policyEngine.resolveRole(name, authResult.role),
           scopedProjectId: authResult.scopedProjectId || null,
+          allowedProjects: Array.isArray(authResult.allowedProjects) ? authResult.allowedProjects : null,
+          allowActions: Array.isArray(authResult.allowActions) ? authResult.allowActions : [],
+          denyActions: Array.isArray(authResult.denyActions) ? authResult.denyActions : [],
         },
       };
     }
@@ -606,6 +609,9 @@ export function createMcpServer(deps) {
               role: identity.role,
               agentId: identity.agentId || null,
               scopedProjectId: identity.scopedProjectId || null,
+              allowedProjects: Array.isArray(identity.allowedProjects) ? identity.allowedProjects : null,
+              allowActions: Array.isArray(identity.allowActions) ? identity.allowActions : [],
+              denyActions: Array.isArray(identity.denyActions) ? identity.denyActions : [],
             },
           };
           queueTurn(projectId, channelId, identity.name, () =>

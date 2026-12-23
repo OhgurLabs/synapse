@@ -46,6 +46,7 @@ import { renderDrainBanner } from './drain-banner.js';
   const WS_MAX_RETRIES = 50;
   let wsReconnectTimer = null;
   let connStatus = null;
+  let campaignsBooted = false;
 
   setInterval(() => {
     if (document.visibilityState === 'visible' && window.SynapseInput?.activeProject) {
@@ -113,6 +114,7 @@ import { renderDrainBanner } from './drain-banner.js';
       document.getElementById('settings-panel-providers')?.refreshGauges?.().catch(() => {});
       if (msg.reset?.kind === 'auto_claim') window.SynapseMessages?.showToast?.('Banked reset applied to ' + msg.bucketKey, 'info');
     } else if (type === 'init') {
+      renderDrainBanner(msg.drain || { draining: false });
       window.SynapseOperatorName = msg.operatorName || 'operator';
       if (window.SynapseAuth) {
         window.SynapseAuth.init({
@@ -167,15 +169,28 @@ import { renderDrainBanner } from './drain-banner.js';
           window.SynapseInput.renderSidebar();
           window.SynapseInput.updateContextLabel();
         }
-        window.SynapseInput.refreshProjectTree?.().catch(() => {});
       }
       if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
       if (window.SynapseTasks) window.SynapseTasks.refreshTasks();
-      if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns();
+      const isInitialCampaignBoot = !campaignsBooted;
+      campaignsBooted = true;
+      const treeReady = window.SynapseInput?.refreshProjectTree?.().catch(() => {}) || Promise.resolve();
+      treeReady.then(() => {
+        if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns({ force: !isInitialCampaignBoot });
+      });
+      window.SynapseWorkspaceModel?.store?.loadCompletedTasks?.();
     } else if (type === 'channel_history') {
       if (window.SynapseMessages) {
         window.SynapseMessages.clearMessages();
-        if (Array.isArray(msg.messages)) msg.messages.forEach(m => window.SynapseMessages.appendMessage(m));
+        const chProj = msg.project || window.SynapseInput?.activeProject || null;
+        const chName = msg.channel || window.SynapseInput?.activeChannel || 'general';
+        if (Array.isArray(msg.messages)) {
+          msg.messages.forEach(m => window.SynapseMessages.appendMessage({
+            ...m,
+            projectId: m.projectId || m.project || chProj,
+            channel: m.channel || m.channelId || chName,
+          }));
+        }
       }
     } else if (type === 'message_delta' || type === 'message_delta_end') {
       const input = window.SynapseInput;
@@ -222,6 +237,8 @@ import { renderDrainBanner } from './drain-banner.js';
       }
     } else if (type === 'agents_updated') {
       if (window.SynapseAgents) window.SynapseAgents.initAgentBadges(msg.agents || []);
+    } else if (type === 'agent_state_changed') {
+      if (window.SynapseAgents?.refreshAgentHealth) window.SynapseAgents.refreshAgentHealth();
     } else if (type === 'project_created') {
       // Server emitted after a successful create_project. renderSidebar()
       // iterates over an in-memory `projects` list — without mutating it
@@ -270,14 +287,20 @@ import { renderDrainBanner } from './drain-banner.js';
           if (msg.repoConfig !== undefined) next.repoConfig = msg.repoConfig;
           if (msg.agents !== undefined) next.agents = msg.agents; // RosterSpec or null
           if (msg.mode !== undefined) next.mode = msg.mode;
+          if (msg.preview !== undefined) next.preview = msg.preview;
           return next;
         });
         if (window.SynapseInput.renderSidebar) window.SynapseInput.renderSidebar();
         if (msg.lifecycle) window.SynapseInput.refreshProjectTree?.().catch(() => {});
+        window.dispatchEvent(new CustomEvent('synapse:project-updated', {
+          detail: { projectId: msg.projectId, preview: msg.preview },
+        }));
       }
     } else if (type === 'status') {
       if (msg.speaker) {
-        window.SynapseAgents?.updateAgentStatus(msg.speaker, msg.status);
+        // Pass the message through. Present task-label keys update storage;
+        // absent keys are not invented, so stored labels survive.
+        window.SynapseAgents?.updateAgentStatus(msg.speaker, msg.status, msg);
       } else if (msg.turnId) {
         const transientKey = 'chat-status:' + msg.turnId;
         if (msg.status === 'thinking') {
@@ -294,10 +317,30 @@ import { renderDrainBanner } from './drain-banner.js';
       if (window.SynapseCampaigns) {
         window.SynapseCampaigns.appendLiveRoutingDecision(msg.projectId, msg.campaignId, msg);
       }
+    } else if (type === 'task_completed') {
+      if (msg.taskId && msg.projectId) {
+        window.SynapseWorkspaceModel?.store?.recordCompletedTask?.(msg);
+      }
+      window.dispatchEvent(new CustomEvent('synapse:task-completed-preview', { detail: msg }));
+      if (window.SynapseTasks) {
+        window.SynapseTasks.refreshTasks();
+        window.SynapseTasks.refreshOpenDetailIfMatching?.(msg.taskId, msg.projectId);
+      }
+      if (msg.projectId && window.SynapseCampaigns) {
+        window.SynapseCampaigns.refreshCampaigns({ force: true, projectId: msg.projectId });
+      }
+      if (window.SynapseMessages) {
+        window.SynapseMessages.appendTaskCompletedCard?.(msg);
+        const label = msg.title ? `"${msg.title}"` : (msg.taskId || 'Task');
+        window.SynapseMessages.showToast?.(`Task completed: ${label}`, 'success');
+      }
     } else if (type && type.startsWith('task_')) {
-      if (window.SynapseTasks) window.SynapseTasks.refreshTasks();
+      if (window.SynapseTasks) {
+        window.SynapseTasks.refreshTasks();
+        window.SynapseTasks.refreshOpenDetailIfMatching?.(msg.taskId, msg.projectId);
+      }
     } else if (type && type.startsWith('campaign_')) {
-      if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns();
+      if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns({ force: true, projectId: msg.projectId || null });
     } else if (type === 'health:update' || type === 'health:agents_updated' || type === 'health:circuit_breaker_updated') {
       if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
     } else if (type === 'budget_updated') {
@@ -340,6 +383,8 @@ import { renderDrainBanner } from './drain-banner.js';
           window.SynapseCheckpoints.renderCheckpointTimeline();
         }
       }
+    } else if (type === 'steering_updated') {
+      window.SynapseSteering?.onSteeringUpdated?.(msg);
     } else if (type === 'steering:action') {
       // Steering action events (replay, weight override, CB hold/reset, alert ack)
     } else if (type === 'analytics-refresh' || type === 'analytics:refresh') {
@@ -407,6 +452,7 @@ import { renderDrainBanner } from './drain-banner.js';
     wsSend,
     updateConnectionStatus,
     connectWS,
+    renderDrainBanner,
     init,
   };
 })();

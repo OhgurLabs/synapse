@@ -1,8 +1,10 @@
 import { createLogger } from '../logger.js';
 import { parseAgendaCommand, parseAgenda } from '../agenda.js';
 import { parsePrefsCommand } from '../preferences.js';
-import { parseTaskCommand } from '../tasks.js';
+import { parseTaskCommand, TERMINAL_TASK_STATUSES } from '../tasks.js';
 import { parseCampaignCommand } from '../campaigns.js';
+import { evaluateAccess } from './policy.js';
+import { SteeringStore, SteeringStoreError } from './steering-store.js';
 import { parseScheduleCommand, instanceTimezone } from '../scheduler.js';
 import { parseTriggerCommand } from '../triggers.js';
 import { parseWorkflowCommand } from '../workflows.js';
@@ -13,6 +15,53 @@ import { generateThreadId, updateThreadKeywords, resolveThread, parseThreadComma
 // Kept here so /schedule create can reject an unknown type at creation time
 // rather than producing a schedule that silently no-ops on every fire.
 const SCHEDULE_ACTION_TYPES = ['message', 'task', 'prompt', 'workflow'];
+
+const STEER_USAGE = 'Usage: `/steer [soft|interrupt] [--campaign <id>|--task <id>] <directive>`';
+
+/**
+ * Parse `/steer` from the original message text. Do not pass handleCommand's
+ * lowercased `trimmed` string: campaign/task ids and the directive are
+ * case-sensitive (same rule as /schedule). `/steer-stream` is not a match.
+ *
+ * Grammar: /steer [soft|interrupt] [--campaign <id>|--task <id>] <directive>
+ * Mode defaults to soft. The scope flag is optional and exclusive.
+ */
+export function parseSteerCommand(text) {
+  const raw = String(text ?? '').trim();
+  if (!/^\/steer(?:\s|$)/i.test(raw)) return null;
+  const head = raw.match(/^\/steer(?:\s+|$)([\s\S]*)$/i);
+  let rest = head ? head[1] : '';
+
+  let mode = 'soft';
+  const modeMatch = rest.match(/^(soft|interrupt)(?=\s|$)([\s\S]*)$/i);
+  if (modeMatch) {
+    mode = modeMatch[1].toLowerCase();
+    rest = modeMatch[2].replace(/^\s+/, '');
+  }
+
+  if (/^--(?!campaign(?:\s|$)|task(?:\s|$))/.test(rest)) {
+    return { error: STEER_USAGE };
+  }
+
+  let scope = null;
+  let targetId = null;
+  const flagMatch = rest.match(/^--(campaign|task)(?=\s|$)([\s\S]*)$/);
+  if (flagMatch) {
+    const afterFlag = flagMatch[2].replace(/^\s+/, '');
+    const idMatch = afterFlag.match(/^(\S+)([\s\S]*)$/);
+    if (!idMatch) return { error: STEER_USAGE };
+    scope = flagMatch[1];
+    targetId = idMatch[1];
+    rest = idMatch[2].replace(/^\s+/, '');
+    if (/^--(?:campaign|task)(?=\s|$)/.test(rest) || /^--\S/.test(rest)) {
+      return { error: 'Specify only one of --campaign or --task.' };
+    }
+  }
+
+  const directive = rest.trim();
+  if (!directive) return { error: STEER_USAGE };
+  return { mode, scope, targetId, directive };
+}
 
 export function createCommandHandlers(deps) {
   const {
@@ -28,7 +77,9 @@ export function createCommandHandlers(deps) {
     auth,
     operatorAuditStore,
     approvalAuditTrail,
+    timelineStore,
   } = deps;
+  const deliverSteering = typeof deps.deliverSteering === 'function' ? deps.deliverSteering : null;
 
   const log = createLogger('commands');
 
@@ -273,22 +324,27 @@ export function createCommandHandlers(deps) {
               break;
             }
             let title = cmd.args;
+            let description = null;
             let doneCriteria = null;
             let taskContext = null;
-            const doneMatch = title.match(/--done\s+\"([^\"]+)\"/);
-            if (doneMatch) { doneCriteria = doneMatch[1]; title = title.replace(doneMatch[0], '').trim(); }
-            const ctxMatch = title.match(/--context\s+\"([^\"]+)\"/);
-            if (ctxMatch) { taskContext = ctxMatch[1]; title = title.replace(ctxMatch[0], '').trim(); }
+            const unescapeFlag = (raw) => String(raw)
+              .replace(/\\([n"\\])/g, (_, c) => (c === 'n' ? '\n' : c));
+            const descMatch = title.match(/--desc\s+"((?:\\.|[^"\\])*)"/);
+            if (descMatch) { description = unescapeFlag(descMatch[1]); title = title.replace(descMatch[0], '').trim(); }
+            const doneMatch = title.match(/--done\s+"((?:\\.|[^"\\])*)"/);
+            if (doneMatch) { doneCriteria = unescapeFlag(doneMatch[1]); title = title.replace(doneMatch[0], '').trim(); }
+            const ctxMatch = title.match(/--context\s+"((?:\\.|[^"\\])*)"/);
+            if (ctxMatch) { taskContext = unescapeFlag(ctxMatch[1]); title = title.replace(ctxMatch[0], '').trim(); }
             // Detect unquoted flags — user forgot double quotes
-            const unquotedFlag = title.match(/--(done|context)\s+(?!")/);
+            const unquotedFlag = title.match(/--(done|context|desc)\s+(?!")/);
             if (unquotedFlag) {
               addMessage(projectId, channelId, 'System',
-                `Flag \`--${unquotedFlag[1]}\` requires double-quoted value.\nUsage: \`/task create <title> [--done "criteria"] [--context "text"]\``, 'system');
+                `Flag \`--${unquotedFlag[1]}\` requires double-quoted value.\nUsage: \`/task create <title> [--desc "description"] [--done "criteria"] [--context "text"]\``, 'system');
               break;
             }
 
             const task = taskManager.createTask(projectId, channelId, {
-              title, doneCriteria, context: taskContext,
+              title, description, doneCriteria, context: taskContext,
             });
             addMessage(projectId, channelId, 'System',
               `Task created: \`${task.id}\`\n**${task.title}**\nStatus: ${task.status}\n\nThe heartbeat will pick this up and begin planning.`, 'system');
@@ -1725,6 +1781,193 @@ export function createCommandHandlers(deps) {
     }
   }
 
+  function campaignChannel(campaign) {
+    if (!campaign || typeof campaign !== 'object') return null;
+    if (typeof campaign.channel === 'string' && campaign.channel) return campaign.channel;
+    if (typeof campaign.channelId === 'string' && campaign.channelId) return campaign.channelId;
+    return null;
+  }
+
+  function listCampaigns(projectId) {
+    if (typeof campaignManager?.listCampaigns !== 'function') return [];
+    const campaigns = campaignManager.listCampaigns(projectId);
+    return Array.isArray(campaigns) ? campaigns : [];
+  }
+
+  function listProjectTasks(projectId) {
+    if (typeof taskManager?.listTasks !== 'function') return [];
+    const tasks = taskManager.listTasks(projectId);
+    return Array.isArray(tasks) ? tasks : [];
+  }
+
+  // Default scope is the active campaign of this channel, else the project.
+  // Channel binding is campaign.channel / campaign.channelId. When that is
+  // unset, non-terminal tasks on the channel that share one campaignId are
+  // the channel's campaign. Anything ambiguous stays project-scoped.
+  function resolveDefaultScope(projectId, channelId) {
+    const activeOnChannel = listCampaigns(projectId).find(campaign =>
+      campaign
+      && campaign.status === 'active'
+      && campaign.id
+      && campaignChannel(campaign) === channelId
+    );
+    if (activeOnChannel) return { scope: 'campaign', targetId: activeOnChannel.id };
+
+    const campaignIds = new Set();
+    for (const task of listProjectTasks(projectId)) {
+      if (!task || task.channel !== channelId || !task.campaignId) continue;
+      if (TERMINAL_TASK_STATUSES.has(task.status)) continue;
+      campaignIds.add(task.campaignId);
+    }
+    if (campaignIds.size === 1) {
+      return { scope: 'campaign', targetId: [...campaignIds][0] };
+    }
+    return { scope: 'project', targetId: null };
+  }
+
+  function countAffectedActiveTasks(projectId, scope, targetId) {
+    const active = listProjectTasks(projectId).filter(task => task && !TERMINAL_TASK_STATUSES.has(task.status));
+    if (scope === 'campaign') return active.filter(task => task.campaignId === targetId).length;
+    if (scope === 'task') return active.filter(task => task.id === targetId).length;
+    return active.length;
+  }
+
+  function publishSteering(projectId, directive) {
+    const eventPayload = {
+      actionType: 'steer',
+      operatorId: directive.author,
+      status: 'created',
+      campaignId: directive.scope === 'campaign' ? directive.targetId : null,
+      taskId: directive.scope === 'task' ? directive.targetId : null,
+      data: {
+        projectId,
+        steerId: directive.id,
+        scope: directive.scope,
+        targetId: directive.targetId,
+        mode: directive.mode,
+        rev: directive.rev,
+        active: directive.active,
+        pinned: directive.pinned,
+        source: 'chat',
+      },
+    };
+    if (timelineStore && typeof timelineStore.appendOperatorActionEvent === 'function') {
+      try {
+        timelineStore.appendOperatorActionEvent(eventPayload);
+      } catch (err) {
+        log.warn('Failed to audit /steer directive', {
+          projectId, steerId: directive.id, error: err.message,
+        });
+      }
+    }
+    if (typeof broadcast === 'function') {
+      try {
+        broadcast({ type: 'steering_updated', projectId, directive });
+      } catch (err) {
+        log.warn('Failed to broadcast steering_updated', {
+          projectId, steerId: directive.id, error: err.message,
+        });
+      }
+    }
+  }
+
+  async function _handleSteerCommand(trimmed, text, projectId, channelId, speaker, wsThreadMeta = null) {
+    // Token boundary: `/steer-stream` must fall through to its own handler.
+    if (!/^\/steer(?:\s|$)/.test(trimmed)) return false;
+
+    // Never invent role 'operator' from speaker. Identity is server-derived.
+    const authIdentity = wsThreadMeta?.authIdentity && typeof wsThreadMeta.authIdentity === 'object'
+      ? wsThreadMeta.authIdentity
+      : null;
+    const author = typeof authIdentity?.principalId === 'string' ? authIdentity.principalId.trim() : '';
+    const role = typeof authIdentity?.role === 'string' ? authIdentity.role : '';
+    if (!author || !role) {
+      addMessage(projectId, channelId, 'System',
+        'Steering refused: Authenticated operator identity is required.', 'system');
+      return true;
+    }
+    // Same decision as REST principalPermits → policyEngine.authorize:
+    // denyActions wins, then project scope, then allowActions, then the role preset.
+    const access = evaluateAccess({
+      role,
+      action: 'dispatch_steer',
+      projectId,
+      allowActions: authIdentity.allowActions,
+      denyActions: authIdentity.denyActions,
+      allowedProjects: authIdentity.allowedProjects,
+      scopedProjectId: authIdentity.scopedProjectId,
+    });
+    if (!access.allowed) {
+      const detail = access.reason === 'deny'
+        ? 'dispatch_steer is denied for this credential.'
+        : access.reason === 'project'
+          ? 'principal is not scoped to this project.'
+          : `role ${role} cannot dispatch_steer.`;
+      addMessage(projectId, channelId, 'System', `Steering refused: ${detail}`, 'system');
+      return true;
+    }
+
+    // Flags and directive text come from the original message, not `trimmed`.
+    const parsed = parseSteerCommand(text);
+    if (!parsed || parsed.error) {
+      addMessage(projectId, channelId, speaker, text);
+      addMessage(projectId, channelId, 'System', parsed?.error || STEER_USAGE, 'system');
+      return true;
+    }
+
+    const defaults = parsed.scope ? null : resolveDefaultScope(projectId, channelId);
+    const scope = parsed.scope || defaults.scope;
+    const targetId = parsed.scope ? parsed.targetId : defaults.targetId;
+    const affected = countAffectedActiveTasks(projectId, scope, targetId);
+
+    const project = stateManager?.getProject?.(projectId);
+    const projectDir = project?.projectDir;
+    if (typeof projectDir !== 'string' || !projectDir) {
+      addMessage(projectId, channelId, speaker, text);
+      addMessage(projectId, channelId, 'System', 'Steering error: Project directory not found.', 'system');
+      return true;
+    }
+
+    let directive;
+    try {
+      directive = new SteeringStore(projectDir, projectId).create({
+        projectId,
+        scope,
+        targetId: scope === 'project' ? null : targetId,
+        mode: parsed.mode,
+        text: parsed.directive,
+        author,
+      });
+    } catch (err) {
+      const message = err instanceof SteeringStoreError ? err.message : (err?.message || String(err));
+      log.error('Failed to persist /steer directive', { projectId, error: message });
+      addMessage(projectId, channelId, speaker, text);
+      addMessage(projectId, channelId, 'System', `Steering error: ${message}`, 'system');
+      return true;
+    }
+
+    publishSteering(projectId, directive);
+    if (deliverSteering) {
+      try {
+        await deliverSteering({
+          projectId,
+          directive,
+          projectDir,
+          store: new SteeringStore(projectDir, projectId),
+        });
+      } catch (err) {
+        log.warn('Steering delivery failed', {
+          projectId, steerId: directive.id, error: err.message,
+        });
+      }
+    }
+    addMessage(projectId, channelId, speaker, text);
+    addMessage(projectId, channelId, 'System',
+      `Steering rev #${directive.rev} queued (${directive.mode}) — affects ${affected} active tasks`,
+      'system');
+    return true;
+  }
+
   async function _handleSteerStreamCommand(trimmed, text, projectId, channelId, speaker) {
     if (trimmed !== '/steer-stream' && !trimmed.startsWith('/steer-stream ')) {
       return false;
@@ -2042,6 +2285,10 @@ export function createCommandHandlers(deps) {
 
     // Handle /health command
     if (await _handleHealthCommand(trimmed, text, projectId, channelId, speaker, wss)) return true;
+
+    // /steer before /steer-stream. The steer handler matches only the /steer
+    // token, so /steer-stream still reaches its own handler unchanged.
+    if (await _handleSteerCommand(trimmed, text, projectId, channelId, speaker, wsThreadMeta)) return true;
 
     // Handle /steer-stream command
     if (await _handleSteerStreamCommand(trimmed, text, projectId, channelId, speaker)) return true;

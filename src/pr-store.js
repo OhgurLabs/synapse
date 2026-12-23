@@ -101,6 +101,42 @@ function readDraft(db, key) {
   } : null;
 }
 
+/**
+ * Cheap index.json projection. Shared by rebuildIndex and _upsertIndexEntry so
+ * a later rebuild cannot strip fields an upsert wrote. index.json stays a hint;
+ * the PR file remains the source of truth (A10). Reviews are not copied, and no
+ * freshness string, GitHub pull number, or currentHeadSha is invented.
+ * Optional file fields are copied only when present (null/undefined omitted).
+ * headSha is copied only when it already matches HEAD_SHA.
+ */
+function indexEntryFromPr(pr) {
+  const entry = {
+    id: pr.id,
+    status: pr.status,
+    sourceBranch: pr.sourceBranch,
+    targetBranch: pr.targetBranch,
+    author: pr.author,
+    requiresOperatorApproval: pr.requiresOperatorApproval === true,
+    createdAt: pr.createdAt,
+    updatedAt: pr.updatedAt,
+  };
+  if (pr.title != null) entry.title = pr.title;
+  if (typeof pr.headSha === 'string' && HEAD_SHA.test(pr.headSha)) entry.headSha = pr.headSha;
+  if (pr.mergedAt != null) entry.mergedAt = pr.mergedAt;
+  if (pr.mergeCommit != null) entry.mergeCommit = pr.mergeCommit;
+  const reviews = Array.isArray(pr.reviews) ? pr.reviews : [];
+  const latestApproved = [...reviews].reverse().find(r => r && r.status === 'approved' && r.approvedSourceSha) || null;
+  const activeApprovedSha = pr.status === 'changes-requested'
+    ? null
+    : (pr.approvedSourceSha || (!latestApproved?.stale ? latestApproved?.approvedSourceSha : null) || null);
+  if (activeApprovedSha != null) entry.approvedSourceSha = activeApprovedSha;
+  const lastApprovedSha = pr.status === 'changes-requested'
+    ? null
+    : (pr.lastApprovedSourceSha ?? (!activeApprovedSha && latestApproved?.approvedSourceSha ? latestApproved.approvedSourceSha : null));
+  if (lastApprovedSha != null) entry.lastApprovedSourceSha = lastApprovedSha;
+  return entry;
+}
+
 function validateDraft({ headSha, body, inlineComments }) {
   if (typeof headSha !== 'string' || !HEAD_SHA.test(headSha) || typeof body !== 'string' || Buffer.byteLength(body) > MAX_DRAFT_BODY_BYTES ||
       !Array.isArray(inlineComments) || inlineComments.length > MAX_INLINE_COMMENTS) {
@@ -209,6 +245,7 @@ export class PrStore {
   /**
    * Rebuild index.json from the on-disk PR files. Used at startup and as a
    * recovery action if index.json gets out of sync (e.g., from a crash mid-update).
+   * Uses indexEntryFromPr, the same projection as _upsertIndexEntry.
    */
   rebuildIndex(projectId) {
     const dir = this._ensureDir(projectId);
@@ -218,16 +255,7 @@ export class PrStore {
       const path = join(dir, name);
       const pr = this._readJson(path, null);
       if (!pr || !pr.id) continue;
-      entries.push({
-        id: pr.id,
-        status: pr.status,
-        sourceBranch: pr.sourceBranch,
-        targetBranch: pr.targetBranch,
-        author: pr.author,
-        requiresOperatorApproval: pr.requiresOperatorApproval === true,
-        createdAt: pr.createdAt,
-        updatedAt: pr.updatedAt,
-      });
+      entries.push(indexEntryFromPr(pr));
     }
     // Sort newest-first for default listing order
     entries.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
@@ -239,23 +267,15 @@ export class PrStore {
    * Update or insert one entry in index.json. Read-modify-write with atomic
    * rename. NOT lock-protected — readers tolerate stale index (it's a hint,
    * the PR file is the source of truth). If two writers race, last-write-wins;
-   * `rebuildIndex` recovers any miss.
+   * `rebuildIndex` recovers any miss. Both paths use indexEntryFromPr so a
+   * rebuild cannot strip fields this upsert wrote.
    */
   _upsertIndexEntry(projectId, pr) {
     this._ensureDir(projectId);
     const idxPath = this._indexPath(projectId);
     const idx = this._readJson(idxPath, { prs: [] });
     const existing = (idx.prs || []).filter(e => e.id !== pr.id);
-    existing.unshift({
-      id: pr.id,
-      status: pr.status,
-      sourceBranch: pr.sourceBranch,
-      targetBranch: pr.targetBranch,
-      author: pr.author,
-      requiresOperatorApproval: pr.requiresOperatorApproval === true,
-      createdAt: pr.createdAt,
-      updatedAt: pr.updatedAt,
-    });
+    existing.unshift(indexEntryFromPr(pr));
     this._atomicWrite(idxPath, JSON.stringify({ prs: existing }, null, 2));
   }
 

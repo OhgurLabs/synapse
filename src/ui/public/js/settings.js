@@ -997,6 +997,7 @@ export function initSettings() {
       const keys = await res.json();
       let html = '<div class="settings-section-title">API Keys</div>';
       html += '<div class="settings-hint">Feed a key to an external harness (Hermes, OpenClaw, scripts) as <code>Authorization: Bearer syn_…</code> — it can drive everything this UI can, scoped by role. Keys are shown once at creation.</div>';
+      html += '<div class="settings-hint">This panel manages role-only keys. For per-action allow/deny overrides and project scope, use the <button type="button" class="pace-save-btn" id="apikey-open-access-control">Access Control</button> tab.</div>';
       html += '<div class="settings-inline-form">';
       html += '<input type="text" class="pace-input" id="apikey-name" placeholder="key name (e.g. hermes-laptop)">';
       html += '<select class="settings-select" id="apikey-role"><option value="operator">operator — full control</option><option value="reviewer">reviewer — approvals only</option><option value="viewer">viewer — read only</option></select>';
@@ -1014,6 +1015,7 @@ export function initSettings() {
         html += '</tbody></table>';
       }
       container.innerHTML = html;
+      document.getElementById('apikey-open-access-control')?.addEventListener('click', () => openTo('access'));
 
       document.getElementById('apikey-create-btn')?.addEventListener('click', async () => {
         const name = document.getElementById('apikey-name')?.value.trim();

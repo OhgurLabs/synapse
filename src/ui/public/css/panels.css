@@ -328,13 +328,25 @@
 .cd-milestone .ms-title { flex: 1; font-weight: 500; color: var(--text-soft); min-width: 0; }
 .cd-milestone .ms-tasks { font-size: 10px; color: var(--text-faint); flex-shrink: 0; }
 .cd-milestone .ms-criteria { font-size: 11px; color: var(--text-faint); margin-top: 6px; line-height: 1.4; }
-.cd-milestone .ms-task-list { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; }
-.cd-milestone .ms-task-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-soft); }
+.cd-milestone .ms-tasks.cancelled { color: var(--warning-text); }
+.cd-milestone .ms-deadlock-notice { margin-top: 8px; padding: 6px 8px; border-radius: 5px; border: 1px solid var(--warning-border); background: var(--warning-bg); color: var(--warning-text); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; line-height: 1.4; }
+.cd-milestone .ms-deadlock-text { flex: 1; min-width: 0; }
+.cd-milestone .ms-redecompose-btn { flex-shrink: 0; background: var(--surface-1); color: var(--text-strong); border-color: var(--outline); }
+.cd-milestone .ms-task-list { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.cd-milestone .ms-task-item { display: flex; align-items: center; gap: 6px; width: 100%; background: none; border: none; border-radius: 4px; padding: 3px 4px; text-align: left; font-family: inherit; font-size: 11px; color: var(--text-soft); cursor: pointer; }
+.cd-milestone .ms-task-item:hover { background: var(--surface-hover); color: var(--text); }
+.cd-milestone .ms-task-item:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 1px; }
 .cd-milestone .ms-task-item .ms-task-icon { flex-shrink: 0; font-size: 10px; width: 12px; text-align: center; }
+.cd-milestone .ms-task-item .ms-task-title { flex: 1; min-width: 0; }
+.cd-milestone .ms-task-item .ms-task-status { margin-left: auto; flex-shrink: 0; font-size: 10px; color: var(--text-faint); text-transform: lowercase; }
 .cd-milestone .ms-task-item.done .ms-task-icon { color: var(--success); }
 .cd-milestone .ms-task-item.done .ms-task-title { text-decoration: line-through; color: var(--text-faint); }
 .cd-milestone .ms-task-item.failed .ms-task-icon { color: var(--danger); }
 .cd-milestone .ms-task-item.executing .ms-task-icon { color: var(--accent); }
+.cd-milestone .ms-task-item.reviewing .ms-task-icon { color: var(--info); }
+.cd-milestone .ms-task-item.deferred .ms-task-icon { color: var(--warning); }
+.cd-milestone .ms-task-item.cancelled .ms-task-icon { color: var(--text-faint); opacity: 0.75; }
+.cd-milestone .ms-task-item.cancelled .ms-task-title { text-decoration: line-through; color: var(--text-faint); opacity: 0.85; }
 .cd-milestone .ms-task-item.pending .ms-task-icon { color: var(--text-faint); }
 
 /* Constraint builder form */
@@ -399,4 +411,64 @@
 .camp-archived-campaign-status { flex: none; }
 @media (max-width: 768px) {
   .work-col .camp-archived-campaign { min-height: 44px; }
+}
+
+
+/* Bug #20: collapsed completed-tasks section in Work (token-only) */
+.completed-tasks-section {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 6px 10px;
+}
+.completed-tasks-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+.completed-tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.completed-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.completed-task-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+.completed-task-icon {
+  color: var(--success-text);
+  font-weight: 700;
+  flex: none;
+}
+.completed-task-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.completed-task-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
 }

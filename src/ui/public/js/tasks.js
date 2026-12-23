@@ -105,6 +105,14 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     fetchAllTasks();
   }
 
+  function refreshOpenDetailIfMatching(taskId, projectId) {
+    const overlay = document.getElementById('task-detail-overlay');
+    if (!overlay || !overlay.classList.contains('visible')) return;
+    if (!taskId || !projectId) return;
+    if (overlay.dataset.taskId !== String(taskId) || overlay.dataset.projectId !== String(projectId)) return;
+    openTaskDetail(projectId, taskId, { refreshOnly: true });
+  }
+
   // One bulk request for every project (the rate limiter counts per token, so a
   // request per project would drain the budget every open tab shares). A failed
   // request keeps the last list: stale tasks beat an empty panel.
@@ -158,26 +166,118 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     if (tasksPanel) window.SynapseShellNav.repaint(tasksPanel, paintTasks);
   }
 
+  const COMPLETED_OPEN_KEY = 'synapse:ui:tasks-completed-open';
   function paintTasks() {
+    const prevDetails = tasksPanel.querySelector('.completed-tasks-section');
+    let wasCompletedOpen = prevDetails ? prevDetails.open === true : false;
+    if (!prevDetails) {
+      try { wasCompletedOpen = localStorage.getItem(COMPLETED_OPEN_KEY) === '1'; } catch {}
+    }
     tasksPanel.innerHTML = '';
     const nav = window.SynapseShellNav;
     const scopedProject = nav?.workFilter?.project || '';
     const allTasks = [];
+    const cancelledTasks = [];
     for (const [projId, tasks] of Object.entries(cachedTasks())) {
       if (scopedProject !== projId && workspace().model?.projectState?.(projId) !== 'active') continue;
       for (const t of tasks) {
-        if (['done', 'completed', 'cancelled'].includes(t.status)) continue;
+        if (t.status === 'cancelled') {
+          const item = { ...t, _projId: projId };
+          if (nav.taskInScope(projId, item)) cancelledTasks.push(item);
+          continue;
+        }
+        if (['done', 'completed'].includes(t.status)) continue;
         allTasks.push({ ...t, _projId: projId });
       }
     }
     const activeTasks = allTasks.filter(t => nav.taskInScope(t._projId, t));
+    const completedByProj = workspace().model.completedTasksByProject?.() || {};
+    const completedTasks = [];
+    for (const [projId, list] of Object.entries(completedByProj)) {
+      if (scopedProject !== projId && workspace().model?.projectState?.(projId) !== 'active') continue;
+      for (const t of list) {
+        if (nav.taskInScope(projId, t)) completedTasks.push({ ...t, _projId: projId });
+      }
+    }
+    const isCampaignScoped = Boolean(nav?.workFilter?.campaign);
     if (activeTasks.length === 0) {
-      nav.renderWorkEmpty(tasksPanel, allTasks.length === 0
-        ? { title: 'No active tasks', sentence: 'Tasks appear here when a campaign is planned or a message is dispatched.', action: 'projects', label: 'Message the project' }
-        : { title: 'No tasks here', action: 'clear-filter', label: 'Show all work', filtered: true });
+      const emptySpec = isCampaignScoped && cancelledTasks.length > 0
+        ? {
+            title: `${cancelledTasks.length} cancelled task${cancelledTasks.length === 1 ? '' : 's'}`,
+            sentence: 'No active tasks remain in this campaign. Review the cancelled tasks below or re-decompose the stalled milestone.',
+            action: 'clear-filter',
+            label: 'Show all work',
+            filtered: true,
+          }
+        : (allTasks.length === 0
+          ? { title: 'No active tasks', sentence: 'Tasks appear here when a campaign is planned or a message is dispatched.', action: 'projects', label: 'Message the project' }
+          : { title: 'No tasks here', action: 'clear-filter', label: 'Show all work', filtered: true });
+      nav.renderWorkEmpty(tasksPanel, emptySpec);
     }
     window.dispatchEvent(new CustomEvent('synapse:work-counts-changed', { detail: { kind: 'tasks', visible: activeTasks.length, total: allTasks.length } }));
-    if (activeTasks.length === 0) return;
+    const appendCompletedSection = () => {
+      if (!completedTasks.length) return;
+      const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
+      const projName = id => window.SynapseInput?.projects.find(p => p.id === id)?.displayName || id;
+      const details = document.createElement('details');
+      details.className = 'completed-tasks-section';
+      details.open = wasCompletedOpen;
+      details.addEventListener('toggle', () => {
+        try { localStorage.setItem(COMPLETED_OPEN_KEY, details.open ? '1' : '0'); } catch {}
+      });
+      const summary = document.createElement('summary');
+      summary.className = 'completed-tasks-summary';
+      summary.textContent = `Completed (${completedTasks.length})`;
+      details.appendChild(summary);
+      const listEl = document.createElement('div');
+      listEl.className = 'completed-tasks-list';
+      for (const t of completedTasks) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'completed-task-row';
+        row.dataset.proj = t._projId;
+        row.dataset.taskId = t.id;
+        const done = t.subtasksDone ?? t.subtaskCount ?? 0;
+        const total = t.subtaskCount ?? 0;
+        const countMeta = total > 0 ? `${done}/${total} · ` : '';
+        row.innerHTML = `<span class="completed-task-icon" aria-hidden="true">✓</span>` +
+          `<span class="completed-task-title">${esc(t.title || 'Untitled')}</span>` +
+          `<span class="completed-task-meta">${esc(countMeta + projName(t._projId))}</span>`;
+        row.addEventListener('click', () => openTaskDetail(t._projId, t.id));
+        listEl.appendChild(row);
+      }
+      details.appendChild(listEl);
+      tasksPanel.appendChild(details);
+    };
+    const appendCancelledSection = () => {
+      if (!isCampaignScoped || !cancelledTasks.length) return;
+      const esc = window.SynapseHealth ? window.SynapseHealth.escapeHtml : fallbackEscapeHtml;
+      const projName = id => window.SynapseInput?.projects.find(p => p.id === id)?.displayName || id;
+      const details = document.createElement('details');
+      details.className = 'cancelled-tasks-section completed-tasks-section';
+      details.open = true;
+      const summary = document.createElement('summary');
+      summary.className = 'completed-tasks-summary';
+      summary.textContent = `Cancelled (${cancelledTasks.length})`;
+      details.appendChild(summary);
+      const listEl = document.createElement('div');
+      listEl.className = 'completed-tasks-list';
+      for (const t of cancelledTasks) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'completed-task-row cancelled-task-row';
+        row.dataset.proj = t._projId;
+        row.dataset.taskId = t.id;
+        row.innerHTML = `<span class="completed-task-icon" aria-hidden="true">&#x2715;</span>` +
+          `<span class="completed-task-title">${esc(t.title || 'Untitled')}</span>` +
+          `<span class="completed-task-meta">${esc('cancelled · ' + projName(t._projId))}</span>`;
+        row.addEventListener('click', () => openTaskDetail(t._projId, t.id));
+        listEl.appendChild(row);
+      }
+      details.appendChild(listEl);
+      tasksPanel.appendChild(details);
+    };
+    if (activeTasks.length === 0) { appendCompletedSection(); appendCancelledSection(); return; }
 
     // One group per project AND campaign: ids repeat across projects, and each
     // project keeps its own Standalone bucket.
@@ -257,6 +357,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         taskAction(btn.dataset.proj, btn.dataset.task, btn.dataset.action);
       };
     });
+    appendCompletedSection();
+    appendCancelledSection();
   }
 
   function createTaskItem(task, projectId) {
@@ -336,9 +438,12 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   let detailReturnFocus = null;
 
   function closeTaskDetail() {
+    ++detailRequest;
     const overlay = document.getElementById('task-detail-overlay');
     if (overlay) {
       overlay.classList.remove('visible');
+      delete overlay.dataset.projectId;
+      delete overlay.dataset.taskId;
     }
     // Focus returns to the row that opened the overlay — unless another
     // detail overlay is still up (the Escape ladder closes one at a time).
@@ -349,10 +454,17 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
   // The list holds summaries without subtasks or findings, so opening a task
   // always fetches the full record. Only the last task asked for may open.
-  async function openTaskDetail(projectId, taskId) {
+  async function openTaskDetail(projectId, taskId, { refreshOnly = false } = {}) {
     const request = ++detailRequest;
     const detail = await workspace().loadDetail(projectId, taskId);
     if (request !== detailRequest) return;
+    if (refreshOnly) {
+      const overlay = document.getElementById('task-detail-overlay');
+      if (!overlay || !overlay.classList.contains('visible')) return;
+      if (overlay.dataset.taskId !== String(taskId) || overlay.dataset.projectId !== String(projectId)) return;
+      if (detail?.task && detail.status === 'ready') return renderTaskDetail(detail.task, projectId);
+      return;
+    }
     if (detail?.task && detail.status === 'ready') return renderTaskDetail(detail.task, projectId);
     const why = detail?.status === 'missing' ? 'it no longer exists' : detail?.status === 'denied' ? 'you do not have access' : 'the server did not answer';
     window.SynapseMessages?.showToast?.(`Could not open the task: ${why}`, 'error');
@@ -377,6 +489,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     // Always set onclick — static HTML element won't have it from the if-branch
     overlay.onclick = (e) => { if (e.target === overlay) closeTaskDetail(); };
     if (!overlay.classList.contains('visible')) detailReturnFocus = document.activeElement;
+    overlay.dataset.projectId = projectId || '';
+    overlay.dataset.taskId = task.id || '';
     overlay.classList.add('visible');
     // Focus lands in the overlay, is trapped inside it, and returns to the
     // task row that opened it (same trap the modals use).
@@ -561,12 +675,18 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       workspace().subscribe(() => nextFrame(renderTasks));
       refreshTasks();
       setInterval(refreshTasks, 30000);
+      window.addEventListener('synapse:view-changed', (e) => {
+        if (e?.detail?.view === 'work' && !workspace().isCompletedLoaded?.()) {
+          void workspace().loadCompletedTasks?.();
+        }
+      });
     }
   }
 
   // --- Public API ---
   window.SynapseTasks = {
     refreshTasks,
+    refreshOpenDetailIfMatching,
     renderTasks,
     openTaskDetail,
     closeTaskDetail,

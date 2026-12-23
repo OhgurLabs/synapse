@@ -65,11 +65,16 @@ const ANCHORS = {
   'verify-pr-source': specification('verify-pr-source', ['exact-source', 'verification-recipe']),
   'verify-benchmark': specification('verify-benchmark', ['case-coverage', 'unique-cases', 'fixture-scores']),
   'verify-health': specification('verify-health', ['fresh-data', 'health-schema', 'health-bounds']),
+  'verify-stale-pr-nudge': specification('verify-stale-pr-nudge', ['bounded-count', 'nudge-schema', 'fresh-list']),
+  'verify-campaign-digest': specification('verify-campaign-digest', ['fresh-data', 'digest-schema', 'bounded-campaigns']),
   'verify-integrated-source': specification('verify-integrated-source', ['exact-source', 'verification-recipe']),
 };
 const PR_EVIDENCE = { mode: 'pr', checkerNodeId: 'independent-review' };
 const ARTIFACT_EVIDENCE = { mode: 'artifact' };
 const DAILY_PARAMS = { operationId: 'service-health', time: '09:00', timezone: 'Etc/UTC' };
+const HEALTH_WATCH_PARAMS = { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' };
+const STALE_PR_PARAMS = { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 };
+const CAMPAIGN_DIGEST_PARAMS = { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' };
 
 function pack(id, title, description, paramsSchema, defaults, rosterSpec, nodes, anchorId, evidence, schedule = null) {
   const outputs = Object.fromEntries(nodes.flatMap((entry) => entry.outputs
@@ -122,6 +127,36 @@ export const LOOP_TEMPLATES = freeze([
       reduce('integration', ['implementation', 'verification'], 'integrated-source-index@1', 'integration.json'),
       anchor('verify-integrated-source', ['integration']), review(['integration', 'verify-integrated-source'])],
     'verify-integrated-source', PR_EVIDENCE),
+  pack('health-watch', 'Health watch',
+    'Read the registered health-watch operation, verify its response, and summarize it on a disarmed daily schedule.',
+    closed({ operationId: stringId, time: { type: 'string', pattern: TIME.source },
+      timezone: { type: 'string', minLength: 1, maxLength: 64 } }),
+    HEALTH_WATCH_PARAMS, { roles: [] },
+    [operation('read-health', 'read-health-watch@1', 'health.json'),
+      anchor('verify-health', ['read-health']),
+      reduce('health-summary', ['read-health', 'verify-health'], 'verified-health-summary@1', 'summary.json')],
+    'verify-health', ARTIFACT_EVIDENCE, { cadence: { preset: 'daily-at', time: HEALTH_WATCH_PARAMS.time },
+      timezone: HEALTH_WATCH_PARAMS.timezone, params: HEALTH_WATCH_PARAMS, overlap: 'skip', missedRun: 'skip' }),
+  pack('stale-pr-nudge', 'Stale PR nudge',
+    'List stale pull requests, build a bounded nudge, and verify the nudge against the fresh list.',
+    closed({ operationId: stringId, maxAgeHours: { type: 'integer', minimum: 1, maximum: 168 },
+      limit: { type: 'integer', minimum: 1, maximum: 20 } }),
+    STALE_PR_PARAMS, { roles: [] },
+    [operation('list-stale-prs', 'list-stale-prs@1', 'stale-prs.json'),
+      reduce('build-nudge', ['list-stale-prs'], 'stale-pr-nudge@1', 'nudge.json'),
+      anchor('verify-stale-pr-nudge', ['list-stale-prs', 'build-nudge'])],
+    'verify-stale-pr-nudge', ARTIFACT_EVIDENCE, { cadence: { preset: 'daily-at', time: '09:00' },
+      timezone: 'Etc/UTC', params: STALE_PR_PARAMS, overlap: 'skip', missedRun: 'skip' }),
+  pack('campaign-progress-digest', 'Campaign progress digest',
+    'Read registered campaign progress, build a bounded digest, and verify it on a disarmed daily schedule.',
+    closed({ operationId: stringId, time: { type: 'string', pattern: TIME.source },
+      timezone: { type: 'string', minLength: 1, maxLength: 64 } }),
+    CAMPAIGN_DIGEST_PARAMS, { roles: [] },
+    [operation('read-campaign-progress', 'read-campaign-progress@1', 'progress.json'),
+      reduce('build-digest', ['read-campaign-progress'], 'campaign-progress-digest@1', 'digest.json'),
+      anchor('verify-campaign-digest', ['read-campaign-progress', 'build-digest'])],
+    'verify-campaign-digest', ARTIFACT_EVIDENCE, { cadence: { preset: 'daily-at', time: CAMPAIGN_DIGEST_PARAMS.time },
+      timezone: CAMPAIGN_DIGEST_PARAMS.timezone, params: CAMPAIGN_DIGEST_PARAMS, overlap: 'skip', missedRun: 'skip' }),
 ]);
 
 export const listLoopTemplates = () => LOOP_TEMPLATES;
@@ -168,6 +203,25 @@ const REDUCERS = {
     const { observedAt, healthy, measurements } = artifacts[0];
     return { observedAt, healthy, measurements: Object.fromEntries(Object.entries(measurements).sort()) };
   },
+  'stale-pr-nudge@1': ({ artifacts }) => {
+    const { observedAt, prs } = artifacts[0];
+    if (typeof observedAt !== 'string' || !Array.isArray(prs) || prs.length > 100 ||
+      prs.some((item) => !record(item) || typeof item.prId !== 'string' || !ID.test(item.prId) ||
+        !Number.isFinite(item.ageHours) || item.ageHours < 0)) throw new Error('STALE_PR_INPUT_INVALID');
+    const sorted = prs.map(({ prId, ageHours }) => ({ prId, ageHours }))
+      .sort((left, right) => left.prId < right.prId ? -1 : Number(left.prId > right.prId));
+    return { observedAt, count: sorted.length, prs: sorted };
+  },
+  'campaign-progress-digest@1': ({ artifacts }) => {
+    const { observedAt, campaigns } = artifacts[0];
+    if (typeof observedAt !== 'string' || !Array.isArray(campaigns) || campaigns.length > 100 ||
+      campaigns.some((item) => !record(item) || typeof item.campaignId !== 'string' || !ID.test(item.campaignId) ||
+        typeof item.status !== 'string' || !item.status || !Number.isInteger(item.doneTasks) || item.doneTasks < 0 ||
+        !Number.isInteger(item.totalTasks) || item.totalTasks < item.doneTasks)) throw new Error('CAMPAIGN_PROGRESS_INPUT_INVALID');
+    const rows = campaigns.map(({ campaignId, status, doneTasks, totalTasks }) => ({ campaignId, status, doneTasks, totalTasks }))
+      .sort((left, right) => left.campaignId < right.campaignId ? -1 : Number(left.campaignId > right.campaignId));
+    return { observedAt, count: rows.length, campaigns: rows };
+  },
   'integrated-source-index@1': ({ inputs, run }) => {
     const sourceSha = run.provenance?.source?.postIntegrationHeadSha;
     if (!SHA.test(sourceSha ?? '') || inputs.length !== 2 || inputs.some((entry) => !SHA.test(entry.commitSha ?? ''))) {
@@ -178,7 +232,8 @@ const REDUCERS = {
   },
 };
 
-const OPERATIONS = ['capture-pr-source@1', 'read-verified-health@1'];
+const OPERATIONS = ['capture-pr-source@1', 'read-verified-health@1', 'read-health-watch@1',
+  'list-stale-prs@1', 'read-campaign-progress@1'];
 
 // This adapter reads content-addressed artifacts through the existing Loop store.
 export function createTemplateRegistries({ readArtifactBytes, operations = {} } = {}) {
@@ -187,7 +242,7 @@ export function createTemplateRegistries({ readArtifactBytes, operations = {} } 
       id, digest: registeredDigest(id),
       execute({ node, inputs, run }) {
         const artifacts = id === 'integrated-source-index@1' ? [] :
-          inputs.filter((attempt) => attempt.nodeId !== 'verify-health')
+          inputs.filter((attempt) => !String(attempt.nodeId).startsWith('verify-'))
             .map((attempt) => JSON.parse(readArtifactBytes(attempt.outputs[0].sha256)));
         return [{ path: node.outputs[0].path, content: Buffer.from(JSON.stringify(reducer({ artifacts, inputs, run }))) }];
       },
@@ -223,11 +278,143 @@ export function evaluateTemplateAnchor(runnerId, input, { verifySubject } = {}) 
       nowMs >= observed && nowMs - observed <= maxAgeMs, schema,
     schema && response.healthy && entries.every(([id, bound]) =>
       Number.isFinite(bound?.min) && Number.isFinite(bound?.max) && readings[id] >= bound.min && readings[id] <= bound.max)];
+  } else if (runnerId === 'verify-stale-pr-nudge@1') {
+    const { list, nudge, nowMs, maxAgeMs, limit } = input;
+    const rows = Array.isArray(nudge?.prs) ? nudge.prs : [];
+    const listRows = Array.isArray(list?.prs) ? list.prs : [];
+    const observed = typeof list?.observedAt === 'string' ? Date.parse(list.observedAt) : NaN;
+    const bounded = Number.isInteger(limit) && limit >= 1 && limit <= 20 && record(nudge) &&
+      Number.isInteger(nudge.count) && nudge.count >= 0 && nudge.count <= limit &&
+      rows.length === nudge.count && listRows.length === nudge.count;
+    const schema = record(nudge) && typeof nudge.observedAt === 'string' && Number.isInteger(nudge.count) &&
+      nudge.count >= 0 && Array.isArray(nudge.prs) && nudge.prs.every((item) => record(item) &&
+        typeof item.prId === 'string' && ID.test(item.prId) &&
+        Number.isFinite(item.ageHours) && item.ageHours >= 0) && nudge.observedAt === list?.observedAt;
+    const fresh = Number.isFinite(nowMs) && Number.isFinite(maxAgeMs) && maxAgeMs > 0 &&
+      Number.isFinite(observed) && nowMs >= observed && nowMs - observed <= maxAgeMs;
+    passed = [bounded, schema, fresh];
+  } else if (runnerId === 'verify-campaign-digest@1') {
+    const { progress, digest, nowMs, maxAgeMs } = input;
+    const rows = Array.isArray(digest?.campaigns) ? digest.campaigns : [];
+    const progressRows = Array.isArray(progress?.campaigns) ? progress.campaigns : [];
+    const observed = typeof progress?.observedAt === 'string' ? Date.parse(progress.observedAt) : NaN;
+    const fresh = Number.isFinite(nowMs) && Number.isFinite(maxAgeMs) && maxAgeMs > 0 &&
+      Number.isFinite(observed) && nowMs >= observed && nowMs - observed <= maxAgeMs;
+    const schema = record(digest) && typeof digest.observedAt === 'string' && Number.isInteger(digest.count) &&
+      digest.count >= 0 && Array.isArray(digest.campaigns) && digest.campaigns.every((item) => record(item) &&
+        typeof item.campaignId === 'string' && ID.test(item.campaignId) &&
+        typeof item.status === 'string' && item.status.length > 0 &&
+        Number.isInteger(item.doneTasks) && item.doneTasks >= 0 &&
+        Number.isInteger(item.totalTasks) && item.totalTasks >= item.doneTasks) &&
+      digest.observedAt === progress?.observedAt;
+    const bounded = schema && digest.count <= 100 && rows.length === digest.count &&
+      progressRows.length === digest.count;
+    passed = [fresh, schema, bounded];
   } else {
     const exact = SHA.test(input.expectedSha ?? '') && input.expectedSha === input.subjectSha;
     passed = [exact, exact && verifySubject?.(input.subjectSha) === true];
   }
   return { version: 1, assertions: spec.requiredAssertions.map((id, index) => ({ id, passed: passed[index] === true })) };
+}
+
+// Same-run freshness budget. The read stamps observedAt when it finishes; the
+// anchor runs after a synchronous reduce and at most one 60s retry. This is
+// not params.maxAgeHours, which is the PR-age threshold for stale-pr-nudge.
+export const TEMPLATE_OBSERVATION_MAX_AGE_MS = 180_000;
+
+const TEMPLATE_ANCHOR_NODES = {
+  'verify-health@1': { response: 'read-health' },
+  'verify-stale-pr-nudge@1': { list: 'list-stale-prs', nudge: 'build-nudge' },
+  'verify-campaign-digest@1': { progress: 'read-campaign-progress', digest: 'build-digest' },
+};
+
+const HEALTH_MEASUREMENT_BOUNDS = {
+  uptimeSec: { min: 0, max: Number.MAX_SAFE_INTEGER },
+  heapUsedMb: { min: 0, max: Number.MAX_SAFE_INTEGER },
+  prStoreHealthy: { min: 1, max: 1 },
+  loopDbHealthy: { min: 1, max: 1 },
+  operationRegistered: { min: 1, max: 1 },
+};
+
+export function readLoopArtifact(loopStore, digest) {
+  if (typeof loopStore?.readArtifactBytes !== 'function') return null;
+  return loopStore.readArtifactBytes(digest);
+}
+
+function parseArtifact(bytes) {
+  if (bytes == null) return null;
+  const text = Buffer.isBuffer(bytes) ? bytes.toString('utf8') : typeof bytes === 'string' ? bytes : null;
+  if (text == null) return null;
+  const parsed = JSON.parse(text);
+  return parsed !== null && typeof parsed === 'object' ? parsed : null;
+}
+
+function selectedArtifact(run, nodeId, readArtifactBytes) {
+  const attemptId = run?.selectedAttempts?.[nodeId];
+  if (typeof attemptId !== 'string' || !attemptId || typeof readArtifactBytes !== 'function') return null;
+  const attempt = (run?.nodeAttempts?.[nodeId] || []).find((entry) => entry?.attemptId === attemptId);
+  const ref = (attempt?.outputs || []).find((output) => typeof output?.sha256 === 'string' && output.sha256);
+  if (!ref) return null;
+  try {
+    return parseArtifact(readArtifactBytes(ref.sha256));
+  } catch {
+    return null;
+  }
+}
+
+function healthBounds(response) {
+  const readings = response?.measurements;
+  if (!readings || typeof readings !== 'object' || Array.isArray(readings)) return {};
+  const bounds = {};
+  for (const key of Object.keys(readings)) {
+    bounds[key] = HEALTH_MEASUREMENT_BOUNDS[key] || { min: 0, max: Number.MAX_SAFE_INTEGER };
+  }
+  return bounds;
+}
+
+function upstreamArtifacts(runnerId, node, run, readArtifactBytes) {
+  const known = TEMPLATE_ANCHOR_NODES[runnerId];
+  const allow = new Set(Array.isArray(node?.dependsOn) && node.dependsOn.length
+    ? node.dependsOn
+    : Object.values(known));
+  const artifacts = {};
+  for (const [field, nodeId] of Object.entries(known)) {
+    artifacts[field] = allow.has(nodeId) ? selectedArtifact(run, nodeId, readArtifactBytes) : null;
+  }
+  return artifacts;
+}
+
+// Production anchor argv for the artifact-mode template runners. runAnchor spawns
+// [runnerCopy, ...args], so args are argv[2..]. argv[3] must be JSON or the runner
+// throws before evaluateTemplateAnchor. argv[4] stays empty: these anchors do not
+// take a checkout, and a caller-controlled subject dir must not reach verifyNodeTests.
+export function buildTemplateAnchorArgs({ spec, node, run, readArtifactBytes, nowMs } = {}) {
+  const runnerId = spec?.runnerId;
+  if (!Object.hasOwn(TEMPLATE_ANCHOR_NODES, runnerId)) return null;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const artifacts = upstreamArtifacts(runnerId, node, run, readArtifactBytes);
+  const params = run?.pin?.params;
+  let input;
+  if (runnerId === 'verify-health@1') {
+    const response = artifacts.response ?? null;
+    input = { response, nowMs: now, maxAgeMs: TEMPLATE_OBSERVATION_MAX_AGE_MS, bounds: healthBounds(response) };
+  } else if (runnerId === 'verify-stale-pr-nudge@1') {
+    input = {
+      list: artifacts.list ?? null,
+      nudge: artifacts.nudge ?? null,
+      nowMs: now,
+      maxAgeMs: TEMPLATE_OBSERVATION_MAX_AGE_MS,
+      limit: params?.limit ?? null,
+    };
+  } else {
+    input = {
+      progress: artifacts.progress ?? null,
+      digest: artifacts.digest ?? null,
+      nowMs: now,
+      maxAgeMs: TEMPLATE_OBSERVATION_MAX_AGE_MS,
+    };
+  }
+  return [runnerId, JSON.stringify(input), ''];
 }
 
 function approvedScope(templateId, params, scope, projectId) {
@@ -240,6 +427,10 @@ function approvedScope(templateId, params, scope, projectId) {
       return registered(scope.suiteIds, params.suiteId) &&
         params.childProjectIds.every((id) => id !== projectId && registered(scope.childProjectIds, id));
     case 'daily-verified-ops-loop':
+      return registered(scope.operationIds, params.operationId);
+    case 'health-watch':
+    case 'stale-pr-nudge':
+    case 'campaign-progress-digest':
       return registered(scope.operationIds, params.operationId);
     case 'hardened-feature-pipeline':
       return registered(scope.workItemIds, params.workItemId) && registered(scope.targets, params.target);
@@ -521,8 +712,10 @@ export async function instantiateLoopFromTemplate({
       }
     }
     if (manifest.schedule) {
-      manifest.schedule = { ...manifest.schedule, cadence: { preset: 'daily-at', time: values.time },
-        timezone: values.timezone, params: values };
+      const cadence = values.time === undefined ? manifest.schedule.cadence
+        : { preset: 'daily-at', time: values.time };
+      manifest.schedule = { ...manifest.schedule, cadence,
+        timezone: values.timezone ?? manifest.schedule.timezone, params: values };
     }
     const registries = rosterSpec.registries ?? createTemplateRegistries();
     if (!registeredManifest(manifest, registries)) return invalid('TEMPLATE_REGISTRY_UNAVAILABLE');
@@ -829,8 +1022,10 @@ export function verifyNodeTests(subjectSha, { subjectDir, allowHostFallback = fa
   finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
-// The Loop engine supplies trusted Anchor inputs through its anchorArgsBuilder. For commit checks,
+// The Loop engine supplies trusted Anchor inputs through its anchorArgsBuilder.
+// argv[2] is the runner id and argv[3] is the trusted input JSON. For commit checks,
 // process.argv[4] MUST be the trusted isolated checkout directory (never untrusted input JSON).
+// Artifact anchors pass an empty argv[4].
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
   try {
     const parsedInput = JSON.parse(process.argv[3]);

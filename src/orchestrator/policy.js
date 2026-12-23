@@ -51,6 +51,9 @@ export const LIST_GRANULAR_ACTIONS = Object.freeze([
       { id: 'campaign_priority', label: 'Change campaign priority' },
       { id: 'task_pause', label: 'Pause tasks' },
       { id: 'task_cancel', label: 'Cancel tasks' },
+      { id: 'task_create', label: 'Create tasks' },
+      { id: 'task_complete', label: 'Complete tasks' },
+      { id: 'task_update', label: 'Update tasks' },
       { id: 'dispatch_reroute', label: 'Reroute dispatches' },
       { id: 'dispatch_steer', label: 'Steer dispatches' },
       { id: 'checkpoint_replay', label: 'Replay checkpoints' },
@@ -67,6 +70,9 @@ export const LIST_GRANULAR_ACTIONS = Object.freeze([
       { id: 'loop_cancel', label: 'Cancel loops' },
       { id: 'loop_publish', label: 'Publish loops' },
       { id: 'milestone_approve', label: 'Approve milestones' },
+      { id: 'milestone_status_update', label: 'Update milestone status' },
+      { id: 'milestone_boundary_hold', label: 'Hold milestone boundaries' },
+      { id: 'milestone_boundary_release', label: 'Release milestone boundaries' },
       { id: 'swarm_peer_action', label: 'Swarm peer actions' },
       { id: 'council_start', label: 'Start councils' },
       { id: 'escalation_resolve', label: 'Resolve escalations' },
@@ -222,6 +228,13 @@ export function permissionCatalog() {
  * 3. allowActions grants a known catalog action (never an admin-only action unless role is admin).
  * 4. Otherwise the role preset must include the action. Unknown actions fail closed.
  */
+const WORKER_DENIED_ACTIONS = new Set([
+  'task_complete',
+  'task_update',
+  'milestone_status_update',
+  'milestone_boundary_release',
+]);
+
 export function evaluateAccess({
   role = null,
   action = null,
@@ -232,6 +245,10 @@ export function evaluateAccess({
   scopedProjectId = null,
 } = {}) {
   if (typeof action !== 'string' || !action) return { allowed: false, reason: 'unknown' };
+  // A05 defense-in-depth: worker/agent credentials must never self-certify tasks or release boundaries.
+  if ((role === 'agent' || role === 'agent_operator') && WORKER_DENIED_ACTIONS.has(action)) {
+    return { allowed: false, reason: 'worker-denied' };
+  }
   const denies = Array.isArray(denyActions) ? denyActions : [];
   if (denies.includes(action)) return { allowed: false, reason: 'deny' };
 

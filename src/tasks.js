@@ -1204,6 +1204,7 @@ export class TaskManager {
   }
 
   updateTaskStatus(projectId, taskId, newStatus, agent = 'system', reason = '', userId = null) {
+    let transitioned = false;
     const data = this._saveWithRetryScoped(projectId, userId,
       (d) => d.tasks.find(t => t.id === taskId),
       (d) => {
@@ -1267,8 +1268,13 @@ export class TaskManager {
       }
 
       validateTaskIntegrity(task);
+      transitioned = true;
       return d;
     });
+
+    if (!transitioned) {
+      return data.tasks.find(t => t.id === taskId);
+    }
 
     this._appendEvent(projectId, {
       action: 'task_status_changed',
@@ -1291,10 +1297,183 @@ export class TaskManager {
     if (this._onEvent) {
       this._onEvent('task:status_changed', { projectId, taskId, status: newStatus, agent });
       if (newStatus === 'done') {
-        this._onEvent('task:completed', { projectId, taskId, title: updatedTask?.title });
+        const subs = Array.isArray(updatedTask?.subtasks) ? updatedTask.subtasks : [];
+        this._onEvent('task:completed', {
+          projectId,
+          taskId,
+          title: updatedTask?.title || null,
+          campaignId: updatedTask?.campaignId || null,
+          milestoneId: updatedTask?.milestoneId || null,
+          completedAt: updatedTask?.completedAt || null,
+          subtaskCount: subs.length,
+          subtasksDone: subs.filter(s => s && s.status === 'done').length,
+          channel: updatedTask?.channel || 'general',
+          threadId: updatedTask?.threadId || null,
+        });
       }
     }
 
+    this._renderTodoMd(projectId);
+    return updatedTask;
+  }
+
+  /**
+   * Reconcile a task from external evidence without raw SQL.
+   *
+   * Unlike updateTaskStatus, which follows the strict state machine, this is
+   * the operator/agent reconciliation path: a non-terminal task may be marked
+   * `done` directly when its subtasks are terminal (or when `reconcileSubtasks`
+   * explicitly terminalizes them). Terminal tasks cannot be resurrected.
+   * campaignId/milestoneId can be attached or re-linked, and commitSha/summary
+   * are stored on task.metadata.
+   *
+   * @param {string} projectId
+   * @param {string} taskId
+   * @param {object} opts
+   * @param {string|null} [opts.status='done'] Target status; `completed` is an
+   *   alias for `done`. Pass null to update metadata/links without a status change.
+   * @param {string|null} [opts.campaignId] undefined = leave unchanged; null = clear.
+   * @param {string|null} [opts.milestoneId] undefined = leave unchanged; null = clear.
+   * @param {string|null} [opts.commitSha]
+   * @param {string|null} [opts.summary]
+   * @param {string} [opts.actor='system']
+   * @param {string} [opts.reason]
+   * @param {boolean} [opts.reconcileSubtasks=false]
+   * @returns {object} updated task
+   */
+  reconcileTask(projectId, taskId, {
+    status = 'done',
+    campaignId,
+    milestoneId,
+    commitSha,
+    summary,
+    actor = 'system',
+    reason = '',
+    reconcileSubtasks = false,
+  } = {}) {
+    const normalizedStatus = status === 'completed' ? 'done' : status;
+    const hasStatusChange = normalizedStatus !== null && normalizedStatus !== undefined;
+    if (hasStatusChange && !Object.hasOwn(TASK_TRANSITIONS, normalizedStatus)) {
+      const err = new Error(`Invalid task status: ${status}`);
+      err.code = 'INVALID_TASK_STATUS';
+      throw err;
+    }
+
+    const agent = actor || 'system';
+    const now = new Date().toISOString();
+
+    let wasDoneBeforeReconcile = false;
+    const data = this._saveWithIntegrity(projectId, (d) => {
+      wasDoneBeforeReconcile = false;
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        const err = new Error(`Task not found: ${taskId}`);
+        err.code = 'TASK_NOT_FOUND';
+        throw err;
+      }
+      wasDoneBeforeReconcile = task.status === 'done';
+
+      if (hasStatusChange && normalizedStatus !== task.status) {
+        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+          const err = new Error(`Invalid transition: ${task.status} → ${normalizedStatus}`);
+          err.code = 'INVALID_TASK_TRANSITION';
+          throw err;
+        }
+
+        if (normalizedStatus === 'done') {
+          if (hasNonTerminalSubtasks(task)) {
+            if (!reconcileSubtasks) {
+              const err = new Error('Cannot mark task done: non-terminal subtasks remain (queued/claimed/executing).');
+              err.code = 'NON_TERMINAL_SUBTASKS';
+              throw err;
+            }
+            for (const st of task.subtasks || []) {
+              if (!NON_TERMINAL_SUBTASK_STATUSES.has(st?.status)) continue;
+              st.status = 'done';
+              st.assignee = null;
+              st.claimedUntil = null;
+              st.completedAt = now;
+              st.updatedAt = now;
+              st.result = st.result ?? 'Reconciled by operator';
+            }
+          }
+        } else {
+          const allowed = TASK_TRANSITIONS[task.status];
+          if (!allowed || !allowed.includes(normalizedStatus)) {
+            const err = new Error(`Invalid transition: ${task.status} → ${normalizedStatus}`);
+            err.code = 'INVALID_TASK_TRANSITION';
+            throw err;
+          }
+          if ((normalizedStatus === 'failed' || normalizedStatus === 'cancelled') && hasNonTerminalSubtasks(task)) {
+            for (const st of task.subtasks || []) {
+              if (!NON_TERMINAL_SUBTASK_STATUSES.has(st?.status)) continue;
+              st.status = 'failed';
+              st.assignee = null;
+              st.claimedUntil = null;
+              st.completedAt = now;
+              st.error = st.error || `Auto-terminalized: parent task marked ${normalizedStatus}`;
+              st.updatedAt = now;
+            }
+          }
+        }
+
+        task.status = normalizedStatus;
+        task.updatedAt = now;
+        if (normalizedStatus === 'planning' && !task.startedAt) task.startedAt = now;
+        if (TERMINAL_TASK_STATUSES.has(normalizedStatus)) {
+          task.completedAt = now;
+        } else {
+          task.completedAt = null;
+        }
+      } else {
+        task.updatedAt = now;
+      }
+
+      if (campaignId !== undefined) task.campaignId = campaignId || null;
+      if (milestoneId !== undefined) task.milestoneId = milestoneId || null;
+
+      if (commitSha !== undefined || summary !== undefined || reason) {
+        const meta = task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata)
+          ? { ...task.metadata }
+          : {};
+        if (commitSha !== undefined) meta.commitSha = commitSha || null;
+        if (summary !== undefined) meta.summary = summary || null;
+        if (reason) meta.reconcileReason = reason;
+        meta.reconciledBy = agent;
+        meta.reconciledAt = now;
+        task.metadata = meta;
+      }
+
+      validateTaskIntegrity(task);
+      return d;
+    }, 'reconcile_task');
+
+    const updatedTask = data.tasks.find(t => t.id === taskId);
+    this._appendEvent(projectId, {
+      action: 'task_reconciled',
+      taskId,
+      agent,
+      reason: reason || `Reconciled task to ${updatedTask?.status}`,
+    });
+    log.info('Task reconciled', { projectId, taskId, status: updatedTask?.status, agent, reason });
+    if (this._onEvent) {
+      this._onEvent('task:status_changed', { projectId, taskId, status: updatedTask?.status, agent });
+      if (!wasDoneBeforeReconcile && updatedTask?.status === 'done') {
+        const subtasks = Array.isArray(updatedTask.subtasks) ? updatedTask.subtasks : [];
+        this._onEvent('task:completed', {
+          projectId,
+          taskId,
+          title: updatedTask.title,
+          campaignId: updatedTask.campaignId || null,
+          milestoneId: updatedTask.milestoneId || null,
+          completedAt: updatedTask.completedAt || null,
+          subtaskCount: subtasks.length,
+          subtasksDone: subtasks.filter(s => s?.status === 'done').length,
+          channel: updatedTask.channel || 'general',
+          threadId: updatedTask.threadId || null,
+        });
+      }
+    }
     this._renderTodoMd(projectId);
     return updatedTask;
   }
@@ -1537,6 +1716,18 @@ export class TaskManager {
     });
 
     log.info('Subtasks added', { projectId, taskId, count: subtasks.length, agent });
+
+    if (this._onEvent) {
+      const updated = data.tasks.find(t => t.id === taskId);
+      this._onEvent('task:status_changed', {
+        projectId,
+        taskId,
+        status: updated?.status || 'executing',
+        agent,
+        action: 'subtasks_added',
+        subtaskCount: Array.isArray(updated?.subtasks) ? updated.subtasks.length : 0,
+      });
+    }
 
     this._renderTodoMd(projectId);
     return data.tasks.find(t => t.id === taskId);
@@ -3038,13 +3229,15 @@ export class TaskManager {
  * @param {string} taskId
  * @returns {{projectId: string, task: object}|null}
  */
-export function findTaskAcrossProjects(taskManager, stateManager, taskId) {
+export function findTaskAcrossProjects(taskManager, stateManager, taskId, { allowedProjects = null } = {}) {
   if (!taskManager || typeof taskManager.getTask !== 'function') return null;
   if (!stateManager || typeof stateManager.listProjects !== 'function') return null;
   if (!taskId) return null;
+  const allowSet = Array.isArray(allowedProjects) ? new Set(allowedProjects) : null;
   for (const proj of stateManager.listProjects()) {
     const projectId = proj && (proj.id ?? proj.name);
     if (!projectId) continue;
+    if (allowSet && !allowSet.has(projectId)) continue;
     let task = null;
     try { task = taskManager.getTask(projectId, taskId); } catch { continue; }
     if (task) return { projectId, task };

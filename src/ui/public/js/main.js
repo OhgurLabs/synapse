@@ -66,6 +66,8 @@ import './input.js';
 import './modal-base.js';
 import './modals.js';
 import './onboarding.js';
+import './steering.js';
+import './viewer.js';
 import './websocket.js';
 
 document.addEventListener('DOMContentLoaded', function () {
@@ -126,6 +128,7 @@ document.addEventListener('DOMContentLoaded', function () {
   if (window.SynapseModalBase) window.SynapseModalBase.init();
   if (window.SynapseModals) window.SynapseModals.init();
   if (window.SynapseOnboarding) window.SynapseOnboarding.init();
+  if (window.SynapseViewer) window.SynapseViewer.init();
 
   // Phase 5: WebSocket — connect last, after all handlers are registered
   // (guardrails/checkpoints configured in Phase 2, WebSocket triggers real-time updates)

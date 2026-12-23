@@ -24,6 +24,7 @@ import { getOmpRpcPool, warmFingerprintFor } from './omp-rpc-pool.js';
 import { backendKeyFor } from '../provider-capabilities.js';
 import { readTokens } from './token-readers.js';
 import { loadRoutingPolicy, assertGeminiTransport } from './routing-policy.js';
+import { createActivityWatchdog } from '../orchestrator/activity-watchdog.js';
 
 const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
 const REQUEST_KILL_GRACE_MS = 1500;
@@ -112,12 +113,21 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
   for (const flagSpec of (desc.optionalFlags || [])) {
     if (chatOnly && flagSpec.sourceKey === 'tools') continue;
     if (chatOnly && flagSpec.sourceKey === 'thinking' && explicitThinking) continue;
-    // Precedence: in chatOnly mode the PER-DISPATCH option wins (chat sets
-    // thinking per local/cloud policy — the harness default must not
-    // override it); outside chat the persistent harness option wins.
+    // Precedence:
+    // - chatOnly: per-dispatch option wins (chat sets thinking per local/cloud
+    //   policy — the harness default must not override it).
+    // - planningDispatch: options.thinking and options.maxTime win over the
+    //   harness for those keys only, so JSON decomposition cannot inherit an
+    //   xhigh 60m budget. Every other key still prefers the harness option.
+    // - execution (no planningDispatch): persistent harness option wins,
+    //   including thinking xhigh (D09 — execution identity/effort unchanged).
+    const planningOverride = options.planningDispatch === true
+      && (flagSpec.sourceKey === 'thinking' || flagSpec.sourceKey === 'maxTime');
     const v = chatOnly
       ? (flagSpec.sourceKey === 'noTools' ? true : (options[flagSpec.sourceKey] ?? hOpts[flagSpec.sourceKey]))
-      : (hOpts[flagSpec.sourceKey] ?? options[flagSpec.sourceKey]);
+      : planningOverride
+        ? (options[flagSpec.sourceKey] ?? hOpts[flagSpec.sourceKey])
+        : (hOpts[flagSpec.sourceKey] ?? options[flagSpec.sourceKey]);
     if (v == null || v === false || v === '') continue;
     args.push(flagSpec.flag);
     if (typeof v === 'string') args.push(v);
@@ -376,7 +386,14 @@ export class CliAgent {
       // SYNAPSE_CLOUD_CHAT_THINKING=inherit, where options.thinking is unset.
       thinking: options.thinking ?? this.harnessOptions?.thinking ?? null,
       cwd: workingDir || this.projectDir,
-      fingerprint: warmFingerprintFor(this),
+      fingerprint: warmFingerprintFor({
+        persona: this.persona,
+        systemInstructions: this.systemInstructions,
+        harnessOptions: this.harnessOptions,
+        baseUrl: this.baseUrl,
+        endpoint: this.endpoint,
+        steeringRev: options.steeringRev ?? this.steeringRev ?? null,
+      }),
       expectWarm: options.warmHit === true,
       expectedWorkerId: options.expectedWorkerId ?? null,
       binary: this.cliPath || this._defaultCliPath,
@@ -386,6 +403,9 @@ export class CliAgent {
       onChatMark: options.onChatMark,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
+      inactivityTimeoutMs: options.inactivityTimeoutMs,
+      hardCeilingMs: options.hardCeilingMs,
+      onActivity: options.onActivity,
       sandbox: this.sandbox,
       provider: this.provider,
       backend: backendKeyFor(this),
@@ -468,19 +488,38 @@ export class CliAgent {
       observeChatOutput(child, desc, options);
       let onAbort = null;
       let timeoutHandle = null;
+      let directWatchdog = null;
+      let watchdogTimeoutErr = null;
       const effectiveTimeoutMs = options?.isVerbatim ? null : (
         (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
           ? Number(options.timeoutMs)
           : ((Number.isFinite(Number(this._timeout)) && Number(this._timeout) > 0) ? Number(this._timeout) : null)
       );
-      if (effectiveTimeoutMs) {
-        timeoutHandle = setTimeout(() => {
-          try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-          const pid = child.pid;
-          setTimeout(() => {
-            try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
-          }, 1500).unref?.();
-        }, effectiveTimeoutMs);
+      const hasWatchdogConfig = !options?.isVerbatim && (
+        (Number.isFinite(Number(options?.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0) ||
+        (Number.isFinite(Number(options?.hardCeilingMs)) && Number(options.hardCeilingMs) > 0)
+      );
+      const killDirectChild = () => {
+        try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
+        const pid = child.pid;
+        setTimeout(() => {
+          try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+        }, 1500).unref?.();
+      };
+      if (hasWatchdogConfig) {
+        directWatchdog = createActivityWatchdog({
+          inactivityTimeoutMs: options?.inactivityTimeoutMs,
+          hardCeilingMs: options?.hardCeilingMs || effectiveTimeoutMs,
+          label: this.name || this.provider || 'agent',
+          checkActivity: typeof options?.checkActivity === 'function' ? options.checkActivity : null,
+          onProgress: (bytes) => { options?.onActivity?.(bytes); },
+          onTimeout: (wdErr) => {
+            watchdogTimeoutErr = wdErr;
+            killDirectChild();
+          },
+        });
+      } else if (effectiveTimeoutMs) {
+        timeoutHandle = setTimeout(killDirectChild, effectiveTimeoutMs);
         timeoutHandle.unref?.();
       }
       const killGraceMs = Number.isFinite(Number(options?.killGraceMs)) && Number(options.killGraceMs) >= 0
@@ -500,15 +539,26 @@ export class CliAgent {
       let stderr = '';
       const stdoutDecoder = new StringDecoder('utf8');
       child.stderr.setEncoding('utf8');
-      child.stdout.on('data', (d) => stdout += stdoutDecoder.write(d));
-      child.stderr.on('data', (d) => stderr += d);
+      child.stdout.on('data', (d) => {
+        const chunk = stdoutDecoder.write(d);
+        stdout += chunk;
+        directWatchdog?.touch(d.length);
+        options?.onActivity?.(d.length);
+      });
+      child.stderr.on('data', (d) => {
+        stderr += d;
+        directWatchdog?.touch(d.length);
+        options?.onActivity?.(d.length);
+      });
 
       child.on('close', (code, signal) => {
         stdout += stdoutDecoder.end();
         if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
+        directWatchdog?.stop();
         if (child._cancelOwned) { clearTimeout(child._cancelOwned); child._cancelOwned = null; }
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
+        if (watchdogTimeoutErr) return reject(watchdogTimeoutErr);
         const durationMs = Date.now() - startTime;
 
         if (options.signal?.aborted) return reject(options.signal.reason);
@@ -598,7 +648,12 @@ export class CliAgent {
     }
 
     const backend = backendKeyFor(this);
-    const { child, promise, abort, stdout: stdoutBuffer } = this.sandbox.spawn(actualCmd, actualArgs, {
+    // Give ProcessSandbox reaper a +60s grace margin over the inner watchdog
+    // so createActivityWatchdog classifies clean AGENT_TIMEOUTs first.
+    const sandboxInactivityMs = (!options.isVerbatim && Number.isFinite(Number(options.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0)
+      ? Number(options.inactivityTimeoutMs) + 60_000
+      : null;
+    const { child, promise, abort, stdout: stdoutBuffer, touch: sandboxTouch } = this.sandbox.spawn(actualCmd, actualArgs, {
       cwd: workingDir || this.projectDir,
       env,
     }, {
@@ -609,7 +664,9 @@ export class CliAgent {
       defaultBackend: backend ? 'local-gpu' : null,
       taskId: options.taskId,
       kind: options.probe ? 'probe' : (options.chatAgentId ? 'chat' : null),
-      maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : ((options.timeoutMs || this._timeout) ? Number(options.timeoutMs || this._timeout) + 60_000 : null)),
+      maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : ((options.hardCeilingMs || options.timeoutMs || this._timeout) ? Number(options.hardCeilingMs || options.timeoutMs || this._timeout) + 300_000 : null)),
+      inactivityTimeoutMs: sandboxInactivityMs,
+      hardCeilingMs: options.isVerbatim ? null : (options.hardCeilingMs || null),
       sandboxLimits: options.sandboxLimits || this._sandboxLimits || null,
     });
 
@@ -625,16 +682,51 @@ export class CliAgent {
     this.activeChildren.add(child);
     const chatClose = observeChatOutput(child, desc, options, stdoutBuffer?.maxBytes);
     let sbTimeoutHandle = null;
+    let sbWatchdog = null;
+    let sbWatchdogErr = null;
     const sbEffectiveTimeoutMs = options?.isVerbatim ? null : (
       (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
         ? Number(options.timeoutMs)
         : ((Number.isFinite(Number(this._timeout)) && Number(this._timeout) > 0) ? Number(this._timeout) : null)
     );
-    if (sbEffectiveTimeoutMs) {
+    const sbHasWatchdog = !options?.isVerbatim && (
+      (Number.isFinite(Number(options?.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0) ||
+      (Number.isFinite(Number(options?.hardCeilingMs)) && Number(options.hardCeilingMs) > 0)
+    );
+    if (sbHasWatchdog) {
+      sbWatchdog = createActivityWatchdog({
+        inactivityTimeoutMs: options?.inactivityTimeoutMs,
+        hardCeilingMs: options?.hardCeilingMs || sbEffectiveTimeoutMs,
+        label: this.name || this.provider || 'agent',
+        checkActivity: typeof options?.checkActivity === 'function' ? options.checkActivity : null,
+        onProgress: (bytes) => {
+          sandboxTouch?.();
+          options?.onActivity?.(bytes);
+        },
+        onTimeout: (wdErr) => {
+          sbWatchdogErr = wdErr;
+          try { abort?.(); } catch { /* ignore */ }
+        },
+      });
+    } else if (sbEffectiveTimeoutMs) {
       sbTimeoutHandle = setTimeout(() => {
         try { abort?.(); } catch { /* ignore */ }
       }, sbEffectiveTimeoutMs);
       sbTimeoutHandle.unref?.();
+    }
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        sandboxTouch?.();
+        sbWatchdog?.touch(chunk.length);
+        options?.onActivity?.(chunk.length);
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        sandboxTouch?.();
+        sbWatchdog?.touch(chunk.length);
+        options?.onActivity?.(chunk.length);
+      });
     }
     let onAbort = null;
     if (options?.signal) {
@@ -651,6 +743,8 @@ export class CliAgent {
     const resultPromise = promise.then(async ({ code, signal = null, stdout, stderr }) => {
       if (chatClose) await chatClose;
       if (sbTimeoutHandle) { clearTimeout(sbTimeoutHandle); sbTimeoutHandle = null; }
+      sbWatchdog?.stop();
+      if (sbWatchdogErr) throw sbWatchdogErr;
       this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
       const durationMs = Date.now() - startTime;
@@ -723,6 +817,7 @@ export class CliAgent {
       });
     }).catch((err) => {
       if (sbTimeoutHandle) { clearTimeout(sbTimeoutHandle); sbTimeoutHandle = null; }
+      sbWatchdog?.stop();
       this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
       const durationMs = Date.now() - startTime;

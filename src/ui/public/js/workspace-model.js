@@ -171,6 +171,20 @@ export function milestoneBlockers(campaign, milestone) {
   return listOf(milestone?.blockedBy).filter(depId => byId.get(depId) !== 'completed' && byId.get(depId) !== 'skipped');
 }
 
+/** A milestone whose boundary gate is currently held (src/campaigns.js boundaryGate). */
+export function isMilestoneBoundaryHeld(milestone) {
+  return milestone?.metadata?.boundaryGate?.held === true;
+}
+
+/** Boundary gate record for a milestone, or null when none was written. */
+export function milestoneBoundaryGate(milestone) {
+  const gate = milestone?.metadata?.boundaryGate;
+  return gate && typeof gate === 'object' ? gate : null;
+}
+
+/** Milestone statuses the external reconcile API accepts for PATCH milestone status. */
+export const MILESTONE_RECONCILE_STATUSES = ['pending', 'active', 'paused', 'completed'];
+
 // ── Model ─────────────────────────────────────────────────────────────────
 
 function emptyRollup() {
@@ -206,6 +220,7 @@ function campaignNode(campaign, projectId, tasks, exceptionKeys, projectState = 
       // Referenced but not in the open list: an id only, never a title borrowed from elsewhere.
       unavailable: taskIds.filter(tid => !tasks.has(taskKey(projectId, campaign.id, tid))),
       blockers: milestoneBlockers(campaign, m),
+      boundaryHeld: isMilestoneBoundaryHeld(m),
       gate: isGate(m),
       // A dead campaign's waiting milestone is a record of what was pending, never a decision.
       liveGate: isGate(m) && !dead,
@@ -241,7 +256,16 @@ export function createWorkspaceModel() {
   const campaigns = new Map();     // campaignKey → { campaign, projectId }
   const campaignState = new Map(); // projectId → load state of its campaign list
   const tasks = new Map();         // taskKey → { task, projectId, campaignId }
+  const completedTasks = new Map(); // taskKey → { task, projectId, campaignId } (recent done/completed)
   const taskState = { total: 0, returned: 0, truncated: false, limit: null, fetchedAt: null, stale: false, error: null, lowerBound: new Set() };
+  const COMPLETED_LIMIT_PER_PROJECT = 20;
+  const completedTs = (t) => String(t?.completedAt || t?.updatedAt || t?.createdAt || '');
+  const trimCompleted = (projectId) => {
+    const entries = [...completedTasks.entries()]
+      .filter(([, e]) => e.projectId === projectId)
+      .sort((a, b) => completedTs(b[1].task).localeCompare(completedTs(a[1].task)));
+    for (const [k] of entries.slice(COMPLETED_LIMIT_PER_PROJECT)) completedTasks.delete(k);
+  };
 
   const inScope = (projectId) => projects.has(id(projectId));
   const dropCampaigns = (projectId) => {
@@ -275,6 +299,7 @@ export function createWorkspaceModel() {
         dropCampaigns(projectId);
         campaignState.delete(projectId);
         for (const [key, entry] of [...tasks]) if (entry.projectId === projectId) tasks.delete(key);
+        for (const [key, entry] of [...completedTasks]) if (entry.projectId === projectId) completedTasks.delete(key);
         taskState.lowerBound.delete(projectId);
       }
       projects.clear();
@@ -306,7 +331,9 @@ export function createWorkspaceModel() {
           if (!task || task.id == null) continue;
           const campaignId = task.campaignId == null || task.campaignId === '' ? null : id(task.campaignId);
           // A repeated id inside one project + campaign is one row: last write wins.
-          tasks.set(taskKey(projectId, campaignId, task.id), { task, projectId, campaignId });
+          const key = taskKey(projectId, campaignId, task.id);
+          tasks.set(key, { task, projectId, campaignId });
+          if (!isFinishedTask(task)) completedTasks.delete(key);
         }
       }
       taskState.total = Number(meta.total) || 0;
@@ -322,6 +349,77 @@ export function createWorkspaceModel() {
         // The cap is per project. When no project shows it the cut cannot be attributed: flag every mentioned project.
         for (const p of atCap.length ? atCap : Object.keys(incoming)) taskState.lowerBound.add(p);
       }
+    },
+
+    /** Record a newly completed task (WS task_completed / detail) without changing openTasks counts. */
+    recordCompletedTask(input) {
+      const projectId = id(input?.projectId);
+      const taskId = input?.taskId ?? input?.id;
+      if (!inScope(projectId) || taskId == null) return null;
+      let prev = null;
+      for (const [key, entry] of [...tasks]) {
+        if (entry.projectId === projectId && id(entry.task?.id) === id(taskId)) {
+          prev = entry.task;
+          tasks.delete(key);
+        }
+      }
+      if (!prev) {
+        for (const entry of completedTasks.values()) {
+          if (entry.projectId === projectId && id(entry.task?.id) === id(taskId)) {
+            prev = entry.task;
+            break;
+          }
+        }
+      }
+      const campaignId = input.campaignId != null && input.campaignId !== ''
+        ? id(input.campaignId)
+        : (prev?.campaignId == null || prev?.campaignId === '' ? null : id(prev.campaignId));
+      const inputSubs = Array.isArray(input.subtasks) ? input.subtasks : null;
+      const subtaskCount = input.subtaskCount ?? (inputSubs ? inputSubs.length : undefined) ?? prev?.subtaskCount ?? (Array.isArray(prev?.subtasks) ? prev.subtasks.length : 0);
+      const subtasksDone = input.subtasksDone ?? (inputSubs ? inputSubs.filter(s => s && s.status === 'done').length : undefined) ?? prev?.subtasksDone ?? subtaskCount;
+      const task = {
+        ...(prev || {}),
+        id: id(taskId),
+        title: input.title || prev?.title || 'Untitled',
+        status: 'done',
+        campaignId,
+        milestoneId: input.milestoneId ?? prev?.milestoneId ?? null,
+        completedAt: input.completedAt || prev?.completedAt || new Date().toISOString(),
+        subtaskCount,
+        subtasksDone,
+        channel: input.channel || prev?.channel || 'general',
+        threadId: input.threadId ?? prev?.threadId ?? null,
+      };
+      const key = taskKey(projectId, campaignId, task.id);
+      completedTasks.set(key, { task, projectId, campaignId });
+      trimCompleted(projectId);
+      return task;
+    },
+
+    /** Replace recent completed tasks for each project mentioned in a finished-task bulk response. */
+    ingestCompletedTasks(byProject) {
+      const incoming = byProject && typeof byProject === 'object' ? byProject : {};
+      const before = [...completedTasks.entries()].map(([k, v]) => `${k}:${v.task?.status}:${v.task?.completedAt || ''}`).join('|');
+      for (const [projectId, list] of Object.entries(incoming)) {
+        if (!inScope(projectId) || !Array.isArray(list)) continue;
+        for (const [key, entry] of [...completedTasks]) if (entry.projectId === projectId) completedTasks.delete(key);
+        for (const task of list) {
+          if (!task || task.id == null) continue;
+          if (task.status !== 'done' && task.status !== 'completed') continue;
+          const campaignId = task.campaignId == null || task.campaignId === '' ? null : id(task.campaignId);
+          completedTasks.set(taskKey(projectId, campaignId, task.id), { task, projectId, campaignId });
+        }
+        trimCompleted(projectId);
+      }
+      const after = [...completedTasks.entries()].map(([k, v]) => `${k}:${v.task?.status}:${v.task?.completedAt || ''}`).join('|');
+      return before !== after;
+    },
+
+    completedTasksByProject() {
+      const out = {};
+      for (const entry of completedTasks.values()) (out[entry.projectId] ??= []).push(entry.task);
+      for (const list of Object.values(out)) list.sort((a, b) => completedTs(b).localeCompare(completedTs(a)));
+      return out;
     },
 
     /** Replace one project's tasks from a scoped summary; clears that project's lower-bound flag. */
@@ -457,11 +555,22 @@ export function createWorkspaceModel() {
             if (!unresolved.has(entry.campaignId)) unresolved.set(entry.campaignId, []);
             unresolved.get(entry.campaignId).push(taskNode(key, entry, exceptionKeys));
           }
+          const completed = [...completedTasks.values()]
+            .filter(entry => entry.projectId === projectId)
+            .sort((a, b) => completedTs(b.task).localeCompare(completedTs(a.task)))
+            .map(entry => ({
+              key: taskKey(projectId, entry.campaignId, entry.task.id),
+              task: entry.task,
+              projectId,
+              campaignId: entry.campaignId,
+              open: false, paused: false, failed: false, dismissed: false, running: false, underTerminal: false,
+            }));
           return {
             id: projectId, project: projects.get(projectId), state: this.projectState(projectId),
             sealed: this.isSealed(projectId), campaignState: this.campaignLoadState(projectId),
             campaigns: campaignNodes.filter(n => n.open),
             history: campaignNodes.filter(n => !n.open),
+            completedTasks: completed,
             // Title stays null until that campaign's project list is loaded: never guess across projects.
             unresolved: [...unresolved].map(([campaignId, list]) => ({ campaignId, title: null, tasks: list })),
             standalone,
@@ -523,6 +632,7 @@ export function createWorkspaceStore({
   const touched = new Map();      // projectId → pending coalesced refresh
   const details = new Map();      // standaloneKey → { projectId, status, task, subtasks, seq }
   let detailSeq = 0;
+  let completedLoaded = false;
   let active = 0;
   let taskGeneration = 0;
   let taskController = null;
@@ -597,10 +707,36 @@ export function createWorkspaceStore({
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
 
     /** Set the scope, then load every open task with one bulk request. */
-    hydrate(projects, layout = null, { signal = null } = {}) {
+    async hydrate(projects, layout = null, { signal = null } = {}) {
       model.setProjects(projects, layout);
       emit('scope');
-      return store.loadTasks({ signal });
+      const [meta] = await Promise.all([
+        store.loadTasks({ signal }),
+        store.loadCompletedTasks({ signal }),
+      ]);
+      return meta;
+    },
+
+    recordCompletedTask(payload) {
+      const task = model.recordCompletedTask(payload);
+      if (task) emit('tasks', id(payload?.projectId));
+      return task;
+    },
+
+    isCompletedLoaded() { return completedLoaded; },
+    async loadCompletedTasks({ limit = 15, signal = null } = {}) {
+      try {
+        const response = await request(`/api/completed-tasks?limit=${encodeURIComponent(limit)}`, signal);
+        const byProject = await response.json();
+        if (byProject && typeof byProject === 'object' && !Array.isArray(byProject)) {
+          completedLoaded = true;
+          if (model.ingestCompletedTasks(byProject)) emit('completed-tasks');
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
     },
 
     /** Move to a new scope without refetching what stays in it. */
@@ -630,6 +766,9 @@ export function createWorkspaceStore({
       emit('detail', projectId);
       try {
         const task = await (await request(detailPath(projectId, taskId))).json();
+        if (task && (task.status === 'done' || task.status === 'completed')) {
+          model.recordCompletedTask({ ...task, projectId });
+        }
         put({ status: 'ready', task, subtasks: listOf(task?.subtasks), at: now() });
       } catch (error) {
         const status = error.status === 403 ? 'denied' : error.status === 404 ? 'missing' : 'failed';
@@ -789,7 +928,8 @@ if (typeof window !== 'undefined') {
   window.SynapseWorkspaceModel = {
     FINISHED_TASK_STATUSES, TERMINAL_CAMPAIGN_STATUSES, RUNNING_TASK_STATUSES,
     taskKey, campaignKey, standaloneKey, parseKey,
-    milestoneTaskIds, isGate, isFinishedTask, isTaskPaused, isTaskFailed,
+    milestoneTaskIds, isGate, isMilestoneBoundaryHeld, milestoneBoundaryGate, MILESTONE_RECONCILE_STATUSES,
+    isFinishedTask, isTaskPaused, isTaskFailed,
     isTaskDismissed, isCampaignFailed, isCampaignFailureAcknowledged, isCampaignDead,
     countLabel, formatScope, milestoneProgress, milestoneBlockers,
     createWorkspaceModel, createWorkspaceStore,

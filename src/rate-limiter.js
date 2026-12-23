@@ -1,6 +1,7 @@
 // Per-client rate limiting — sliding window, no external deps.
 // Tracks request counts per IP (or token) in a rolling time window.
 
+import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
 
 const log = createLogger('rate-limiter');
@@ -47,6 +48,22 @@ export function createRateLimiter(config = {}) {
     return getClientIp(req);
   }
 
+  // Verified Bearer tokens are hashed (full token digest, no raw secret in
+  // bucket keys or logs); unauthenticated/login requests fall back to IP so
+  // rotating bogus Authorization headers cannot reset counters or grow Maps.
+  function getRequestClientId(req, scope, authenticated) {
+    if (scope === 'login' || authenticated === false) return getClientIp(req);
+    const auth = req.headers?.authorization;
+    if (auth?.startsWith('Bearer ')) {
+      const raw = auth.slice(7).trim();
+      if (raw) {
+        const digest = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+        return `token:${digest}`;
+      }
+    }
+    return getClientIp(req);
+  }
+
   // Check if request is allowed. Returns { allowed, remaining, retryAfterMs }
   function check(clientId) {
     if (!enabled) return { allowed: true, remaining: maxRequests, retryAfterMs: 0 };
@@ -88,9 +105,7 @@ export function createRateLimiter(config = {}) {
     // on a login request is attacker-chosen. Keying login buckets on it let a
     // brute-forcer reset the counter every attempt by rotating a fake Bearer
     // value. Login is therefore keyed on network identity only.
-    const clientId = scope === 'login'
-      ? `${scope}:${getClientIp(req)}`
-      : `${scope}:${getClientId(req)}`;
+    const clientId = `${scope}:${getRequestClientId(req, scope, options.authenticated)}`;
     const now = Date.now();
     const cutoff = now - windowMs;
     let timestamps = (clients.get(clientId) || []).filter(t => t > cutoff);

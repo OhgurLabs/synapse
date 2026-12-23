@@ -24,9 +24,10 @@ import {
   MERGE_REASONS_REQUIRING_FORCE,
 } from './pr-merge-dispatcher.js';
 import { registerPersonaHash, setAgentPaused, isAgentPaused, loadAgentsConfig as _loadAgentsConfig, getEffectiveRoles } from './agents.js';
+import { resolveActiveTaskLabel } from './agent-task-label.js';
 // BYOH Phase 1+: descriptor registry for create-flow exposure.
 import { DESCRIPTORS, getDescriptor, detectAllHarnesses, HARNESSES } from '../harnesses/registry.js';
-import { HarnessUpdaterError, runHarnessUpdater } from './harness-updater.js';
+import { HarnessUpdaterError, runHarnessUpdater, readHarnessPins, saveHarnessPins } from './harness-updater.js';
 import { scanHarnessConfigs } from '../harnesses/config-scan.js';
 import { queryHarnessModels } from '../harnesses/model-query.js';
 import { ONBOARDING_TEMPLATES } from './onboarding-templates.js';
@@ -60,9 +61,11 @@ import {
   tierForAgent,
   EscalationPolicyError,
 } from './escalation-policy.js';
+import { ProjectPreviewError } from './project-preview.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
 import { GitHubBridgeError, readGitHubWebhookBody } from './github-bridge.js';
-import { listLoopTemplates, instantiateLoopFromTemplate, createMemoryTemplateIdempotencyStore, createFileTemplateIdempotencyStore, createSqliteTemplateIdempotencyStore, createTemplateRegistries } from '../templates/loop-templates.js';
+import { listLoopTemplates, instantiateLoopFromTemplate, createMemoryTemplateIdempotencyStore, createFileTemplateIdempotencyStore, createSqliteTemplateIdempotencyStore, createTemplateRegistries, readLoopArtifact } from '../templates/loop-templates.js';
+import { createMetaAutonomyOperations } from '../templates/meta-autonomy-operations.js';
 import { captureEvidencePacketSnapshot, resolveEvidencePrivatePaths, verifyEvidencePacketSnapshot } from '../loop-evidence.js';
 import { execFileSync as _execFileSync } from 'child_process';
 import { LoopError, validateLoopDAG } from '../loops.js';
@@ -133,6 +136,13 @@ import {
 import { TemplateStore, handleProjectTemplateRequest } from '../project-templates.js';
 import { mutationActionForRoute, readScopeForRoute } from './api-route-policy.js';
 import { buildFleetDag } from '../fleet-context.js';
+import {
+  SteeringStore,
+  SteeringStoreError,
+  STEERING_TEXT_LIMIT,
+  STEERING_SCOPES,
+  STEERING_MODES,
+} from './steering-store.js';
 export { mutationActionForRoute, readScopeForRoute };
 const log = createLogger('api');
 
@@ -1105,25 +1115,132 @@ export function getConnectedUserCount() {
   return users.size;
 }
 
+const NULL_ACTIVE_TASK_LABELS = Object.freeze({
+  activeTaskShortname: null,
+  activeTaskTitle: null,
+});
+
+// broadcast, broadcastToChannel, sendThinkingState, and broadcastAgentsUnsafe
+// live outside the request closure. createHandleApi and createApiServer install
+// this one resolver (taskManager.getTask + agentCookies.get) for all of them.
+let activeTaskLabelResolver = () => NULL_ACTIVE_TASK_LABELS;
+
+let activeTaskProjectResolver = () => null;
+
+function createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager } = {}) {
+  const resolveCookieProject = (cookie) => {
+    if (!cookie?.taskId) return cookie?.projectId || null;
+    if (cookie.projectId) return cookie.projectId;
+    if (typeof taskManager?.getTask !== 'function') return null;
+    const projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
+    for (const project of projects || []) {
+      const pid = project?.id ?? project;
+      if (!pid) continue;
+      if (taskManager.getTask(pid, cookie.taskId)) return pid;
+    }
+    return null;
+  };
+  const fn = function resolveAgentActiveTaskLabel(agentId) {
+    const paused = isAgentPaused(agentId) === true;
+    const cookie = typeof agentCookies?.get === 'function' ? (agentCookies.get(agentId) ?? null) : null;
+    let title = null;
+    const resolvedProjectId = resolveCookieProject(cookie);
+    if (cookie?.taskId && resolvedProjectId && typeof taskManager?.getTask === 'function') {
+      const task = taskManager.getTask(resolvedProjectId, cookie.taskId);
+      title = typeof task?.title === 'string' ? task.title : null;
+    }
+    return { ...resolveActiveTaskLabel({ paused, cookie, title }), projectId: resolvedProjectId };
+  };
+  fn.projectOf = (agentId) => {
+    const cookie = typeof agentCookies?.get === 'function' ? (agentCookies.get(agentId) ?? null) : null;
+    return resolveCookieProject(cookie);
+  };
+  return fn;
+}
+
+function installActiveTaskLabelResolver(resolve) {
+  activeTaskLabelResolver = typeof resolve === 'function'
+    ? resolve
+    : (() => NULL_ACTIVE_TASK_LABELS);
+  activeTaskProjectResolver = typeof resolve?.projectOf === 'function'
+    ? resolve.projectOf
+    : ((agentId) => activeTaskLabelResolver(agentId)?.projectId ?? null);
+}
+
+function activeTaskLabelsFor(agentId, principal = null) {
+  if (!agentId) return { activeTaskShortname: null, activeTaskTitle: null };
+  try {
+    if (principal && !principalIsUnscoped(principal)) {
+      const taskProj = activeTaskProjectResolver(agentId);
+      if (!taskProj || !principalAllowsProject(principal, taskProj)) {
+        return { activeTaskShortname: null, activeTaskTitle: null };
+      }
+    }
+    const result = activeTaskLabelResolver(agentId) || NULL_ACTIVE_TASK_LABELS;
+    return {
+      activeTaskShortname: result.activeTaskShortname ?? null,
+      activeTaskTitle: result.activeTaskTitle ?? null,
+    };
+  } catch (err) {
+    log.warn('Active task label lookup failed', { agentId, error: err?.message || String(err) });
+    return { activeTaskShortname: null, activeTaskTitle: null };
+  }
+}
+
+function withActiveTaskLabels(msg) {
+  if (!msg || msg.type !== 'status') return msg;
+  const labels = (msg.status === 'thinking' || msg.status === 'executing')
+    ? activeTaskLabelsFor(msg.speaker)
+    : { activeTaskShortname: null, activeTaskTitle: null };
+  return {
+    ...msg,
+    activeTaskShortname: labels.activeTaskShortname,
+    activeTaskTitle: labels.activeTaskTitle,
+  };
+}
+
+function redactScopedWsOutbound(outbound, sub) {
+  if (!sub || principalIsUnscoped(sub)) return null;
+  if (outbound.type === 'agents_updated' && Array.isArray(outbound.agents)) {
+    return JSON.stringify({
+      ...outbound,
+      agents: outbound.agents.map(a => ({
+        ...a,
+        ...activeTaskLabelsFor(a.id, sub),
+      })),
+    });
+  }
+  if (outbound.type === 'status' && outbound.speaker) {
+    const labels = (outbound.status === 'thinking' || outbound.status === 'executing')
+      ? activeTaskLabelsFor(outbound.speaker, sub)
+      : { activeTaskShortname: null, activeTaskTitle: null };
+    return JSON.stringify({ ...outbound, ...labels });
+  }
+  return null;
+}
+
 export function broadcast(msg, options = {}) {
   if (!wss) return;
+  const outbound = withActiveTaskLabels(msg);
   const userId = options?.userId || null;
-  const projectId = msg.projectId || (typeof msg.project === 'string' ? msg.project : msg.project?.id);
-  const data = JSON.stringify(msg);
+  const projectId = outbound.projectId || (typeof outbound.project === 'string' ? outbound.project : outbound.project?.id);
+  const data = JSON.stringify(outbound);
   for (const client of wss.clients) {
     if (client.readyState !== 1) continue;
     const sub = clientSubs.get(client);
     if (userId && sub?.userId !== userId) continue;
     if (options?.unscopedOnly && !principalIsUnscoped(sub)) continue;
     if (projectId && sub && !principalAllowsProject(sub, projectId)) continue;
-    client.send(data);
+    const scopedData = redactScopedWsOutbound(outbound, sub);
+    client.send(scopedData || data);
   }
 }
 
 export function broadcastToChannel(projectId, channelId, msg, options = {}) {
   if (!wss) return;
+  const outbound = withActiveTaskLabels(msg);
   const userId = typeof options === 'string' ? options : (options?.userId || null);
-  const data = JSON.stringify(msg);
+  const data = JSON.stringify(outbound);
   for (const client of wss.clients) {
     if (client.readyState !== 1) continue;
     const sub = clientSubs.get(client);
@@ -1137,7 +1254,7 @@ export function sendThinkingState(ws, projectId, channelId) {
   for (const key of thinkingAgents) {
     const [proj, chan, agent] = key.split('#');
     if (proj === projectId && chan === channelId) {
-      ws.send(JSON.stringify({ type: 'status', speaker: agent, status: 'thinking' }));
+      ws.send(JSON.stringify(withActiveTaskLabels({ type: 'status', speaker: agent, status: 'thinking' })));
     }
   }
 }
@@ -1209,6 +1326,29 @@ function respondApiError(res, err, {
   json(res, { ...response, error: safeMessage }, status);
 }
 
+// Fixed public text only. Exception messages include milestone ids and
+// transition detail, and respondApiError replaces any public message that
+// contains that text with the generic status label.
+const MILESTONE_BOUNDARY_CONFLICTS = Object.freeze({
+  MILESTONE_BOUNDARY_HELD: 'Milestone boundary is held; release the boundary before changing status',
+  MILESTONE_BOUNDARY_ALREADY_HELD: 'Milestone boundary is already held',
+  MILESTONE_BOUNDARY_NOT_HELD: 'Milestone boundary is not held',
+  MILESTONE_APPROVAL_REQUIRED: 'Milestone requires human approval before completion',
+});
+
+function respondMilestoneMutationError(res, err) {
+  if (err instanceof SyntaxError) {
+    json(res, { error: 'Invalid JSON in request body' }, 400);
+    return;
+  }
+  const message = MILESTONE_BOUNDARY_CONFLICTS[err?.code];
+  if (message) {
+    respondApiError(res, err, { status: 409, message, response: { code: err.code } });
+    return;
+  }
+  respondApiError(res, err, { status: 400 });
+}
+
 function toPublicClassifiedError(classified) {
   return {
     category: classified?.category || 'unknown',
@@ -1229,7 +1369,7 @@ function toPublicRegistryError(error) {
 }
 
 export function applySecurityHeaders(res, nonce, secure = false) {
-  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);
+  res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-src http: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -1427,8 +1567,10 @@ function broadcastAgentsUnsafe(agents) {
     displayModel: configMap[k]?.displayModel || null,
     role: v.role || null,
     status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
+    paused: isAgentPaused(k) === true,
     provider: v.provider,
     timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
+    ...activeTaskLabelsFor(k),
   })) });
 }
 
@@ -1719,7 +1861,7 @@ export function createHandleApi(deps) {
     handleUserMessage, queueTurn,
     scheduleManager, triggerManager,
     prefsManager, agendaManager, getSessionMessageCount,
-    strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
+    strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
     addMessage, SERVER_START_TIME, auth, webhookDispatcher,
     getCloudBudgetStatus, getPaceGateStatus, setPaceOverride, getVectorStore, sandbox, rateLimiter, credentialVault,
     events, telemetryStore, WS_EVENT_MAP,
@@ -1742,6 +1884,8 @@ export function createHandleApi(deps) {
     conversationStore,
     parseMentions,
   } = deps;
+
+  installActiveTaskLabelResolver(createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager }));
 
   // Keep channel broadcasts injectable so handler tests exercise this real
   // createHandleApi path without requiring a live WebSocket server.
@@ -1997,7 +2141,7 @@ export function createHandleApi(deps) {
   };
 
   const activeTemplateRegistries = deps.templateRegistries || createTemplateRegistries({
-    readArtifactBytes: (digest) => deps.loopStore?.readArtifactByDigest?.(digest) ?? null,
+    readArtifactBytes: (digest) => readLoopArtifact(deps.loopStore, digest),
     operations: {
       'capture-pr-source@1': async ({ params, scope }) => {
         const pid = scope?.projectId;
@@ -2049,6 +2193,10 @@ export function createHandleApi(deps) {
           },
         };
       },
+      // Same disarmed reads as orchestrator.js, used only when no registries are injected.
+      ...createMetaAutonomyOperations({
+        stateManager, prStore, campaignManager, taskManager, loopStore: deps.loopStore,
+      }),
     },
   });
 
@@ -2276,8 +2424,15 @@ export function createHandleApi(deps) {
   }
 
   return function handleApi(req, res) {
-    // Rate limit check (before auth — health exempt inside checkRequest)
-    if (rateLimiter && !rateLimiter.checkRequest(req, res)) return true; // consumed — 429 sent
+    // Rate limit check (before auth — health exempt inside checkRequest).
+    // Authenticated GET/HEAD UI hydration gets its own higher read budget
+    // without relaxing mutating, unauthenticated, or login rate limits.
+    const isAuth = Boolean(auth?.isAuthenticated?.(req)?.authenticated);
+    const isAuthenticatedRead = isAuth && (req.method === 'GET' || req.method === 'HEAD');
+    const rateLimitOpts = isAuthenticatedRead
+      ? { scope: 'api-read', maxRequests: config?.rateLimit?.readMaxRequests ?? 600, authenticated: true }
+      : { scope: 'api', authenticated: isAuth };
+    if (rateLimiter && !rateLimiter.checkRequest(req, res, rateLimitOpts)) return true; // consumed — 429 sent
     const url = new URL(req.url, `http://localhost:${PORT}`);
     const path = url.pathname;
     const qualifyResumeMatch = path.match(/^\/api\/harnesses\/([^/]+)\/qualify-resume$/);
@@ -2425,12 +2580,84 @@ export function createHandleApi(deps) {
       return true;
     }
 
-    if (path === '/api/admin/harnesses/status' || path === '/api/admin/harnesses/update') {
+    if (path === '/api/admin/harnesses/status' || path === '/api/admin/harnesses/update' || path === '/api/admin/harnesses/pins') {
       res.setHeader?.('Cache-Control', 'no-store');
       res.setHeader?.('Vary', 'Authorization');
       const harnessAction = mutationActionForRoute('POST', '/api/admin/harnesses/update');
       if (!drainAdminPermits(harnessAction)) {
         json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      if (path === '/api/admin/harnesses/pins') {
+        if (req.method === 'GET') {
+          Promise.resolve(readHarnessPins())
+            .then(result => json(res, { exists: result.exists, entries: result.entries }, 200))
+            .catch(err => {
+              if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
+                json(res, { error: err.message, code: err.code }, err.statusCode);
+              } else {
+                respondApiError(res, err);
+              }
+            });
+          return true;
+        }
+        if (req.method !== 'PUT' && req.method !== 'POST') {
+          json(res, { error: 'Method not allowed' }, 405);
+          return true;
+        }
+        handleBody(req, res, raw => {
+          let body = {};
+          const text = String(raw || '').trim();
+          if (text) {
+            try {
+              body = JSON.parse(text);
+            } catch {
+              json(res, { error: 'Invalid JSON body', code: 'INVALID_JSON' }, 400);
+              return;
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              json(res, { error: 'Request body must be a JSON object', code: 'INVALID_BODY' }, 400);
+              return;
+            }
+          }
+          for (const key of Object.keys(body)) {
+            if (key !== 'entries') {
+              json(res, { error: `Unknown field: ${key}`, code: 'INVALID_HARNESS_PINS' }, 400);
+              return;
+            }
+          }
+          if (!Array.isArray(body.entries)) {
+            json(res, { error: 'entries must be an array', code: 'INVALID_HARNESS_PINS' }, 400);
+            return;
+          }
+          Promise.resolve(saveHarnessPins(body.entries))
+            .then(saved => {
+              try {
+                operatorAuditStore?.append({
+                  action: harnessAction,
+                  operatorId: requestUserId || 'operator',
+                  status: 'success',
+                  decision: 'allow',
+                  source: 'api',
+                  resource: path,
+                  details: {
+                    toolCount: saved.length,
+                    tools: saved.map(entry => entry.tool),
+                  },
+                });
+              } catch (auditErr) {
+                log.warn('Harness pins audit append failed', { error: auditErr.message });
+              }
+              json(res, { ok: true, exists: true, entries: saved }, 200);
+            })
+            .catch(err => {
+              if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
+                json(res, { error: err.message, code: err.code }, err.statusCode);
+              } else {
+                respondApiError(res, err);
+              }
+            });
+        });
         return true;
       }
       if (path === '/api/admin/harnesses/status') {
@@ -3190,7 +3417,7 @@ export function createHandleApi(deps) {
         displayModel: configMap[k]?.displayModel || null,
         provider: v.provider || configMap[k]?.provider || null,
         harness: v.harness || configMap[k]?.harness || null,
-        role: v.role || null, status: v._status || 'active',
+        role: v.role || null, status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
         // Live pause overlay (agents-state.json): the onboarding wizard and
         // dashboard skip paused agents instead of probing them.
         paused: isAgentPaused(k) === true,
@@ -3200,6 +3427,7 @@ export function createHandleApi(deps) {
         permissions: resolvePermissions(k), skills: v.skills || [],
         personaFile: configMap[k]?.personaFile || null, hasPersona: !!v.persona,
         timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
+        ...activeTaskLabelsFor(k, authResult),
       })));
       return true;
     }
@@ -4031,7 +4259,8 @@ export function createHandleApi(deps) {
             json(res, { error: 'Expected a JSON object', code: 'INVALID_PACKET' }, 400);
             return;
           }
-          const found = findTaskAcrossProjects(taskManager, stateManager, taskId);
+          const allowedForFind = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+          const found = findTaskAcrossProjects(taskManager, stateManager, taskId, { allowedProjects: allowedForFind });
           if (!found) {
             json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
             return;
@@ -4123,7 +4352,8 @@ export function createHandleApi(deps) {
             json(res, { error: 'Expected a JSON object', code: 'INVALID_REQUEST' }, 400);
             return;
           }
-          const found = findTaskAcrossProjects(taskManager, stateManager, taskId);
+          const allowedForFind = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+          const found = findTaskAcrossProjects(taskManager, stateManager, taskId, { allowedProjects: allowedForFind });
           if (!found) {
             json(res, { error: `Task "${taskId}" not found`, code: 'NOT_FOUND' }, 404);
             return;
@@ -4247,7 +4477,8 @@ export function createHandleApi(deps) {
     const taskGlobalGetMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
     if (taskGlobalGetMatch && req.method === 'GET') {
       const wantedId = decodeURIComponent(taskGlobalGetMatch[1]);
-      const found = findTaskAcrossProjects(taskManager, stateManager, wantedId);
+      const allowedForFind = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+      const found = findTaskAcrossProjects(taskManager, stateManager, wantedId, { allowedProjects: allowedForFind });
       if (!found) { json(res, { error: `Task "${wantedId}" not found in any project` }, 404); return true; }
       try {
         assertRequestProject(found.projectId);
@@ -4260,6 +4491,150 @@ export function createHandleApi(deps) {
         return true;
       }
       json(res, { projectId: found.projectId, task: found.task });
+      return true;
+    }
+
+    // ─── POST /api/tasks/:id/complete ────────────────────────────
+    // Project-agnostic task reconciliation: resolve the task across projects
+    // (or use body.projectId), mark it done, optionally re-link campaign/milestone
+    // and record commitSha/summary in task.metadata.
+    const taskCompleteMatch = path.match(/^\/api\/tasks\/([^/]+)\/complete$/);
+    if (taskCompleteMatch && req.method === 'POST') {
+      if (!requireOperatorRole('task_complete', { action: 'task_complete' })) return true;
+      const taskId = decodeURIComponent(taskCompleteMatch[1]);
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const { source, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          if (payload.status !== undefined && payload.status !== null
+              && payload.status !== 'done' && payload.status !== 'completed') {
+            json(res, { error: `Invalid status "${payload.status}". Complete accepts only "done" or "completed".` }, 400);
+            return;
+          }
+
+          let projectId = payload.projectId || payload.project_id || null;
+          let task = null;
+          if (projectId) {
+            task = taskManager.getTask(projectId, taskId);
+            if (!task) {
+              json(res, { error: `Task "${taskId}" not found in project "${projectId}"` }, 404);
+              return;
+            }
+          } else {
+            const allowedForFind = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+            const found = findTaskAcrossProjects(taskManager, stateManager, taskId, { allowedProjects: allowedForFind });
+            if (!found) {
+              json(res, { error: `Task "${taskId}" not found in any project` }, 404);
+              return;
+            }
+            projectId = found.projectId;
+            task = found.task;
+          }
+          assertRequestProject(projectId);
+          if (Object.hasOwn(payload, 'commitSha') && payload.commitSha !== null && payload.commitSha !== ''
+              && !/^[0-9a-f]{7,40}$/i.test(String(payload.commitSha).trim())) {
+            json(res, { error: 'Invalid commitSha: must be 7-40 hexadecimal characters' }, 400);
+            return;
+          }
+
+          const hasCampaignId = Object.hasOwn(payload, 'campaignId');
+          const hasMilestoneId = Object.hasOwn(payload, 'milestoneId');
+          const campaignId = hasCampaignId ? (payload.campaignId || null) : undefined;
+          const milestoneId = hasMilestoneId ? (payload.milestoneId || null) : undefined;
+          const effectiveCampaignId = hasCampaignId ? campaignId : (task.campaignId || null);
+          const effectiveMilestoneId = hasMilestoneId ? milestoneId : (task.milestoneId || null);
+          if (effectiveMilestoneId) {
+            if (!effectiveCampaignId) {
+              json(res, { error: 'campaignId is required to link a milestoneId' }, 400);
+              return;
+            }
+            const campaign = campaignManager.getCampaign(projectId, effectiveCampaignId);
+            if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+            if (!campaign.milestones.some(m => m.id === effectiveMilestoneId)) {
+              json(res, { error: 'Milestone not found' }, 404);
+              return;
+            }
+          } else if (hasCampaignId && campaignId) {
+            if (!campaignManager.getCampaign(projectId, campaignId)) {
+              json(res, { error: 'Campaign not found' }, 404);
+              return;
+            }
+          }
+
+          const reason = payload.reason || payload.summary || `Task completed via REST by ${operatorId}`;
+          const reconcileSubtasks = payload.reconcileSubtasks === true || payload.force === true;
+          const updatedTask = taskManager.reconcileTask(projectId, taskId, {
+            status: 'done',
+            campaignId,
+            milestoneId,
+            commitSha: payload.commitSha,
+            summary: payload.summary,
+            actor: operatorId,
+            reason,
+            reconcileSubtasks,
+          });
+          if (hasCampaignId || hasMilestoneId) {
+            campaignManager.moveTaskToMilestone(projectId, taskId, {
+              campaignId: effectiveCampaignId,
+              milestoneId: effectiveMilestoneId,
+              keepCampaignId: hasMilestoneId ? null : effectiveCampaignId,
+              actor: operatorId,
+            });
+          } else if (effectiveCampaignId && effectiveMilestoneId) {
+            campaignManager.linkTaskToMilestone(projectId, effectiveCampaignId, effectiveMilestoneId, taskId);
+          }
+
+          operatorAuditStore?.append({
+            projectId,
+            campaignId: updatedTask.campaignId || null,
+            milestoneId: updatedTask.milestoneId || null,
+            taskId,
+            target: taskId,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: 'task_complete',
+            correlationId: correlationId || null,
+            reason,
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              status: task.status,
+              campaignId: task.campaignId || null,
+              milestoneId: task.milestoneId || null,
+              commitSha: task.metadata?.commitSha ?? null,
+              summary: task.metadata?.summary ?? null,
+            },
+            afterState: {
+              status: updatedTask.status,
+              campaignId: updatedTask.campaignId || null,
+              milestoneId: updatedTask.milestoneId || null,
+              commitSha: updatedTask.metadata?.commitSha ?? null,
+              summary: updatedTask.metadata?.summary ?? null,
+            },
+            payload: {
+              status: updatedTask.status,
+              commitSha: payload.commitSha ?? null,
+              summary: payload.summary ?? null,
+              reconcileSubtasks,
+              source,
+              dispatchId,
+              traceId,
+            },
+          });
+          json(res, { ok: true, projectId, taskId, task: updatedTask });
+        } catch (err) {
+          if (err instanceof SyntaxError) { json(res, { error: 'Invalid JSON in request body' }, 400); return; }
+          log.error('Task complete failed', { taskId, error: err.message });
+          respondApiError(res, err, { status: 400 });
+        }
+      });
       return true;
     }
 
@@ -4296,7 +4671,8 @@ export function createHandleApi(deps) {
           } else {
             // No projectId supplied: resolve it rather than answering 400. The
             // route shape is global, so its behaviour should be too.
-            const found = findTaskAcrossProjects(taskManager, stateManager, taskId);
+            const allowedForFind = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
+            const found = findTaskAcrossProjects(taskManager, stateManager, taskId, { allowedProjects: allowedForFind });
             if (!found) {
               json(res, { error: `Task "${taskId}" not found in any project` }, 404);
               return;
@@ -4806,7 +5182,13 @@ export function createHandleApi(deps) {
       // heartbeatIntervalMs/agentIdlePollMs deliberately not exposed: they are
       // captured at startup and not PATCHable — advertising them here implied
       // an editability that never existed.
-      json(res, { pickupSlots: t.pickupSlots, stuckSubtaskTimeoutMs: t.stuckSubtaskTimeoutMs, maxRequeues: t.maxRequeues });
+      json(res, {
+        pickupSlots: t.pickupSlots,
+        stuckSubtaskTimeoutMs: t.stuckSubtaskTimeoutMs,
+        maxRequeues: t.maxRequeues,
+        planningTimeoutMs: t.planningTimeoutMs,
+        planningThinking: t.planningThinking,
+      });
       return true;
     }
     if (path === '/api/settings/tasks' && req.method === 'PATCH') {
@@ -4824,10 +5206,18 @@ export function createHandleApi(deps) {
           if ('maxRequeues' in patch && (!Number.isInteger(patch.maxRequeues) || patch.maxRequeues < 0 || patch.maxRequeues > 10)) {
             json(res, { error: 'maxRequeues must be an integer 0–10' }, 400); return;
           }
+          if ('planningTimeoutMs' in patch && (!Number.isInteger(patch.planningTimeoutMs) || patch.planningTimeoutMs < 60000 || patch.planningTimeoutMs > 1800000)) {
+            json(res, { error: 'planningTimeoutMs must be an integer 60000–1800000' }, 400); return;
+          }
+          if ('planningThinking' in patch && !['low', 'medium', 'high'].includes(patch.planningThinking)) {
+            json(res, { error: 'planningThinking must be low, medium, or high' }, 400); return;
+          }
           const persisted = {};
           if ('pickupSlots' in patch) { t.pickupSlots = patch.pickupSlots; persisted.pickupSlots = patch.pickupSlots; }
           if ('stuckSubtaskTimeoutMs' in patch) { t.stuckSubtaskTimeoutMs = patch.stuckSubtaskTimeoutMs; persisted.stuckSubtaskTimeoutMs = patch.stuckSubtaskTimeoutMs; }
           if ('maxRequeues' in patch) { t.maxRequeues = patch.maxRequeues; persisted.maxRequeues = patch.maxRequeues; }
+          if ('planningTimeoutMs' in patch) { t.planningTimeoutMs = patch.planningTimeoutMs; persisted.planningTimeoutMs = patch.planningTimeoutMs; }
+          if ('planningThinking' in patch) { t.planningThinking = patch.planningThinking; persisted.planningThinking = patch.planningThinking; }
           persistSettingsSection('tasks', persisted);
           log.info('Task settings updated', { patch, operator: requestUserId });
           json(res, { ok: true });
@@ -5483,6 +5873,14 @@ export function createHandleApi(deps) {
             return;
           }
           const proj = stateManager.createProject(id, { displayName, projectDir, channels, mode, firstBuildHold, agents: rosterInput, allocation });
+          // Named onboarding starters bind their own preview. A client-supplied
+          // preview object is ignored so file:, javascript:, and userinfo cannot
+          // ride in on project creation (A09/A08).
+          const starterId = parsed.onboardingTemplateId;
+          if (typeof starterId === 'string') {
+            const starter = ONBOARDING_TEMPLATES.find(t => t.id === starterId);
+            if (starter?.preview) stateManager.setProjectPreview(id, starter.preview);
+          }
           json(res, proj, 201);
           broadcast(
             { type: 'project_created', project: stateManager.getProject(id) ? { id, ...proj } : proj },
@@ -5553,8 +5951,13 @@ export function createHandleApi(deps) {
           intent: parsed.intent,
           authIdentity: {
             principalId: requestUserId,
-            role: requestUserRole,
+            role: policyEngine.resolveRole(requestUserId, requestUserRole),
             scopedProjectId: authResult?.scopedProjectId || null,
+            allowedProjects: Array.isArray(authResult?.allowedProjects)
+              ? authResult.allowedProjects
+              : (authResult?.scopedProjectId ? [authResult.scopedProjectId] : null),
+            allowActions: Array.isArray(authResult?.allowActions) ? authResult.allowActions : [],
+            denyActions: Array.isArray(authResult?.denyActions) ? authResult.denyActions : [],
           },
         };
         queueTurn(projectId, channelId, requestUserId || 'default', () =>
@@ -6272,9 +6675,9 @@ export function createHandleApi(deps) {
       handleBody(req, res, body => {
         try {
           const patch = JSON.parse(body);
-          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy } = patch;
-          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined && escalationPolicy === undefined) {
-            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, reviewDeveloperFallback, or escalationPolicy' }, 400);
+          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, preview } = patch;
+          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined && escalationPolicy === undefined && preview === undefined) {
+            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, or preview' }, 400);
             return;
           }
           const response = {};
@@ -6467,6 +6870,14 @@ export function createHandleApi(deps) {
               requestUserId ? { userId: requestUserId } : {}
             );
           }
+          if (preview !== undefined) {
+            const updatedPreview = stateManager.setProjectPreview(projId, preview);
+            response.preview = updatedPreview;
+            broadcast(
+              { type: 'project_updated', projectId: projId, preview: updatedPreview },
+              requestUserId ? { userId: requestUserId } : {}
+            );
+          }
           if (reviewDeveloperFallback !== undefined) {
             // Operator ruling 2026-08-15: developers never review unless the
             // project opts in; then only when no reviewer/architect is available.
@@ -6496,7 +6907,7 @@ export function createHandleApi(deps) {
           }
           json(res, response);
         } catch (e) {
-          if (e instanceof EscalationPolicyError) {
+          if (e instanceof EscalationPolicyError || e instanceof ProjectPreviewError) {
             json(res, { error: e.message, code: e.code }, e.statusCode || 400);
             return;
           }
@@ -7227,8 +7638,16 @@ export function createHandleApi(deps) {
       const agentStatusesWithProvider = {};
       for (const [name, agent] of Object.entries(agents)) {
         const paused = isAgentPaused(name);
+        const rawHealthAgent = { ...(healthData.agents[name] || {}) };
+        if (!principalIsUnscoped(authResult)) {
+          const taskProj = rawHealthAgent.currentProject || activeTaskProjectResolver(name);
+          if (!taskProj || !principalAllowsProject(authResult, taskProj)) {
+            rawHealthAgent.currentProject = null;
+            rawHealthAgent.currentTask = null;
+          }
+        }
         agentStatusesWithProvider[name] = {
-          ...healthData.agents[name],
+          ...rawHealthAgent,
           // Overlay the pause flag on BOTH status fields — the UI's
           // Pause All/Resume All sync and the ready-counter read `status`,
           // and only `_status` carried the overlay, so the header button
@@ -7246,6 +7665,7 @@ export function createHandleApi(deps) {
           // Surface intro/validation failure detail so the badge title can
           // tell the user *why* an agent is failed instead of just "failed".
           lastValidationError: agent.lastValidationError || null,
+          ...activeTaskLabelsFor(name, authResult),
         };
       }
       healthData.agents = agentStatusesWithProvider;
@@ -15331,6 +15751,22 @@ export function createHandleApi(deps) {
     // 7.3MB response (task #38). Callers needing heavy fields (subtasks,
     // reviewFindings, plan, gitBaseline) should fetch the single task they are
     // actually displaying via /api/projects/:id/tasks/:taskId.
+    if (path === '/api/completed-tasks' && req.method === 'GET') {
+      const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit'), 10) || 15, 1), 200);
+      const wantFull = url.searchParams.get('view') === 'full';
+      const byProject = {};
+      for (const proj of stateManager.listProjects()) {
+        if (!principalAllowsProject(authResult, proj.id)) continue;
+        const completed = taskManager.listTasks(proj.id)
+          .filter(t => t.status === 'done' || t.status === 'completed')
+          .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')));
+        const capped = completed.length > limit ? completed.slice(0, limit) : completed;
+        byProject[proj.id] = wantFull ? capped : capped.map(summarizeTask);
+      }
+      json(res, byProject);
+      return true;
+    }
+
     if (path === '/api/tasks' && req.method === 'GET') {
       const statusParam = url.searchParams.get('status');
       const wantFull = url.searchParams.get('view') === 'full';
@@ -15369,7 +15805,15 @@ export function createHandleApi(deps) {
         // treatment as the per-project route, kept identical on purpose.
         const tasks = statusParam === 'active'
           ? taskManager.listTasks(proj.id).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
-          : taskManager.listTasks(proj.id, null, statusParam);
+          : statusParam === 'completed'
+            ? taskManager.listTasks(proj.id)
+                .filter(t => t.status === 'done' || t.status === 'completed')
+                .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
+            : statusParam === 'finished'
+              ? taskManager.listTasks(proj.id)
+                  .filter(t => TASK_FINISHED_STATUSES.has(t.status))
+                  .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
+              : taskManager.listTasks(proj.id, null, statusParam);
         total += tasks.length;
         const capped = tasks.length > limit ? tasks.slice(0, limit) : tasks;
         returned += capped.length;
@@ -15407,14 +15851,203 @@ export function createHandleApi(deps) {
       const statusParam = url.searchParams.get('status');
       const tasks = statusParam === 'active'
         ? taskManager.listTasks(projId).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
-        : taskManager.listTasks(projId, null, statusParam);
+        : statusParam === 'completed'
+          ? taskManager.listTasks(projId)
+              .filter(t => t.status === 'done' || t.status === 'completed')
+              .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
+          : statusParam === 'finished'
+            ? taskManager.listTasks(projId)
+                .filter(t => TASK_FINISHED_STATUSES.has(t.status))
+                .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
+            : taskManager.listTasks(projId, null, statusParam);
       json(res, url.searchParams.get('view') === 'summary' ? tasks.map(summarizeTask) : tasks);
+      return true;
+    }
+    if (tasksMatch && req.method === 'POST') {
+      const projId = decodeURIComponent(tasksMatch[1]);
+      assertRequestProject(projId);
+      if (!requireOperatorRole('task_create', { projectId: projId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          const { title, description, doneCriteria, context, channel, campaignId, milestoneId } = payload || {};
+          if (!title || !campaignId || !milestoneId) {
+            json(res, { error: 'title, campaignId, and milestoneId are required' }, 400);
+            return;
+          }
+          if (!stateManager.isProjectWorkable(projId)) {
+            json(res, {
+              error: `"${projId}" is a chat surface, not a project. Create a named project to run work.`,
+              code: 'PROJECT_NOT_WORKABLE',
+              needsProject: true,
+            }, 409);
+            return;
+          }
+          const campaign = campaignManager.getCampaign(projId, campaignId);
+          if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+          const milestone = campaign.milestones.find(m => m.id === milestoneId);
+          if (!milestone) { json(res, { error: 'Milestone not found' }, 404); return; }
+          const task = taskManager.createTask(projId, channel || 'general', {
+            title, description, doneCriteria, context, campaignId, milestoneId,
+          });
+          campaignManager.linkTaskToMilestone(projId, campaignId, milestoneId, task.id);
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId,
+            milestoneId,
+            taskId: task.id,
+            target: task.id,
+            timestamp: new Date().toISOString(),
+            actorId: requestUserId || 'system',
+            operatorId: requestUserId || 'system',
+            actionType: 'task_create',
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            afterState: { status: task.status, title: task.title },
+          });
+          json(res, task, 201);
+        } catch (err) { respondApiError(res, err, { status: 400 }); }
+      });
       return true;
     }
     const taskDetailMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)$/);
     if (taskDetailMatch && req.method === 'GET') {
       const task = taskManager.getTask(decodeURIComponent(taskDetailMatch[1]), decodeURIComponent(taskDetailMatch[2]));
       json(res, task || { error: 'Task not found' }, task ? 200 : 404);
+      return true;
+    }
+    if (taskDetailMatch && req.method === 'PATCH') {
+      const projId = decodeURIComponent(taskDetailMatch[1]);
+      const taskId = decodeURIComponent(taskDetailMatch[2]);
+      if (!requireOperatorRole('task_update', { projectId: projId, taskId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = (body && body.trim()) ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const { source, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          const VALID_TASK_STATUSES = [
+            'queued', 'planning', 'executing', 'reviewing', 'done',
+            'sleeping', 'failed', 'deferred', 'cancelled', 'completed',
+          ];
+          if (Object.hasOwn(payload, 'status') && payload.status !== null
+              && !VALID_TASK_STATUSES.includes(payload.status)) {
+            json(res, { error: `Invalid status "${payload.status}". Must be one of: ${VALID_TASK_STATUSES.join(', ')}` }, 400);
+            return;
+          }
+          if ((payload.status === 'done' || payload.status === 'completed')
+              && !requireOperatorRole('task_complete', { projectId: projId, taskId })) {
+            return;
+          }
+          if (payload.status === 'cancelled'
+              && !requireOperatorRole('task_cancel', { projectId: projId, taskId })) {
+            return;
+          }
+          if (Object.hasOwn(payload, 'commitSha') && payload.commitSha !== null && payload.commitSha !== ''
+              && !/^[0-9a-f]{7,40}$/i.test(String(payload.commitSha).trim())) {
+            json(res, { error: 'Invalid commitSha: must be 7-40 hexadecimal characters' }, 400);
+            return;
+          }
+          const task = taskManager.getTask(projId, taskId);
+          if (!task) { json(res, { error: 'Task not found' }, 404); return; }
+
+          const hasCampaignId = Object.hasOwn(payload, 'campaignId');
+          const hasMilestoneId = Object.hasOwn(payload, 'milestoneId');
+          const campaignId = hasCampaignId ? (payload.campaignId || null) : undefined;
+          const milestoneId = hasMilestoneId ? (payload.milestoneId || null) : undefined;
+          const effectiveCampaignId = hasCampaignId ? campaignId : (task.campaignId || null);
+          const effectiveMilestoneId = hasMilestoneId ? milestoneId : (task.milestoneId || null);
+          if (effectiveMilestoneId) {
+            if (!effectiveCampaignId) {
+              json(res, { error: 'campaignId is required to link a milestoneId' }, 400);
+              return;
+            }
+            const campaign = campaignManager.getCampaign(projId, effectiveCampaignId);
+            if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+            if (!campaign.milestones.some(m => m.id === effectiveMilestoneId)) {
+              json(res, { error: 'Milestone not found' }, 404);
+              return;
+            }
+          } else if (hasCampaignId && campaignId) {
+            if (!campaignManager.getCampaign(projId, campaignId)) {
+              json(res, { error: 'Campaign not found' }, 404);
+              return;
+            }
+          }
+
+          const reason = payload.reason || payload.summary || `Task updated via REST by ${operatorId}`;
+          const reconcileSubtasks = payload.reconcileSubtasks === true || payload.force === true;
+          const statusArg = payload.status === undefined ? null : payload.status;
+          const updatedTask = taskManager.reconcileTask(projId, taskId, {
+            status: statusArg,
+            campaignId,
+            milestoneId,
+            commitSha: payload.commitSha,
+            summary: payload.summary,
+            actor: operatorId,
+            reason,
+            reconcileSubtasks,
+          });
+          if (hasCampaignId || hasMilestoneId) {
+            campaignManager.moveTaskToMilestone(projId, taskId, {
+              campaignId: effectiveCampaignId,
+              milestoneId: effectiveMilestoneId,
+              keepCampaignId: hasMilestoneId ? null : effectiveCampaignId,
+              actor: operatorId,
+            });
+          }
+
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId: updatedTask.campaignId || null,
+            milestoneId: updatedTask.milestoneId || null,
+            taskId,
+            target: taskId,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: 'task_update',
+            correlationId: correlationId || null,
+            reason,
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              status: task.status,
+              campaignId: task.campaignId || null,
+              milestoneId: task.milestoneId || null,
+              commitSha: task.metadata?.commitSha ?? null,
+              summary: task.metadata?.summary ?? null,
+            },
+            afterState: {
+              status: updatedTask.status,
+              campaignId: updatedTask.campaignId || null,
+              milestoneId: updatedTask.milestoneId || null,
+              commitSha: updatedTask.metadata?.commitSha ?? null,
+              summary: updatedTask.metadata?.summary ?? null,
+            },
+            payload: {
+              status: updatedTask.status,
+              commitSha: payload.commitSha ?? null,
+              summary: payload.summary ?? null,
+              reconcileSubtasks,
+              source,
+              dispatchId,
+              traceId,
+            },
+          });
+          broadcast({ type: 'task_updated', projectId: projId, taskId, status: updatedTask.status, operatorId });
+          json(res, { ok: true, projectId: projId, taskId, task: updatedTask });
+        } catch (err) {
+          if (err instanceof SyntaxError) { json(res, { error: 'Invalid JSON in request body' }, 400); return; }
+          log.error('Task update failed', { projectId: projId, taskId, error: err.message });
+          respondApiError(res, err, { status: 400 });
+        }
+      });
       return true;
     }
     const taskPauseMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/pause$/);
@@ -16282,10 +16915,13 @@ export function createHandleApi(deps) {
           }
           // initialStatus: 'paused' creates the campaign without decomposing it,
           // for work that must be reviewed before any agent is dispatched.
-          // Rejected loudly rather than silently ignored, so a typo does not
-          // produce a live campaign the caller believes is held.
-          if (initialStatus !== undefined && initialStatus !== null && initialStatus !== 'paused') {
-            json(res, { error: "initialStatus must be 'paused' when provided" }, 400);
+          // 'active' is accepted as the ordinary computed path (still subject
+          // to maxActive queueing and socratic 'created'). Rejected loudly
+          // rather than silently ignored, so a typo does not produce a live
+          // campaign the caller believes is held.
+          if (initialStatus !== undefined && initialStatus !== null &&
+              initialStatus !== 'paused' && initialStatus !== 'active') {
+            json(res, { error: "initialStatus must be 'active' or 'paused' when provided" }, 400);
             return;
           }
           const campaign = campaignManager.createCampaign(projId, { title, description, doneCriteria, contingency, priority, type, outputMode, domain, campaignReferences, projectIds, initialStatus });
@@ -17183,6 +17819,206 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // ─── PATCH /api/projects/:id/campaigns/:id/milestones/:mid ─────
+    const milestoneStatusMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/milestones\/([^/]+)$/);
+    if (milestoneStatusMatch && req.method === 'PATCH') {
+      const projId = decodeURIComponent(milestoneStatusMatch[1]);
+      const campId = decodeURIComponent(milestoneStatusMatch[2]);
+      const msId = decodeURIComponent(milestoneStatusMatch[3]);
+      if (!requireOperatorRole('milestone_status_update', { projectId: projId, campaignId: campId, milestoneId: msId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const { status, summary, commitSha, evidence, reason: bodyReason } = payload;
+          const VALID_STATUSES = ['completed', 'active', 'pending', 'paused'];
+          if (!VALID_STATUSES.includes(status)) {
+            json(res, { error: `Invalid status "${status}". Must be one of: ${VALID_STATUSES.join(', ')}` }, 400);
+            return;
+          }
+          const campaign = campaignManager.getCampaign(projId, campId);
+          if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+          const before = campaign.milestones.find(m => m.id === msId);
+          if (!before) { json(res, { error: 'Milestone not found' }, 404); return; }
+          const operatorId = requestUserId || 'system';
+          const reasonText = summary || bodyReason || `Milestone status updated to ${status} via REST`;
+          if (status === 'paused' && !requireOperatorRole('milestone_boundary_hold', { projectId: projId, campaignId: campId, milestoneId: msId })) {
+            return;
+          }
+          let milestone;
+          if (status === 'paused') {
+            milestone = before.metadata?.boundaryGate?.held === true
+              ? before
+              : campaignManager.holdMilestoneBoundary(projId, campId, msId, { reason: reasonText, actor: operatorId });
+          } else {
+            milestone = campaignManager.updateMilestoneStatus(projId, campId, msId, status, reasonText, operatorId, { taskManager });
+          }
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId: campId,
+            milestoneId: msId,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: status === 'paused' ? 'milestone_boundary_hold' : 'milestone_status_update',
+            target: msId,
+            correlationId: campId,
+            reason: reasonText,
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              status: before.status,
+              approvalState: before.approvalState ?? null,
+              boundaryGateHeld: before.metadata?.boundaryGate?.held === true,
+            },
+            afterState: {
+              status: milestone.status,
+              approvalState: milestone.approvalState ?? null,
+              boundaryGateHeld: milestone.metadata?.boundaryGate?.held === true,
+            },
+            payload: { summary: summary ?? null, commitSha: commitSha ?? null, evidence: evidence ?? null },
+          });
+          log.info('Milestone status updated', { projectId: projId, campaignId: campId, milestoneId: msId, status, operator: operatorId });
+          json(res, { ok: true, projectId: projId, campaignId: campId, milestoneId: msId, milestone });
+        } catch (err) {
+          respondMilestoneMutationError(res, err);
+        }
+      });
+      return true;
+    }
+
+    // ─── POST /api/projects/:id/campaigns/:id/milestones/:mid/boundary/hold ─────
+    const milestoneBoundaryHoldMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/milestones\/([^/]+)\/boundary\/hold$/);
+    if (milestoneBoundaryHoldMatch && req.method === 'POST') {
+      const projId = decodeURIComponent(milestoneBoundaryHoldMatch[1]);
+      const campId = decodeURIComponent(milestoneBoundaryHoldMatch[2]);
+      const msId = decodeURIComponent(milestoneBoundaryHoldMatch[3]);
+      if (!requireOperatorRole('milestone_boundary_hold', { projectId: projId, campaignId: campId, milestoneId: msId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const campaign = campaignManager.getCampaign(projId, campId);
+          if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+          const before = campaign.milestones.find(m => m.id === msId);
+          if (!before) { json(res, { error: 'Milestone not found' }, 404); return; }
+          const operatorId = requestUserId || 'system';
+          const reason = payload.reason ?? payload.summary ?? null;
+          const milestone = campaignManager.holdMilestoneBoundary(projId, campId, msId, { reason, actor: operatorId });
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId: campId,
+            milestoneId: msId,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: 'milestone_boundary_hold',
+            target: msId,
+            correlationId: campId,
+            reason: reason || 'Milestone boundary held via REST',
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              status: before.status,
+              boundaryGateHeld: before.metadata?.boundaryGate?.held === true,
+              boundaryGate: before.metadata?.boundaryGate ?? null,
+            },
+            afterState: {
+              status: milestone.status,
+              boundaryGateHeld: milestone.metadata?.boundaryGate?.held === true,
+              boundaryGate: milestone.metadata?.boundaryGate ?? null,
+            },
+            payload: { reason: reason ?? null },
+          });
+          log.info('Milestone boundary held', { projectId: projId, campaignId: campId, milestoneId: msId, operator: operatorId });
+          json(res, { ok: true, projectId: projId, campaignId: campId, milestoneId: msId, milestone });
+        } catch (err) {
+          respondMilestoneMutationError(res, err);
+        }
+      });
+      return true;
+    }
+
+    // ─── POST /api/projects/:id/campaigns/:id/milestones/:mid/boundary/release ─────
+    const milestoneBoundaryReleaseMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/milestones\/([^/]+)\/boundary\/release$/);
+    if (milestoneBoundaryReleaseMatch && req.method === 'POST') {
+      const projId = decodeURIComponent(milestoneBoundaryReleaseMatch[1]);
+      const campId = decodeURIComponent(milestoneBoundaryReleaseMatch[2]);
+      const msId = decodeURIComponent(milestoneBoundaryReleaseMatch[3]);
+      if (!requireOperatorRole('milestone_boundary_release', { projectId: projId, campaignId: campId, milestoneId: msId })) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const campaign = campaignManager.getCampaign(projId, campId);
+          if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+          const before = campaign.milestones.find(m => m.id === msId);
+          if (!before) { json(res, { error: 'Milestone not found' }, 404); return; }
+          const operatorId = requestUserId || 'system';
+          const reason = payload.reason ?? payload.summary ?? null;
+          const released = campaignManager.releaseMilestoneBoundary(projId, campId, msId, {
+            actor: operatorId, reason, taskManager: taskManager || null,
+          });
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId: campId,
+            milestoneId: msId,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: 'milestone_boundary_release',
+            target: msId,
+            correlationId: campId,
+            reason: reason || 'Milestone boundary released via REST',
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              status: before.status,
+              boundaryGateHeld: before.metadata?.boundaryGate?.held === true,
+              boundaryGate: before.metadata?.boundaryGate ?? null,
+            },
+            afterState: {
+              status: released.status,
+              boundaryGateHeld: released.metadata?.boundaryGate?.held === true,
+              boundaryGate: released.metadata?.boundaryGate ?? null,
+              boundaryRelease: released.boundaryRelease ?? null,
+            },
+            payload: {
+              reason: reason ?? null,
+              completedTaskIds: released.boundaryRelease?.completedTaskIds ?? [],
+              activatedMilestoneId: released.boundaryRelease?.activatedMilestoneId ?? null,
+              completionError: released.boundaryRelease?.completionError ?? null,
+              activationError: released.boundaryRelease?.activationError ?? null,
+            },
+          });
+          log.info('Milestone boundary released', { projectId: projId, campaignId: campId, milestoneId: msId, operator: operatorId });
+          json(res, {
+            ok: true,
+            projectId: projId,
+            campaignId: campId,
+            milestoneId: msId,
+            milestone: released,
+            boundaryRelease: released.boundaryRelease,
+          });
+        } catch (err) {
+          respondMilestoneMutationError(res, err);
+        }
+      });
+      return true;
+    }
+
     const campaignPauseMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/pause$/);
     if (campaignPauseMatch && req.method === 'POST') {
       const projId = decodeURIComponent(campaignPauseMatch[1]);
@@ -17799,6 +18635,274 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // ─── In-flight steering CRUD ────────────────────────────────────
+    // GET/POST /api/projects/:id/steering
+    // GET/PATCH/DELETE /api/projects/:id/steering/:steerId
+    // Exact paths only. POST /api/projects/:id/dispatches/:dispatchId/steer
+    // is the dispatch re-route above and must not land here.
+    function steeringProject(rawId) {
+      let projectId;
+      try { projectId = decodeURIComponent(rawId); }
+      catch {
+        throw new SteeringStoreError('Invalid project ID', { code: 'invalid_project', status: 400 });
+      }
+      const project = stateManager?.getProject?.(projectId);
+      if (!project) {
+        throw new SteeringStoreError('Project not found', { code: 'project_not_found', status: 404 });
+      }
+      if (!project.projectDir) {
+        throw new SteeringStoreError('Project directory not found', { code: 'missing_project_dir', status: 400 });
+      }
+      return { projectId, store: new SteeringStore(project.projectDir, projectId) };
+    }
+
+    function steeringAuthor() {
+      if (typeof requestUserId !== 'string' || !requestUserId.trim()) {
+        throw new SteeringStoreError('Authenticated principal required', { code: 'missing_author', status: 401 });
+      }
+      // Author is the credential principal only. Body author is ignored so an
+      // agent cannot attribute or overwrite an operator directive.
+      return requestUserId.trim();
+    }
+
+    function parseOptionalBoolean(value, field) {
+      if (value === undefined) return undefined;
+      if (typeof value !== 'boolean') {
+        throw new SteeringStoreError(`${field} must be a boolean`, { code: `invalid_${field}` });
+      }
+      return value;
+    }
+
+    function parseActiveFilter(raw) {
+      if (raw == null || raw === '') return undefined;
+      if (raw === 'true' || raw === '1') return true;
+      if (raw === 'false' || raw === '0') return false;
+      throw new SteeringStoreError('active must be true or false', { code: 'invalid_active' });
+    }
+
+    function rejectOversizedText(text) {
+      if (text === undefined) return;
+      if (typeof text !== 'string') {
+        throw new SteeringStoreError('Steering text must be a string', { code: 'invalid_text' });
+      }
+      if (text.length > STEERING_TEXT_LIMIT) {
+        throw new SteeringStoreError(
+          `Steering text exceeds ${STEERING_TEXT_LIMIT} characters`,
+          { code: 'text_too_long' },
+        );
+      }
+    }
+
+    function assertSteeringEnum(value, allowed, label, code) {
+      if (value === undefined) return;
+      if (!allowed.includes(value)) {
+        throw new SteeringStoreError(`Invalid steering ${label}: ${String(value)}`, { code });
+      }
+    }
+
+    function publishSteering(projectId, directive, status, { allowInterrupt = true } = {}) {
+      const eventPayload = {
+        actionType: 'steer',
+        operatorId: directive.author,
+        status,
+        campaignId: directive.scope === 'campaign' ? directive.targetId : null,
+        taskId: directive.scope === 'task' ? directive.targetId : null,
+        data: {
+          projectId,
+          steerId: directive.id,
+          scope: directive.scope,
+          targetId: directive.targetId,
+          mode: directive.mode,
+          rev: directive.rev,
+          active: directive.active,
+          pinned: directive.pinned,
+        },
+      };
+      if (timelineStore && typeof timelineStore.appendOperatorActionEvent === 'function') {
+        // The directive row is already committed. A locked timeline DB must not
+        // turn that into a 500: the client would retry and create a duplicate.
+        // Chat /steer catches the same call (commands.js).
+        try {
+          timelineStore.appendOperatorActionEvent(eventPayload);
+        } catch (err) {
+          log.warn('Failed to audit steering directive', {
+            projectId, steerId: directive.id, status, error: err.message,
+          });
+        }
+      } else if (events && typeof events.emit === 'function') {
+        Promise.resolve(events.emit('operator:action', eventPayload)).catch(err => {
+          log.warn('Event listener failed', { event: 'operator:action', error: err.message });
+        });
+      } else {
+        log.warn('Steering directive persisted without timeline audit', {
+          projectId, steerId: directive.id, status,
+        });
+      }
+      try {
+        broadcast({ type: 'steering_updated', projectId, directive });
+      } catch (err) {
+        log.warn('Failed to broadcast steering_updated', {
+          projectId, steerId: directive.id, error: err.message,
+        });
+      }
+      if (typeof deps.deliverSteering === 'function') {
+        try {
+          const pending = deps.deliverSteering({
+            projectId,
+            directive,
+            projectDir: stateManager?.getProject?.(projectId)?.projectDir,
+            allowInterrupt,
+          });
+          Promise.resolve(pending).catch(err => {
+            log.warn('Steering delivery failed', {
+              projectId, steerId: directive.id, error: err.message,
+            });
+          });
+        } catch (err) {
+          log.warn('Steering delivery failed', {
+            projectId, steerId: directive.id, error: err.message,
+          });
+        }
+      }
+    }
+
+    function sendSteeringError(res, err) {
+      if (err instanceof SteeringStoreError) {
+        json(res, { error: err.message, code: err.code }, err.status || 400);
+        return;
+      }
+      if (err instanceof SyntaxError || err instanceof URIError) {
+        json(res, { error: 'Invalid JSON body or identifier', code: 'invalid_json' }, 400);
+        return;
+      }
+      log.error('Steering request failed', { error: err?.message || String(err) });
+      json(res, { error: 'Internal server error' }, 500);
+    }
+
+    function readSteeringBody(raw) {
+      const parsed = raw && raw.trim() ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new SteeringStoreError('Expected a JSON object', { code: 'invalid_body' });
+      }
+      return parsed;
+    }
+
+    const steeringListMatch = path.match(/^\/api\/projects\/([^/]+)\/steering$/);
+    if (steeringListMatch && req.method === 'GET') {
+      const projectIdHint = decodeURIComponent(steeringListMatch[1]);
+      if (!requireOperatorRole('dispatch_steer', { projectId: projectIdHint })) return true;
+      try {
+        const { projectId, store } = steeringProject(steeringListMatch[1]);
+        const scope = url.searchParams.get('scope');
+        const mode = url.searchParams.get('mode');
+        const targetId = url.searchParams.get('targetId');
+        const directives = store.list({
+          projectId,
+          scope: scope || undefined,
+          mode: mode || undefined,
+          targetId: targetId == null || targetId === '' ? undefined : targetId,
+          active: parseActiveFilter(url.searchParams.get('active')),
+        });
+        json(res, { directives });
+      } catch (err) {
+        sendSteeringError(res, err);
+      }
+      return true;
+    }
+    if (steeringListMatch && req.method === 'POST') {
+      const projectIdHint = decodeURIComponent(steeringListMatch[1]);
+      if (!requireOperatorRole('dispatch_steer', { projectId: projectIdHint })) return true;
+      handleBody(req, res, raw => {
+        try {
+          const parsed = readSteeringBody(raw);
+          rejectOversizedText(parsed.text);
+          assertSteeringEnum(parsed.scope, STEERING_SCOPES, 'scope', 'invalid_scope');
+          assertSteeringEnum(parsed.mode, STEERING_MODES, 'mode', 'invalid_mode');
+          const { projectId, store } = steeringProject(steeringListMatch[1]);
+          const directive = store.create({
+            projectId,
+            scope: parsed.scope,
+            targetId: parsed.targetId,
+            mode: parsed.mode,
+            text: parsed.text,
+            pinned: parseOptionalBoolean(parsed.pinned, 'pinned'),
+            author: steeringAuthor(),
+          });
+          publishSteering(projectId, directive, 'created');
+          json(res, directive, 201);
+        } catch (err) {
+          sendSteeringError(res, err);
+        }
+      });
+      return true;
+    }
+    if (steeringListMatch) {
+      json(res, { error: 'Method not allowed' }, 405);
+      return true;
+    }
+
+    const steeringItemMatch = path.match(/^\/api\/projects\/([^/]+)\/steering\/([^/]+)$/);
+    if (steeringItemMatch && req.method === 'GET') {
+      const projectIdHint = decodeURIComponent(steeringItemMatch[1]);
+      if (!requireOperatorRole('dispatch_steer', { projectId: projectIdHint })) return true;
+      try {
+        const { projectId, store } = steeringProject(steeringItemMatch[1]);
+        const steerId = decodeURIComponent(steeringItemMatch[2]);
+        json(res, store.get({ projectId, id: steerId }));
+      } catch (err) {
+        sendSteeringError(res, err);
+      }
+      return true;
+    }
+    if (steeringItemMatch && req.method === 'PATCH') {
+      const projectIdHint = decodeURIComponent(steeringItemMatch[1]);
+      if (!requireOperatorRole('dispatch_steer', { projectId: projectIdHint })) return true;
+      handleBody(req, res, raw => {
+        try {
+          const parsed = readSteeringBody(raw);
+          rejectOversizedText(parsed.text);
+          assertSteeringEnum(parsed.mode, STEERING_MODES, 'mode', 'invalid_mode');
+          const { projectId, store } = steeringProject(steeringItemMatch[1]);
+          const steerId = decodeURIComponent(steeringItemMatch[2]);
+          const before = store.get({ projectId, id: steerId });
+          const directive = store.update({
+            projectId,
+            id: steerId,
+            text: parsed.text,
+            mode: parsed.mode,
+            pinned: parseOptionalBoolean(parsed.pinned, 'pinned'),
+            active: parseOptionalBoolean(parsed.active, 'active'),
+          });
+          const allowInterrupt = before.text !== directive.text
+            || (before.mode !== directive.mode && directive.mode === 'interrupt')
+            || (before.active === false && directive.active === true);
+          publishSteering(projectId, directive, 'updated', { allowInterrupt });
+          json(res, directive);
+        } catch (err) {
+          sendSteeringError(res, err);
+        }
+      });
+      return true;
+    }
+    if (steeringItemMatch && req.method === 'DELETE') {
+      const projectIdHint = decodeURIComponent(steeringItemMatch[1]);
+      if (!requireOperatorRole('dispatch_steer', { projectId: projectIdHint })) return true;
+      try {
+        const { projectId, store } = steeringProject(steeringItemMatch[1]);
+        const steerId = decodeURIComponent(steeringItemMatch[2]);
+        const directive = store.retire({ projectId, id: steerId });
+        publishSteering(projectId, directive, 'retired');
+        json(res, directive);
+      } catch (err) {
+        sendSteeringError(res, err);
+      }
+      return true;
+    }
+    if (steeringItemMatch) {
+      json(res, { error: 'Method not allowed' }, 405);
+      return true;
+    }
+
     // Campaign decompose — manual trigger
      // ─── POST /api/projects/:id/campaigns/:id/milestones ─────────
      const campaignMilestonesMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/milestones$/);
@@ -18286,14 +19390,61 @@ export function createHandleApi(deps) {
         return true;
       }
 
-     const campaignDecomposeMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/decompose$/);
+    const campaignDecomposeMatch = path.match(/^\/api\/projects\/([^/]+)\/campaigns\/([^/]+)\/decompose$/);
     if (campaignDecomposeMatch && req.method === 'POST') {
       const [projId, campId] = [decodeURIComponent(campaignDecomposeMatch[1]), decodeURIComponent(campaignDecomposeMatch[2])];
       const campaign = campaignManager.getCampaign(projId, campId);
       if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return true; }
-      if (campaign.status !== 'active') { json(res, { error: 'Campaign must be active' }, 400); return true; }
-      strategistDecomposeCampaign(projId, campId).catch(err => log.error('Manual decompose failed', { error: err.message }));
-      json(res, { ok: true, status: 'decomposing' }, 202);
+      if (campaign.status !== 'active') { json(res, { error: 'Campaign must be active' }, 409); return true; }
+      handleBody(req, res, body => {
+        let parsed = {};
+        if (body && body.trim()) {
+          try { parsed = JSON.parse(body); } catch {
+            json(res, { error: 'Invalid JSON' }, 400);
+            return;
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+        }
+        const freshCampaign = campaignManager.getCampaign(projId, campId);
+        if (!freshCampaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+        if (freshCampaign.status !== 'active') { json(res, { error: 'Campaign must be active' }, 409); return; }
+        if (Object.hasOwn(parsed, 'milestoneId')) {
+          const milestoneId = typeof parsed.milestoneId === 'string' ? parsed.milestoneId.trim() : '';
+          if (!milestoneId) {
+            json(res, { error: 'milestoneId must be a non-empty string' }, 400);
+            return;
+          }
+          const milestone = (freshCampaign.milestones || []).find(m => m.id === milestoneId);
+          if (!milestone) { json(res, { error: 'Milestone not found' }, 404); return; }
+          if (milestone.status !== 'active') {
+            json(res, { error: 'Milestone must be active to decompose' }, 409);
+            return;
+          }
+          if (milestone.tasksDeclared === true) {
+            json(res, { error: 'Milestone uses declared template tasks and cannot be decomposed' }, 409);
+            return;
+          }
+          const progress = campaignManager.checkMilestoneProgress(projId, campId, milestone.id, taskManager);
+          if (progress && progress.total > 0 && progress.cancelled !== progress.total) {
+            json(res, { error: 'Milestone already has non-cancelled tasks' }, 409);
+            return;
+          }
+          if (typeof strategistDecompose !== 'function') {
+            json(res, { error: 'Milestone decompose unavailable' }, 503);
+            return;
+          }
+          strategistDecompose(projId, campId, milestone.id).catch(err =>
+            log.error('Manual milestone decompose failed', { projectId: projId, campaignId: campId, milestoneId: milestone.id, error: err.message })
+          );
+          json(res, { ok: true, status: 'decomposing', milestoneId: milestone.id }, 202);
+          return;
+        }
+        strategistDecomposeCampaign(projId, campId).catch(err => log.error('Manual decompose failed', { error: err.message }));
+        json(res, { ok: true, status: 'decomposing' }, 202);
+      });
       return true;
     }
 
@@ -19634,9 +20785,8 @@ export function createApiServer(deps) {
     recoverTasks, startHeartbeat, startWatchdog, startStrategist, reindexEmbeddings,
     startRateLimitProbe, startFallbackCleanup, stopFallbackCleanup,
     checkpointManager, recoveryCheck, mcpConnectionManager,
-    agentCookies, loadAgentsConfig,
+    agentCookies, loadAgentsConfig, drainController = null,
   } = deps;
-
 
   const policyEngine = createPolicyEngine({ config, operatorAuditStore: deps.operatorAuditStore });
   const handleApi = createHandleApi({ ...deps, thinkingAgents, policyEngine,
@@ -19947,12 +21097,18 @@ export function createApiServer(deps) {
         agents: Object.entries(agents).map(([k, v]) => ({
           id: k, name: v.name, color: v.color, model: v.model,
           displayModel: initConfigMap[k]?.displayModel || null,
-          status: v._status, provider: v.provider,
+          status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
+          paused: isAgentPaused(k) === true,
+          provider: v.provider,
+          ...activeTaskLabelsFor(k, wsPrincipal),
         })),
         activeProject: defaultProject || null, activeChannel: defaultChannel,
         userId,
         userRole,
         operatorName: config.operator?.name || 'operator',
+        drain: typeof drainController?.healthSummary === 'function'
+          ? drainController.healthSummary()
+          : { draining: false },
       }));
 
       clientSubs.set(ws, wsSub(defaultProject, defaultChannel));
@@ -20024,6 +21180,9 @@ export function createApiServer(deps) {
                 principalId: userId,
                 role: userRole,
                 scopedProjectId,
+                allowedProjects: wsPrincipal.allowedProjects,
+                allowActions: wsPrincipal.allowActions,
+                denyActions: wsPrincipal.denyActions,
               },
             };
             queueTurn(projectId, channelId, userId, () =>

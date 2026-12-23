@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.28] — 2026-12-23
+
+### Added
+
+- **Live Preview / Viewer pane and desktop multi-monitor pop-out** (`src/ui/public/`, `src/orchestrator/project-preview.js`, `src/orchestrator/api.js`, `desktop/`) —
+  split-pane live project preview (`project.preview` persistence, `PATCH` API, showcase auto-binding) paired with a hardened Electron desktop wrapper supporting saved display pop-out windows, custom/remote profile slots, Wayland Ozone switching, and sanitized `synapse://` deep links.
+- **In-flight project steering** (`src/orchestrator/commands.js`, `src/orchestrator/steering-store.js`, `src/orchestrator/steering-delivery.js`, `src/orchestrator/lifecycle.js`, `src/ui/public/`) —
+  RBAC-gated `/steer [soft|interrupt]` chat command, CRUD REST/WS API, and compact UI Steer panel that injects operator directives into planning, execution, and review (or interrupts cleanly after child exit and hands off worktrees).
+- **Campaign milestone-boundary gates and external reconciliation** (`src/campaigns.js`, `src/orchestrator/strategist.js`, `src/orchestrator/mcp-server.js`, `src/orchestrator/api.js`) —
+  milestone-boundary hold/release gates with automatic post-gate completion and sanctioned REST/MCP/UI reconciliation for external task and milestone updates.
+- **Live task completion visuals and agent badge active task ticker** (`src/ui/public/`, `src/orchestrator/agent-task-label.js`, `src/orchestrator/api.js`) —
+  live `Completed (N)` counts, `.task-complete-card` verdict cards, completion toasts with reload persistence, WebSocket paused-state preservation, and agent header pills alternating with active task shortnames.
+
+### Fixed
+
+- **Campaign modal status icons, deadlock recovery, and stale drain-banner cleanup** (`src/ui/public/`, `src/campaigns.js`, `src/orchestrator/strategist.js`) —
+  accurate per-task status icons and click-through in campaign views, cancelled-milestone deadlock recovery, and automatic stale drain-banner clearing.
+- **Activity-resetting stall watchdog, salvage reuse, and `429` reload-storm mitigation** (`src/orchestrator/activity-watchdog.js`, `src/orchestrator/lifecycle.js`, `src/orchestrator/slot-fairness.js`, `src/ui/public/`) —
+  non-blocking async worktree/filesystem activity polling that resets stall timers on real progress, worktree salvage reuse across retries, equal-allocation local slot sharing, and eliminating multi-project `429` hydration storms on load.
+- **Public CI curated-tree fixture parity** (`release-tooling/build-curated-tree.sh`) —
+  included `fixtures/templates/lauren-tan-gated-delivery.synapse-template.json` in the curated tree build so `test/unit/gated-template-dag.test.js` passes cleanly inside public CI.
+
 ## [0.1.0-beta.27] — 2026-12-22
 
 ### Added

@@ -1,0 +1,317 @@
+/* In-flight Steer panel. Tokens only — no raw color literals. */
+
+#btn-steer.steer-open {
+  height: auto;
+  min-height: 40px;
+  min-width: 40px;
+  padding: 8px 12px;
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+.steer-panel[hidden] { display: none !important; }
+
+.steer-panel:not([hidden]) {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  justify-content: flex-end;
+  align-items: stretch;
+  max-width: 100%;
+  overflow: hidden;
+  background: var(--overlay);
+}
+
+.steer-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(420px, 100%);
+  max-width: 100%;
+  height: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 16px;
+  overflow: auto;
+  overflow-x: hidden;
+  background: var(--surface-1);
+  color: var(--text);
+  border-left: 1px solid var(--border-strong);
+}
+
+.steer-sheet *,
+.steer-campaign-mount,
+.steer-campaign-mount * {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.steer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.steer-title,
+.steer-scope-title {
+  margin: 0;
+  color: var(--text-strong);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.steer-title { font-size: 18px; }
+.steer-scope-title { font-size: 14px; }
+
+.steer-compose,
+.steer-field,
+.steer-lists,
+.steer-scope,
+.steer-rows,
+.steer-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.steer-field {
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.steer-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.steer-sheet input,
+.steer-sheet textarea,
+.steer-sheet select,
+.steer-campaign-mount input,
+.steer-campaign-mount textarea,
+.steer-campaign-mount select {
+  width: 100%;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.steer-sheet textarea { min-height: 72px; resize: vertical; }
+
+.steer-sheet input:focus-visible,
+.steer-sheet textarea:focus-visible,
+.steer-sheet select:focus-visible,
+.steer-btn:focus-visible,
+.steer-primary:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.steer-btn,
+.steer-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: auto;
+  min-height: 40px;
+  min-width: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.steer-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--outline);
+  color: var(--text-strong);
+}
+
+.steer-btn[aria-pressed="true"] {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--accent-border);
+}
+
+.steer-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.steer-btn[data-steer-mode="interrupt"][aria-pressed="true"] {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-color: var(--warning-border);
+}
+
+.steer-btn-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.steer-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger-bg) 75%, var(--surface-hover));
+  border-color: var(--danger);
+  color: var(--danger-text);
+}
+
+.steer-primary {
+  border-color: var(--accent-border);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 16px;
+}
+
+.steer-primary:hover:not(:disabled) { background: var(--primary-hover); }
+
+.steer-btn:disabled,
+.steer-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.steer-quiet {
+  min-height: 40px;
+  min-width: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 16px;
+}
+
+.steer-error {
+  padding: 8px 10px;
+  border: 1px solid var(--danger-border);
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.steer-panel [hidden],
+.steer-error[hidden] { display: none !important; }
+
+.steer-lists { gap: 14px; }
+
+.steer-scope {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.steer-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.steer-row {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.steer-row[data-pinned="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+
+.steer-row[data-active="false"] { color: var(--text-muted); }
+
+.steer-row[data-mode="interrupt"] { border-color: var(--warning-border); }
+
+.steer-row-meta,
+.steer-acks,
+.steer-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.steer-chip,
+.steer-ack {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.steer-chip-pin,
+.steer-ack {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+
+.steer-row-text,
+.steer-empty {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.steer-empty { color: var(--text-muted); }
+
+.steer-campaign-mount {
+  display: flex;
+  margin-top: 16px;
+  max-width: 100%;
+}
+
+.steer-campaign-mount .steer-primary { width: 100%; }
+
+@media (max-width: 768px) {
+  .steer-panel:not([hidden]) { justify-content: stretch; }
+  .steer-sheet {
+    width: 100%;
+    border-left: 0;
+    padding: 12px;
+  }
+}
+
+/* G2-H6: Prevent Campaign Detail priority chips from clipping on 390px viewports. */
+.cd-milestone .ms-priority-row,
+.cd-priority-row {
+  flex-wrap: wrap;
+}
+.cd-milestone .ms-priority-buttons,
+.cd-priority-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}

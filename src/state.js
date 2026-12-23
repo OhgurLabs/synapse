@@ -13,6 +13,7 @@ import { ExecutionWindows } from './orchestrator/execution-windows.js';
 import { ProviderQuotaStore } from './orchestrator/provider-quota-store.js';
 import { controlPlaneError } from './orchestrator/atomic-json-store.js';
 import { normalizeProjectOverride } from './orchestrator/escalation-policy.js';
+import { normalizeProjectPreview } from './orchestrator/project-preview.js';
 import { isSafeBranchRef } from './orchestrator/git-remotes.js';
 
 const log = createLogger('state');
@@ -419,10 +420,13 @@ export class StateManager {
 
     // Validate projectDir exists on disk for each project (skipped when the
     // project's repoConfig is set to mode='none' — those projects don't touch
-    // the filesystem at projectDir at all).
+    // the filesystem at projectDir at all — and skipped for retired projects:
+    // retirement is not deletion, so a retired project whose directory is gone
+    // must still boot cleanly).
     for (const [id, cfg] of this.projects) {
       const mode = (cfg.repoConfig && cfg.repoConfig.mode) || 'local';
       if (mode === 'none') continue;
+      if (cfg.retired) continue;
       if (cfg.projectDir && !existsSync(cfg.projectDir)) {
         log.error(`FATAL: project "${id}" has projectDir "${cfg.projectDir}" which does not exist on disk. Fix .synapse/projects/${id}/config.json`);
         process.exit(1);
@@ -1342,6 +1346,33 @@ export class StateManager {
   }
 
   /**
+   * Optional live-preview target. Null clears the field. Validation rejects
+   * non-http(s) URLs and userinfo before the config is written (A09/A08).
+   */
+  setProjectPreview(id, preview) {
+    this.assertProjectWritable(id);
+    const cfg = this.projects.get(id);
+    if (!cfg) throw new Error(`Project not found: ${id}`);
+    const cleaned = normalizeProjectPreview(preview);
+    if (cleaned == null) delete cfg.preview;
+    else cfg.preview = cleaned;
+    this._saveProjectConfig(id);
+    return cfg.preview ?? null;
+  }
+
+  getProjectPreview(id) {
+    const cfg = this.projects.get(id);
+    const preview = cfg?.preview;
+    if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return null;
+    return {
+      ...preview,
+      viewportPresets: Array.isArray(preview.viewportPresets)
+        ? [...preview.viewportPresets]
+        : preview.viewportPresets,
+    };
+  }
+
+  /**
    * GLOBAL default priority (operator: "set a one-time rank order in general
    * settings and call it a day"). Lives in the global .synapse/config.json.
    * Per-project priority overrides it — see getEffectiveAgentPriority.
@@ -1411,6 +1442,7 @@ export class StateManager {
       // Operator ruling 2026-08-15: developers never review unless this project opts in.
       reviewDeveloperFallback: cfg.reviewDeveloperFallback === true,
       escalationPolicy: cfg.escalationPolicy || null,
+      preview: this.getProjectPreview(id),
       repoConfig: repoConfigOrDefault(cfg),
       // Normalised here for the same reason repoConfig is: anything reading
       // this off listProjects() must see real booleans, not undefined.

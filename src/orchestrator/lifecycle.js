@@ -27,6 +27,7 @@ import { extractDomainTags } from './domain-tags.js';
 import { loadAllProjects, detectPatterns } from './pattern-detection.js';
 import { generateScheduledReport } from './report-generator.js';
 import { createAgentCookies } from './agent-cookies.js';
+import { createWorktreeActivityChecker } from './activity-watchdog.js';
 import { canDispatchReadOnlyConsult, dispatchRecordedConsult, classifyCbFailureReason, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import {
   AGENT_TIERS,
@@ -44,8 +45,9 @@ import {
 } from './escalation-policy.js';
 import { providerMetricsStore } from './provider-metrics-store.js';
 import { getAgentCostTier } from '../tasks.js';
-import { rosterAllowsAgent, rosterAllowsAgentAnyRole, resolveRosterAgentIds } from '../roster.js';
+import { rosterAllowsAgent, rosterAllowsAgentAnyRole, resolveRosterAgentIds, toRosterRoleKey } from '../roster.js';
 import { isLocalInference } from '../provider-capabilities.js';
+import { projectMayTakeSlot } from './slot-fairness.js';
 import { checkoutBranch, isPathCommittedClean, isGitRepo, getCurrentBranch } from './git-branches.js';
 import {
   ExecutionContract,
@@ -67,6 +69,16 @@ import {
   prependAssignedWorktreeBranch,
   withRepoIntegrationLock,
 } from './git-worktrees.js';
+import { SteeringStore } from './steering-store.js';
+import {
+  affectedTasks,
+  excludeAndWriteSteeringFile,
+  removeSteeringFile,
+  executionAckMethod,
+  inFlightSteeringTargets,
+  loadSteeringContext,
+  prependSteeringBlock,
+} from './steering-delivery.js';
 import { isAgentPaused, serializeAgentsConfig, saveAgentsConfig } from './agents.js';
 import { runRuntimeGuardrails } from './runtime-guardrails.js';
 import { hasHadCrossProviderReview, getFirstReviewProvider, selectCrossProviderReviewer, createCrossProviderReviewSubtask } from './cross-provider-review.js';
@@ -115,6 +127,7 @@ export function isReadOnlyAgent(agent) {
  */
 export function subtaskRequiresShell(subtask) {
   if (!subtask || typeof subtask !== 'object') return false;
+  if (subtask.meta?.requiresShell === false || subtask.requiresShell === false) return false;
   if (subtask.meta?.requiresShell === true || subtask.requiresShell === true) return true;
   if (subtask.meta?.auditTask === true && subtask.meta?.requiresShell !== true) return false;
   return SHELL_COMMAND_RE.test(String(subtask.text || ''));
@@ -141,6 +154,80 @@ export function isNoFixVerificationTask(task, subtask) {
     task?.doneCriteria,
   ].filter(Boolean).join('\n');
   return NO_FIX_VERIFICATION_RE.test(corpus);
+}
+
+/**
+ * Return true when every active/eligible reviewer on a project's roster is
+ * read-only (no shell/CLI execution). Used by planTask so test commands stay
+ * inside implementer subtasks rather than deadlocking read-only reviewers.
+ */
+function effectiveProjectRoster(stateManager, projectId) {
+  if (!projectId) return null;
+  return stateManager?.getEffectiveProjectRoster?.(projectId)?.roster
+    ?? stateManager?.getProject?.(projectId)?.agents
+    ?? null;
+}
+
+export function hasOnlyReadOnlyReviewers({
+  projectId,
+  agents,
+  stateManager,
+} = {}) {
+  const projRoster = effectiveProjectRoster(stateManager, projectId);
+  const reviewDevFallback = Boolean(projectId && stateManager?.getProjectReviewDeveloperFallback?.(projectId) === true);
+  const reviewers = Object.entries(agents || {}).filter(([id, agent]) => {
+    if (!agent) return false;
+    if ((agent._status && agent._status !== 'active') || agent._quarantined === true || isAgentPaused(id)) return false;
+    if (!rosterAllowsAgent(projRoster, id, agent, 'reviewer')) return false;
+    if (canRoleHandleSuggestedRole(agent.role, 'reviewer')) return true;
+    if (reviewDevFallback && agent.role === 'developer') return true;
+    return Boolean(projRoster && !Array.isArray(projRoster) && projRoster.roles?.reviewer && rosterAllowsAgent(projRoster, id, agent, 'reviewer'));
+  });
+  return reviewers.length > 0 && reviewers.every(([, agent]) => isReadOnlyAgent(agent));
+}
+
+/** Strip raw LLM requiresShell opt-outs and split shell verification away from read-only reviewer gates. */
+export function enforceReadOnlyReviewerPlan(subtasks, readOnlyReviewerRoster = false) {
+  const list = Array.isArray(subtasks) ? subtasks : [];
+  const out = [];
+  const GLOBAL_SHELL_RE = new RegExp(SHELL_COMMAND_RE.source, 'gi');
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const cleanMeta = raw.meta && typeof raw.meta === 'object' ? { ...raw.meta } : null;
+    if (cleanMeta && cleanMeta.requiresShell === false) delete cleanMeta.requiresShell;
+    const st = {
+      ...raw,
+      ...(cleanMeta && Object.keys(cleanMeta).length > 0 ? { meta: cleanMeta } : {}),
+    };
+    if (!cleanMeta || Object.keys(cleanMeta).length === 0) delete st.meta;
+    if (st.requiresShell === false) delete st.requiresShell;
+
+    if (readOnlyReviewerRoster && normalizeSuggestedRole(st.role) === 'reviewer' && subtaskRequiresShell(st)) {
+      const matches = String(st.text || '').match(GLOBAL_SHELL_RE) || [];
+      const priorImplCorpus = out
+        .filter(item => normalizeSuggestedRole(item.role) !== 'reviewer')
+        .map(item => String(item.text || '').toLowerCase())
+        .join('\n');
+      const alreadyCovered = matches.length > 0 && matches.every(m => priorImplCorpus.includes(m.toLowerCase()));
+      if (!alreadyCovered) {
+        out.push({
+          text: `Evidence run only (no unrelated edits): execute verification commands and record exact commands, exit codes, and output for the reviewer: ${st.text}`,
+          role: 'implementer',
+          complexity: st.complexity || 'low',
+          meta: { requiresShell: true, verificationRun: true },
+        });
+      }
+      out.push({
+        ...st,
+        role: 'reviewer',
+        text: `STATIC READ-ONLY AUDIT ONLY (do not run shell commands; audit diff, code, and recorded test output): ${st.text}`,
+        meta: { ...(st.meta || {}), requiresShell: false },
+      });
+      continue;
+    }
+    out.push(st);
+  }
+  return out;
 }
 
 const INTRA_TASK_TERMINAL_STATUSES = new Set(['done', 'failed', 'cancelled', 'skipped']);
@@ -2492,6 +2579,14 @@ export function createLifecycleSystem(deps) {
       ? learningsManager.buildDecompositionContext(projectId)
       : '';
 
+    const readOnlyReviewerRoster = hasOnlyReadOnlyReviewers({
+      projectId,
+      agents,
+      stateManager,
+      isAgentCoolingDown,
+      circuitBreaker,
+    });
+
     const planPrompt = [
       'You are a task planner. Before decomposing, read the relevant source files in the working',
       'directory to understand what already exists. Then decompose into concrete, actionable subtasks.',
@@ -2505,6 +2600,12 @@ export function createLifecycleSystem(deps) {
       vision ? `=== PROJECT VISION ===\n${vision}\n` : '',
       campaignCtx ? `=== CAMPAIGN CONTEXT ===\n${campaignCtx}\n` : '',
       learningsCtx || '',
+      // Verbatim one-shots returned above and never reach this prompt.
+      loadSteeringContext(
+        stateManager.getProject(projectId)?.projectDir,
+        projectId,
+        { campaignId: task.campaignId || null, taskId },
+      ).block,
       '=== TASK ===',
       `Title: ${task.title}`,
       task.description !== task.title ? `Description: ${task.description}` : '',
@@ -2515,13 +2616,14 @@ export function createLifecycleSystem(deps) {
       'RESPOND WITH ONLY a JSON array of subtask objects. Each object has:',
       '- "text": what to do (concrete action, naming the exact file path(s) it touches — a subtask',
       '  without a concrete path sends its agent searching the tree instead of working)',
-      '- "role": who should do it — "implementer" (write/create/extract/wire code), "reviewer" (code/evidence audit or verification — shell-capable reviewers/architects run test/CLI checks while read-only reviewers handle static audits), "architect" (design/plan complex systems), "researcher" (investigate/compare/explore)',
+      `- "role": who should do it — "implementer" (write/create/extract/wire code and run builds/tests), "reviewer" (${readOnlyReviewerRoster ? 'READ-ONLY static code/diff/evidence audit ONLY — NEVER assign shell/test/git commands to reviewer' : 'code/evidence audit or verification — shell-capable reviewers/architects run test/CLI checks while read-only reviewers handle static audits'}), "architect" (design/plan complex systems), "researcher" (investigate/compare/explore)`,
       '- "complexity": how hard — "low" (straightforward, mechanical), "medium" (requires judgment), "high" (requires deep expertise or multi-file reasoning)',
       '',
       'PLANNING STANDARDS (vertical tracer-bullet slices):',
       '- Slice VERTICALLY, not horizontally: each implementer subtask must wire a complete thin behavior AND its test/verification together (never defer all tests to a separate final subtask).',
       '- Every subtask must include its concrete verification command or assertion.',
       '- Do not create separate "audit" or "write design doc" subtasks unless the task explicitly asks for documentation.',
+      readOnlyReviewerRoster ? '- REVIEWER SHELL GUARD: Every active reviewer on this project roster is read-only (no shell execution). Keep ALL node --test, npm test, npx playwright, git diff, and CLI test runs inside "implementer" subtasks; any "reviewer" subtask MUST perform a static read-only diff/spec/evidence audit only.' : '',
       `- ${ASSIGNED_WORKTREE_PLAN_RULE}`,
       '',
       'Example (vertical slices):',
@@ -2576,9 +2678,13 @@ export function createLifecycleSystem(deps) {
     deferralNotified.delete(taskId);
 
     const workingDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
+    // Live read: a /api/settings/tasks PATCH applies to the next planTask
+    // without a restart. Do not capture these at process start.
     const planTimeout = config.tasks.planningTimeoutMs;
     const planMaxTurns = config.tasks.planningMaxTurns;
+    const planningThinking = config.tasks.planningThinking || 'low';
     let lastPlannerFailure = null;
+    let planningTimedOut = false;
     let cooldownDefer = null; // soonest retry among rate-limited planners if all fallbacks are exhausted
 
     for (let i = 0; i < orderedPlannerCandidates.length; i++) {
@@ -2622,9 +2728,34 @@ export function createLifecycleSystem(deps) {
       setAgentThinking(thinkingAgents, thinkingKey);
       broadcastToChannel(projectId, channelId, { type: 'status', speaker: plannerId, status: 'thinking' });
       try {
+        // Bound the child itself: timeoutMs/maxLifetimeMs kill via the runner
+        // and sandbox, maxTime is omp --max-time in seconds so an xhigh 60m
+        // harness budget cannot leak into JSON decomposition, and the
+        // withTimeout cancel aborts the send (and the signal the pool wrapper
+        // forwards) so expiry does not wait out that inherited budget.
+        const planAbort = new AbortController();
+        const sendPromise = planner.send(planPrompt, workingDir, {
+          maxTurns: planMaxTurns,
+          bypassPermissions: canBypass,
+          timeoutMs: planTimeout,
+          maxLifetimeMs: planTimeout,
+          planningDispatch: true,
+          thinking: planningThinking,
+          maxTime: planTimeout / 1000,
+          signal: planAbort.signal,
+        });
         const response = await withTimeout(
-          planner.send(planPrompt, workingDir, { maxTurns: planMaxTurns, bypassPermissions: canBypass }),
-          planTimeout, planner.name
+          sendPromise,
+          planTimeout,
+          planner.name,
+          () => {
+            try { sendPromise.abort?.(); }
+            catch (abortError) {
+              log.warn('Could not abort timed-out planner', { taskId, plannerId, error: abortError.message });
+            }
+            try { planAbort.abort(); }
+            catch { /* already aborted */ }
+          },
         );
         if (response && MODEL_NOT_FOUND_RE && MODEL_NOT_FOUND_RE.test(response)) {
           log.error('Planner model not found — config error', { taskId, plannerId, attempt: i + 1 });
@@ -2675,6 +2806,7 @@ export function createLifecycleSystem(deps) {
             ...(s.meta ? { meta: s.meta } : {}),
           };
         });
+        subtasks = enforceReadOnlyReviewerPlan(subtasks, readOnlyReviewerRoster);
 
         if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(planner)) === false) {
           if (!stateManager.projectLifecycle?.isReadOnly(projectId)) taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', 'Project execution hold');
@@ -2711,6 +2843,18 @@ export function createLifecycleSystem(deps) {
         }
         return true;
       } catch (err) {
+        const isPlanningTimeout = err?.code === 'AGENT_TIMEOUT'
+          || /timed out after/i.test(String(err?.message || ''));
+        if (isPlanningTimeout) {
+          // One hung planner already burned the planning budget. Do not walk
+          // the rest of the candidate ladder, and do not mark failed — a
+          // failed transition is what heartbeat counts against maxRequeues.
+          log.warn('Planner timed out; requeueing without burning maxRequeues', {
+            taskId, plannerId, timeoutMs: planTimeout, attempt: i + 1,
+          });
+          planningTimedOut = true;
+          break;
+        }
         if (MODEL_NOT_FOUND_RE && MODEL_NOT_FOUND_RE.test(err.message)) {
           log.error('Planner model not found — config error', { taskId, plannerId, error: err.message.slice(0, 200), attempt: i + 1 });
           // plannerProvider, not plannerId: a bare string key is PROVIDER scope in
@@ -2741,6 +2885,23 @@ export function createLifecycleSystem(deps) {
         setAgentIdle(thinkingAgents, thinkingKey);
         if (acquiredPlannerSlot) releasePlannerProviderSlot(plannerProvider);
       }
+    }
+
+    if (planningTimedOut) {
+      // planning → queued is a real transition (D03). updateTaskStatus does
+      // not increment requeueCount; only the failed-task heartbeat path does.
+      const reason = `Planning timed out after ${planTimeout / 1000}s; requeued`;
+      try {
+        taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', reason);
+      } catch (statusErr) {
+        log.warn('Planning timeout requeue did not apply', { taskId, projectId, error: statusErr.message });
+      }
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_planning_timeout', { timeoutMs: planTimeout });
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'queued' });
+        endSpan(taskSpan, { success: false });
+      }
+      return;
     }
 
     if (cooldownDefer && !lastPlannerFailure) {
@@ -2882,9 +3043,9 @@ export function createLifecycleSystem(deps) {
     if (normalizeSuggestedRole(neededRole) === 'reviewer'
         && agents[agentId]?.role === 'developer'
         && stateManager.getProjectReviewDeveloperFallback?.(projectId) === true) return true;
-    const spec = stateManager.getProject?.(projectId)?.agents;
+    const spec = effectiveProjectRoster(stateManager, projectId);
     if (!spec || Array.isArray(spec) || !spec.roles) return false;
-    const normalized = normalizeSuggestedRole(neededRole);
+    const normalized = toRosterRoleKey(normalizeSuggestedRole(neededRole) || neededRole);
     if (!normalized || !spec.roles[normalized]) return false;
     return rosterAllowsAgent(spec, agentId, agents[agentId], normalized);
   }
@@ -2908,13 +3069,14 @@ export function createLifecycleSystem(deps) {
     const excludedProviders = new Set([blockedProvider, ...failedProviders].filter(Boolean));
     const priority = stateManager.getEffectiveAgentPriority?.(projectId) ?? null;
     const rankedIds = new Set(priority?.ranks || []);
-    const rosterSpec = stateManager.getProject?.(projectId)?.agents ?? null;
+    const rosterSpec = effectiveProjectRoster(stateManager, projectId);
+    const fallbackRole = subtask?.suggestedRole || 'developer';
 
     const pool = Object.entries(agents || {})
       .filter(([id, agent]) =>
         agent
         && !excludedProviders.has(agent.provider || id)
-        && (!rosterSpec || rosterAllowsAgentAnyRole(rosterSpec, id, agent))
+        && (!rosterSpec || rosterAllowsAgent(rosterSpec, id, agent, fallbackRole))
         && (!isLocalInference(agent) || rankedIds.has(id))
         && (!subtaskRequiresShell(subtask) || !isReadOnlyAgent(agent))
         && isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents })
@@ -2970,6 +3132,108 @@ export function createLifecycleSystem(deps) {
     const fallback = selectCircuitBreakerFallback(subtask, blockedProvider, projectId);
     if (!fallback || fallback.agentId !== agentId) return null;
     return { ...fallback, blockedProvider };
+  }
+
+  // Local-slot share. Slots are in-flight planning or executing cookies held
+  // by local-inference agents; the pool is active non-governor local-inference
+  // agents. Allocation 0 and sealed projects are not demand (D03). This does
+  // not replace cost-tier pickup, rank-at-pickup, or the weighted-random draw
+  // among projects still under the cap (D07, D08). planTask's send path is
+  // not involved.
+  function localInferenceSlotAccounting() {
+    const slotsByProject = new Map();
+    let totalSlots = 0;
+    const roster = agents && typeof agents === 'object' ? Object.values(agents) : [];
+    for (const agent of roster) {
+      if (!agent || agent.role === 'governor') continue;
+      if (agent._status && agent._status !== 'active') continue;
+      if (!isLocalInference(agent)) continue;
+      totalSlots += 1;
+    }
+    if (typeof agentCookies?.entries === 'function') {
+      for (const [agentId, cookie] of agentCookies.entries()) {
+        const holder = agents?.[agentId];
+        if (!holder || !isLocalInference(holder)) continue;
+        if (cookie?.type !== 'planning' && cookie?.type !== 'executing') continue;
+        if (!cookie.projectId) continue;
+        slotsByProject.set(cookie.projectId, (slotsByProject.get(cookie.projectId) || 0) + 1);
+      }
+    }
+    return { totalSlots, slotsByProject };
+  }
+
+  function campaignBlocksSlotDemand(projectId, task, terminalBlocks, cache) {
+    if (!task?.campaignId || typeof campaignManager?.getCampaign !== 'function') return false;
+    if (!cache.has(task.campaignId)) {
+      cache.set(task.campaignId, campaignManager.getCampaign(projectId, task.campaignId) ?? null);
+    }
+    const camp = cache.get(task.campaignId);
+    // Deleted campaigns are not runnable demand and must not reserve a slot.
+    if (!camp) return true;
+    if (camp.status === 'paused' || camp.status === 'awaiting_approval') return true;
+    if (terminalBlocks && (camp.status === 'retired' || camp.status === 'failed' || camp.status === 'completed')) return true;
+    if (task.milestoneId) {
+      const ms = camp.milestones?.find(milestone => milestone.id === task.milestoneId);
+      if (ms?.requireApproval === true && ms.status !== 'active') return true;
+    }
+    return false;
+  }
+
+  function projectHasSlotDemand(proj) {
+    if (!proj || proj.sealed === true || (proj.allocation ?? 100) <= 0) return false;
+    const tasks = typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : [];
+    const cache = new Map();
+    for (const task of tasks) {
+      if (!task) continue;
+      if (task.status === 'queued' && !campaignBlocksSlotDemand(proj.id, task, true, cache)) return true;
+      if (task.status === 'executing'
+          && !campaignBlocksSlotDemand(proj.id, task, false, cache)
+          && (task.subtasks || []).some(sub => sub?.status === 'queued')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function projectAllowsLocalInference(projectId) {
+    const roster = agents && typeof agents === 'object' ? Object.entries(agents) : [];
+    const projRoster = effectiveProjectRoster(stateManager, projectId);
+    for (const [id, agent] of roster) {
+      if (!agent || agent.role === 'governor') continue;
+      if (agent._status && agent._status !== 'active') continue;
+      if (isAgentPaused?.(id)) continue;
+      if (!isLocalInference(agent)) continue;
+      if (rosterAllowsAgentAnyRole(projRoster, id, agent)) return true;
+    }
+    return false;
+  }
+
+  function buildSlotDemandRoster() {
+    const listed = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
+    return listed
+      .filter(proj => projectAllowsLocalInference(proj.id))
+      .map(proj => ({
+        id: proj.id,
+        allocation: proj.allocation ?? 100,
+        hasQueuedWork: projectHasSlotDemand(proj),
+        sealed: proj.sealed === true,
+      }));
+  }
+
+  function projectWithinLocalSlotShare(projectId, demandRoster) {
+    const { totalSlots, slotsByProject } = localInferenceSlotAccounting();
+    if (totalSlots < 1) return true;
+    const base = typeof demandRoster === 'function' ? demandRoster() : demandRoster;
+    const fairnessProjects = (base || []).map(proj => ({
+      ...proj,
+      slotsHeld: slotsByProject.get(proj.id) || 0,
+    }));
+    return projectMayTakeSlot({
+      projectId,
+      slotsHeld: slotsByProject.get(projectId) || 0,
+      totalSlots,
+      projects: fairnessProjects,
+    });
   }
 
   /**
@@ -3089,7 +3353,7 @@ export function createLifecycleSystem(deps) {
     const allProjects = stateManager.listProjects()
       .filter(p => (p.allocation ?? 100) > 0)
       .filter(p => stateManager.isProjectAdmittedForAutonomousWork?.(p.id, Date.now(), quotaKeyForAgent(agent)) !== false)
-      .filter(p => rosterAllowsAgentAnyRole(p.agents, agentId, agents[agentId]));
+      .filter(p => rosterAllowsAgentAnyRole(effectiveProjectRoster(stateManager, p.id), agentId, agents[agentId]));
     if (allProjects.length === 0) return earlyExit();
     const totalAlloc = allProjects.reduce((s, p) => s + (p.allocation ?? 100), 0);
     let draw = Math.random() * totalAlloc;
@@ -3100,7 +3364,32 @@ export function createLifecycleSystem(deps) {
     }
     const projects = [primaryProj, ...allProjects.filter(p => p.id !== primaryProj.id)];
 
+    // Skip an over-cap project after the allocation/roster filters so this
+    // pickup is used on an under-share project with queued work. The draw
+    // above is unchanged for projects that remain under the cap.
+    const slotAccounting = isLocalInference(agent) ? localInferenceSlotAccounting() : null;
+    const slotFairnessProjects = slotAccounting && slotAccounting.totalSlots > 0
+      ? buildSlotDemandRoster().map(proj => ({
+          ...proj,
+          slotsHeld: slotAccounting.slotsByProject.get(proj.id) || 0,
+        }))
+      : null;
+
     for (const proj of projects) {
+      if (slotFairnessProjects && !projectMayTakeSlot({
+        projectId: proj.id,
+        slotsHeld: slotAccounting.slotsByProject.get(proj.id) || 0,
+        totalSlots: slotAccounting.totalSlots,
+        projects: slotFairnessProjects,
+      })) {
+        log.debug('seekAndExecute: project over local-slot share, leaving pickup for under-share peer', {
+          agentId,
+          projectId: proj.id,
+          slotsHeld: slotAccounting.slotsByProject.get(proj.id) || 0,
+          totalSlots: slotAccounting.totalSlots,
+        });
+        continue;
+      }
       const escalationPolicy = loadEscalationPolicy(stateManager, proj.id);
       const allTasks = taskManager.listTasks(proj.id);
       // Paused campaigns must actually PAUSE: agents kept claiming subtasks
@@ -3227,25 +3516,30 @@ export function createLifecycleSystem(deps) {
         // this provider already failed on OR that require a different role / active cooldown,
         // preventing head-of-line blocking when queued[0] is architect-only and a local dev polls.
         const nowMsForEligible = Date.now();
+        const projRosterSpec = effectiveProjectRoster(stateManager, projectId);
         const subtaskPredicate = (st) => {
           if (!canDispatchImpl && !st.meta?.auditTask) return false;
           if (isSubtaskBlockedByIntraTaskWork(task, st)) return false;
           if (st.cooldownUntil && new Date(st.cooldownUntil).getTime() > nowMsForEligible) return false;
           if (st.meta?.humanHold === true || st.meta?.requiredTier === 'human') return false;
+          const neededRole = st.suggestedRole || null;
+          const rosterRole = neededRole || 'developer';
+          if (!rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], rosterRole)) return false;
           if (subtaskRequiresShell(st) && isReadOnlyAgent(agents[agentId])) {
             const hasShellCapablePeer = Object.entries(agents || {}).some(([id, peer]) =>
               peer && !isReadOnlyAgent(peer)
               && isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents: new Set() })
-              && _canAgentHandleRoleForProject(id, st.suggestedRole || null, projectId)
+              && rosterAllowsAgent(projRosterSpec, id, peer, rosterRole)
+              && _canAgentHandleRoleForProject(id, neededRole, projectId)
             );
             const diagKey = `${taskId}:${st.id}:${agentId}`;
             if (!hasShellCapablePeer && !readOnlyShellSkippedNotified.has(diagKey)) {
               readOnlyShellSkippedNotified.add(diagKey);
               log.warn('seekAndExecute: shell-requiring subtask cannot run on read-only agent and no shell-capable role match is eligible', {
-                agentId, projectId, taskId, subtaskId: st.id, role: st.suggestedRole || null,
+                agentId, projectId, taskId, subtaskId: st.id, role: neededRole,
               });
               addMessage(projectId, channelId, 'System',
-                `Subtask "${st.id}" requires shell execution and cannot run on read-only agent @${agentId} (no eligible shell-capable ${st.suggestedRole || 'agent'}).`,
+                `Subtask "${st.id}" requires shell execution and cannot run on read-only agent @${agentId} (no eligible shell-capable ${neededRole || 'agent'}).`,
                 'system');
             }
             return false;
@@ -3259,7 +3553,10 @@ export function createLifecycleSystem(deps) {
             }
             return true;
           }
-          if (_canAgentHandleRoleForProject(agentId, st.suggestedRole || null, projectId)) return true;
+          if (_canAgentHandleRoleForProject(agentId, neededRole, projectId)
+              && rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], rosterRole)) {
+            return true;
+          }
           return Boolean(resolveFallbackExecution(agentId, st, projectId));
         };
         let subtask = taskManager.getNextSubtask(projectId, taskId, agentProvider, subtaskPredicate);
@@ -3372,7 +3669,7 @@ export function createLifecycleSystem(deps) {
           // before this shipped (2026-08-20).
           const queuedSinceRaw = subtask.lastRetryAt || subtask.createdAt || null;
           const queuedSince = queuedSinceRaw ? new Date(queuedSinceRaw).getTime() : NaN;
-          const rosterSpecForRank = stateManager.getProject(projectId)?.agents;
+          const rosterSpecForRank = effectiveProjectRoster(stateManager, projectId);
           const contenders = Object.keys(agents || {}).filter(id =>
             isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents })
             && (!subtaskRequiresShell(subtask) || !isReadOnlyAgent(agents[id]))
@@ -3436,7 +3733,7 @@ export function createLifecycleSystem(deps) {
         // Role-scoped roster gating: the project-level filter is any-role;
         // THIS subtask's role decides precise membership ("opus only
         // reviews" must not let opus claim developer subtasks).
-        if (!rosterAllowsAgent(stateManager.getProject(projectId)?.agents, agentId, agent, subtask.suggestedRole || 'developer')) {
+        if (!rosterAllowsAgent(effectiveProjectRoster(stateManager, projectId), agentId, agent, subtask.suggestedRole || 'developer')) {
           continue;
         }
 
@@ -3452,13 +3749,34 @@ export function createLifecycleSystem(deps) {
         const agentConfiguredTimeout = (Number.isFinite(Number(agent._timeout)) && Number(agent._timeout) > 0)
           ? Number(agent._timeout)
           : null;
+        const baseExecTimeout = config.tasks.executionTimeouts?.[agentProvider]
+          ?? config.tasks.globalExecutionTimeoutMs
+          ?? 600000;
         const timeout = isVerbatim
           ? config.tasks.oneshotTimeoutMs
-          : (agentConfiguredTimeout ?? Math.round((config.tasks.executionTimeouts[agentProvider] || 600000) * complexityScale));
+          : (agentConfiguredTimeout ?? Math.round(baseExecTimeout * complexityScale));
+        const configuredHardCeiling = (Number.isFinite(Number(config.tasks?.hardCeilingMs)) && Number(config.tasks.hardCeilingMs) > 0)
+          ? Number(config.tasks.hardCeilingMs)
+          : null;
+        const hardCeilingExplicit = config.tasks?.hardCeilingConfigured === true;
+        const providerTimeoutExplicit = Boolean(agentConfiguredTimeout != null || config.tasks?.explicitExecutionTimeouts?.[agentProvider]);
+        const hardCeilingMs = isVerbatim
+          ? timeout
+          : ((!hardCeilingExplicit && providerTimeoutExplicit)
+            ? timeout
+            : (configuredHardCeiling ? Math.max(configuredHardCeiling, timeout) : timeout));
+        const rawInactivity = isLocalInference(agent)
+          ? config.tasks?.localInactivityTimeoutMs
+          : config.tasks?.inactivityTimeoutMs;
+        const inactivityTimeoutMs = isVerbatim
+          ? null
+          : ((Number.isFinite(Number(rawInactivity)) && Number(rawInactivity) > 0)
+            ? Math.min(hardCeilingMs, Number(rawInactivity))
+            : Math.min(hardCeilingMs, timeout));
         const effectiveMaxLifetimeMs = isVerbatim
           ? timeout
-          : Math.max(config.sandbox?.maxProcessLifetimeMs || 0, timeout + 60_000);
-        const leaseTimeoutMs = timeout + 120_000;
+          : Math.max(config.sandbox?.maxProcessLifetimeMs || 0, hardCeilingMs + 300_000, timeout + 60_000);
+        const leaseTimeoutMs = Math.max(timeout, hardCeilingMs) + 120_000;
         try {
           if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agent)) === false ||
               !isPaceAllowed(agentProvider, agentModel, { agent }).allowed) return earlyExit();
@@ -3740,31 +4058,57 @@ export function createLifecycleSystem(deps) {
           });
         }
 
-        // Phase 1A: Optional per-subtask isolated git worktree
+        // Phase 1A: Optional per-subtask isolated git worktree.
+        // An interrupt redispatch reuses the salvaged worktree and branch
+        // instead of minting a new attempt directory.
         let worktreeInfo = { enabled: false, workdir: workingDir, worktreePath: null, subtaskBranch: null, baseBranch: null };
         try {
-          const wtRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
-          const activeCampaign = (task.campaignId && campaignManager)
-            ? campaignManager.getCampaign(projectId, task.campaignId)
-            : null;
-          worktreeInfo = createSubtaskWorktree({
-            projectDir: workingDir,
-            campaignBranch: activeCampaign?.branch || null,
-            subtaskId: subtask.id,
-            attemptId: attempt.attemptId,
-            repoConfig: wtRepoCfg,
-            worktreesConfig: config.worktrees,
-          });
+          const redisp = subtask.meta?.steeringRedispatch;
+          if (redisp?.worktreePath && existsSync(redisp.worktreePath)) {
+            worktreeInfo = {
+              enabled: true,
+              workdir: redisp.worktreePath,
+              worktreePath: redisp.worktreePath,
+              subtaskBranch: redisp.branch || subtask.meta?.subtaskBranch || null,
+              baseBranch: redisp.baseBranch || subtask.meta?.baseBranch || null,
+              baseSha: redisp.baseSha || subtask.meta?.baseSha || null,
+              reason: 'steering_redispatch',
+            };
+          } else {
+            const wtRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
+            const activeCampaign = (task.campaignId && campaignManager)
+              ? campaignManager.getCampaign(projectId, task.campaignId)
+              : null;
+            worktreeInfo = createSubtaskWorktree({
+              projectDir: workingDir,
+              campaignBranch: activeCampaign?.branch || null,
+              subtaskId: subtask.id,
+              attemptId: attempt.attemptId,
+              repoConfig: wtRepoCfg,
+              worktreesConfig: config.worktrees,
+            });
+          }
           if (worktreeInfo.enabled) {
             executionContract.updateAttemptWorktree(attempt.attemptId, {
               worktreePath: worktreeInfo.worktreePath,
               branchName: worktreeInfo.subtaskBranch,
             });
-            subtask.meta = {
+            const nextMeta = {
               ...(subtask.meta || {}),
               worktreePath: worktreeInfo.worktreePath,
               subtaskBranch: worktreeInfo.subtaskBranch,
+              baseSha: worktreeInfo.baseSha || subtask.meta?.baseSha || null,
+              baseBranch: worktreeInfo.baseBranch || subtask.meta?.baseBranch || null,
             };
+            if (nextMeta.steeringRedispatch && nextMeta.steeringRedispatch.interruptedAttemptId !== attempt.attemptId) {
+              delete nextMeta.steeringRedispatch;
+            }
+            subtask.meta = nextMeta;
+            taskManager.updateSubtask(projectId, taskId, subtask.id, { meta: subtask.meta }, 'system');
+          } else if (subtask.meta?.steeringRedispatch && subtask.meta.steeringRedispatch.interruptedAttemptId !== attempt.attemptId) {
+            const nextMeta = { ...(subtask.meta || {}) };
+            delete nextMeta.steeringRedispatch;
+            subtask.meta = nextMeta;
             taskManager.updateSubtask(projectId, taskId, subtask.id, { meta: subtask.meta }, 'system');
           }
         } catch (wtErr) {
@@ -4024,7 +4368,7 @@ export function createLifecycleSystem(deps) {
         const failedRun = { agentId, claimedAt: currentClaim?.claimedAt, claimToken: currentClaim?.claimToken };
         const markerContext = {
           taskManager, stateManager, projectId, taskId, subtask, agentId, agent, agents,
-          failedRun, signal: attempt.signal, continuationLeaseMs: timeout,
+          failedRun, signal: attempt.signal, continuationLeaseMs: leaseTimeoutMs,
           policy: loadEscalationPolicy(stateManager, projectId),
           providerRouteAllowed: candidate =>
             rosterAllowsAgentAnyRole(stateManager.getProject(projectId)?.agents, candidate.id, candidate) &&
@@ -4041,12 +4385,88 @@ export function createLifecycleSystem(deps) {
             || circuitBreaker?.canAgentRequest?.(candidate.id) === false),
         };
         const resumeAdvice = advice => `\n\n=== Read-only consultant advice ===\n${JSON.stringify(advice)}\nEvaluate this advice and continue your assigned subtask.`;
-        let executionPrompt = consultResumeExecutionPrompt(taskContext, worktreeInfo, { verbatim: isVerbatim });
+        const steering = isVerbatim
+          ? { block: '', rev: 0, directives: [], store: null }
+          : loadSteeringContext(workingDir, projectId, {
+              campaignId: task.campaignId || null,
+              taskId,
+            });
+        const steeringRedispatch = !isVerbatim && Boolean(subtask.meta?.steeringRedispatch);
+        let steeringFileWritten = false;
+        if (!isVerbatim && steering.block && worktreeInfo.enabled && worktreeInfo.worktreePath && existsSync(worktreeInfo.worktreePath)) {
+          try {
+            excludeAndWriteSteeringFile({
+              projectDir: workingDir,
+              worktreePath: worktreeInfo.worktreePath,
+              block: steering.block,
+            });
+            steeringFileWritten = true;
+          } catch (err) {
+            log.warn('Failed to write .synapse-steering.md', {
+              projectId, taskId, subtaskId: subtask.id, error: err.message,
+            });
+          }
+        }
+        if (!isVerbatim) agent.steeringRev = steering.rev > 0 ? steering.rev : null;
+        const withSteering = (prompt) => (isVerbatim ? prompt : prependSteeringBlock(prompt, steering.block));
+        let executionPrompt = withSteering(consultResumeExecutionPrompt(taskContext, worktreeInfo, { verbatim: isVerbatim }));
         if (!isVerbatim && subtask.meta?.pendingConsult?.response) {
-          executionPrompt = consultResumeExecutionPrompt(taskContext, worktreeInfo, {
+          executionPrompt = withSteering(consultResumeExecutionPrompt(taskContext, worktreeInfo, {
             verbatim: isVerbatim,
             advice: resumeAdvice(subtask.meta.pendingConsult.response),
+          }));
+        }
+        const acknowledgePromptSteering = () => {
+          if (isVerbatim || !steering.store || steering.directives.length === 0) return;
+          const method = executionAckMethod({
+            redispatch: steeringRedispatch,
+            fileWritten: steeringFileWritten,
           });
+          try {
+            for (const directive of steering.directives) {
+              const had = steeringReceiptExists(directive, agentId, subtask.id, directive.rev);
+              const updated = steering.store.acknowledge({
+                projectId,
+                id: directive.id,
+                agentId,
+                subtaskId: subtask.id,
+                rev: directive.rev,
+                method,
+              });
+              if (had || !steeringReceiptExists(updated, agentId, subtask.id, directive.rev)) continue;
+              auditSteeringAction({
+                status: 'acknowledged',
+                directive: updated || directive,
+                agentId,
+                subtaskId: subtask.id,
+                taskId,
+                campaignId: task.campaignId || null,
+                method,
+              });
+            }
+          } catch (err) {
+            log.warn('Steering acknowledgement failed', {
+              projectId, taskId, subtaskId: subtask.id, error: err.message,
+            });
+          }
+        };
+        if (!isVerbatim && typeof subtask.meta?.lastPreservationBranch === 'string') {
+          const branch = subtask.meta.lastPreservationBranch.trim();
+          let branchExists = false;
+          if (/^synapse\/preserved-[0-9a-f]{7,64}$/.test(branch) && workingDir) {
+            try {
+              execFileSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], {
+                cwd: workingDir, stdio: 'ignore',
+              });
+              branchExists = true;
+            } catch { branchExists = false; }
+          }
+          if (branchExists) {
+            const preservedFilesList = Array.isArray(subtask.meta.lastPreservedFiles) && subtask.meta.lastPreservedFiles.length
+              ? ' (modified files: ' + subtask.meta.lastPreservedFiles.slice(0, 12).map(f => JSON.stringify(String(f))).join(', ') + ')'
+              : '';
+            executionPrompt += '\n\n=== Salvaged Partial Work ===\nA previous attempt timed out after writing partial edits and salvaged them onto branch ' + branch + preservedFilesList + '. Inspect `git log -n 3 ' + branch + '` and `git diff HEAD...' + branch + '` and build on that progress instead of rewriting from scratch.';
+          }
         }
         let resumedAfterConsult = false;
         let rawResponse;
@@ -4054,13 +4474,68 @@ export function createLifecycleSystem(deps) {
         let activeRawSendPromise = null;
         let retainWorktreeOnExit = false;
         let retainSubtaskBranchOnExit = false;
+        let sendReleased = false;
+        let releaseSend;
+        const seekFlight = {
+          attemptId: attempt.attemptId,
+          pending: null,
+          committed: false,
+          deferredCommit: false,
+          settled: false,
+          result: null,
+          interruptOwnsCommit: false,
+          sendPromise: null,
+          exitedWithoutChild: false,
+          sendStarted: new Promise(resolve => { releaseSend = resolve; }),
+          releaseSend: (promise) => {
+            if (sendReleased) return;
+            sendReleased = true;
+            if (promise) seekFlight.sendPromise = promise;
+            // Resolve a plain flag. Resolving with the send promise would make
+            // sendStarted adopt its rejection and surface an unhandled abort.
+            releaseSend(promise ? 'started' : 'none');
+          },
+        };
+        seekFlights.set(attempt.attemptId, seekFlight);
+        const handoverKey = {
+          attemptId: attempt.attemptId, projectId, taskId, subtaskId: subtask.id,
+        };
+        const awaitSendSettled = async () => {
+          if (!activeRawSendPromise) return true;
+          const STILL_RUNNING = Symbol('still_running');
+          const res = await Promise.race([
+            activeRawSendPromise.then(() => 'settled', () => 'settled'),
+            new Promise(resolve => setTimeout(() => resolve(STILL_RUNNING), 5500)),
+          ]);
+          return res !== STILL_RUNNING;
+        };
+        const armSteeringHandover = () => {
+          retainWorktreeOnExit = true;
+          retainSubtaskBranchOnExit = true;
+        };
         try {
           for (let turn = 0; ; turn++) {
+            seekFlight.integrating = false;
             // Keep the attempt and its worktree alive across a read-only consult.
             agentCookies.touchPreparing?.(agentId);
             agentCookies.markDispatchStarted(agentId, { timeoutMs: isVerbatim ? timeout : effectiveMaxLifetimeMs });
             executionContract.markProcessRunning(attempt.attemptId);
-            const rawSendPromise = Promise.resolve().then(() => agent.send(executionPrompt, execWorkingDir, {
+            let activeWatchdog = null;
+            const useWatchdog = !isVerbatim && (Boolean(configuredHardCeiling) || (Number.isFinite(Number(rawInactivity)) && Number(rawInactivity) > 0));
+            const outerCheckWorktree = (useWatchdog && worktreeInfo.enabled)
+              ? createWorktreeActivityChecker(execWorkingDir)
+              : null;
+            const innerCheckWorktree = (useWatchdog && worktreeInfo.enabled)
+              ? createWorktreeActivityChecker(execWorkingDir)
+              : null;
+            const watchdogOpts = useWatchdog ? {
+              inactivityTimeoutMs,
+              hardCeilingMs,
+              checkActivity: outerCheckWorktree,
+              onWatchdog: (wd) => { activeWatchdog = wd; },
+            } : null;
+            let rawSendPromise;
+            rawSendPromise = Promise.resolve().then(() => agent.send(executionPrompt, execWorkingDir, {
               maxTurns,
               bypassPermissions: canBypass,
               maxLifetimeMs: effectiveMaxLifetimeMs,
@@ -4069,12 +4544,37 @@ export function createLifecycleSystem(deps) {
               signal: attempt.signal,
               attemptId: attempt.attemptId,
               timeoutMs: isVerbatim ? null : (agentConfiguredTimeout || timeout),
+              inactivityTimeoutMs: useWatchdog ? inactivityTimeoutMs : null,
+              hardCeilingMs: useWatchdog ? hardCeilingMs : null,
+              checkActivity: innerCheckWorktree,
+              onActivity: useWatchdog ? (bytes) => activeWatchdog?.touch?.(bytes) : null,
               isVerbatim,
               sandboxLimits: agent._sandboxLimits || null,
-            })).finally(() => executionContract.markProcessExited(attempt.attemptId));
+            })).finally(() => {
+              executionContract.markProcessExited(attempt.attemptId);
+              if (attemptSendPromises.get(attempt.attemptId) === rawSendPromise) {
+                attemptSendPromises.delete(attempt.attemptId);
+              }
+            });
             activeRawSendPromise = rawSendPromise;
-            rawResponse = await withTimeout(rawSendPromise, timeout, agent.name);
+            attemptSendPromises.set(attempt.attemptId, rawSendPromise);
+            seekFlight.sendPromise = rawSendPromise;
+            seekFlight.releaseSend(rawSendPromise);
+            rawResponse = await withTimeout(
+              rawSendPromise,
+              useWatchdog ? hardCeilingMs : timeout,
+              agent.name,
+              null,
+              watchdogOpts
+            );
             setAgentIdle(thinkingAgents, thinkingKey);
+
+            if (steeringInterruptOwnsWorktree(handoverKey)) {
+              // Abort landed before this turn's outcome. Keep the worktree
+              // for the teardown handover; do not treat the reply as success.
+              armSteeringHandover();
+              return true;
+            }
 
             if (!checkOwnedFence()) {
               log.warn('Fenced stale attempt after agent.send — discarding worktree and outcome', {
@@ -4082,6 +4582,8 @@ export function createLifecycleSystem(deps) {
               });
               return true;
             }
+            seekFlight.integrating = true;
+            acknowledgePromptSteering();
             response = typeof rawResponse === 'string' ? rawResponse
               : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
             if (response.trim() && !RATE_LIMIT_RE.test(response)) {
@@ -4100,10 +4602,10 @@ export function createLifecycleSystem(deps) {
             if (!checkOwnedFence()) return true;
             if (consult.action === 'resume' && !isAgentPaused(agentId) &&
                 markerContext.providerRouteAllowed({ ...agent, id: agentId }) && !isAgentCoolingDown?.(agentId)) {
-              executionPrompt = consultResumeExecutionPrompt(taskContext, worktreeInfo, {
+              executionPrompt = withSteering(consultResumeExecutionPrompt(taskContext, worktreeInfo, {
                 verbatim: isVerbatim,
                 advice: resumeAdvice(consult.response),
-              });
+              }));
               resumedAfterConsult = true;
               continue;
             }
@@ -4305,7 +4807,14 @@ export function createLifecycleSystem(deps) {
 
             // Phase 1A (Finding #1): Verify BOTH in-memory fence AND persisted ownership before integrating or completing
             if (!checkOwnedFence()) {
-              if (worktreeInfo.enabled) {
+              // Steering interrupt already cancelled this fence. The worktree
+              // is being handed to the redispatch — do not discard it here.
+              if (steeringInterruptOwnsWorktree({
+                attemptId: attempt.attemptId, projectId, taskId, subtaskId: subtask.id,
+              })) {
+                retainWorktreeOnExit = true;
+                retainSubtaskBranchOnExit = true;
+              } else if (worktreeInfo.enabled) {
                 try {
                   discardSubtaskWorktree({
                     projectDir: workingDir,
@@ -4467,6 +4976,12 @@ export function createLifecycleSystem(deps) {
             taskManager.updateSubtask(projectId, taskId, subtask.id,
               {
                 status: 'done', result: resultSummary,
+                meta: {
+                  lastPreservationBranch: null,
+                  lastPreservationSha: null,
+                  lastPreservedFiles: null,
+                  consecutiveUnsalvagedTimeouts: 0,
+                },
                 ...(subtask.suggestedRole === 'reviewer' ? { verdict: feedbackStatus || 'unparseable' } : {}),
               }, agentId);
 
@@ -4804,6 +5319,8 @@ export function createLifecycleSystem(deps) {
                     }
                     return d;
                   });
+                  addMessage(projectId, channelId, 'System',
+                    `Task completed successfully!\n${taskManager.formatTaskDetail(projectId, taskId)}`, 'system');
                   log.info('Review-and-revise: task promoted to DONE on reviewer approval', {
                     taskId, projectId, agentId, sessionId: deliberationSessionId, feedbackSummary,
                   });
@@ -5072,8 +5589,34 @@ export function createLifecycleSystem(deps) {
           }
 
         } catch (err) {
+          if (steeringInterruptOwnsWorktree(handoverKey)) {
+            // The aborted attempt still owns the worktree. Do not discard it
+            // and do not mutate the subtask — interrupt redispatch requeues
+            // after the child exits (RFC §2.3 steps 2-3).
+            armSteeringHandover();
+            setAgentIdle(thinkingAgents, thinkingKey);
+            const childSettled = await awaitSendSettled();
+            if (!childSettled) {
+              recordRetainedWorktree({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                assignedBranch: worktreeInfo.subtaskBranch,
+                reason: 'steering_interrupt_child_exit_timeout',
+              });
+              if (!seekFlight.interruptOwnsCommit && seekFlight.pending && !seekFlight.committed && !seekFlight.deferredCommit && activeRawSendPromise) {
+                seekFlight.deferredCommit = true;
+                activeRawSendPromise.finally(() => {
+                  completeSteeringHandover(seekFlight, { schedule: true });
+                });
+              }
+              log.warn('Steering interrupt child did not settle within 5500ms — retaining worktree fail-closed', {
+                projectId, taskId, subtaskId: subtask.id, agentId, worktreePath: worktreeInfo.worktreePath,
+              });
+            }
+            return true;
+          }
           const isTimeout = err?.code === 'AGENT_TIMEOUT'
-            || /timed out after \d+(?:\.\d+)?s/i.test(String(err?.message || ''));
+            || /timed out after \d+(?:\.\d+)?s|stalled \(no activity|hit hard ceiling/i.test(String(err?.message || ''));
           const errExitInfo = classifyExitSignal(err);
           const isLifetimeOrSignalKill = /max_lifetime_exceeded/i.test(String(err?.message || ''))
             || attempt?.cancelReason === 'max_lifetime_exceeded'
@@ -5115,20 +5658,6 @@ export function createLifecycleSystem(deps) {
               reason: err.message,
             });
             childSettled = await awaitChildExit();
-            if (settledTimeout.outcome !== 'stale') {
-              const timeoutCooldownMs = 5 * 60 * 1000;
-              const targetUntil = Date.now() + timeoutCooldownMs;
-              const prevCooldown = agentCooldowns?.get?.(agentId);
-              const prevUntil = Number(prevCooldown?.until) || 0;
-              if (prevUntil <= targetUntil) {
-                agentCooldowns?.set?.(agentId, {
-                  until: targetUntil,
-                  reason: 'execution_timeout',
-                  confidence: 'soft',
-                });
-              }
-              circuitBreaker?.recordFailure?.({ agentId, provider: agentProvider }, null, 'timeout');
-            }
           } else if (isLifetimeOrSignalKill) {
             if (executionContract.getAttempt(attempt.attemptId)?.processRunning) {
               executionContract.cancelAttempt(attempt.attemptId, err?.message || 'lifetime_or_signal_kill');
@@ -5137,6 +5666,7 @@ export function createLifecycleSystem(deps) {
           }
 
           let preservedDrift = null;
+          let salvagedTimeout = false;
           if (worktreeInfo.enabled) {
             if ((isTimeout || isLifetimeOrSignalKill) && !childSettled) {
               retainWorktreeOnExit = true;
@@ -5208,6 +5738,35 @@ export function createLifecycleSystem(deps) {
                     retainWorktreeOnExit = Boolean(salvage?.mustRetainWorktree);
                     retainSubtaskBranchOnExit = Boolean(salvage?.mustRetainBranch);
                     if (salvage?.preserved) {
+                      salvagedTimeout = true;
+                      let preservedFiles = [];
+                      try {
+                        if (salvage.headSha && worktreeInfo.baseSha) {
+                          preservedFiles = execFileSync('git', ['diff', '--name-only', `${worktreeInfo.baseSha}..${salvage.headSha}`], {
+                            cwd: workingDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+                          }).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                        }
+                      } catch { preservedFiles = []; }
+                      try {
+                        const freshForMeta = taskManager.getTask(projectId, taskId)?.subtasks?.find(s => s.id === subtask.id);
+                        if (
+                          freshForMeta
+                          && settledTimeout?.outcome === 'retry'
+                          && freshForMeta.status === 'queued'
+                          && !freshForMeta.assignee
+                          && salvage.preservationBranch
+                        ) {
+                          taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                            meta: {
+                              ...(freshForMeta.meta || {}),
+                              lastPreservationBranch: salvage.preservationBranch,
+                              lastPreservationSha: salvage.headSha || null,
+                              lastPreservedFiles: preservedFiles.slice(0, 50),
+                              consecutiveUnsalvagedTimeouts: 0,
+                            },
+                          }, 'system');
+                        }
+                      } catch { /* non-blocking metadata enrichment */ }
                       log.warn('Preserved timeout/killed worktree edits before discard', {
                         projectId, taskId, subtaskId: subtask.id, agentId,
                         preservationBranch: salvage.preservationBranch,
@@ -5249,6 +5808,40 @@ export function createLifecycleSystem(deps) {
                   } catch { /* best-effort */ }
                 }
               }
+            }
+          }
+
+          if (isTimeout && settledTimeout?.outcome !== 'stale') {
+            const isStallTimeout = err?.timeoutKind === 'stall';
+            const priorUnsalvaged = Number(subtask.meta?.consecutiveUnsalvagedTimeouts || 0);
+            if (!salvagedTimeout && settledTimeout?.outcome === 'retry') {
+              try {
+                const freshUnsalv = taskManager.getTask(projectId, taskId)?.subtasks?.find(s => s.id === subtask.id);
+                if (freshUnsalv && freshUnsalv.status === 'queued' && !freshUnsalv.assignee) {
+                  taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                    meta: { ...(freshUnsalv.meta || {}), consecutiveUnsalvagedTimeouts: priorUnsalvaged + 1 },
+                  }, 'system');
+                }
+              } catch { /* non-blocking */ }
+            }
+            const productiveTimeout = isStallTimeout
+              ? Boolean(salvagedTimeout)
+              : (Boolean(salvagedTimeout) || (priorUnsalvaged < 2 && Boolean(
+                err?.hadActivity || Number(err?.outputBytes) > 256 || err?.timeoutKind === 'ceiling'
+              )));
+            const timeoutCooldownMs = productiveTimeout ? 10_000 : (5 * 60 * 1000);
+            const targetUntil = Date.now() + timeoutCooldownMs;
+            const prevCooldown = agentCooldowns?.get?.(agentId);
+            const prevUntil = Number(prevCooldown?.until) || 0;
+            if (prevUntil <= targetUntil) {
+              agentCooldowns?.set?.(agentId, {
+                until: targetUntil,
+                reason: productiveTimeout ? 'execution_ceiling' : 'execution_timeout',
+                confidence: 'soft',
+              });
+            }
+            if (!productiveTimeout) {
+              circuitBreaker?.recordFailure?.({ agentId, provider: agentProvider }, null, 'timeout');
             }
           }
 
@@ -5551,6 +6144,30 @@ export function createLifecycleSystem(deps) {
             scoreboard.record(agentId, { success: false, durationMs: elapsed, complexity: subtask.complexity || 'medium', provider: agentProvider });
           }
         } finally {
+          if (steeringInterruptOwnsWorktree(handoverKey) || seekFlight.pending) {
+            armSteeringHandover();
+            // A live interrupt waiter owns salvage. Committing here races that
+            // wait and can check the agent in while the child is still writing.
+            if (!seekFlight.interruptOwnsCommit) {
+              const childLive = Boolean(executionContract.getAttempt(attempt.attemptId)?.processRunning);
+              if (seekFlight.pending && !seekFlight.committed && !seekFlight.deferredCommit) {
+                if (childLive && activeRawSendPromise) {
+                  seekFlight.deferredCommit = true;
+                  activeRawSendPromise.finally(() => {
+                    completeSteeringHandover(seekFlight, { schedule: true });
+                  });
+                } else {
+                  // Child has exited (send rejection, or no send yet). Salvage
+                  // and requeue now, before the discard below.
+                  completeSteeringHandover(seekFlight, { schedule: true });
+                }
+              }
+            }
+          }
+          if (!seekFlight.sendPromise && !executionContract.getAttempt(attempt.attemptId)?.processRunning) {
+            seekFlight.exitedWithoutChild = true;
+          }
+          seekFlight.releaseSend(null);
           executionContract.finishAttempt(attempt.attemptId);
           if (!retainWorktreeOnExit && worktreeInfo.enabled && worktreeInfo.worktreePath && existsSync(worktreeInfo.worktreePath)) {
             try {
@@ -5561,7 +6178,16 @@ export function createLifecycleSystem(deps) {
               });
             } catch { /* best-effort */ }
           }
-          agentCookies.checkin(agentId);
+          if (!seekFlight.deferredCommit && !seekFlight.committed && !seekFlight.interruptOwnsCommit) {
+            seekFlight.settled = true;
+            seekFlights.delete(attempt.attemptId);
+          }
+          // Do not release the agent while an interrupt commit is still waiting
+          // on the child, or while that commit was deferred until process exit.
+          const interruptStillOwns = seekFlight.interruptOwnsCommit && !seekFlight.committed;
+          if (!seekFlight.interruptOwnsCommit && !interruptStillOwns && !seekFlight.deferredCommit) {
+            agentCookies.checkin(agentId);
+          }
           // ─── Governance unlock + integrity check ───────────────────
           if (govLocked.length > 0 && unlockGovernanceFiles) {
             unlockGovernanceFiles(govLocked);
@@ -5802,12 +6428,14 @@ export function createLifecycleSystem(deps) {
         // totalRetryCount is monotonic across retryCount resets, so poisoned
         // work eventually remains terminal instead of cycling forever.
         const MAX_FAILED_TASK_RECOVERIES = 10;
+        const pathCRoster = effectiveProjectRoster(stateManager, projectId);
         const retriable = sts.filter(s =>
           s.status === 'failed' &&
           (s.totalRetryCount || 0) < MAX_FAILED_TASK_RECOVERIES &&
           !(s.failedProviders || []).includes(agentProvider) &&
           (!subtaskRequiresShell(s) || !isReadOnlyAgent(agents[agentId])) &&
-          _canAgentHandleRole(agentId, s.suggestedRole || null)
+          rosterAllowsAgent(pathCRoster, agentId, agents[agentId], s.suggestedRole || 'developer') &&
+          _canAgentHandleRoleForProject(agentId, s.suggestedRole || null, projectId)
         );
         if (retriable.length === 0) continue;
 
@@ -6520,6 +7148,11 @@ export function createLifecycleSystem(deps) {
       }
 
       const projects = stateManager.listProjects();
+      let slotDemandRoster = null;
+      const slotDemandRosterForTick = () => {
+        if (!slotDemandRoster) slotDemandRoster = buildSlotDemandRoster();
+        return slotDemandRoster;
+      };
 
       for (const proj of projects) {
         if (stateManager.isProjectAdmittedForAutonomousWork?.(proj.id) === false) continue;
@@ -6569,6 +7202,11 @@ export function createLifecycleSystem(deps) {
                 });
               }
               taskManager.updateTaskStatus(proj.id, p.taskId, p.newStatus, 'system', p.reason);
+              if (p.newStatus === 'done') {
+                const doneTask = taskManager.getTask(proj.id, p.taskId);
+                addMessage(proj.id, doneTask?.channel || 'general', 'System',
+                  `Task completed successfully!\n${taskManager.formatTaskDetail(proj.id, p.taskId)}`, 'system');
+              }
             } catch (err) {
               log.warn('Task recovery: promotion failed', { taskId: p.taskId, newStatus: p.newStatus, projectId: proj.id, error: err.message });
             }
@@ -6755,6 +7393,17 @@ export function createLifecycleSystem(deps) {
               isAgentEligibleNow(agents, a, { isAgentCoolingDown, circuitBreaker })
             );
             if (!anyAvailable) continue;
+            // Stay queued — do not start another planner when this project is
+            // already at its local-slot ceil and a peer is under its floor.
+            // Does not mark failed and does not burn maxRequeues. planTask's
+            // send/timeout path is not on this branch.
+            if (!projectWithinLocalSlotShare(proj.id, slotDemandRosterForTick)) {
+              log.debug('Heartbeat: deferring planning — project at local-slot share while a peer is under floor', {
+                projectId: proj.id,
+                taskId: task.id,
+              });
+              continue;
+            }
             try {
               taskManager.updateTaskStatus(proj.id, task.id, 'planning', 'system', 'Heartbeat: starting planning');
               if (task.campaignId) {
@@ -7549,9 +8198,517 @@ export function createLifecycleSystem(deps) {
     };
   }
 
+  // Live seekAndExecute attempts register here so an interrupt can hand the
+  // worktree over after the child exits, instead of salvaging while that
+  // attempt's catch/finally still owns (and would discard) the directory.
+  const seekFlights = new Map();
+  // Raw agent.send promises, keyed by attemptId. markProcessExited runs in
+  // each promise's finally; awaiting the promise is the same child-exit
+  // signal the timeout path uses before preserveTimeoutWorktree.
+  const attemptSendPromises = new Map();
+  const CHILD_EXIT_WAIT_MS = 5500;
+
+  function sleepUnref(ms, value) {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => resolve(value), ms);
+      timer.unref?.();
+    });
+  }
+
+  function raceSendSettled(sendPromise, ms) {
+    let timer;
+    const STILL_RUNNING = Symbol('still_running');
+    return new Promise((resolve) => {
+      const finish = (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      };
+      timer = setTimeout(() => finish(STILL_RUNNING), ms);
+      timer.unref?.();
+      sendPromise.then(() => finish('settled'), () => finish('settled'));
+    });
+  }
+
+  /**
+   * Wait until the cancelled attempt's child has exited, matching the timeout
+   * path: race the send promise (whose finally calls markProcessExited) against
+   * 5500ms. A processRunning flag with no promise is the same signal, polled
+   * until markProcessExited. Returns false if the child is still live so the
+   * caller must not salvage, requeue, or check in.
+   */
+  async function awaitAttemptChildExit(attemptId, flight) {
+    const deadline = Date.now() + CHILD_EXIT_WAIT_MS;
+    const running = () => Boolean(attemptId && executionContract.getAttempt(attemptId)?.processRunning);
+    if (flight && !flight.settled && !flight.sendPromise && !attemptSendPromises.has(attemptId) && !running()) {
+      const remaining = Math.max(0, deadline - Date.now());
+      await Promise.race([
+        flight.sendStarted || Promise.resolve(null),
+        sleepUnref(remaining),
+      ]);
+    }
+    const sendPromise = flight?.sendPromise || (attemptId ? attemptSendPromises.get(attemptId) : null) || null;
+    if (sendPromise) {
+      const remaining = Math.max(0, deadline - Date.now());
+      if (remaining === 0) return false;
+      const res = await raceSendSettled(sendPromise, remaining);
+      if (typeof res === 'symbol') return false;
+      return !running();
+    }
+    while (running() && Date.now() < deadline) {
+      await sleepUnref(20);
+    }
+    if (running()) return false;
+    if (flight?.exitedWithoutChild) return true;
+    if (flight && !flight.settled && !flight.committed && !flight.sendPromise) return false;
+    return true;
+  }
+
+  function deferCommitAfterChildExit({ flight, attemptId, payload }) {
+    const commit = () => {
+      if (flight) {
+        if (!flight.committed) completeSteeringHandover(flight, { schedule: true });
+        return;
+      }
+      commitSteeringRedispatch(payload);
+    };
+    const sendPromise = flight?.sendPromise || (attemptId ? attemptSendPromises.get(attemptId) : null) || null;
+    if (sendPromise) {
+      if (flight) flight.deferredCommit = true;
+      sendPromise.finally(() => {
+        if (!attemptId || !executionContract.getAttempt(attemptId)?.processRunning) commit();
+      });
+      return;
+    }
+    if (flight) flight.deferredCommit = true;
+    const poll = () => {
+      if (flight?.committed) return;
+      if (!attemptId || !executionContract.getAttempt(attemptId)?.processRunning) {
+        commit();
+        return;
+      }
+      const timer = setTimeout(poll, 50);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, 50);
+    timer.unref?.();
+  }
+
+  function steeringInterruptOwnsWorktree({ attemptId, projectId, taskId, subtaskId } = {}) {
+    const att = attemptId ? executionContract.getAttempt(attemptId) : null;
+    if (att?.cancelReason === 'steering_interrupt') return true;
+    const flight = attemptId ? seekFlights.get(attemptId) : null;
+    if (flight?.pending) return true;
+    if (!attemptId || !projectId || !taskId || !subtaskId) return false;
+    try {
+      const fresh = taskManager.getTask(projectId, taskId)?.subtasks?.find(item => item.id === subtaskId);
+      const redisp = fresh?.meta?.steeringRedispatch;
+      return Boolean(redisp && redisp.interruptedAttemptId === attemptId);
+    } catch {
+      return false;
+    }
+  }
+
+  function steeringReceiptExists(directive, agentId, subtaskId, rev) {
+    const revNumber = Number(rev);
+    return (directive?.acknowledgedBy || []).some(entry =>
+      entry.agentId === agentId
+      && entry.subtaskId === subtaskId
+      && entry.rev === revNumber);
+  }
+
+  function priorSteeringReceipt(store, projectId, id, agentId, subtaskId, rev) {
+    if (!store || typeof store.get !== 'function') return false;
+    try {
+      return steeringReceiptExists(store.get({ projectId, id }), agentId, subtaskId, rev);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * RFC §2.1 / §2.3: every ack and interrupt redispatch joins create/update/retire
+   * on operator_action_events (action_type steer). operatorId is the directive
+   * author, never the agent. A locked timeline DB must not undo the receipt.
+   */
+  function auditSteeringAction({
+    status,
+    directive,
+    agentId = null,
+    subtaskId = null,
+    taskId = null,
+    campaignId = null,
+    method = null,
+  } = {}) {
+    if (!directive || !timelineStore || typeof timelineStore.appendOperatorActionEvent !== 'function') return;
+    const eventPayload = {
+      actionType: 'steer',
+      operatorId: directive.author,
+      status,
+      campaignId: campaignId || (directive.scope === 'campaign' ? directive.targetId : null),
+      taskId: taskId || (directive.scope === 'task' ? directive.targetId : null),
+      subtaskId,
+      agentId,
+      data: {
+        projectId: directive.projectId,
+        steerId: directive.id,
+        scope: directive.scope,
+        targetId: directive.targetId,
+        mode: directive.mode,
+        rev: directive.rev,
+        agentId,
+        subtaskId,
+        method,
+      },
+    };
+    try {
+      timelineStore.appendOperatorActionEvent(eventPayload);
+    } catch (err) {
+      log.warn('Failed to audit steering acknowledgement', {
+        projectId: directive.projectId,
+        steerId: directive.id,
+        status,
+        error: err.message,
+      });
+    }
+  }
+
+  function commitSteeringRedispatch({
+    projectId, projectDir, directive, store, task, subtask, attemptId = null,
+    aborted = false, worktreePath, subtaskBranch, baseSha, baseBranch, agentId,
+  }) {
+    const liveTask = taskManager.getTask?.(projectId, task.id) || task;
+    const liveSubtask = liveTask?.subtasks?.find(s => s.id === subtask.id) || subtask;
+    const liveStatus = liveSubtask?.status;
+    const activeAttempt = executionContract.getActiveAttempt?.({
+      projectId,
+      taskId: task.id,
+      subtaskId: subtask.id,
+    }) || null;
+    const attemptMatches = !attemptId
+      || (!liveSubtask?.meta?.attemptId && (!activeAttempt || activeAttempt.attemptId === attemptId))
+      || liveSubtask?.meta?.attemptId === attemptId
+      || activeAttempt?.attemptId === attemptId;
+    const canRequeue = (liveStatus === 'executing' || liveStatus === 'claimed') && attemptMatches;
+
+    let salvage = null;
+    if (canRequeue && worktreePath && existsSync(worktreePath)) {
+      salvage = preserveTimeoutWorktree({
+        projectDir,
+        worktreePath,
+        subtaskBranch,
+        baseSha,
+        subtaskId: subtask.id,
+      });
+    }
+    const block = canRequeue ? store.resolveSteeringBlock({
+      projectId,
+      campaignId: task.campaignId || null,
+      taskId: task.id,
+    }) : '';
+    if (canRequeue && block && worktreePath && existsSync(worktreePath)) {
+      try {
+        excludeAndWriteSteeringFile({ projectDir, worktreePath, block });
+      } catch (err) {
+        log.warn('Failed to write steering file during interrupt', {
+          projectId, taskId: task.id, subtaskId: subtask.id, error: err.message,
+        });
+      }
+    }
+    let requeued = false;
+    if (canRequeue) {
+      try {
+        taskManager.updateSubtask(projectId, task.id, subtask.id, {
+          status: 'queued',
+          error: `Steering interrupt rev #${directive.rev}`,
+          meta: {
+            worktreePath,
+            subtaskBranch,
+            baseSha,
+            baseBranch,
+            steeringRedispatch: {
+              rev: directive.rev,
+              interruptedAttemptId: attemptId,
+              branch: subtaskBranch,
+              worktreePath,
+              baseSha,
+              baseBranch,
+              at: new Date().toISOString(),
+              method: 'interrupt_redispatch',
+            },
+          },
+        }, 'system');
+        requeued = true;
+      } catch (err) {
+        log.warn('Steering interrupt requeue failed', {
+          projectId, taskId: task.id, subtaskId: subtask.id, error: err.message,
+        });
+      }
+    }
+    if (requeued) {
+      auditSteeringAction({
+        status: 'interrupt_redispatch',
+        directive,
+        agentId,
+        subtaskId: subtask.id,
+        taskId: task.id,
+        campaignId: task.campaignId || null,
+        method: 'interrupt_redispatch',
+      });
+      if (agentId) {
+        try {
+          const had = priorSteeringReceipt(store, projectId, directive.id, agentId, subtask.id, directive.rev);
+          const updated = store.acknowledge({
+            projectId,
+            id: directive.id,
+            agentId,
+            subtaskId: subtask.id,
+            rev: directive.rev,
+            method: 'interrupt_redispatch',
+          });
+          if (!had) {
+            auditSteeringAction({
+              status: 'acknowledged',
+              directive: updated || directive,
+              agentId,
+              subtaskId: subtask.id,
+              taskId: task.id,
+              campaignId: task.campaignId || null,
+              method: 'interrupt_redispatch',
+            });
+          }
+        } catch (err) {
+          log.warn('Steering interrupt ack failed', {
+            projectId, subtaskId: subtask.id, error: err.message,
+          });
+        }
+      }
+    }
+    // Always release owned agent cookie even if canRequeue was false or updateSubtask threw
+    // (seekAndExecute finally skips checkin once interruptOwnsCommit is set).
+    if (agentId) {
+      const cookie = agentCookies.get?.(agentId);
+      if (!cookie || (cookie.projectId === projectId && cookie.taskId === task.id && cookie.subtaskId === subtask.id)) {
+        try { agentCookies.checkin(agentId); } catch { /* cookie may already be clear */ }
+      }
+    }
+    return {
+      aborted,
+      salvage,
+      subtaskId: subtask.id,
+      taskId: task.id,
+      branch: subtaskBranch,
+      worktreePath,
+      method: 'interrupt_redispatch',
+      agentId,
+    };
+  }
+
+  function completeSteeringHandover(flight, { schedule = false } = {}) {
+    if (!flight || flight.committed) return flight?.result || null;
+    flight.committed = true;
+    const result = commitSteeringRedispatch(flight.pending);
+    flight.result = result;
+    flight.settled = true;
+    if (flight.attemptId) seekFlights.delete(flight.attemptId);
+    if (schedule && flight.pending?.agentId) {
+      const pickupAgentId = flight.pending.agentId;
+      setImmediate(() => {
+        seekAndExecute(pickupAgentId).catch(err =>
+          log.warn('Steering interrupt redispatch pickup failed', { agentId: pickupAgentId, error: err.message })
+        );
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Deliver a persisted steering directive.
+   * soft: atomically write .synapse-steering.md into each affected worktree
+   * (info/exclude, not a tracked gitignore). Record worktree+next_turn only
+   * after that write succeeds. A missing worktree or a failed write leaves
+   * acknowledged_by untouched so the badge fills in at the next pickup.
+   * interrupt: abort via cancelAttempt, then await the child exit (send
+   * promise / markProcessExited, same 5500ms bound as the timeout path)
+   * before salvage, the steering-file write, requeue, or cookie checkin.
+   * A live seek keeps the worktree; this waiter commits after the child
+   * exits so catch/finally cannot discard it or release the agent early.
+   */
+  async function applySteeringDelivery({ projectId, directive, projectDir, store, allowInterrupt = true } = {}) {
+    const dir = projectDir || stateManager.getProject?.(projectId)?.projectDir;
+    if (!dir || !projectId || !directive) return { delivered: false, reason: 'missing' };
+    const steeringStore = store || new SteeringStore(dir, projectId);
+    const tasks = typeof taskManager?.listTasks === 'function' ? (taskManager.listTasks(projectId) || []) : [];
+    const affected = affectedTasks(tasks, directive);
+    if (allowInterrupt && directive.mode === 'interrupt' && directive.active !== false) {
+      return interruptSteeringRedispatch({
+        projectId,
+        projectDir: dir,
+        directive,
+        store: steeringStore,
+        tasks: affected,
+      });
+    }
+    const isRetire = directive.active === false;
+    const written = [];
+    const removed = [];
+    const acks = [];
+    for (const task of affected) {
+      const block = steeringStore.resolveSteeringBlock({
+        projectId,
+        campaignId: task.campaignId || null,
+        taskId: task.id,
+      });
+      for (const subtask of task.subtasks || []) {
+        if (isRetire && subtask.status !== 'claimed' && subtask.status !== 'executing' && subtask.status !== 'queued') continue;
+        const worktreePath = subtask?.meta?.worktreePath;
+        if (!worktreePath || !existsSync(worktreePath)) continue;
+        if (!block) {
+          try {
+            if (removeSteeringFile(worktreePath)) removed.push(worktreePath);
+          } catch (err) {
+            log.warn('Steering file cleanup failed', {
+              projectId, taskId: task.id, subtaskId: subtask.id, error: err.message,
+            });
+          }
+          continue;
+        }
+        try {
+          excludeAndWriteSteeringFile({ projectDir: dir, worktreePath, block });
+        } catch (err) {
+          log.warn('Soft steering file write failed', {
+            projectId, taskId: task.id, subtaskId: subtask.id, error: err.message,
+          });
+          continue;
+        }
+        written.push(worktreePath);
+        if (isRetire || !subtask.assignee || !subtask.id) continue;
+        try {
+          const had = priorSteeringReceipt(
+            steeringStore, projectId, directive.id, subtask.assignee, subtask.id, directive.rev,
+          );
+          const updated = steeringStore.acknowledge({
+            projectId,
+            id: directive.id,
+            agentId: subtask.assignee,
+            subtaskId: subtask.id,
+            rev: directive.rev,
+            method: 'worktree+next_turn',
+          });
+          acks.push(subtask.id);
+          if (!had) {
+            auditSteeringAction({
+              status: 'acknowledged',
+              directive: updated || directive,
+              agentId: subtask.assignee,
+              subtaskId: subtask.id,
+              taskId: task.id,
+              campaignId: task.campaignId || null,
+              method: 'worktree+next_turn',
+            });
+          }
+        } catch (err) {
+          log.warn('Soft steering ack failed', {
+            projectId, taskId: task.id, subtaskId: subtask.id, error: err.message,
+          });
+        }
+      }
+    }
+    return { delivered: true, mode: isRetire ? 'retire' : 'soft', written, removed, acks };
+  }
+
+  async function interruptSteeringRedispatch({ projectId, projectDir, directive, store, tasks }) {
+    const results = [];
+    for (const { task, subtask } of inFlightSteeringTargets(tasks)) {
+      const attempt = executionContract.getActiveAttempt?.({
+        projectId,
+        taskId: task.id,
+        subtaskId: subtask.id,
+      }) || null;
+      const attemptId = attempt?.attemptId || subtask.meta?.attemptId || null;
+      const worktreePath = attempt?.worktreePath || subtask.meta?.worktreePath || null;
+      const subtaskBranch = attempt?.branchName || subtask.meta?.subtaskBranch || null;
+      const agentId = subtask.assignee || attempt?.agentId || null;
+      const baseSha = subtask.meta?.baseSha || null;
+      const baseBranch = subtask.meta?.baseBranch || null;
+      const flight = attemptId ? seekFlights.get(attemptId) : null;
+      if (flight?.integrating) {
+        log.info('Steering interrupt skipped for post-send integrating attempt', {
+          projectId, taskId: task.id, subtaskId: subtask.id, attemptId,
+        });
+        continue;
+      }
+      let aborted = false;
+      if (attemptId) {
+        aborted = executionContract.cancelAttempt(attemptId, 'steering_interrupt') !== false;
+      }
+      const payload = {
+        projectId,
+        projectDir,
+        directive,
+        store,
+        task,
+        subtask,
+        attemptId,
+        aborted,
+        worktreePath,
+        subtaskBranch,
+        baseSha,
+        baseBranch,
+        agentId,
+      };
+      // Own the commit so seek's finally does not discard the worktree or
+      // check the agent in before this wait finishes.
+      if (flight && !flight.settled && !flight.committed) {
+        flight.pending = payload;
+        flight.interruptOwnsCommit = true;
+      }
+      // Cancel only aborts the controller. Salvage, requeue, and checkin wait
+      // until the child has exited, matching the timeout path.
+      const childSettled = await awaitAttemptChildExit(attemptId, flight);
+      if (flight?.committed) {
+        results.push(flight.result);
+        continue;
+      }
+      if (!childSettled) {
+        deferCommitAfterChildExit({ flight, attemptId, payload });
+        if (worktreePath) {
+          recordRetainedWorktree({
+            projectDir,
+            worktreePath,
+            assignedBranch: subtaskBranch,
+            reason: 'steering_interrupt_child_exit_timeout',
+          });
+        }
+        log.warn('Steering interrupt child did not settle within 5500ms — retaining worktree fail-closed', {
+          projectId, taskId: task.id, subtaskId: subtask.id, agentId, worktreePath,
+        });
+        results.push({
+          aborted,
+          pending: true,
+          retained: true,
+          salvage: null,
+          subtaskId: subtask.id,
+          taskId: task.id,
+          branch: subtaskBranch,
+          worktreePath,
+          method: 'interrupt_redispatch',
+          agentId,
+        });
+        continue;
+      }
+      if (flight && !flight.committed) {
+        results.push(completeSteeringHandover(flight, { schedule: true }));
+        continue;
+      }
+      results.push(commitSteeringRedispatch(payload));
+    }
+    return { delivered: true, mode: 'interrupt', results };
+  }
+
   return {
     planTask,
     seekAndExecute,
+    applySteeringDelivery,
     reviewTask,
     heartbeatTick,
     recoverTasks,

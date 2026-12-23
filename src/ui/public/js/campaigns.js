@@ -28,7 +28,11 @@
  *          window.SynapseTracing.getJaegerUrlSync
  * @init init() — call after DOMContentLoaded
  */
-import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspace-model.js';
+import {
+  isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES,
+  isMilestoneBoundaryHeld, milestoneBoundaryGate, MILESTONE_RECONCILE_STATUSES,
+} from './workspace-model.js';
+import { isProjectExpandedInTree, projectState } from './project-tree.js';
 
 (function () {
   'use strict';
@@ -279,6 +283,8 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
         tasks: tasks,
         progress: calculateMilestoneProgress(tasks, m.status),
         blockedBy: m.blockedBy || [],
+        boundaryHeld: isMilestoneBoundaryHeld(m),
+        boundaryGate: milestoneBoundaryGate(m),
       };
     });
   }
@@ -336,7 +342,6 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
     detailReturnFocus = null;
   }
 
-  let campaignsRefreshPromise = null;
   const TERMINAL_CAMPAIGN_STATES = { completed: 1, retired: 1, cancelled: 1, abandoned: 1, rejected: 1, failed: 1 };
 
   function backfillCheckpointsForProject(projectId) {
@@ -355,19 +360,45 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
     });
   }
 
-  // The store runs two requests at a time and honours Retry-After, so start-up
-  // stays under the per-token rate limit. Its updates repaint the list.
-  function refreshCampaigns() {
-    if (campaignsRefreshPromise) return campaignsRefreshPromise;
+  // Only fetch campaigns for active/expanded sidebar projects (or all projects
+  // when the Work view is open), avoiding non-active N-project boot storms.
+  function refreshCampaigns(opts = {}) {
     const projects = window.SynapseInput?.projects || [];
     const activeId = window.SynapseInput?.activeProject;
-    const eligible = projects.filter(p => p?.id && p.sealed !== true).map(p => p.id)
+    const inWorkView = window.SynapseShellNav?.current === 'work';
+    const force = opts?.force !== false;
+    const targetProjectId = opts?.projectId || null;
+    const store = workspace();
+    const isEligible = (p) => {
+      if (!p?.id || p.sealed === true) return false;
+      if (inWorkView) return true;
+      if (p.id === activeId) return true;
+      if (projectState(p) !== 'active') return isProjectExpandedInTree(p, activeId);
+      return true;
+    };
+    if (targetProjectId) {
+      const targetProj = projects.find(p => p?.id === targetProjectId);
+      if (!targetProj || targetProj.sealed === true) return Promise.resolve();
+      if (!isEligible(targetProj)) {
+        if (store.model.campaignLoadState(targetProjectId).status !== 'empty') store.invalidate(targetProjectId);
+        return Promise.resolve();
+      }
+      if (force && store.model.campaignLoadState(targetProjectId).status !== 'empty') store.invalidate(targetProjectId);
+      return store.ensureCampaigns(targetProjectId, { force })
+        .then(() => backfillCheckpointsForProject(targetProjectId));
+    }
+    if (force) {
+      for (const p of projects) {
+        if (p?.id && !isEligible(p) && store.model.campaignLoadState(p.id).status !== 'empty') store.invalidate(p.id);
+      }
+    }
+    const eligible = projects.filter(isEligible).map(p => p.id)
       .sort((a, b) => (b === activeId) - (a === activeId));
     if (eligible.length === 0) return Promise.resolve();
-    campaignsRefreshPromise = Promise.all(eligible.map(id => workspace().ensureCampaigns(id, { force: true })
-      .then(() => backfillCheckpointsForProject(id))))
-      .finally(() => { campaignsRefreshPromise = null; });
-    return campaignsRefreshPromise;
+    return Promise.all(eligible.map(id => {
+      if (force && store.model.campaignLoadState(id).status !== 'empty') store.invalidate(id);
+      return store.ensureCampaigns(id, { force }).then(() => backfillCheckpointsForProject(id));
+    }));
   }
 
   // `callback` may be a function or `true` (older callers asked for a repaint;
@@ -660,10 +691,29 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
       </div>`;
       html += `<div class="camp-progress"><div class="camp-progress-fill" style="width:${pct}%"></div></div>`;
 
+      const cachedProjTasks = workspace().model?.tasksByProject?.()?.[camp._projId] || [];
+      const activeMsTaskIds = activeMs ? milestoneTaskIds(activeMs) : [];
+      let activeMsAllCancelled = false;
+      let activeMsCancelledCount = 0;
+      if (activeMs && activeMsTaskIds.length > 0 && cachedProjTasks.length > 0) {
+        const byId = Object.create(null);
+        for (const pt of cachedProjTasks) byId[pt.id] = pt;
+        let matched = 0;
+        for (const tid of activeMsTaskIds) {
+          const pt = byId[tid];
+          if (!pt) continue;
+          matched++;
+          if (pt.status === 'cancelled') activeMsCancelledCount++;
+        }
+        activeMsAllCancelled = matched === activeMsTaskIds.length && activeMsCancelledCount === activeMsTaskIds.length;
+      }
       const metaRight = multiProject
         ? `<span class="camp-proj-label">${esc(projDisplay)}</span>`
         : (activeMs ? `<span>${esc((activeMs.title || '').length > 20 ? (activeMs.title || '').slice(0, 18) + '...' : (activeMs.title || ''))}</span>` : '');
-      html += `<div class="camp-meta"><span>${completedMs}/${total} milestones</span>${metaRight}</div>`;
+      const cardMetaLeft = activeMsAllCancelled
+        ? `${completedMs}/${total} milestones &middot; ${activeMsCancelledCount} cancelled`
+        : `${completedMs}/${total} milestones`;
+      html += `<div class="camp-meta"><span>${cardMetaLeft}</span>${metaRight}</div>`;
 
       // "View Closeout" button removed: it had no handler of its own (only
       // worked by bubbling to the row click) and the detail overlay it lands
@@ -864,13 +914,64 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
       if (window.SynapseMessages && window.SynapseMessages.showToast) {
         window.SynapseMessages.showToast('Review flag cleared', 'success');
       }
-      refreshCampaigns();
+      refreshCampaigns({ force: true, projectId });
       openCampaignDetail(projectId, campaignId);
     }).catch(function (e) {
       if (window.SynapseMessages && window.SynapseMessages.showToast) {
         window.SynapseMessages.showToast('Failed to clear flag: ' + e.message, 'error');
       }
     });
+  }
+
+  const TASK_STATUS_PRESENTATION = {
+    done: { cls: 'done', icon: '&#x2714;', label: 'Done' },
+    completed: { cls: 'done', icon: '&#x2714;', label: 'Done' },
+    executing: { cls: 'executing', icon: '&#x25B6;', label: 'Executing' },
+    planning: { cls: 'executing', icon: '&#x25B6;', label: 'Planning' },
+    reviewing: { cls: 'reviewing', icon: '&#x25C7;', label: 'Reviewing' },
+    cancelled: { cls: 'cancelled', icon: '&#x2715;', label: 'Cancelled' },
+    failed: { cls: 'failed', icon: '&#x2716;', label: 'Failed' },
+    deferred: { cls: 'deferred', icon: '&#x23F8;', label: 'Deferred' },
+    sleeping: { cls: 'deferred', icon: '&#x23F8;', label: 'Sleeping' },
+  };
+
+  function taskStatusPresentation(status) {
+    const key = (status || 'queued').toLowerCase();
+    if (TASK_STATUS_PRESENTATION[key]) return TASK_STATUS_PRESENTATION[key];
+    const label = key.charAt(0).toUpperCase() + key.slice(1);
+    return { cls: 'pending', icon: '&#x25CB;', label };
+  }
+
+  function redecomposeMilestone(projectId, campaignId, milestoneId, triggerBtn) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch || !milestoneId) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    authFetch(
+      '/api/projects/' + encodeURIComponent(projectId) +
+        '/campaigns/' + encodeURIComponent(campaignId) + '/decompose',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ milestoneId: milestoneId }),
+      }
+    )
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json().catch(function () { return {}; });
+      })
+      .then(function () {
+        if (window.SynapseMessages?.showToast) {
+          window.SynapseMessages.showToast('Re-decomposing milestone tasks...', 'info');
+        }
+        openCampaignDetail(projectId, campaignId);
+        refreshCampaigns();
+      })
+      .catch(function (err) {
+        if (triggerBtn) triggerBtn.disabled = false;
+        if (window.SynapseMessages?.showToast) {
+          window.SynapseMessages.showToast('Re-decompose failed: ' + err.message, 'error');
+        }
+      });
   }
 
   function approveMilestone(projectId, campaignId, milestoneId, reason) {
@@ -904,6 +1005,70 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
       .catch(function (e) {
         console.warn('[campaigns] milestone ' + action + ' failed:', e.message);
         window.alert('Could not ' + action + ' milestone: ' + e.message);
+      });
+  }
+
+  // PATCH /api/projects/:id/campaigns/:cid/milestones/:mid — external reconcile
+  // status update (pending|active|paused|completed), optional summary/commitSha/evidence.
+  function updateMilestoneStatus(projectId, campaignId, milestoneId, status, extra) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch) return;
+    const body = Object.assign({ status: status }, extra || {});
+    authFetch(
+      '/api/projects/' + encodeURIComponent(projectId) +
+        '/campaigns/' + encodeURIComponent(campaignId) +
+        '/milestones/' + encodeURIComponent(milestoneId),
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    )
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          if (!r.ok || data.error) throw new Error(data.error || 'HTTP ' + r.status);
+          return data;
+        });
+      })
+      .then(function () {
+        window.SynapseMessages?.showToast?.('Milestone status updated to ' + status, 'success');
+        refreshAfterCampaignChange(projectId, campaignId);
+      })
+      .catch(function (e) {
+        console.warn('[campaigns] milestone status update failed:', e.message);
+        window.SynapseMessages?.showToast?.('Milestone status update failed: ' + e.message, 'error');
+        refreshAfterCampaignChange(projectId, campaignId);
+      });
+  }
+
+  // POST .../milestones/:mid/boundary/hold|release — pause only this milestone's
+  // transitions; release auto-completes merged tasks and advances the next milestone.
+  function milestoneBoundaryAction(projectId, campaignId, milestoneId, action, reason) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch) return;
+    const pathAction = action === 'release' ? 'release' : 'hold';
+    const defaultReason = pathAction === 'hold'
+      ? 'Held via campaign detail'
+      : 'Released via campaign detail';
+    authFetch(
+      '/api/projects/' + encodeURIComponent(projectId) +
+        '/campaigns/' + encodeURIComponent(campaignId) +
+        '/milestones/' + encodeURIComponent(milestoneId) +
+        '/boundary/' + pathAction,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason || defaultReason }) }
+    )
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          if (!r.ok || data.error) throw new Error(data.error || 'HTTP ' + r.status);
+          return data;
+        });
+      })
+      .then(function () {
+        window.SynapseMessages?.showToast?.(
+          pathAction === 'hold' ? 'Milestone boundary held' : 'Milestone boundary released',
+          'success'
+        );
+        refreshAfterCampaignChange(projectId, campaignId);
+      })
+      .catch(function (e) {
+        console.warn('[campaigns] milestone boundary ' + pathAction + ' failed:', e.message);
+        window.SynapseMessages?.showToast?.('Milestone boundary ' + pathAction + ' failed: ' + e.message, 'error');
       });
   }
 
@@ -1509,6 +1674,7 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
     //   - nothing for terminal states
     // A retired campaign gets the muted retirement panel instead, carrying
     // the reason, when, the archived branch, and the way back.
+    const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
     const safeCampTitle = esc((camp && (camp.title || camp.name)) || '');
     if (status === 'retired') {
       const safeProj = esc(projectId);
@@ -1528,14 +1694,14 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
         html += '<div title="' + esc(camp.archivedBranchRef) + '" style="' + MONO_TRUNCATE_STYLE +
           ';margin-top:4px;font-size:11px;color:' + RETIRED_MUTED + '">' + esc(camp.archivedBranchRef) + '</div>';
       }
-      html += '<div class="cd-lifecycle-row" style="margin-top:10px">' +
+      if (!isViewerRole) html += '<div class="cd-lifecycle-row" style="margin-top:10px">' +
         '<button class="cd-lifecycle-btn cd-revive-btn" ' +
         'data-camp-action="revive" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" ' +
         'data-camp-title="' + safeCampTitle + '" ' +
         'title="Revive — restore the archived branch and return this campaign to paused">Revive Campaign</button>' +
         '</div>' +
         '</div>';
-    } else if (status === 'active' || status === 'paused' || isRetirableStatus(status)) {
+    } else if (!isViewerRole && (status === 'active' || status === 'paused' || isRetirableStatus(status))) {
       const safeProj = esc(projectId);
       const safeCamp = esc(camp.id);
       html += '<div class="cd-lifecycle-row">';
@@ -1573,8 +1739,10 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
         const safeMs = esc(m.id);
         html += '<div class="cd-approval-row">' +
           '<span class="cd-approval-title">' + esc(m.title || m.name || 'Untitled') + '</span>' +
-          '<button class="cd-approve-btn" data-camp-action="approve-milestone" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" data-milestone="' + safeMs + '">Approve</button>' +
-          '<button class="cd-reject-btn" data-camp-action="reject-milestone" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" data-milestone="' + safeMs + '">Reject</button>' +
+          (isViewerRole
+            ? ''
+            : '<button class="cd-approve-btn" data-camp-action="approve-milestone" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" data-milestone="' + safeMs + '">Approve</button>' +
+              '<button class="cd-reject-btn" data-camp-action="reject-milestone" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" data-milestone="' + safeMs + '">Reject</button>') +
           '</div>';
       }
       html += '</div>';
@@ -1589,7 +1757,7 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
     html += '<div class="cd-priority-buttons">';
     for (const lvl of priorityLevels) {
       const isActive = lvl === currentPriority;
-      html += '<button class="cd-priority-btn ' + esc(lvl) + (isActive ? ' active' : '') + '" data-priority="' + esc(lvl) + '">' + priorityLabels[lvl] + '</button>';
+      html += '<button class="cd-priority-btn ' + esc(lvl) + (isActive ? ' active' : '') + '" data-priority="' + esc(lvl) + '"' + (isViewerRole ? ' disabled' : '') + '>' + priorityLabels[lvl] + '</button>';
     }
     html += '</div></div>';
 
@@ -1620,46 +1788,111 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
           : mStatus === 'skipped' ? '&#x2014;'
           : mStatus === 'waiting_approval' ? '&#x23F8;'
           : mStatus === 'rejected' ? '&#x2716;' : '&#x25CB;';
-        var taskCount = Array.isArray(m.tasks) ? m.tasks.length : 0;
-        html += '<div class="cd-milestone ' + esc(mStatus) + '">' +
+        var tids = milestoneTaskIds(m);
+        var taskCount = tids.length;
+        var resolvedTasks = [];
+        var tDone = 0, tCancelled = 0, tFailed = 0, tRunnable = 0;
+        if (taskCount > 0 && taskMap) {
+          for (var tj = 0; tj < tids.length; tj++) {
+            var rt = taskMap[tids[tj]];
+            if (!rt) continue;
+            resolvedTasks.push(rt);
+            var rtSt = (rt.status || 'queued').toLowerCase();
+            if (rtSt === 'done' || rtSt === 'completed') tDone++;
+            else if (rtSt === 'cancelled') tCancelled++;
+            else if (rtSt === 'failed') tFailed++;
+            else if (rtSt === 'queued' || rtSt === 'planning' || rtSt === 'executing' || rtSt === 'reviewing' || rtSt === 'deferred' || rtSt === 'sleeping') tRunnable++;
+          }
+        }
+        var allResolvedCancelled = tids.length > 0 && resolvedTasks.length === tids.length && tCancelled === tids.length;
+        var msTasksBadge = '';
+        if (taskCount > 0) {
+          var badgeCls = allResolvedCancelled ? 'ms-tasks cancelled' : 'ms-tasks';
+          var badgeLabel = allResolvedCancelled
+            ? (tCancelled + ' cancelled')
+            : (tCancelled > 0 && resolvedTasks.length > 0
+              ? (tDone + '/' + resolvedTasks.length + ' done · ' + tCancelled + ' cancelled')
+              : (taskCount + ' task' + (taskCount !== 1 ? 's' : '')));
+          msTasksBadge = '<span class="' + badgeCls + '">' + esc(badgeLabel) + '</span>';
+        }
+        var boundaryHeld = isMilestoneBoundaryHeld(m);
+        var boundaryGate = milestoneBoundaryGate(m);
+        var boundaryTitle = boundaryHeld
+          ? ('Held' + (boundaryGate.heldBy ? ' by ' + boundaryGate.heldBy : '') +
+             (boundaryGate.reason ? ': ' + boundaryGate.reason : ''))
+          : 'Boundary gate open';
+        var isViewer = window.SynapseAuth?.userRole === 'viewer';
+        var gateRequiresApproval = mStatus === 'waiting_approval' || (m.requireApproval === true && m.approvalState !== 'approved');
+        var statusChoices = MILESTONE_RECONCILE_STATUSES.filter(function (s) {
+          return !(gateRequiresApproval && s === 'completed');
+        });
+        if (statusChoices.indexOf(mStatus) === -1) statusChoices.unshift(mStatus);
+        var canHoldBoundary = ['completed', 'failed', 'skipped'].indexOf(mStatus) === -1;
+        html += '<div class="cd-milestone ' + esc(mStatus) + (boundaryHeld ? ' boundary-held' : '') + '">' +
           '<div class="ms-header">' +
           '<span class="ms-icon ' + esc(mStatus) + '">' + iconChar + '</span>' +
           '<span class="ms-title">' + esc(m.title || m.name || 'Untitled') + '</span>' +
-          (taskCount > 0 ? '<span class="ms-tasks">' + taskCount + ' task' + (taskCount !== 1 ? 's' : '') + '</span>' : '') +
+          (boundaryHeld ? '<span class="ms-boundary-badge" title="' + esc(boundaryTitle) + '">Boundary held</span>' : '') +
+          msTasksBadge +
           '</div>' +
           '<div class="ms-priority-row">' +
           '<span class="ms-priority-label">Priority:</span>' +
           '<div class="ms-priority-buttons">' +
           priorityLevels.map(lvl => {
             const isActive = lvl === (m.priority || 'normal');
-            return '<button class="ms-priority-btn ' + esc(lvl) + (isActive ? ' active' : '') + '" data-ms-id="' + esc(m.id) + '" data-priority="' + esc(lvl) + '">' + priorityLabels[lvl] + '</button>';
+            return '<button class="ms-priority-btn ' + esc(lvl) + (isActive ? ' active' : '') + '" data-ms-id="' + esc(m.id) + '" data-priority="' + esc(lvl) + '"' + (isViewer ? ' disabled' : '') + '>' + priorityLabels[lvl] + '</button>';
           }).join('') +
           '</div></div>' +
+          '<div class="ms-status-row">' +
+          '<label class="ms-status-label" for="ms-status-' + esc(m.id) + '">Status:</label>' +
+          '<select class="ms-status-select" id="ms-status-' + esc(m.id) + '" data-ms-id="' + esc(m.id) + '" aria-label="Milestone status"' + (isViewer ? ' disabled' : '') + '>' +
+          statusChoices.map(function (s) {
+            return '<option value="' + esc(s) + '"' + (s === mStatus ? ' selected' : '') + '>' + esc(s) + '</option>';
+          }).join('') +
+          '</select>' +
+          '</div>' +
+          ((boundaryHeld || canHoldBoundary)
+            ? '<div class="ms-boundary-row">' +
+              '<span class="ms-boundary-label">Boundary:</span>' +
+              (boundaryHeld
+                ? '<span class="ms-boundary-state">Held</span>' +
+                  (isViewer ? '' : '<button class="ms-boundary-btn ms-boundary-release-btn" data-camp-action="release-milestone-boundary" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '" title="' + esc(boundaryTitle) + '">Release boundary</button>')
+                : '<span class="ms-boundary-state">Open</span>' +
+                  (isViewer ? '' : '<button class="ms-boundary-btn ms-boundary-hold-btn" data-camp-action="hold-milestone-boundary" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '" title="Pause only this milestone\'s transitions while sibling work continues">Hold boundary</button>')) +
+              '</div>'
+            : '') +
           (mStatus === 'waiting_approval'
             ? '<div class="ms-approval-row">' +
                 '<span class="ms-approval-label">Action required</span>' +
-                '<button class="ms-approve-btn" data-camp-action="approve-milestone" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '">Approve</button>' +
-                '<button class="ms-reject-btn" data-camp-action="reject-milestone" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '">Reject</button>' +
+                (isViewer
+                  ? ''
+                  : '<button class="ms-approve-btn" data-camp-action="approve-milestone" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '">Approve</button>' +
+                    '<button class="ms-reject-btn" data-camp-action="reject-milestone" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '">Reject</button>') +
               '</div>'
             : '') +
           (m.doneCriteria ? '<div class="ms-criteria">' + esc(m.doneCriteria) + '</div>' : '') +
+          (mStatus === 'active' && tids.length > 0 && resolvedTasks.length === tids.length && tCancelled === tids.length
+            ? '<div class="ms-deadlock-notice">' +
+              '<span class="ms-deadlock-text">' + esc('All ' + tCancelled + ' task' + (tCancelled === 1 ? '' : 's') + ' cancelled — milestone stalled with no active work.') + '</span>' +
+              (status === 'active' && m.tasksDeclared !== true && (!window.SynapseAuth || ['admin', 'operator'].includes(window.SynapseAuth.userRole))
+                ? '<button type="button" class="cd-lifecycle-btn ms-redecompose-btn" data-camp-action="redecompose-milestone" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" data-milestone="' + esc(m.id) + '">Re-decompose</button>'
+                : '') +
+              '</div>'
+            : '') +
           (function () {
-            var tids = Array.isArray(m.tasks) ? m.tasks : [];
-            if (!tids.length || !taskMap) return '';
+            if (!resolvedTasks.length) return '';
             var items = '';
-            for (var j = 0; j < tids.length; j++) {
-              var task = taskMap[tids[j]];
-              if (!task) continue;
-              var tStatus = task.status || 'queued';
-              var isDone = tStatus === 'done' || tStatus === 'completed';
-              var isFailed = tStatus === 'failed';
-              var isExec = tStatus === 'executing';
-              var tClass = isDone ? 'done' : isFailed ? 'failed' : isExec ? 'executing' : 'pending';
-              var tIcon = isDone ? '&#x2714;' : isFailed ? '&#x2716;' : isExec ? '&#x25B6;' : '&#x25CB;';
-              items += '<div class="ms-task-item ' + tClass + '">' +
-                '<span class="ms-task-icon">' + tIcon + '</span>' +
+            for (var j = 0; j < resolvedTasks.length; j++) {
+              var task = resolvedTasks[j];
+              var pres = taskStatusPresentation(task.status);
+              var showTag = pres.cls !== 'done' && pres.cls !== 'pending';
+              items += '<button type="button" class="ms-task-item ' + esc(pres.cls) + '" ' +
+                'data-camp-action="open-task" data-project="' + esc(projectId) + '" data-task-id="' + esc(task.id) + '" ' +
+                'title="' + esc(pres.label + ': ' + (task.title || 'Untitled')) + '">' +
+                '<span class="ms-task-icon" aria-hidden="true">' + pres.icon + '</span>' +
                 '<span class="ms-task-title">' + esc(task.title || 'Untitled') + '</span>' +
-                '</div>';
+                (showTag ? '<span class="ms-task-status">' + esc(pres.label.toLowerCase()) + '</span>' : '') +
+                '</button>';
             }
             return items ? '<div class="ms-task-list">' + items + '</div>' : '';
           })() +
@@ -1764,6 +1997,7 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
       '</div>';
 
     panel.innerHTML = html;
+    window.SynapseSteering?.mountCampaign?.(projectId, camp && camp.id);
     overlay.classList.add('visible');
     // Focus lands in the overlay, is trapped inside it, and returns to the
     // card that opened it (same trap the modals use).
@@ -1792,6 +2026,16 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
           panel.querySelectorAll('.cd-priority-btn').forEach(b => b.classList.toggle('active', b.dataset.priority === newPriority));
           if (window.SynapseMessages?.showToast) window.SynapseMessages.showToast(`Campaign priority set to ${newPriority}`, 'success');
         } catch (e) { console.warn('Failed to set campaign priority:', e); }
+      });
+    });
+
+    // Wire milestone status selects (PATCH milestone status)
+    panel.querySelectorAll('.ms-status-select').forEach(sel => {
+      sel.addEventListener('change', () => {
+        const msId = sel.dataset.msId;
+        const nextStatus = sel.value;
+        if (!campId || !msId || !nextStatus) return;
+        updateMilestoneStatus(projectId, campId, msId, nextStatus);
       });
     });
 
@@ -1824,7 +2068,7 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
   function handleCampAction(e) {
     const btn = e.target.closest('[data-camp-action]');
     if (!btn) return;
-    const { campAction, project, campaign, milestone, campTitle } = btn.dataset;
+    const { campAction, project, campaign, milestone, campTitle, taskId } = btn.dataset;
     switch (campAction) {
       case 'close-detail': closeCampaignDetail(); break;
       case 'ack-recovery': ackRecovery(project, campaign); break;
@@ -1835,8 +2079,12 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
       case 'acknowledge': acknowledgeFailure(project, campaign); break;
       case 'retire': retireCampaign(project, campaign, campTitle); break;
       case 'revive': reviveCampaign(project, campaign, campTitle); break;
+      case 'open-task': if (taskId) { closeCampaignDetail(); window.SynapseTasks?.openTaskDetail?.(project, taskId); } break;
+      case 'redecompose-milestone': redecomposeMilestone(project, campaign, milestone, btn); break;
       case 'approve-milestone': approveMilestone(project, campaign, milestone); break;
       case 'reject-milestone': rejectMilestone(project, campaign, milestone); break;
+      case 'hold-milestone-boundary': milestoneBoundaryAction(project, campaign, milestone, 'hold'); break;
+      case 'release-milestone-boundary': milestoneBoundaryAction(project, campaign, milestone, 'release'); break;
       case 'submit-constraint': submitConstraint(); break;
     }
   }
@@ -1850,11 +2098,14 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
 
   function init() {
     if (!campActionListenerBound) {
-      workspace().subscribe(queueRender);
+      workspace().subscribe((evt) => { if (!evt || evt.type === 'campaigns' || evt.type === 'tasks' || evt.type === 'scope') queueRender(); });
       document.addEventListener('click', handleCampAction);
       window.addEventListener('synapse:project-changed', function (e) {
         const pid = e?.detail?.projectId;
         if (pid) backfillCheckpointsForProject(pid);
+      });
+      window.addEventListener('synapse:view-changed', function (e) {
+        if (e?.detail?.view === 'work') refreshCampaigns({ force: false });
       });
       campActionListenerBound = true;
     }
@@ -1875,6 +2126,7 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
   window.SynapseCampaigns = {
     refreshCampaigns,
     refreshCampaignList,
+    backfillCheckpointsForProject,
     openCampaignDetail,
     closeCampaignDetail,
     renderCampaigns,
@@ -1887,6 +2139,8 @@ import { isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES } from './workspac
     ackRecovery,
     approveMilestone,
     rejectMilestone,
+    updateMilestoneStatus,
+    milestoneBoundaryAction,
     submitConstraint,
     appendLiveRoutingDecision,
     campaignAction,

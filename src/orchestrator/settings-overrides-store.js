@@ -10,7 +10,7 @@
  *   { pace: { provider: maxPerWindow|null },
  *     router: { enabled, localFirst, floorWeight, cost_weight },
  *     circuitBreaker: { failureThreshold, cooldownMs, maxFailureAgeMs },
- *     tasks: { pickupSlots, stuckSubtaskTimeoutMs, maxRequeues } }
+ *     tasks: { pickupSlots, stuckSubtaskTimeoutMs, maxRequeues, planningTimeoutMs, planningThinking } }
  * Keys are stored config-shaped (e.g. cost_weight, not costWeight).
  */
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'fs';

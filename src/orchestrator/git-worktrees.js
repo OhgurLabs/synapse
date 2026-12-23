@@ -290,7 +290,7 @@ export function loadRetainedWorktreeState(projectDir) {
  */
 const SALVAGE_SECRET_PATH_RE = /(?:^|\/)(\.env(?:\.[^/]+)?|auth\.json|\.?credentials[^/]*|.*\.(?:pem|key|p12|pfx))$/i;
 
-function listDirtyWorktreePaths(worktreePath) {
+export function listDirtyWorktreePaths(worktreePath) {
   const dirty = new Set();
   for (const args of [
     ['diff', '--name-only', '-z'],
@@ -732,11 +732,21 @@ export function ensureWorktreeDirExcluded(projectDir, dirName = '.synapse-worktr
     mkdirSync(infoDir, { recursive: true });
     const excludePath = join(infoDir, 'exclude');
     const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
+    const present = new Set(existing.split('\n').map(line => line.trim()).filter(Boolean));
+    const additions = [];
     const entry = `/${dirName}/`;
     const entryNoSlash = `${dirName}/`;
-    if (!existing.split('\n').some(line => line.trim() === entry || line.trim() === entryNoSlash || line.trim() === dirName)) {
+    if (!present.has(entry) && !present.has(entryNoSlash) && !present.has(dirName)) {
+      additions.push(entry);
+    }
+    // .synapse-steering.md is operator context, not a PR diff. Ignore it
+    // here — never by editing a tracked .gitignore.
+    for (const pattern of ['.synapse-steering.md', '/.synapse-steering.md']) {
+      if (!present.has(pattern)) additions.push(pattern);
+    }
+    if (additions.length > 0) {
       const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
-      writeFileSync(excludePath, `${existing}${prefix}${entry}\n`, 'utf8');
+      writeFileSync(excludePath, `${existing}${prefix}${additions.join('\n')}\n`, 'utf8');
     }
   } catch (err) {
     log.debug('Could not update .git/info/exclude for worktrees (non-fatal)', {

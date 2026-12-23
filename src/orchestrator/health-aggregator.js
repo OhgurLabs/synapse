@@ -81,7 +81,12 @@ const HEALTH_DEBOUNCE_MS = 500;
         ? `fallback (${fbState.currentProvider}/${fbState.currentModel}, ${remainLabel})`
         : `rate_limited (${remainLabel})`;
     }
-    agentStatuses[name] = { status, model: agent.model };
+    const cookie = agentCookies?.get?.(name);
+    const currentProject = cookie?.projectId || null;
+    const currentTask = cookie?.taskId
+      ? { id: cookie.taskId, subtaskId: cookie.subtaskId || null }
+      : null;
+    agentStatuses[name] = { status, model: agent.model, currentProject, currentTask };
   }
 
   const mem = process.memoryUsage();

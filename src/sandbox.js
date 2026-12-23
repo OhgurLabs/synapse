@@ -426,13 +426,20 @@ export class ProcessSandbox {
           log.warn('Reaped stale process entry', { pid, agent: info.agent });
         }
 
-        // Max-lifetime enforcement — kill zombie processes
-        const lifetimeLimitMs = info.maxLifetimeMs || this._maxLifetimeMs;
-        if (alive && (now - info.startedAt) > lifetimeLimitMs) {
-          const runningMs = now - info.startedAt;
-          log.warn('Killing process exceeding max lifetime', {
+        // Inactivity stall + hard max-lifetime enforcement
+        const lifetimeLimitMs = Math.max(
+          info.maxLifetimeMs || this._maxLifetimeMs,
+          info.hardCeilingMs ? Number(info.hardCeilingMs) + 300000 : 0
+        );
+        const idleMs = now - (info.lastActivityAt || info.startedAt);
+        const runningMs = now - info.startedAt;
+        const hitInactivity = Boolean(info.inactivityTimeoutMs && idleMs > info.inactivityTimeoutMs);
+        const hitLifetime = runningMs > lifetimeLimitMs;
+        if (alive && (hitInactivity || hitLifetime)) {
+          const killReason = hitInactivity && !hitLifetime ? 'inactivity_timeout' : 'max_lifetime_exceeded';
+          log.warn(hitInactivity ? 'Killing stalled process exceeding inactivity timeout' : 'Killing process exceeding max lifetime', {
             pid, agent: info.agent, taskId: info.taskId,
-            runningMs, maxLifetimeMs: lifetimeLimitMs,
+            runningMs, idleMs, maxLifetimeMs: lifetimeLimitMs, inactivityTimeoutMs: info.inactivityTimeoutMs,
           });
 
           // SIGTERM → grace → SIGKILL (same pattern as killAll/agent.stop)
@@ -448,7 +455,7 @@ export class ProcessSandbox {
           if (this._onEvent) {
             this._onEvent('sandbox:process_killed', {
               pid, agent: info.agent, taskId: info.taskId,
-              reason: 'max_lifetime_exceeded', runningMs,
+              reason: killReason, runningMs, idleMs,
             });
           }
         }
@@ -647,7 +654,11 @@ export class ProcessSandbox {
       // Per-process lifetime override (ms). Verbatim one-shot dispatches run
       // uncapped-by-design; without this the reaper would kill them at the
       // global 45-min default mid-build.
-      maxLifetimeMs: meta.maxLifetimeMs || null,
+      maxLifetimeMs: meta.maxLifetimeMs || (meta.hardCeilingMs ? Number(meta.hardCeilingMs) + 300000 : null),
+      inactivityTimeoutMs: meta.inactivityTimeoutMs || null,
+      hardCeilingMs: meta.hardCeilingMs || null,
+      lastActivityAt: startedAt,
+      hadActivity: false,
       cmd,
       startedAt,
       stdout: stdoutBuf,
@@ -666,6 +677,8 @@ export class ProcessSandbox {
     if (child.stdout) {
       child.stdout.once('end', () => stdoutBuf.end());
       child.stdout.on('data', (chunk) => {
+        entry.lastActivityAt = Date.now();
+        entry.hadActivity = true;
         stdoutBuf.append(chunk);
         if (stdoutBuf.truncated) {
           log.warn('Output truncated', {
@@ -680,6 +693,8 @@ export class ProcessSandbox {
     if (child.stderr) {
       child.stderr.once('end', () => stderrBuf.end());
       child.stderr.on('data', (chunk) => {
+        entry.lastActivityAt = Date.now();
+        entry.hadActivity = true;
         stderrBuf.append(chunk);
       });
     }
@@ -778,7 +793,12 @@ export class ProcessSandbox {
       concurrent: this._processes.size,
     });
 
-    return { child, stdout: stdoutBuf, stderr: stderrBuf, promise, abort };
+    const touch = () => {
+      entry.lastActivityAt = Date.now();
+      entry.hadActivity = true;
+    };
+
+    return { child, stdout: stdoutBuf, stderr: stderrBuf, promise, abort, touch };
   }
 
   /**

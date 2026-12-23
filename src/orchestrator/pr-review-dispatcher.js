@@ -31,6 +31,7 @@ import { rosterAllowsAgent } from '../roster.js';
 import { quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import { PrStore } from '../pr-store.js';
 import { isAgentPaused as defaultIsAgentPaused } from './agents.js';
+import { SteeringStore } from './steering-store.js';
 
 const log = createLogger('pr-review-dispatcher');
 
@@ -134,7 +135,7 @@ function getSourceSha(projectDir, sourceBranch) {
  * Build the review-mode prompt. Matches buildAuditPrompt's shape:
  * persona (if available) → MODE marker → context → verdict instruction → diff.
  */
-export function buildReviewPrompt(reviewerAgent, pr, diff, projectId) {
+export function buildReviewPrompt(reviewerAgent, pr, diff, projectId, steeringBlock = '') {
   const lines = [];
   if (reviewerAgent?.persona) {
     lines.push(reviewerAgent.persona);
@@ -171,6 +172,14 @@ export function buildReviewPrompt(reviewerAgent, pr, diff, projectId) {
   lines.push('  VERDICT: COMMENT');
   lines.push('Above that line, write your review summary in 1–3 paragraphs.');
   lines.push('');
+  const steeringText = String(steeringBlock || '').trim();
+  if (steeringText) {
+    lines.push('--- STEERING (binding review criteria) ---');
+    lines.push('These operator steering directives are binding review criteria. Do not approve a diff that violates them.');
+    lines.push(steeringText);
+    lines.push('--- END STEERING ---');
+    lines.push('');
+  }
   lines.push('--- DIFF ---');
   lines.push(diff || '(diff unavailable)');
   lines.push('--- END DIFF ---');
@@ -249,6 +258,21 @@ export function selectReviewer(deps, projectId, authorId, outMeta = null) {
  * Race two promises: agent send + timeout. Mirrors execution.js's withTimeout
  * pattern. If withTimeout is provided in deps, use it; else local fallback.
  */
+function resolveReviewSteeringBlock(projectDir, projectId, pr) {
+  if (!projectDir || !projectId) return '';
+  try {
+    const taskId = Array.isArray(pr?.taskIds) && pr.taskIds.length === 1 ? pr.taskIds[0] : null;
+    return new SteeringStore(projectDir, projectId).resolveSteeringBlock({
+      projectId,
+      campaignId: pr?.campaignId || null,
+      taskId,
+    });
+  } catch (err) {
+    log.warn('Steering block unavailable for review', { projectId, error: err.message });
+    return '';
+  }
+}
+
 function withTimeoutFallback(promise, ms, agentId) {
   return Promise.race([
     promise,
@@ -376,7 +400,7 @@ export function createPrReviewDispatcher(deps) {
       }
       paceRetryCounts.delete(pr.id);
 
-    const prompt = buildReviewPrompt(reviewer, pr, diff, projectId);
+    const prompt = buildReviewPrompt(reviewer, pr, diff, projectId, resolveReviewSteeringBlock(projectDir, projectId, pr));
     log.info('Reviewer selected', { prId: pr.id, reviewerId: reviewer.id, reviewerName: reviewer.name ?? null, diffLen: diff.length });
 
     if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(reviewer)) === false) {
