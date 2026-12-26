@@ -6,7 +6,7 @@
  * a non-executing agent audits and another summarizes.
  */
 
-import { providerRouteAllowed, recordProviderTurn, RATE_LIMIT_RE, registerActiveTurn } from './agent-interaction.js';
+import { isRateLimitResponse, providerRouteAllowed, recordProviderTurn, RATE_LIMIT_RE, registerActiveTurn } from './agent-interaction.js';
 import { isAgentPaused } from './agents.js';
 import { rosterAllowsAgentAnyRole } from '../roster.js';
 import { existsSync } from 'fs';
@@ -1065,7 +1065,7 @@ export function createExecutionSystem(deps) {
           ]),
           execTimeout, `${agent.name} execution`
         );
-        if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) {
+        if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) {
           recordProviderTurn(stateManager, agent, rawResponse, dispatchRecord?.id ?? undefined);
         }
         // Normalize: descriptor-backed agents (and historical bespoke classes)
@@ -1348,7 +1348,7 @@ export function createExecutionSystem(deps) {
             auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: auditAbort.signal }),
             getAgentTimeout(auditor), `${auditAgent.name} audit`
           );
-          if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, auditAgent, rawResponse);
+          if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, auditAgent, rawResponse);
           // Same normalization as the execute-phase site above — agent.send()
           // returns a ResponseObject for descriptor-backed agents.
           const response = typeof rawResponse === 'string' ? rawResponse
@@ -1446,7 +1446,7 @@ export function createExecutionSystem(deps) {
             summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: sumAbort.signal }),
             getAgentTimeout(summarizer), `${summaryAgent.name} summary`
           );
-          if (!RATE_LIMIT_RE.test(String(rawResponse?.text ?? rawResponse))) recordProviderTurn(stateManager, summaryAgent, rawResponse);
+          if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, summaryAgent, rawResponse);
           // Same normalization as the execute/audit sites — agent.send()
           // returns a ResponseObject for descriptor-backed agents.
           const response = typeof rawResponse === 'string' ? rawResponse

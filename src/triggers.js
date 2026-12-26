@@ -9,8 +9,9 @@
 // Persistence: CAS-protected triggers.json per project (same pattern as tasks/campaigns/schedules).
 // Execution: createTriggerLoop() subscribes to EventBus events and fires matching triggers.
 
+import { AsyncLocalStorage } from 'async_hooks';
 import { randomBytes } from 'crypto';
-import { readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { createLogger } from './logger.js';
 import config from './config.js';
@@ -18,6 +19,53 @@ import config from './config.js';
 const log = createLogger('triggers');
 
 const VALID_ACTIONS = new Set(['message', 'task', 'prompt', 'workflow', 'campaign']);
+const NO_CREDENTIAL_ACTIONS = new Set(['message', 'task', 'prompt', 'campaign']);
+const CREDENTIAL_PLACEHOLDER_RE = /\{\{\s*credential\s*:[^}]*\}\}/i;
+const MAX_TRIGGER_DEPTH = 2;
+const MAX_CAS_RETRIES = 10;
+
+// Direct event -> action pairs that would immediately re-emit their own trigger event.
+const SELF_TRIGGER_PAIRS = Object.freeze({
+  'message': new Set(['message', 'prompt']),
+  'prompt': new Set(['message', 'prompt']),
+  'task:created': new Set(['task']),
+  'campaign:created': new Set(['campaign']),
+  'workflow:run_started': new Set(['workflow']),
+});
+
+const triggerDepthStore = new AsyncLocalStorage();
+
+function isSelfTriggeringPair(event, action) {
+  return Boolean(SELF_TRIGGER_PAIRS[event]?.has(action));
+}
+
+function assertNoCredentialPlaceholders(value, path = 'config') {
+  if (typeof value === 'string') {
+    if (CREDENTIAL_PLACEHOLDER_RE.test(value)) {
+      throw new Error(`Credential placeholders ({{credential:...}}) are not allowed in trigger ${path}`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertNoCredentialPlaceholders(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      assertNoCredentialPlaceholders(v, `${path}.${k}`);
+    }
+  }
+}
+
+function resolveEventDepth(eventData) {
+  const storeDepth = triggerDepthStore.getStore();
+  const alsDepth = Number.isInteger(storeDepth) && storeDepth >= 0 ? storeDepth : 0;
+  const metaRaw = eventData?._triggerDepth ?? eventData?.triggerDepth ?? eventData?.trigger?._triggerDepth ?? eventData?.trigger?.triggerDepth;
+  const metaDepth = Number.isInteger(metaRaw) && metaRaw >= 0 ? metaRaw : 0;
+  return Math.max(alsDepth, metaDepth);
+}
 
 // All events the trigger system can listen for.
 // Names normalized to colon notation (namespace:action) for v1 beta.
@@ -73,19 +121,44 @@ export class TriggerManager {
   }
 
   _save(projectId, data) {
-    mkdirSync(dirname(this._path(projectId)), { recursive: true });
-    writeFileSync(this._path(projectId), JSON.stringify(data, null, 2));
+    const targetPath = this._path(projectId);
+    mkdirSync(dirname(targetPath), { recursive: true });
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+      renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try { unlinkSync(tmpPath); } catch { /* ignore cleanup errors */ }
+      throw err;
+    }
   }
 
   _withCAS(projectId, fn) {
     this._stateManager.assertProjectCommittedWritable?.(projectId);
-    const data = this._load(projectId);
-    const result = fn(data);
-    if (result !== false) {
-      data.version++;
+    for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+      const data = this._load(projectId);
+      const expectedVersion = Number.isInteger(data.version) ? data.version : 0;
+      const result = fn(data);
+      if (result === false) return false;
+
+      // Re-read version on disk before committing so concurrent writes retry instead of overwriting.
+      const current = this._load(projectId);
+      const actualVersion = Number.isInteger(current.version) ? current.version : 0;
+      if (actualVersion !== expectedVersion) {
+        log.warn('CAS conflict on triggers.json, retrying', {
+          projectId,
+          attempt: attempt + 1,
+          expected: expectedVersion,
+          actual: actualVersion,
+        });
+        continue;
+      }
+
+      data.version = expectedVersion + 1;
       this._save(projectId, data);
+      return result;
     }
-    return result;
+    throw new Error(`Trigger CAS conflict after ${MAX_CAS_RETRIES} retries for project ${projectId}`);
   }
 
   createTrigger(projectId, opts) {
@@ -100,6 +173,9 @@ export class TriggerManager {
     if (!actionConfig || typeof actionConfig !== 'object') {
       throw new Error('config object required');
     }
+    if (isSelfTriggeringPair(event, action)) {
+      throw new Error(`Self-triggering event/action pair is not allowed: ${event} -> ${action}`);
+    }
 
     // Validate action-specific config
     if (action === 'message' && !actionConfig.content) {
@@ -113,6 +189,15 @@ export class TriggerManager {
     }
     if (action === 'campaign' && !actionConfig.title) {
       throw new Error('campaign action requires config.title');
+    }
+    if (NO_CREDENTIAL_ACTIONS.has(action)) {
+      assertNoCredentialPlaceholders(actionConfig, 'config');
+    }
+    if (description !== undefined && description !== null) {
+      assertNoCredentialPlaceholders(description, 'description');
+    }
+    if (channel !== undefined && channel !== null) {
+      assertNoCredentialPlaceholders(channel, 'channel');
     }
 
     const trigger = {
@@ -196,25 +281,68 @@ export class TriggerManager {
  * @param {Function} deps.queueTurn
  * @param {Function} deps.handleUserMessage
  * @param {Object} deps.events - EventBus instance
+ * @param {Object} [deps.drainController] - Optional drain controller with isDraining()
  * @returns {{ start: Function, stop: Function }}
  */
 export function createTriggerLoop(deps) {
-  const { triggerManager, stateManager, addMessage, broadcastToChannel, taskManager, queueTurn, handleUserMessage, events, credentialVault } = deps;
+  const {
+    triggerManager,
+    stateManager,
+    addMessage,
+    broadcastToChannel,
+    taskManager,
+    queueTurn,
+    handleUserMessage,
+    events,
+    drainController,
+  } = deps;
 
   const handlers = new Map(); // eventName → handler function
   let lastTickAt = Date.now();
   let heartbeatInterval = null;
   const CHECK_INTERVAL_MS = config.triggers?.checkIntervalMs || 60000;
 
-  // Resolve both {{key}} template vars and {{credential:name}} secrets
-  function resolveAll(projectId, template, data) {
-    let result = interpolate(template, data);
-    if (credentialVault) result = credentialVault.interpolate(projectId, result);
-    return result;
+  // Resolve only event {{key}} template vars. Credential placeholders are forbidden (A08).
+  function resolveTemplate(template, data) {
+    if (typeof template === 'string') {
+      assertNoCredentialPlaceholders(template, 'template');
+    }
+    return interpolate(template, data);
   }
 
   async function fireTrigger(trigger, projectId, eventData) {
+    if (drainController?.isDraining?.()) {
+      log.info('Drain mode: skipping trigger fire', {
+        projectId,
+        triggerId: trigger.id,
+        event: trigger.event,
+        action: trigger.action,
+      });
+      return;
+    }
     if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) return;
+    if (isSelfTriggeringPair(trigger.event, trigger.action)) {
+      log.warn('Blocked self-triggering event/action pair', {
+        projectId,
+        triggerId: trigger.id,
+        event: trigger.event,
+        action: trigger.action,
+      });
+      return;
+    }
+    const depth = resolveEventDepth(eventData);
+    if (depth > MAX_TRIGGER_DEPTH) {
+      log.warn('Blocked recursive trigger exceeding max depth', {
+        projectId,
+        triggerId: trigger.id,
+        event: trigger.event,
+        action: trigger.action,
+        depth,
+        maxDepth: MAX_TRIGGER_DEPTH,
+      });
+      return;
+    }
+
     lastTickAt = Date.now();
     const { action, config: cfg, channel } = trigger;
 
@@ -224,72 +352,92 @@ export function createTriggerLoop(deps) {
         return; // condition not met — skip
       }
 
-      switch (action) {
-        case 'message': {
-          // Interpolate event data into message content
-          const content = resolveAll(projectId, cfg.content, eventData);
-          addMessage(projectId, channel, 'System', content, 'system');
-          broadcastToChannel(projectId, channel, {
-            type: 'message', speaker: 'System', content, messageType: 'system',
-          });
-          break;
-        }
-
-        case 'task': {
-          taskManager.createTask(projectId, {
-            title: resolveAll(projectId, cfg.title, eventData),
-            description: cfg.description ? resolveAll(projectId, cfg.description, eventData) : undefined,
-            doneCriteria: cfg.doneCriteria || undefined,
-            channel,
-          });
-          break;
-        }
-
-        case 'prompt': {
-          // Queue a turn as if a user sent a message — triggers the full agent loop
-          const content = resolveAll(projectId, cfg.content, eventData);
-          queueTurn(projectId, channel, () =>
-            handleUserMessage(content, projectId, channel, { intent: 'autonomous' }, cfg.speaker || 'Trigger')
-          );
-          break;
-        }
-
-        case 'workflow': {
-          // Start a workflow run — requires workflowManager in deps
-          const { workflowManager } = deps;
-          if (workflowManager && cfg.workflowId) {
-            const run = workflowManager.startRun(projectId, cfg.workflowId, {
-              type: 'trigger', triggerId: trigger.id, event: trigger.event,
-            });
-            addMessage(projectId, channel, 'System',
-              `[Trigger] Started workflow run: ${run.id}`, 'system');
-          } else {
-            log.warn('Workflow trigger missing workflowManager or workflowId', { triggerId: trigger.id });
-          }
-          break;
-        }
-
-        case 'campaign': {
-          const { campaignManager } = deps;
-          if (campaignManager) {
-            const title = resolveAll(projectId, cfg.title, eventData);
-            const campaign = campaignManager.createCampaign(projectId, {
-              title,
-              description: cfg.description ? resolveAll(projectId, cfg.description, eventData) : title,
-              doneCriteria: cfg.doneCriteria || undefined,
-              priority: cfg.priority || 'medium',
-            });
-            addMessage(projectId, channel, 'System',
-              `[Trigger] Created campaign: **${campaign.title}**`, 'system');
-          } else {
-            log.warn('Campaign trigger missing campaignManager', { triggerId: trigger.id });
-          }
-          break;
-        }
+      if (NO_CREDENTIAL_ACTIONS.has(action)) {
+        assertNoCredentialPlaceholders(cfg, 'config');
       }
 
+      const nextDepth = depth + 1;
+      const depthMeta = { _triggerDepth: nextDepth, triggerDepth: nextDepth };
+
+      await triggerDepthStore.run(nextDepth, async () => {
+        switch (action) {
+          case 'message': {
+            // Interpolate event data into message content (no credential vault access)
+            const content = resolveTemplate(cfg.content, eventData);
+            addMessage(projectId, channel, 'System', content, 'system', depthMeta);
+            broadcastToChannel(projectId, channel, {
+              type: 'message', speaker: 'System', content, messageType: 'system',
+            });
+            break;
+          }
+
+          case 'task': {
+            taskManager.createTask(projectId, {
+              title: resolveTemplate(cfg.title, eventData),
+              description: cfg.description ? resolveTemplate(cfg.description, eventData) : undefined,
+              doneCriteria: cfg.doneCriteria || undefined,
+              channel,
+            });
+            break;
+          }
+
+          case 'prompt': {
+            // Queue a turn as if a user sent a message — triggers the full agent loop
+            const content = resolveTemplate(cfg.content, eventData);
+            queueTurn(projectId, channel, () =>
+              triggerDepthStore.run(nextDepth, () =>
+                handleUserMessage(
+                  content,
+                  projectId,
+                  channel,
+                  { intent: 'autonomous', ...depthMeta },
+                  cfg.speaker || 'Trigger'
+                )
+              )
+            );
+            break;
+          }
+
+          case 'workflow': {
+            // Start a workflow run — requires workflowManager in deps
+            const { workflowManager } = deps;
+            if (workflowManager && cfg.workflowId) {
+              const run = workflowManager.startRun(projectId, cfg.workflowId, {
+                type: 'trigger',
+                triggerId: trigger.id,
+                event: trigger.event,
+                ...depthMeta,
+              });
+              addMessage(projectId, channel, 'System',
+                `[Trigger] Started workflow run: ${run.id}`, 'system', depthMeta);
+            } else {
+              log.warn('Workflow trigger missing workflowManager or workflowId', { triggerId: trigger.id });
+            }
+            break;
+          }
+
+          case 'campaign': {
+            const { campaignManager } = deps;
+            if (campaignManager) {
+              const title = resolveTemplate(cfg.title, eventData);
+              const campaign = campaignManager.createCampaign(projectId, {
+                title,
+                description: cfg.description ? resolveTemplate(cfg.description, eventData) : title,
+                doneCriteria: cfg.doneCriteria || undefined,
+                priority: cfg.priority || 'medium',
+              });
+              addMessage(projectId, channel, 'System',
+                `[Trigger] Created campaign: **${campaign.title}**`, 'system', depthMeta);
+            } else {
+              log.warn('Campaign trigger missing campaignManager', { triggerId: trigger.id });
+            }
+            break;
+          }
+        }
+      });
+
       triggerManager.recordFire(projectId, trigger.id);
-      log.info('Trigger fired', { projectId, triggerId: trigger.id, event: trigger.event, action });
+      log.info('Trigger fired', { projectId, triggerId: trigger.id, event: trigger.event, action, depth });
     } catch (err) {
       log.error('Trigger fire failed', { projectId, triggerId: trigger.id, error: err.message });
     }
@@ -299,6 +447,10 @@ export function createTriggerLoop(deps) {
     lastTickAt = Date.now();
     const projectId = eventData?.projectId || eventData?.project || null;
     if (!projectId) return;
+    if (drainController?.isDraining?.()) {
+      log.info('Drain mode: skipping trigger event', { projectId, eventName });
+      return;
+    }
 
     // Get active triggers for this event in this project
     const triggers = triggerManager.getActiveTriggers(projectId, eventName);
@@ -447,4 +599,4 @@ export function parseTriggerCommand(text) {
 }
 
 // Re-export for tests
-export { evaluateCondition, interpolate };
+export { evaluateCondition, interpolate, isSelfTriggeringPair, assertNoCredentialPlaceholders, MAX_TRIGGER_DEPTH };

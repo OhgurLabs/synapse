@@ -1,4 +1,5 @@
 import { createLogger } from '../logger.js';
+import { rosterAllowsAgent } from '../roster.js';
 
 const log = createLogger('cross-provider-review');
 
@@ -17,12 +18,20 @@ export function selectCrossProviderReviewer(agentMap, availableAgentIds, firstRe
   isAgentCoolingDown = null,
   circuitBreaker = null,
   busyAgents = null,
+  projectRoster = null,
+  isPaceAllowed = null,
+  isProjectAdmittedForAutonomousWork = null,
+  projectId = null,
+  quotaKeyForAgent = null,
+  nowMs = Date.now(),
 } = {}) {
-  const firstProvider = agentMap[firstReviewerId]?.provider;
+  const normalizeProvider = (value) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const firstProvider = normalizeProvider(agentMap[firstReviewerId]?.provider);
   const firstModel = agentMap[firstReviewerId]?.model;
   const contributorIds = new Set(contributors);
   const contributorProviders = new Set(
-    [...contributorIds].map(id => agentMap[id]?.provider).filter(Boolean)
+    [...contributorIds].map(id => normalizeProvider(agentMap[id]?.provider)).filter(Boolean)
   );
 
   // The audit subtask is created with role:'reviewer' and pinned to whichever
@@ -34,6 +43,24 @@ export function selectCrossProviderReviewer(agentMap, availableAgentIds, firstRe
   // no eligible reviewer remains; the caller already logs and skips.
   const canReview = (a) => a.role === 'reviewer' || a.role === 'architect';
 
+  const passesPace = (a) => {
+    if (typeof isPaceAllowed !== 'function') return true;
+    try {
+      const res = isPaceAllowed(a.provider, a.model || null, { agent: a });
+      if (typeof res === 'boolean') return res;
+      if (res && typeof res === 'object') return res.allowed !== false;
+      return true;
+    } catch {
+      return true;
+    }
+  };
+
+  const passesAdmission = (a) => {
+    if (typeof isProjectAdmittedForAutonomousWork !== 'function') return true;
+    const quotaKey = typeof quotaKeyForAgent === 'function' ? quotaKeyForAgent(a) : undefined;
+    return isProjectAdmittedForAutonomousWork(projectId, nowMs, quotaKey) !== false;
+  };
+
   const isEligible = ([id, a]) =>
     !!a &&
     (!a._status || a._status === 'active') &&
@@ -41,6 +68,9 @@ export function selectCrossProviderReviewer(agentMap, availableAgentIds, firstRe
     canReview(a) &&
     id !== firstReviewerId &&
     !contributorIds.has(id) &&
+    (!projectRoster || rosterAllowsAgent(projectRoster, id, a, 'reviewer')) &&
+    passesAdmission(a) &&
+    passesPace(a) &&
     (!busyAgents || !busyAgents.has(id)) &&
     (!isAgentCoolingDown || !isAgentCoolingDown(id)) &&
     (!circuitBreaker || circuitBreaker.canRequest(id));
@@ -49,8 +79,10 @@ export function selectCrossProviderReviewer(agentMap, availableAgentIds, firstRe
     .filter(([id]) => availableAgentIds.includes(id))
     .filter(isEligible)
     .sort(([, a], [, b]) => {
-      const aDiffProvider = a.provider !== firstProvider ? 1 : 0;
-      const bDiffProvider = b.provider !== firstProvider ? 1 : 0;
+      const aProvider = normalizeProvider(a.provider);
+      const bProvider = normalizeProvider(b.provider);
+      const aDiffProvider = aProvider && aProvider !== firstProvider ? 1 : 0;
+      const bDiffProvider = bProvider && bProvider !== firstProvider ? 1 : 0;
       if (bDiffProvider !== aDiffProvider) return bDiffProvider - aDiffProvider;
 
       const aReviewer = a.role === 'reviewer' ? 1 : 0;

@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Synapse</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <link rel="stylesheet" href="./css/theme.css">
   <link rel="stylesheet" href="./css/layout.css">
   <link rel="stylesheet" href="./css/sidebar.css">
@@ -116,6 +117,7 @@
     </div>
     <div class="project-header-actions">
       <span id="project-header-allocation" class="project-allocation-chip" hidden></span>
+      <button type="button" id="btn-preview" class="btn-icon-header" data-preview-toggle hidden aria-label="Toggle preview pane" aria-controls="project-viewer-pane" aria-expanded="false" aria-pressed="false">Preview</button>
       <button type="button" id="btn-project-menu" class="btn-icon-header" aria-label="Project actions">Project <span aria-hidden="true">▾</span></button>
       <div id="project-menu" class="header-menu project-menu" role="group" aria-label="Project actions" hidden>
         <div id="project-controls" class="project-controls"></div>
@@ -146,10 +148,12 @@
     <aside id="project-viewer-pane" class="project-viewer-pane" role="region" aria-label="Project preview" hidden></aside>
   </div>
   <!-- Work: campaigns and tasks at full height, both scoped by the same project and campaign. -->
+  <div id="work-viewer-split" class="work-viewer-split">
   <section id="work-view" class="work-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-work">
     <div class="work-toolbar">
       <h2>Work</h2>
       <label class="work-project">Project <select id="work-project-filter"><option value="">All projects</option></select></label>
+      <button type="button" id="work-preview" class="work-chip" data-preview-toggle hidden aria-label="Preview project" aria-controls="project-viewer-pane" aria-pressed="false">Preview</button>
       <button type="button" id="work-attention-toggle" class="work-chip" aria-pressed="false">Needs decision <span id="work-attention-count" class="work-count"></span></button>
       <button type="button" id="work-clear-failed" class="work-chip work-clear-failed" title="Dismiss every failed task and failed campaign shown here" hidden>Clear failed <span id="work-clear-failed-count" class="work-count"></span></button>
       <div class="work-segmented" role="tablist" aria-label="Work list">
@@ -178,6 +182,7 @@
       </div>
     </div>
   </section>
+  </div>
   <section id="loops-view" class="loops-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-loops" aria-label="Loops"></section>
   <section id="prs-view" class="prs-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-prs" aria-label="Pull Requests"></section>
   <section id="fleet-view" class="fleet-view" style="display:none" role="tabpanel" aria-labelledby="nav-tab-fleet" aria-label="Fleet Context"></section>
@@ -592,8 +597,8 @@
           <h3 class="agent-settings-section-title">Timeouts & Limits</h3>
           <div class="agent-settings-field">
             <label for="agent-field-timeout">Timeout (milliseconds)</label>
-            <input type="number" id="agent-field-timeout" min="1000" step="1000" placeholder="30000">
-            <span class="field-hint">Maximum time allowed for agent execution</span>
+            <input type="number" id="agent-field-timeout" min="1000" step="1000" placeholder="Default (inherit)">
+            <span class="field-hint">Maximum time allowed for agent execution. Leave blank to inherit the default.</span>
             <div class="field-error" id="error-timeout"></div>
           </div>
           <div class="agent-settings-field">
@@ -697,6 +702,7 @@
             <button type="button" class="settings-tab" data-tab="pacing" data-keywords="pacing rate limit budget tokens per minute bucket">Pacing</button>
             <button type="button" class="settings-tab" data-tab="circuitbreaker" data-keywords="breaker circuit threshold cooldown trip">Circuit Breaker</button>
             <button type="button" class="settings-tab" data-tab="escalation" data-keywords="escalation tier L1 L2 L3 consult">Escalation</button>
+            <button type="button" class="settings-tab" data-tab="selfheal" data-keywords="self-heal selfheal heal remediation bug auto-merge tier cooldown budget pause">Self-Heal</button>
           </div>
           <div class="settings-nav-group">
             <h3>Connections &amp; security</h3>
@@ -722,6 +728,7 @@
         <div id="settings-panel-circuitbreaker" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-tasks" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-escalation" class="settings-tab-panel" style="display:none"></div>
+        <div id="settings-panel-selfheal" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-timezone" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-apikeys" class="settings-tab-panel" style="display:none"></div>
         <div id="settings-panel-access" class="settings-tab-panel" style="display:none"></div>

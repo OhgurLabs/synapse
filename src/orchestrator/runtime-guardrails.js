@@ -60,13 +60,14 @@ const PROJECT_RUNTIME_DIR_PREFIXES = Object.freeze([
   'checkpoints/',
 ]);
 
-function runGit(cwd, args, timeoutMs = 5000) {
-  return execFileSync('git', args, {
+function runGit(cwd, args, timeoutMs = 5000, { preserveLeadingSpace = false } = {}) {
+  const output = execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: timeoutMs,
-  }).trim();
+  });
+  return preserveLeadingSpace ? output.trimEnd() : output.trim();
 }
 
 function parsePorcelainLine(line) {
@@ -140,7 +141,8 @@ export function collectRuntimeDriftState({ projectDir = process.cwd(), timeoutMs
 
   let porcelain = '';
   try {
-    porcelain = runGit(cwd, ['status', '--porcelain'], timeoutMs);
+    // Preserve leading space on the first porcelain v1 status column (e.g. " M path").
+    porcelain = runGit(cwd, ['status', '--porcelain'], timeoutMs, { preserveLeadingSpace: true });
   } catch {
     porcelain = '';
   }

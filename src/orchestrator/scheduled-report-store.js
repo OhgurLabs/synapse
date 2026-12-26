@@ -1,10 +1,12 @@
 import { randomUUID } from 'crypto';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
-import Database from '../persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { createLogger } from '../logger.js';
+import { parseCron, nextCronFire } from '../scheduler.js';
 
 const log = createLogger('scheduled-report-store');
+const MAX_DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 function toIsoTimestamp(value) {
   if (!value) return new Date().toISOString();
@@ -43,7 +45,7 @@ export class ScheduledReportStore {
     this._ensureReportsDir();
     this.db = new Database(this.dbPath);
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
+    applyStandardPragmas(this.db);
     this._initTables();
     this._prepareStatements();
   }
@@ -330,74 +332,63 @@ export class ScheduledReportStore {
   }
 
   /**
-   * Calculate next run time from cron expression
+   * Calculate next run time from cron expression using src/scheduler.js.
    * @private
    */
   _calculateNextRun(cronExpression, fromIso) {
+    if (typeof cronExpression !== 'string' || !cronExpression.trim()) {
+      throw new Error(`Invalid cron expression: ${cronExpression}`);
+    }
+
     const from = new Date(fromIso);
-    const [minute, hour, dayOfMonth, month, dayOfWeek] = cronExpression.split(' ').slice(0, 5);
+    if (Number.isNaN(from.getTime())) {
+      throw new Error(`Invalid reference timestamp for cron schedule: ${fromIso}`);
+    }
 
-    let next = new Date(from);
-    next.setMilliseconds(0);
-    next.setMicroseconds ? next.setMicroseconds(0) : null;
+    const fields = cronExpression.trim().split(/\s+/);
+    if (fields.length !== 5) {
+      throw new Error(`Invalid cron expression: ${cronExpression}`);
+    }
 
-    // Simple cron parser for common patterns
-    // Supports: *, N, N-M, */N patterns
-    const parseCronField = (field, min, max, currentValue) => {
-      if (field === '*') return null;
-      if (field.includes('/')) {
-        const [start, step] = field.split('/').map(Number);
-        let result = currentValue;
-        while (result <= max && result < start + Math.floor((max - start) / step) * step) {
-          result += Number(step);
+    // Defensive fast-fail for non-positive/non-numeric steps before calling parseCron
+    for (const field of fields) {
+      for (const part of field.split(',')) {
+        const slashIdx = part.indexOf('/');
+        if (slashIdx !== -1) {
+          const stepStr = part.slice(slashIdx + 1);
+          if (!/^\d+$/.test(stepStr) || Number(stepStr) <= 0) {
+            throw new Error(`Invalid cron expression: ${cronExpression}`);
+          }
         }
-        return result > max ? null : result;
-      }
-      if (field.includes('-')) {
-        const [start, end] = field.split('-').map(Number);
-        return currentValue >= start && currentValue <= end ? currentValue : null;
-      }
-      const val = Number(field);
-      return val >= min && val <= max ? val : null;
-    };
-
-    // Try to find next valid time
-    const maxIterations = 366 * 24 * 60; // Max one year of minutes
-    let iterations = 0;
-
-    while (iterations < maxIterations) {
-      iterations++;
-
-      const currentMinute = next.getMinutes();
-      const currentHour = next.getHours();
-      const currentDay = next.getDate();
-      const currentMonth = next.getMonth() + 1;
-      const currentDayOfWeek = next.getDay();
-
-      // Check if current time matches all fields
-      const minuteMatch = parseCronField(minute, 0, 59, currentMinute);
-      const hourMatch = parseCronField(hour, 0, 23, currentHour);
-      const dayMatch = parseCronField(dayOfMonth, 1, 31, currentDay);
-      const monthMatch = parseCronField(month, 1, 12, currentMonth);
-      const dayOfWeekMatch = parseCronField(dayOfWeek, 0, 6, currentDayOfWeek);
-
-      if (minuteMatch !== null && hourMatch !== null && dayMatch !== null && monthMatch !== null && dayOfWeekMatch !== null) {
-        return next.toISOString();
-      }
-
-      // Advance to next minute
-      next.setMinutes(next.getMinutes() + 1);
-      if (next.getMinutes() === 0) {
-        next.setHours(next.getHours() + 1);
-      }
-      if (next.getHours() === 24) {
-        next.setHours(0);
-        next.setDate(next.getDate() + 1);
       }
     }
 
-    // Fallback: return 1 hour from now if no match found
-    return new Date(from.getTime() + 60 * 60 * 1000).toISOString();
+    const parsed = parseCron(cronExpression);
+    if (parsed === null) {
+      throw new Error(`Invalid cron expression: ${cronExpression}`);
+    }
+
+    // Defensive fast-fail for impossible calendar dates (e.g. Feb 30/31, Apr 31)
+    let hasValidDate = false;
+    for (const month of parsed.months) {
+      for (const day of parsed.doms) {
+        if (day <= MAX_DAYS_IN_MONTH[month]) {
+          hasValidDate = true;
+          break;
+        }
+      }
+      if (hasValidDate) break;
+    }
+    if (!hasValidDate) {
+      throw new Error(`Invalid cron expression: ${cronExpression}`);
+    }
+
+    const next = nextCronFire(parsed, from);
+    if (next === null) {
+      throw new Error(`No next run found for cron expression: ${cronExpression}`);
+    }
+
+    return next.toISOString();
   }
 
   /**

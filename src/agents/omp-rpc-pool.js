@@ -23,8 +23,16 @@
 
 import { spawn } from 'child_process';
 import { createHash } from 'node:crypto';
+import { rmdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { buildPrlimitSpawn, filterEnv } from '../sandbox.js';
+import {
+  buildOmpDaemonEnv,
+  extractWorktreeAttemptId,
+  prepareContainedSpawn,
+  sanitizeCgroupSegment,
+} from '../containment.js';
 import { terminateProcessGroup } from './process-abort.js';
 import { createLogger } from '../logger.js';
 import globalConfig from '../config.js';
@@ -232,6 +240,8 @@ export class OmpRpcPool {
     this.readyTimeoutMs = opts.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.sandbox = opts.sandbox ?? null;
     this._spawnImpl = opts.spawnImpl ?? spawn;
+    this._prepareContainedSpawn = opts.prepareContainedSpawn ?? prepareContainedSpawn;
+    this._hasCustomContainment = Boolean(opts.prepareContainedSpawn);
     this._now = typeof opts.now === 'function' ? opts.now : Date.now;
     this._workers = new Map(); // key → worker
     this._live = new Set(); // spawned workers whose 'close' has not fired
@@ -459,18 +469,43 @@ export class OmpRpcPool {
       // is what _cleanupOrphans() reads back from /proc/<pid>/environ.
       if (sandbox._instanceId) env[SANDBOX_OWNER_ENV] = sandbox._instanceId;
     }
+    // Stamp per-worker OMP daemon isolation env AFTER filtering so deny
+    // patterns can never strip it (<=25B path for AF_UNIX 108B limit).
+    Object.assign(env, buildOmpDaemonEnv());
 
-    const child = this._spawnImpl(shaped.cmd, shaped.args, {
-      cwd: scope.cwd || undefined,
+    const workerId = this._workerSeq + 1;
+    const workerAttemptId = `omp-rpc-${sanitizeCgroupSegment(scope.agentId)}-${workerId}`;
+    // When a mock spawnImpl is injected (at construction OR mutated onto
+    // pool._spawnImpl afterward) without a custom prepareContainedSpawn,
+    // keep cmd/args/stdio unwrapped (proc-reaper tier) so protocol-level mock
+    // assertions stay exact. Real spawns get full cgroup-v2 -> subreaper -> proc-reaper.
+    const hasCustomSpawn = this._spawnImpl !== spawn;
+    // Never pass a shared repo checkout or /tmp as worktreePath to the Tier 3
+    // cwd reaper — only isolated .synapse-worktrees/<attemptId> directories.
+    const worktreePath = scope.cwd && extractWorktreeAttemptId(scope.cwd) ? scope.cwd : null;
+    const containment = this._prepareContainedSpawn(shaped.cmd, shaped.args, {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      attemptId: workerAttemptId,
+      worktreePath,
+      ownerInstanceId: sandbox?._instanceId || null,
+      graceMs: TERMINATE_GRACE_MS,
+      ...(hasCustomSpawn && !this._hasCustomContainment ? { preferTier: 'proc-reaper' } : {}),
+    });
+
+    const child = this._spawnImpl(containment.cmd, containment.args, {
+      cwd: scope.cwd || undefined,
+      env: containment.env,
+      stdio: containment.stdio,
       detached: true,
     });
+    containment.attachChild?.(child);
 
     const worker = {
       key,
       scope,
       child,
+      containment,
       id: ++this._workerSeq,
       pid: child.pid ?? null,
       busy: false,
@@ -659,6 +694,9 @@ export class OmpRpcPool {
     if (this._live.size === 0) _poolsWithLiveWorkers.delete(this);
     if (this._workers.get(worker.key) === worker) this._workers.delete(worker.key);
     if (this._workers.size === 0) this._stopSweep();
+    if (worker.containment && typeof worker.containment.teardown === 'function' && !worker.containment.isTornDown?.()) {
+      Promise.resolve(worker.containment.teardown({ reason: 'exit', waitTimeoutMs: TERMINATE_GRACE_MS })).catch(() => {});
+    }
 
     if (worker._readyReject) {
       // Exit before the ready handshake: reject startup — the turn settles
@@ -729,8 +767,17 @@ export class OmpRpcPool {
     if (!worker) return;
     if (this._workers.get(worker.key) === worker) this._workers.delete(worker.key);
     worker.alive = false;
-    try { terminateProcessGroup(worker.child, TERMINATE_GRACE_MS); } catch { /* already gone */ }
-    try { worker.child?.kill?.('SIGTERM'); } catch { /* already gone */ }
+    const containment = worker.containment || null;
+    if (containment && typeof containment.teardown === 'function') {
+      Promise.resolve(containment.teardown({ reason, waitTimeoutMs: TERMINATE_GRACE_MS })).catch(() => {});
+    }
+    if (containment?.tier === 'subreaper') {
+      containment.closeCtlPipe?.();
+      try { terminateProcessGroup(worker.child, TERMINATE_GRACE_MS); } catch { /* already gone */ }
+    } else {
+      try { terminateProcessGroup(worker.child, TERMINATE_GRACE_MS); } catch { /* already gone */ }
+      try { worker.child?.kill?.('SIGTERM'); } catch { /* already gone */ }
+    }
     if (this._workers.size === 0) this._stopSweep();
     log.debug('Warm omp rpc worker evicted', { agent: worker.scope?.agentId, pid: worker.pid, reason });
   }
@@ -786,12 +833,80 @@ export class OmpRpcPool {
     return closed;
   }
 
-  closeAll() {
-    for (const worker of [...this._workers.values()]) {
+  /**
+   * Terminate every warm worker and poll until live workers emit 'close' or
+   * the bounded timeout expires. Eviction and map clearing run synchronously
+   * before the first await so non-awaiting callers remain safe.
+   *
+   * Returns { closed, settled, stuckPids }.
+   */
+  async closeAll(options = {}) {
+    const timeoutMs = Number.isFinite(options?.timeoutMs)
+      ? Math.max(0, options.timeoutMs)
+      : TERMINATE_GRACE_MS + 1000;
+    const pollMs = Number.isFinite(options?.pollMs) && options.pollMs > 0
+      ? options.pollMs
+      : 25;
+    const sleepFn = options?.sleep || ((ms) => new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      t.unref?.();
+    }));
+
+    const toClose = [...this._workers.values()];
+    const closed = toClose.length;
+    for (const worker of toClose) {
       this._evict(worker, 'close_all');
     }
     this._workers.clear();
     this._stopSweep();
+
+    if (this._live.size === 0) {
+      return { closed, settled: true, stuckPids: [] };
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (this._live.size > 0 && Date.now() < deadline) {
+      await sleepFn(pollMs);
+    }
+
+    if (this._live.size === 0) {
+      return { closed, settled: true, stuckPids: [] };
+    }
+
+    // Escalate surviving workers to SIGKILL.
+    const escalated = [];
+    for (const worker of [...this._live]) {
+      const pid = worker.pid;
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+        try { process.kill(-pid, 'SIGKILL'); } catch {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        }
+        try { worker.child?.kill?.('SIGKILL'); } catch { /* already gone */ }
+        escalated.push(pid);
+      } else if (worker.child?.kill && pid !== process.pid && pid !== process.ppid) {
+        try { worker.child.kill('SIGKILL'); } catch { /* already gone */ }
+        if (pid != null) escalated.push(pid);
+      }
+    }
+
+    if (escalated.length > 0 && timeoutMs > 0) {
+      await sleepFn(Math.min(pollMs, 25));
+    }
+
+    const stuckPids = [];
+    for (const worker of [...this._live]) {
+      if (Number.isInteger(worker.pid) && worker.pid > 1) {
+        stuckPids.push(worker.pid);
+      } else if (worker.pid != null) {
+        stuckPids.push(worker.pid);
+      }
+    }
+
+    return {
+      closed,
+      settled: this._live.size === 0,
+      stuckPids,
+    };
   }
 
   /**
@@ -804,7 +919,28 @@ export class OmpRpcPool {
     for (const worker of this._live) {
       const pid = worker.pid;
       worker.alive = false;
-      if (!pid) continue;
+      const containment = worker.containment || null;
+      if (containment) {
+        try { containment.closeCtlPipe?.(); } catch { /* ignore */ }
+        if (typeof containment.killSync === 'function') {
+          try { containment.killSync(); } catch { /* ignore */ }
+        }
+        const cg = containment.cgroup;
+        if (cg && cg.path) {
+          if (typeof cg.killSync === 'function') {
+            try { cg.killSync(); } catch { /* ignore */ }
+          } else if (cg.hasKill) {
+            try { writeFileSync(join(cg.path, 'cgroup.kill'), '1\n'); } catch { /* ignore */ }
+          } else if (typeof cg.readPids === 'function') {
+            for (const cpid of cg.readPids()) {
+              if (!Number.isInteger(cpid) || cpid <= 1 || cpid === process.pid || cpid === process.ppid) continue;
+              try { process.kill(cpid, 'SIGKILL'); } catch { /* already gone */ }
+            }
+          }
+          try { rmdirSync(cg.path); } catch { /* may still be draining */ }
+        }
+      }
+      if (!pid || !Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) continue;
       try { process.kill(-pid, 'SIGKILL'); } catch {
         try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
       }
@@ -834,9 +970,13 @@ export function hasActiveOmpRpcPool() {
 }
 
 /** Drop the singleton (tests / shutdown). Terminates all warm workers. */
-export function resetOmpRpcPool() {
-  if (_pool) {
-    try { _pool.closeAll(); } catch { /* best effort */ }
-  }
+export function resetOmpRpcPool(options) {
+  const pool = _pool;
   _pool = null;
+  if (!pool) return Promise.resolve({ closed: 0, settled: true, stuckPids: [] });
+  try {
+    return Promise.resolve(pool.closeAll(options));
+  } catch {
+    return Promise.resolve({ closed: 0, settled: false, stuckPids: [] });
+  }
 }

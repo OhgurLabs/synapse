@@ -3,7 +3,7 @@ import { classifyCbFailureReason } from './orchestrator/agent-interaction.js';
 // and contingency plans. CAS-protected JSON + append-only JSONL events.
 // Direct delegation model: architect decomposes, agents execute. No roundtable.
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync, copyFileSync } from 'fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync, copyFileSync, statSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
@@ -11,7 +11,15 @@ import { createLogger } from './logger.js';
 import { AUTO_APPROVAL_PRINCIPAL, HIGH_BLAST_CLASSES, LOW_BLAST_CLASSES, evaluateAutoApprovalPolicy } from './auto-approval-policy.js';
 import { detectConstraintConflict } from './constraint-conflict.js';
 import { startSpan, endSpan, addSpanEvent } from './tracing.js';
-import { createCampaignBranch, campaignBranchName, checkoutBranch as gitCheckout } from './orchestrator/git-branches.js';
+import {
+  createCampaignBranch,
+  campaignBranchName,
+  checkoutBranch as gitCheckout,
+  withRepoIntegrationLock,
+  isRepoIntegrationBusy,
+  resolveGitWorkDir,
+} from './orchestrator/git-branches.js';
+import { isSafeBranchRef } from './orchestrator/git-remotes.js';
 import { getDb, withProjectStateReader, rowToCampaign, rowToMilestone, persistCampaigns, getCampaignStateVersion } from './orchestrator/state-db.js';
 import { assertSafeProjectId } from './safe-id.js';
 import {
@@ -22,6 +30,80 @@ import { TaskManager } from './tasks.js';
 
 const log = createLogger('campaigns');
 
+function resolveCampaignGitDir(projectDir, repoConfig, op) {
+  if (!projectDir) return null;
+  try {
+    return resolveGitWorkDir(projectDir, repoConfig, op);
+  } catch (err) {
+    log.error(`Refusing to ${op}: working directory rejected`, {
+      code: err.code || 'WORKING_DIR_NOT_ALLOWED', error: err.message,
+    });
+    return null;
+  }
+}
+
+/**
+ * Serialize campaign branch creation under the per-repo integration lock.
+ * Always runs outside SQLite CAS mutators so git ops never hold retries open.
+ */
+export async function createCampaignBranchLocked(
+  projectDir,
+  campaignId,
+  repoConfig = null,
+  { createBranchFn = createCampaignBranch } = {},
+) {
+  if (!projectDir || repoConfig?.mode === 'none') return null;
+  const lockDir = resolveCampaignGitDir(projectDir, repoConfig, 'create a campaign branch');
+  if (!lockDir) return null;
+  return withRepoIntegrationLock(lockDir, () => createBranchFn(projectDir, campaignId, repoConfig));
+}
+
+/**
+ * Serialize post-terminal checkout back to the configured base branch
+ * (`repoConfig.branch || 'main'`) under the per-repo integration lock.
+ */
+export async function checkoutCampaignBaseBranchLocked(
+  projectDir,
+  repoConfig = null,
+  { checkoutFn = gitCheckout } = {},
+) {
+  if (!projectDir) return { ok: false, skipped: true, reason: 'no_project_dir', targetBranch: null };
+  if (repoConfig?.mode === 'none') return { ok: true, skipped: true, reason: 'repo_mode_none', targetBranch: null };
+  const targetBranch = isSafeBranchRef(repoConfig?.branch) ? repoConfig.branch : 'main';
+  const lockDir = resolveCampaignGitDir(projectDir, repoConfig, `checkout branch ${targetBranch}`);
+  if (!lockDir) return { ok: false, skipped: true, reason: 'working_dir_rejected', targetBranch };
+  return withRepoIntegrationLock(lockDir, async () => {
+    if (checkoutFn === gitCheckout && !existsSync(lockDir)) {
+      return { ok: false, skipped: true, reason: 'project_dir_missing', targetBranch };
+    }
+    const ok = await checkoutFn(lockDir, targetBranch);
+    return { ok: ok !== false, skipped: false, targetBranch };
+  });
+}
+
+const _deepFrozen = new WeakSet();
+
+function deepFreeze(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (_deepFrozen.has(value) || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreeze(value[i], seen);
+    }
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      deepFreeze(value[keys[i]], seen);
+    }
+  }
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  _deepFrozen.add(value);
+  return value;
+}
+
 // Active campaign spans — kept in memory for adding events and ending on completion/failure
 // If the server restarts, these are lost, but the persisted spanContext allows child spans to link back
 const activeCampaignSpans = new Map(); // campaignId -> span object
@@ -29,6 +111,18 @@ const activeMilestoneSpans = new Map(); // milestoneId -> span object
 
 const MAX_CAS_RETRIES = 3;
 const SCHEMA_VERSION = '1';
+
+const MIN_PARALLEL_MILESTONES = 1;
+const MAX_PARALLEL_MILESTONES = 5;
+const DEFAULT_PARALLEL_MILESTONES = 2;
+
+function normalizeMaxParallelMilestones(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n)) return null;
+  return Math.min(MAX_PARALLEL_MILESTONES, Math.max(MIN_PARALLEL_MILESTONES, n));
+}
 
 // Anchor id of the independent Tier-1 review proof: required by every policy approval.
 export const INDEPENDENT_REVIEW_ANCHOR = 'independent-review';
@@ -90,6 +184,15 @@ function boundaryReleaseError(err) {
     code: err?.code ?? null,
     message: err?.message ?? String(err),
   };
+}
+
+/**
+ * Resolve the authoritative owner project for a campaign.
+ * Prefers explicit primaryProjectId, falling back to projectIds[0] for legacy
+ * campaigns without primaryProjectId, and finally fallbackProjectId.
+ */
+export function resolvePrimaryProjectId(campaign, fallbackProjectId = null) {
+  return campaign?.primaryProjectId || campaign?.projectIds?.[0] || fallbackProjectId;
 }
 
 /** Transitive upstream dependencies and their linked tasks for a gate, sorted canonically. */
@@ -439,8 +542,11 @@ export function validateQuestionSchema(questions) {
   questions.forEach((q, idx) => {
     const result = validateSocraticQuestion(q);
     if (!result.valid) {
-      if (result.errors && result.errors.length) {
-        result.errors.forEach(d => allErrors.push(`Question ${idx + 1}: ${d}`));
+      const fieldErrors = (Array.isArray(result.errors) && result.errors.length > 0)
+        ? result.errors
+        : (Array.isArray(result.details) && result.details.length > 0 ? result.details : null);
+      if (fieldErrors) {
+        fieldErrors.forEach(d => allErrors.push(`Question ${idx + 1}: ${d}`));
       } else if (result.error) {
         allErrors.push(`Question ${idx + 1}: ${result.error}`);
       }
@@ -751,8 +857,89 @@ export class CampaignManager {
     this._onEvent = null;
     this._afterSave = null;
     this._config = null;
+    this._loadCache = new Map();
+    this._pendingGitOps = new Set();
+    this._createCampaignBranchFn = createCampaignBranch;
+    this._gitCheckoutFn = gitCheckout;
     // Single-use consumption of exact-call consents (see ./exact-call-consent.js).
     this._exactCallConsumeStore = createMemoryConsumeStore();
+  }
+
+  _trackGitOp(promise) {
+    this._pendingGitOps.add(promise);
+    promise.finally(() => this._pendingGitOps.delete(promise));
+    return promise;
+  }
+
+  async awaitPendingGitOps() {
+    while (this._pendingGitOps.size > 0) {
+      await Promise.allSettled([...this._pendingGitOps]);
+    }
+  }
+
+  _scheduleCampaignBranchCreation(projectId, campaignId, projectDir, repoConfig) {
+    const createBranchFn = this._createCampaignBranchFn || createCampaignBranch;
+    const task = createCampaignBranchLocked(projectDir, campaignId, repoConfig, {
+      createBranchFn: (pDir, cId, rCfg) => {
+        const latest = this.getCampaign(projectId, cId);
+        if (!latest || latest.branch || ['completed', 'failed', 'retired'].includes(latest.status)) {
+          return latest?.branch || null;
+        }
+        return createBranchFn(pDir, cId, rCfg);
+      },
+    }).then((branchName) => {
+      if (!branchName) {
+        if (repoConfig?.mode !== 'none') {
+          const latest = this.getCampaign(projectId, campaignId);
+          if (latest && !latest.branch && !['completed', 'failed', 'retired'].includes(latest.status)) {
+            log.error('Failed to create campaign branch under lock — execution will be blocked', { campaignId });
+          }
+        }
+        return null;
+      }
+      const projectIds = this._allProjectIds(projectId, campaignId);
+      const now = new Date().toISOString();
+      for (const targetProjectId of projectIds) {
+        this._saveWithRetry(targetProjectId, (d) => {
+          const c = d.campaigns.find(item => item.id === campaignId);
+          if (!c || c.branch || ['completed', 'failed', 'retired'].includes(c.status)) return d;
+          c.branch = branchName;
+          c.updatedAt = now;
+          return d;
+        });
+      }
+      log.info('Campaign branch created under lock', { campaignId, branch: branchName });
+      return branchName;
+    }).catch((err) => {
+      log.warn('Deferred campaign branch creation failed', { campaignId, error: err.message });
+      return null;
+    });
+    return this._trackGitOp(task);
+  }
+
+  _scheduleBaseBranchCheckout(projectId, campaignId, projectDir, repoConfig, fromBranch, status) {
+    const checkoutFn = this._gitCheckoutFn || gitCheckout;
+    const task = checkoutCampaignBaseBranchLocked(projectDir, repoConfig, { checkoutFn })
+      .then((res) => {
+        if (res.skipped) return res;
+        if (res.ok) {
+          log.info(`Switched back to ${res.targetBranch} after campaign ${status}`, {
+            campaignId, fromBranch, toBranch: res.targetBranch, status,
+          });
+        } else {
+          log.warn(`Failed to switch back to ${res.targetBranch}`, {
+            campaignId, fromBranch, toBranch: res.targetBranch, status,
+          });
+        }
+        return res;
+      })
+      .catch((err) => {
+        log.warn('Failed to switch back to configured base branch', {
+          campaignId, fromBranch, status, error: err.message,
+        });
+        return { ok: false, skipped: false, error: err.message };
+      });
+    return this._trackGitOp(task);
   }
 
   setExactCallConsumeStore(store) { this._exactCallConsumeStore = store; }
@@ -780,31 +967,87 @@ export class CampaignManager {
 
   // --- Persistence (CAS-protected, mirrors tasks.js) ---
 
-  load(projectId, { readOnly = false } = {}) {
+  _dbMtimeKey(projectDir) {
+    const dbPath = join(projectDir, 'state.sqlite');
+    const walPath = `${dbPath}-wal`;
+    let dbKey = 'missing';
+    let walKey = 'missing';
+    try {
+      const s = statSync(dbPath);
+      dbKey = `${s.ino}:${s.size}:${s.mtimeMs}`;
+    } catch { /* missing */ }
+    try {
+      const ws = statSync(walPath);
+      walKey = `${ws.ino}:${ws.size}:${ws.mtimeMs}`;
+    } catch { /* missing */ }
+    return `${dbKey}|${walKey}`;
+  }
+
+  _invalidateLoadCache(projectId) {
+    if (projectId) this._loadCache.delete(projectId);
+    else this._loadCache.clear();
+  }
+
+  /**
+   * Zero-clone read path for strictly read-only callers. Returns the cached
+   * snapshot directly without structuredClone(). Callers MUST NOT mutate the
+   * returned object, its campaigns array, or any nested campaign/milestone fields.
+   */
+  _loadReadOnly(projectId) {
+    return this.load(projectId, { clone: false });
+  }
+
+  load(projectId, { readOnly = false, clone = true, touch = true } = {}) {
     try {
       const projectDir = join(this.stateManager.projectsDir, projectId);
       const read = db => {
-        if (!db) return { schemaVersion: SCHEMA_VERSION, version: 0, campaigns: [] };
+        if (!db) {
+          this._loadCache.delete(projectId);
+          return { schemaVersion: SCHEMA_VERSION, version: 0, campaigns: [] };
+        }
         // Real version, not a hardcoded 0 — a constant version makes every CAS
         // vacuous (the exact defect adb5fb2e fixed for tasks). The empty-list
         // branch needs the real version too, or CAS can never work on a
         // project whose campaigns were all deleted.
         const version = getCampaignStateVersion(db, projectId);
-        const campaignRows = db.prepare('SELECT * FROM campaigns WHERE project_id = ?').all(projectId);
-        if (campaignRows.length === 0) {
-          return { schemaVersion: SCHEMA_VERSION, version, campaigns: [] };
+        const mtimeKey = this._dbMtimeKey(projectDir);
+        const cached = this._loadCache.get(projectId);
+        if (cached && cached.version === version && cached.mtimeKey === mtimeKey) {
+          return clone ? structuredClone(cached.snapshot) : cached.snapshot;
         }
-        const campaigns = campaignRows.map(row => {
-          const campaign = rowToCampaign(row);
-          const milestoneRows = db.prepare('SELECT * FROM milestones WHERE campaign_id = ?').all(campaign.id);
-          campaign.milestones = milestoneRows.map(rowToMilestone);
-          return campaign;
-        });
-        return { schemaVersion: SCHEMA_VERSION, version, campaigns };
+        const campaignRows = db.prepare('SELECT * FROM campaigns WHERE project_id = ?').all(projectId);
+        let campaigns = [];
+        if (campaignRows.length > 0) {
+          const milestoneRows = db.prepare('SELECT * FROM milestones WHERE project_id = ?').all(projectId);
+          const milestonesByCampaign = new Map();
+          for (const mrow of milestoneRows) {
+            let list = milestonesByCampaign.get(mrow.campaign_id);
+            if (!list) {
+              list = [];
+              milestonesByCampaign.set(mrow.campaign_id, list);
+            }
+            list.push(rowToMilestone(mrow));
+          }
+          campaigns = campaignRows.map(row => {
+            const campaign = rowToCampaign(row);
+            campaign.milestones = milestonesByCampaign.get(campaign.id) || [];
+            return campaign;
+          });
+        }
+        const snapshot = { schemaVersion: SCHEMA_VERSION, version, campaigns };
+        if (!readOnly) {
+          const byId = new Map();
+          for (let i = 0; i < campaigns.length; i++) {
+            byId.set(campaigns[i].id, campaigns[i]);
+          }
+          this._loadCache.set(projectId, { version, mtimeKey, snapshot, byId });
+        }
+        return clone ? structuredClone(snapshot) : snapshot;
       };
-      return readOnly ? withProjectStateReader(projectDir, read) : read(getDb(projectDir));
+      return readOnly ? withProjectStateReader(projectDir, read, { touch }) : read(getDb(projectDir));
     } catch (err) {
       if (readOnly) throw err;
+      this._loadCache.delete(projectId);
       // Fail LOUD (mirrors tasks.js): _loadFailed poisons the snapshot so a
       // save cycle can't wipe campaigns via destructive delete-then-insert.
       log.error('Campaign load failed — returning empty read-only snapshot', { projectId, error: err.message });
@@ -832,9 +1075,14 @@ export class CampaignManager {
         // our load() and here throws CAMPAIGN_VERSION_CONFLICT, and the loop
         // re-loads fresh state before re-running the mutator.
         persistCampaigns(db, projectId, modified.campaigns, { expectedVersion: data.version });
+        this._invalidateLoadCache(projectId);
+        modified.version = data.version + 1;
         if (this._afterSave) this._afterSave(projectId);
         return modified;
       } catch (err) {
+        if (err?.code === 'CAMPAIGN_VERSION_CONFLICT') {
+          this._invalidateLoadCache(projectId);
+        }
         if (onWriteFailed) onWriteFailed(err);
         const retryable = err?.code === 'SQLITE_BUSY' || err?.code === 'SQLITE_LOCKED'
           || err?.code === 'CAMPAIGN_VERSION_CONFLICT';
@@ -859,6 +1107,7 @@ export class CampaignManager {
     const projectDir = join(this.stateManager.projectsDir, projectId);
     const db = getDb(projectDir);
     persistCampaigns(db, projectId, data.campaigns);
+    this._invalidateLoadCache(projectId);
     if (this._afterSave) this._afterSave(projectId);
     return { restored: data.campaigns.length };
   }
@@ -908,7 +1157,7 @@ export class CampaignManager {
 
   createCampaign(projectId, { title, description, doneCriteria, contingency, priority = 'normal', owner = 'system', sharedWith = [],
     type = 'standard', outputMode = 'implementation', domain = null, campaignReferences = null, projectIds = null,
-    initialStatus = null }) {
+    initialStatus = null, maxParallelMilestones = null }) {
     const campaignId = `campaign_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
@@ -917,14 +1166,18 @@ export class CampaignManager {
       projectIds = [projectId];
     }
 
-    // Ensure primary projectId is always included in the list
+    // Always place the primary owner projectId first in projectIds
+    // (even when projectIds already included it at a non-zero index).
     if (!projectIds.includes(projectId)) {
       projectIds = [projectId, ...projectIds];
+    } else if (projectIds[0] !== projectId) {
+      projectIds = [projectId, ...projectIds.filter(id => id !== projectId)];
     }
 
-    // Validate that all projectIds exist
+    // Validate that all projectIds exist before deduplicating
     const validation = validateProjectIds(this.stateManager, projectIds);
     if (validation.valid) {
+      projectIds = [...new Set(projectIds)];
       for (const id of projectIds) this.stateManager.assertProjectWritable?.(id);
     }
     if (!validation.valid) {
@@ -946,8 +1199,11 @@ export class CampaignManager {
       throw new Error('Socratic campaigns require a domain field');
     }
 
-    // Check if we should queue this campaign (respect maxActiveCampaigns)
-    const activeCampaigns = this.listCampaigns(projectId, 'active');
+    // Check if we should queue this campaign (respect maxActiveCampaigns).
+    // Filter to campaigns owned by projectId so multi-project replicas do not
+    // consume a secondary project's active slot cap.
+    const activeCampaigns = this.listCampaigns(projectId, 'active')
+      .filter(c => resolvePrimaryProjectId(c, projectId) === projectId);
     const maxActive = this._config?.campaigns?.maxActiveCampaigns ?? Infinity;
     const shouldQueue = activeCampaigns.length >= maxActive;
 
@@ -991,6 +1247,7 @@ export class CampaignManager {
 
     const campaign = {
       id: campaignId,
+      primaryProjectId: projectId,
       projectIds,
       title,
       description: description || title,
@@ -1003,6 +1260,7 @@ export class CampaignManager {
       outputMode,
       domain: domain || null,
       references: campaignReferences || [],
+      maxParallelMilestones: normalizeMaxParallelMilestones(maxParallelMilestones),
       cycleCount: 0,
       cycleHistory: [],
       status: campaignStatus,
@@ -1043,19 +1301,33 @@ export class CampaignManager {
     // Keep span in memory for adding events and ending on completion/failure
     activeCampaignSpans.set(campaignId, span);
 
-    // Create campaign branch (Phase 1: project lifecycle branching)
+    // Create campaign branch (Phase 1: project lifecycle branching), outside CAS mutators.
+    // When the per-repo integration lock is free, create synchronously so immediate callers
+    // observe campaign.branch; when busy, defer onto withRepoIntegrationLock so checkouts never race.
+    let deferBranchCreation = null;
     if (campaignStatus === 'active') {
       const projectDir = this.stateManager?.getProject(projectId)?.projectDir;
       const repoConfig = this.stateManager?.getProjectRepoConfig?.(projectId);
       if (projectDir) {
-        const branchName = createCampaignBranch(projectDir, campaignId, repoConfig);
-        if (branchName) {
-          campaign.branch = branchName;
-          log.info('Campaign branch created', { campaignId, branch: branchName });
-        } else if (repoConfig?.mode === 'none') {
+        if (repoConfig?.mode === 'none') {
           log.info('Campaign branch creation skipped (repoConfig.mode=none)', { campaignId });
         } else {
-          log.error('Failed to create campaign branch — campaign execution will be blocked instead of using current branch', { campaignId });
+          const lockDir = resolveCampaignGitDir(projectDir, repoConfig, 'create a campaign branch');
+          if (!lockDir) {
+            log.error('Failed to create campaign branch — campaign execution will be blocked instead of using current branch', { campaignId });
+          } else if (isRepoIntegrationBusy(lockDir)) {
+            deferBranchCreation = { projectDir, repoConfig };
+            log.info('Repo integration lock busy — deferring campaign branch creation under lock', { campaignId });
+          } else {
+            const createBranchFn = this._createCampaignBranchFn || createCampaignBranch;
+            const branchName = createBranchFn(projectDir, campaignId, repoConfig);
+            if (branchName) {
+              campaign.branch = branchName;
+              log.info('Campaign branch created', { campaignId, branch: branchName });
+            } else {
+              log.error('Failed to create campaign branch — campaign execution will be blocked instead of using current branch', { campaignId });
+            }
+          }
         }
       } else {
         log.warn('No project directory found — skipping branch creation', { projectId, campaignId });
@@ -1079,15 +1351,43 @@ export class CampaignManager {
       this._renderCampaignMd(targetProjectId);
     }
 
+    if (deferBranchCreation) {
+      this._scheduleCampaignBranchCreation(
+        projectId,
+        campaignId,
+        deferBranchCreation.projectDir,
+        deferBranchCreation.repoConfig,
+      );
+    }
+
     // Emit event for primary project only (to avoid duplicate event handling)
     if (this._onEvent) this._onEvent('campaign:created', { projectId, campaignId: campaign.id, title });
 
     return campaign;
   }
 
-  getCampaign(projectId, campaignId) {
-    const data = this.load(projectId);
-    return data.campaigns.find(c => c.id === campaignId) || null;
+  getCampaign(projectId, campaignId, { readOnly = false, touch = true } = {}) {
+    const data = readOnly
+      ? this.load(projectId, { readOnly: true, clone: false, touch })
+      : this._loadReadOnly(projectId);
+    const cached = this._loadCache.get(projectId);
+    const campaign = (cached && cached.snapshot === data && cached.byId)
+      ? cached.byId.get(campaignId)
+      : data.campaigns.find(c => c.id === campaignId);
+    return campaign ? structuredClone(campaign) : null;
+  }
+
+  /**
+   * Opt-in zero-clone read-only lookup for hot read-only callers.
+   * Returns a deeply-frozen campaign object from cache, or null if not found.
+   */
+  getCampaignReadOnly(projectId, campaignId) {
+    const data = this._loadReadOnly(projectId);
+    const cached = this._loadCache.get(projectId);
+    const campaign = (cached && cached.snapshot === data && cached.byId)
+      ? cached.byId.get(campaignId)
+      : data.campaigns.find(c => c.id === campaignId);
+    return campaign ? deepFreeze(campaign) : null;
   }
 
   patchCampaign(projectId, campaignId, fields) {
@@ -1126,6 +1426,52 @@ export class CampaignManager {
     const data = this.load(projectId);
     const campaign = data.campaigns.find(c => c.id === campaignId);
     return campaign?.projectIds || [projectId];
+  }
+
+  _resolveCampaignOwner(projectId, campaign) {
+    return resolvePrimaryProjectId(campaign, projectId);
+  }
+
+  _collectParticipatingProjects(ownerProjectId, campaign, fallbackProjectId = null) {
+    const ids = [];
+    for (const id of [ownerProjectId, ...(campaign?.projectIds || []), fallbackProjectId]) {
+      if (typeof id === 'string' && id && !ids.includes(id)) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  _reconcileSecondaryProjects(ownerProjectId, campaignId, committedCampaign, participatingProjectIds = null) {
+    if (!committedCampaign) return [];
+    const targetIds = this._collectParticipatingProjects(ownerProjectId, committedCampaign, null)
+      .filter(id => id !== ownerProjectId);
+    if (Array.isArray(participatingProjectIds)) {
+      for (const id of participatingProjectIds) {
+        if (typeof id === 'string' && id && id !== ownerProjectId && !targetIds.includes(id)) {
+          targetIds.push(id);
+        }
+      }
+    }
+    if (targetIds.length === 0) return [];
+    const snapshot = structuredClone(committedCampaign);
+    const syncedProjectIds = [];
+    for (const targetProjectId of targetIds) {
+      if (this.stateManager?.getProject && !this.stateManager.getProject(targetProjectId)) {
+        continue;
+      }
+      this._saveWithRetry(targetProjectId, (d) => {
+        const idx = d.campaigns.findIndex(c => c.id === campaignId);
+        if (idx >= 0) {
+          d.campaigns[idx] = structuredClone(snapshot);
+        } else {
+          d.campaigns.push(structuredClone(snapshot));
+        }
+        return d;
+      });
+      syncedProjectIds.push(targetProjectId);
+    }
+    return syncedProjectIds;
   }
 
   listCampaigns(projectId, statusFilter = null, userId = null) {
@@ -1202,210 +1548,241 @@ export class CampaignManager {
     let milestoneEvents = [];
     let previousStatus = null;
     let updatedCampaign = null;
+    let alreadyWaiting = false;
+    let heldForApprovalIds = new Set();
+    let needsBranchCreation = false;
+    let pendingSocraticWarnings = null;
 
-    // Load campaign from primary project to get projectIds and validate
-    const primaryData = this.load(projectId);
-    const primaryCampaign = primaryData.campaigns.find(c => c.id === campaignId);
-    if (!primaryCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    // Load campaign from caller project to verify existence and resolve authoritative owner.
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
 
-    // Get all projectIds for this campaign (multi-project support)
-    const projectIds = primaryCampaign.projectIds || [projectId];
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
 
-    // Validate transition using the primary campaign
-    previousStatus = primaryCampaign.status;
-    const transitionMap = primaryCampaign.type === 'socratic' ? SOCRATIC_STATES.transitions : CAMPAIGN_TRANSITIONS;
-    const allowed = transitionMap[previousStatus];
-    if (!allowed || !allowed.includes(newStatus)) {
-      throw new Error(`Invalid campaign transition: ${previousStatus} → ${newStatus}`);
-    }
-
-    // Validate Socratic question schema before allowing transition to reviewed/done
-    if (primaryCampaign.type === 'socratic' && (newStatus === 'reviewed' || newStatus === 'done')) {
-      const questions = primaryCampaign.questions || [];
-      const validation = validateSocraticQuestions(questions);
-      if (!validation.valid) {
-        throw new Error(`Cannot transition Socratic campaign to '${newStatus}': ${validation.error}${validation.details && validation.details.length > 0 ? '. Details: ' + validation.details.join('; ') : ''}`);
-      }
-
-      // Soft warning for question count outside 5-15 range
-      const countValidation = validateQuestionCount(primaryCampaign.questionCount || 0);
-      if (countValidation.warnings && countValidation.warnings.length > 0) {
-        log.warn(`Socratic campaign ${campaignId} transitioning to '${newStatus}' with question count ${primaryCampaign.questionCount}: ${countValidation.warnings.join('; ')}`);
-      }
-    }
-
-    // Handle milestone state transitions when pausing/resuming.
-    // On resume the first UNBLOCKED pending milestone is activated — a gate that waits on an
-    // earlier one never starts early — and a before-work approval gate among the pending
-    // ones goes straight to `waiting_approval` exactly as the strategist's own activation does,
-    // so a pause/resume can never run gated work unapproved.
-    milestoneEvents = [];
-    let heldForApproval = false;
-    const alreadyWaiting = newStatus === 'active' && primaryCampaign.milestones.some(m => m.status === 'waiting_approval');
-    if (newStatus === 'paused') {
-      // Find all active milestones and mark them for transition to pending
-      primaryCampaign.milestones.forEach(m => {
-        if (m.status === 'active') {
-          milestoneEvents.push({
-            action: 'milestone_status_changed',
-            campaignId,
-            milestoneId: m.id,
-            previousStatus: 'active',
-            newStatus: 'pending',
-            reason: 'Campaign paused',
-          });
-        }
-      });
-      // Log zombie state for active milestones if any exist
-      const activeMilestones = primaryCampaign.milestones.filter(m => m.status === 'active');
-      if (activeMilestones.length > 0) {
-        console.warn(`[ZOMBIE STATE DETECTED] Campaign ${primaryCampaign.id} has ${activeMilestones.length} active milestone(s) while being paused.`);
-      }
-    } else if (newStatus === 'active' && !alreadyWaiting) {
-      const next = this._firstUnblockedMilestone(primaryCampaign);
-      if (next) {
-        const unapprovedBeforeWork = next.requireApproval === true && !isAfterWorkGate(next)
-          && next.approvalState !== 'approved' && next.approvalState !== 'timeout';
-        if (!(unapprovedBeforeWork && previousStatus === 'failed')) {
-          heldForApproval = unapprovedBeforeWork;
-          milestoneEvents.push({
-            action: 'milestone_status_changed',
-            campaignId,
-            milestoneId: next.id,
-            previousStatus: 'pending',
-            newStatus: heldForApproval ? 'waiting_approval' : 'active',
-            reason: 'Campaign resumed'
-          });
-        }
-      }
-    } else if (newStatus === 'failed') {
-      for (const m of primaryCampaign.milestones) {
-        if (m.status === 'waiting_approval') {
-          milestoneEvents.push({
-            action: 'milestone_status_changed',
-            campaignId,
-            milestoneId: m.id,
-            previousStatus: 'waiting_approval',
-            newStatus: 'pending',
-            reason: 'Campaign failed',
-          });
-        }
-      }
-    }
-
-    // Update ALL participating projects
+    // Handle milestone state transitions inside CAS on the authoritative owner project only.
+    // On every retry attempt, re-read status and validate transition inside CAS so a concurrent
+    // writer moving the campaign to a terminal state cannot be overwritten.
+    // On resume up to maxParallelMilestones - activeCount UNBLOCKED pending milestones
+    // are activated — a gate that waits on an earlier one never starts early — and a
+    // before-work approval gate among them goes straight to `waiting_approval` exactly
+    // as the strategist's own activation does, so a pause/resume can never run gated work
+    // unapproved. When any milestone is already `waiting_approval` or any candidate in
+    // the batch is held for pre-work approval, the campaign remains `awaiting_approval`
+    // and sibling milestones stay `pending` without emitting `active` events.
     const now = new Date().toISOString();
-    for (const targetProjectId of projectIds) {
-      this._saveWithRetryScoped(targetProjectId, userId,
-        (d) => d.campaigns.find(c => c.id === campaignId),
-        (d) => {
-          const campaign = d.campaigns.find(c => c.id === campaignId);
-          if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+    this._saveWithRetryScoped(ownerProjectId, userId,
+      (d) => d.campaigns.find(c => c.id === campaignId),
+      (d) => {
+        milestoneEvents = [];
+        previousStatus = null;
+        updatedCampaign = null;
+        alreadyWaiting = false;
+        heldForApprovalIds = new Set();
+        needsBranchCreation = false;
+        pendingSocraticWarnings = null;
 
-          // Handle milestone state transitions
-          if (newStatus === 'paused') {
-            for (const milestone of campaign.milestones) {
-              if (milestone.status === 'active') {
-                milestone.status = 'pending';
-                milestone.updatedAt = now;
-              }
+        const campaign = d.campaigns.find(c => c.id === campaignId);
+        if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
+
+        // Re-read status and validate transition INSIDE the CAS mutator on every retry
+        // so a concurrent writer moving the campaign to a terminal state cannot be overwritten.
+        const currentStatus = campaign.status;
+        const transitionMap = campaign.type === 'socratic' ? SOCRATIC_STATES.transitions : CAMPAIGN_TRANSITIONS;
+        const allowed = transitionMap[currentStatus];
+        if (!allowed || !allowed.includes(newStatus)) {
+          throw new Error(`Invalid campaign transition: ${currentStatus} → ${newStatus}`);
+        }
+
+        // Validate Socratic question schema inside CAS before allowing transition to reviewed/done
+        let socraticCountWarnings = null;
+        if (campaign.type === 'socratic' && (newStatus === 'reviewed' || newStatus === 'done')) {
+          const questions = campaign.questions || [];
+          const validation = validateSocraticQuestions(questions);
+          if (!validation.valid) {
+            throw new Error(`Cannot transition Socratic campaign to '${newStatus}': ${validation.error}${validation.details && validation.details.length > 0 ? '. Details: ' + validation.details.join('; ') : ''}`);
+          }
+
+          // Soft warning for question count outside 5-15 range (logged after commit)
+          const countValidation = validateQuestionCount(campaign.questionCount || 0);
+          if (countValidation.warnings && countValidation.warnings.length > 0) {
+            socraticCountWarnings = { count: campaign.questionCount, warnings: countValidation.warnings };
+          }
+        }
+
+        const waitingNow = campaign.milestones.some(m => m.status === 'waiting_approval');
+        const appliedHeldIds = new Set();
+        const appliedEvents = [];
+
+        // Handle milestone state transitions
+        if (newStatus === 'paused') {
+          for (const milestone of campaign.milestones) {
+            if (milestone.status === 'active') {
+              milestone.status = 'pending';
+              milestone.updatedAt = now;
+              appliedEvents.push({
+                action: 'milestone_status_changed',
+                campaignId,
+                milestoneId: milestone.id,
+                previousStatus: 'active',
+                newStatus: 'pending',
+                reason: 'Campaign paused',
+              });
             }
-          } else if (newStatus === 'active') {
-            const waitingNow = campaign.milestones.some(m => m.status === 'waiting_approval');
-            const next = !waitingNow ? this._firstUnblockedMilestone(campaign) : null;
-            if (next) {
-              const unapprovedBeforeWork = next.requireApproval === true && !isAfterWorkGate(next)
-                && next.approvalState !== 'approved' && next.approvalState !== 'timeout';
-              if (!(unapprovedBeforeWork && previousStatus === 'failed')) {
+          }
+        } else if (newStatus === 'active') {
+          if (!waitingNow) {
+            const maxParallel = this._resolveMaxParallelMilestones(campaign);
+            const activeCount = campaign.milestones.filter(m => m.status === 'active').length;
+            const slots = Math.max(0, maxParallel - activeCount);
+            const candidates = this._allUnblockedMilestones(campaign).slice(0, slots);
+            // Identify unapproved before-work gates across the whole candidate batch
+            // before activating any milestone: if any candidate holds the campaign in
+            // `awaiting_approval`, sibling milestones must remain `pending`.
+            // On `failed -> active`, unapproved gates stay `pending` rather than entering
+            // `waiting_approval`, so non-gated siblings may still resume.
+            const isUnapprovedBeforeWork = (m) => m.requireApproval === true && !isAfterWorkGate(m)
+              && m.approvalState !== 'approved' && m.approvalState !== 'timeout';
+            const gateCandidates = currentStatus === 'failed'
+              ? []
+              : candidates.filter(isUnapprovedBeforeWork);
+
+            if (gateCandidates.length > 0) {
+              for (const next of gateCandidates) {
                 next.updatedAt = now;
-                if (heldForApproval) {
-                  next.status = 'waiting_approval';
-                  next.approvalState = 'pending';
-                  next.approvalRequestedAt = now;
-                  this._freezeApprovalRequest(next, now, campaign);
-                  next.evidence = null;
-                  next.approverId = null;
-                  next.approvalReason = 'Campaign resumed: approval required before execution';
-                } else {
-                  next.status = 'active';
-                }
+                next.status = 'waiting_approval';
+                next.approvalState = 'pending';
+                next.approvalRequestedAt = now;
+                this._freezeApprovalRequest(next, now, campaign);
+                next.evidence = null;
+                next.approverId = null;
+                next.approvalReason = 'Campaign resumed: approval required before execution';
+                appliedHeldIds.add(next.id);
+                appliedEvents.push({
+                  action: 'milestone_status_changed',
+                  campaignId,
+                  milestoneId: next.id,
+                  previousStatus: 'pending',
+                  newStatus: 'waiting_approval',
+                  reason: 'Campaign resumed',
+                });
               }
-            }
-            // Create campaign branch if not yet created (e.g. queued→active transition)
-            if (!campaign.branch) {
-              const pDir = this.stateManager?.getProject(projectId)?.projectDir;
-              const pRepoCfg = this.stateManager?.getProjectRepoConfig?.(projectId);
-              if (pDir) {
-                const branchName = createCampaignBranch(pDir, campaignId, pRepoCfg);
-                if (branchName) {
-                  campaign.branch = branchName;
-                  log.info('Campaign branch created on activation', { campaignId, branch: branchName });
-                } else if (pRepoCfg?.mode !== 'none') {
-                  log.error('Failed to create campaign branch on activation — execution will be blocked', { campaignId });
-                }
-              }
-            }
-          } else if (newStatus === 'retired') {
-            // Retirement is abandonment, not achievement: unfinished milestones are
-            // `skipped`, never `completed`. Claiming completion here would corrupt
-            // every progress reading taken afterwards.
-            for (const milestone of campaign.milestones) {
-              if (!['completed', 'failed', 'skipped'].includes(milestone.status)) {
-                milestone.status = 'skipped';
-                milestone.updatedAt = now;
-              }
-            }
-          } else if (newStatus === 'completed') {
-            // Terminalize remaining non-terminal milestones so none lingers
-            // (e.g. waiting_approval/pending) under a completed campaign.
-            for (const milestone of campaign.milestones) {
-              if (!['completed', 'failed', 'skipped'].includes(milestone.status)) {
-                milestone.status = 'completed';
-                milestone.completedAt = now;
-                milestone.updatedAt = now;
-              }
-            }
-          } else if (newStatus === 'failed') {
-            // Reset open waiting_approval milestones back to pending (keeping
-            // requireApproval intact) so failed campaigns leave 0 open gates in
-            // attention queues while failed -> active resume still requires approval.
-            for (const milestone of campaign.milestones) {
-              if (milestone.status === 'waiting_approval') {
-                milestone.status = 'pending';
-                milestone.approvalState = null;
-                milestone.approvalRequestedAt = null;
-                milestone.approverId = null;
-                milestone.approvalFreeze = null;
-                milestone.evidence = null;
-                milestone.approvalReason = null;
-                milestone.updatedAt = now;
+            } else {
+              for (const next of candidates) {
+                if (isUnapprovedBeforeWork(next) && currentStatus === 'failed') continue;
+                next.updatedAt = now;
+                next.status = 'active';
+                appliedEvents.push({
+                  action: 'milestone_status_changed',
+                  campaignId,
+                  milestoneId: next.id,
+                  previousStatus: 'pending',
+                  newStatus: 'active',
+                  reason: 'Campaign resumed',
+                });
               }
             }
           }
+        } else if (newStatus === 'retired') {
+          // Retirement is abandonment, not achievement: unfinished milestones are
+          // `skipped`, never `completed`. Claiming completion here would corrupt
+          // every progress reading taken afterwards.
+          for (const milestone of campaign.milestones) {
+            if (!['completed', 'failed', 'skipped'].includes(milestone.status)) {
+              milestone.status = 'skipped';
+              milestone.updatedAt = now;
+            }
+          }
+        } else if (newStatus === 'completed') {
+          // Terminalize remaining non-terminal milestones so none lingers
+          // (e.g. waiting_approval/pending) under a completed campaign.
+          for (const milestone of campaign.milestones) {
+            if (!['completed', 'failed', 'skipped'].includes(milestone.status)) {
+              milestone.status = 'completed';
+              milestone.completedAt = now;
+              milestone.updatedAt = now;
+            }
+          }
+        } else if (newStatus === 'failed') {
+          // Reset open waiting_approval milestones back to pending (keeping
+          // requireApproval intact) so failed campaigns leave 0 open gates in
+          // attention queues while failed -> active resume still requires approval.
+          for (const milestone of campaign.milestones) {
+            if (milestone.status === 'waiting_approval') {
+              milestone.status = 'pending';
+              milestone.approvalState = null;
+              milestone.approvalRequestedAt = null;
+              milestone.approverId = null;
+              milestone.approvalFreeze = null;
+              milestone.evidence = null;
+              milestone.approvalReason = null;
+              milestone.updatedAt = now;
+              appliedEvents.push({
+                action: 'milestone_status_changed',
+                campaignId,
+                milestoneId: milestone.id,
+                previousStatus: 'waiting_approval',
+                newStatus: 'pending',
+                reason: 'Campaign failed',
+              });
+            }
+          }
+        }
 
-          if (newStatus === 'retired') {
-            campaign.retiredAt = now;
-            campaign.retiredReason = reason || null;
+        if (newStatus === 'retired') {
+          campaign.retiredAt = now;
+          campaign.retiredReason = reason || null;
+        }
+        // Retirement bookkeeping rides this CAS-protected write rather than a second
+        // load/mutate/persist cycle. Whitelisted, so a caller can never reach id,
+        // status, or milestones through this door.
+        if (extra && typeof extra === 'object') {
+          for (const key of RETIREMENT_WRITABLE_FIELDS) {
+            if (Object.prototype.hasOwnProperty.call(extra, key)) campaign[key] = extra[key];
           }
-          // Retirement bookkeeping rides this CAS-protected write rather than a second
-          // load/mutate/persist cycle. Whitelisted, so a caller can never reach id,
-          // status, or milestones through this door.
-          if (extra && typeof extra === 'object') {
-            for (const key of RETIREMENT_WRITABLE_FIELDS) {
-              if (Object.prototype.hasOwnProperty.call(extra, key)) campaign[key] = extra[key];
-            }
-          }
-          // A gate held on resume (or already waiting_approval) keeps the campaign awaiting that approval.
-          campaign.status = (heldForApproval || (newStatus === 'active' && campaign.milestones.some(m => m.status === 'waiting_approval'))) ? 'awaiting_approval' : newStatus;
-          campaign.updatedAt = now;
-          if (newStatus === 'completed' || newStatus === 'failed') {
-            campaign.completedAt = now;
-          }
-          if (targetProjectId === projectId) {
-            updatedCampaign = campaign;
-          }
-          return d;
-        });
+        }
+        // A gate held on resume (or already waiting_approval) keeps the campaign awaiting that approval.
+        campaign.status = (appliedHeldIds.size > 0 || (newStatus === 'active' && campaign.milestones.some(m => m.status === 'waiting_approval'))) ? 'awaiting_approval' : newStatus;
+        campaign.updatedAt = now;
+        if (newStatus === 'completed' || newStatus === 'failed') {
+          campaign.completedAt = now;
+        }
+        previousStatus = currentStatus;
+        alreadyWaiting = waitingNow;
+        heldForApprovalIds = appliedHeldIds;
+        milestoneEvents = appliedEvents;
+        needsBranchCreation = (newStatus === 'active' && !campaign.branch);
+        pendingSocraticWarnings = socraticCountWarnings;
+        updatedCampaign = structuredClone(campaign);
+        participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
+        return d;
+      });
+
+    // Reconcile participating secondary replicas from the committed owner state so status and
+    // milestone arrays cannot drift or diverge.
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
+      campaignId,
+      updatedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
+
+    if (pendingSocraticWarnings) {
+      log.warn(`Socratic campaign ${campaignId} transitioning to '${newStatus}' with question count ${pendingSocraticWarnings.count}: ${pendingSocraticWarnings.warnings.join('; ')}`);
+    }
+    if (newStatus === 'paused' && milestoneEvents.length > 0) {
+      console.warn(`[ZOMBIE STATE DETECTED] Campaign ${campaignId} has ${milestoneEvents.length} active milestone(s) while being paused.`);
+    }
+
+    // Create campaign branch OUTSIDE CAS mutators (serialized under withRepoIntegrationLock)
+    if (needsBranchCreation) {
+      const pDir = this.stateManager?.getProject(ownerProjectId)?.projectDir;
+      const pRepoCfg = this.stateManager?.getProjectRepoConfig?.(ownerProjectId);
+      if (pDir && pRepoCfg?.mode !== 'none') {
+        this._scheduleCampaignBranchCreation(ownerProjectId, campaignId, pDir, pRepoCfg);
+      }
     }
 
     // Cascade-cancel non-terminal child tasks when an operator (or rollback) closes
@@ -1420,7 +1797,7 @@ export class CampaignManager {
       const CANCELLABLE_CHILD_STATUSES = new Set(['queued', 'planning', 'reviewing']);
       let cascaded = 0;
       let inflightSkipped = 0;
-      for (const targetProjectId of projectIds) {
+      for (const targetProjectId of participatingProjectIds) {
         let projectTasks;
         try {
           projectTasks = taskManager.listTasks(targetProjectId);
@@ -1475,23 +1852,24 @@ export class CampaignManager {
       }
     }
 
-    // On completion/failure, switch back to main from campaign branch
+    // On completion/failure, switch back to configured base branch under withRepoIntegrationLock
     if ((newStatus === 'completed' || newStatus === 'failed') && updatedCampaign?.branch) {
-      const projectDir = this.stateManager?.getProject(projectId)?.projectDir;
-      if (projectDir) {
-        try {
-          gitCheckout(projectDir, 'main');
-          log.info('Switched back to main after campaign completion', {
-            campaignId, fromBranch: updatedCampaign.branch, status: newStatus,
-          });
-        } catch (err) {
-          log.warn('Failed to switch back to main', { campaignId, error: err.message });
-        }
+      const projectDir = this.stateManager?.getProject(ownerProjectId)?.projectDir;
+      const repoConfig = this.stateManager?.getProjectRepoConfig?.(ownerProjectId);
+      if (projectDir && repoConfig?.mode !== 'none') {
+        this._scheduleBaseBranchCheckout(
+          ownerProjectId,
+          campaignId,
+          projectDir,
+          repoConfig,
+          updatedCampaign.branch,
+          newStatus,
+        );
       }
     }
 
     // Append events to ALL participating projects
-    for (const targetProjectId of projectIds) {
+    for (const targetProjectId of allProjects) {
       this._appendEvent(targetProjectId, {
         action: 'campaign_status_changed',
         campaignId,
@@ -1513,31 +1891,34 @@ export class CampaignManager {
       }
     }
 
-    if (heldForApproval) {
-      const campaign = this.getCampaign(projectId, campaignId);
-      const gate = campaign.milestones.find(m => m.status === 'waiting_approval');
-      this._appendEvent(projectId, {
-        action: 'approval_requested', campaignId, milestoneId: gate.id, agent: userId || 'system',
-        reason: gate.approvalReason,
-      });
-      if (this._onEvent) this._onEvent('campaign:approval_requested', { projectId, campaignId, milestoneId: gate.id, reason: gate.approvalReason });
+    if (heldForApprovalIds.size > 0) {
+      const campaign = this.getCampaign(ownerProjectId, campaignId);
+      for (const msId of heldForApprovalIds) {
+        const gate = campaign?.milestones.find(m => m.id === msId && m.status === 'waiting_approval');
+        if (!gate) continue;
+        this._appendEvent(ownerProjectId, {
+          action: 'approval_requested', campaignId, milestoneId: gate.id, agent: userId || 'system',
+          reason: gate.approvalReason,
+        });
+        if (this._onEvent) this._onEvent('campaign:approval_requested', { projectId: ownerProjectId, campaignId, milestoneId: gate.id, reason: gate.approvalReason });
+      }
     }
 
-    // Fire event callback for primary project only (to avoid duplicate event handling)
+    // Fire event callback for owner project only (to avoid duplicate event handling)
     if (this._onEvent) {
-      const stillAwaiting = heldForApproval || alreadyWaiting;
-      this._onEvent('campaign:status_changed', { projectId, campaignId, status: stillAwaiting ? 'awaiting_approval' : newStatus });
+      const stillAwaiting = heldForApprovalIds.size > 0 || alreadyWaiting || (newStatus === 'active' && updatedCampaign?.status === 'awaiting_approval');
+      this._onEvent('campaign:status_changed', { projectId: ownerProjectId, campaignId, status: stillAwaiting ? 'awaiting_approval' : newStatus });
       // Specific lifecycle events for webhook subscribers — fired alongside the
       // generic status_changed so consumers can pick the granularity they need.
       if (newStatus === 'paused') {
-        this._onEvent('campaign:paused', { projectId, campaignId, previousStatus, reason: reason || null });
+        this._onEvent('campaign:paused', { projectId: ownerProjectId, campaignId, previousStatus, reason: reason || null });
       } else if (newStatus === 'active' && previousStatus === 'paused' && !stillAwaiting) {
-        this._onEvent('campaign:resumed', { projectId, campaignId, reason: reason || null });
+        this._onEvent('campaign:resumed', { projectId: ownerProjectId, campaignId, reason: reason || null });
       }
     }
 
     // Render CAMPAIGNS.md for all participating projects
-    for (const targetProjectId of projectIds) {
+    for (const targetProjectId of allProjects) {
       this._renderCampaignMd(targetProjectId);
     }
 
@@ -1911,11 +2292,15 @@ export class CampaignManager {
    */
   promoteNextCampaign(projectId) {
     if (this.stateManager.isProjectAdmittedForAutonomousWork?.(projectId) === false) return null;
-    const queued = this.listCampaigns(projectId, 'queued');
+    // Filter to campaigns owned by projectId so secondary replicas are never
+    // activated from a non-owner project and do not consume its active cap.
+    const queued = this.listCampaigns(projectId, 'queued')
+      .filter(c => resolvePrimaryProjectId(c, projectId) === projectId);
     if (queued.length === 0) return null;
 
     const maxActive = this._config?.campaigns?.maxActiveCampaigns || 1;
-    const active = this.listCampaigns(projectId, 'active');
+    const active = this.listCampaigns(projectId, 'active')
+      .filter(c => resolvePrimaryProjectId(c, projectId) === projectId);
     if (active.length >= maxActive) return null;
 
     // Sort by priority (critical > revenue > normal), then by creation date
@@ -2742,25 +3127,43 @@ export class CampaignManager {
       evidence: null,                // proofs recorded for the current approval request
     };
 
-    this._saveWithRetryScoped(projectId, userId,
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+    let committedCampaign = null;
+
+    this._saveWithRetryScoped(ownerProjectId, userId,
       (d) => d.campaigns.find(c => c.id === campaignId),
       (d) => {
         const campaign = d.campaigns.find(c => c.id === campaignId);
         if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
         campaign.milestones.push(milestone);
         campaign.updatedAt = now;
+        committedCampaign = structuredClone(campaign);
+        participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
         return d;
       });
 
-    this._appendEvent(projectId, {
-      action: 'milestone_added',
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
       campaignId,
-      milestoneId,
-      agent: 'system',
-      reason: `Milestone added: ${title}`,
-    });
+      committedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
 
-    this._renderCampaignMd(projectId);
+    for (const targetProjectId of allProjects) {
+      this._appendEvent(targetProjectId, {
+        action: 'milestone_added',
+        campaignId,
+        milestoneId,
+        agent: 'system',
+        reason: `Milestone added: ${title}`,
+      });
+      this._renderCampaignMd(targetProjectId);
+    }
     return milestone;
   }
 
@@ -2785,7 +3188,14 @@ export class CampaignManager {
     // The status actually committed by the last (winning) attempt.
     let committedStatus = newStatus;
 
-    const data = this._saveWithRetryScoped(projectId, userId,
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+    let committedCampaign = null;
+
+    const data = this._saveWithRetryScoped(ownerProjectId, userId,
       (d) => d.campaigns.find(c => c.id === campaignId),
       (d) => {
       timeoutResult = null;
@@ -2793,6 +3203,7 @@ export class CampaignManager {
       resumedCampaign = false;
       autoPaused = false;
       shouldCreateSpan = false;
+      committedCampaign = null;
       // Derived from the ORIGINAL input on every attempt: an earlier attempt's auto-pause interception
       // must never turn this parameter into a bare `waiting_approval` write on retry.
       let next = newStatus;
@@ -2840,6 +3251,8 @@ export class CampaignManager {
           timeoutBlastClass = milestone.blastClass ?? null;
           timeoutResult = 'escalated';
           campaign.updatedAt = new Date().toISOString();
+          committedCampaign = structuredClone(campaign);
+          participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
           return d;
         }
       }
@@ -2857,7 +3270,7 @@ export class CampaignManager {
         let needsApproval = !approvedByState;
         if (!needsApproval && isAfterWorkGate(milestone)) {
           const tm = taskManager || this.taskManager || (this.stateManager ? new TaskManager(this.stateManager) : null);
-          const linkedTasks = tm ? this._linkedMilestoneTasks(tm, projectId, campaignId, milestone) : [];
+          const linkedTasks = tm ? this._linkedMilestoneTasks(tm, ownerProjectId, campaignId, milestone) : [];
           if (gateWaitsAfterWork(milestone, linkedTasks)) needsApproval = true;
         }
         if (needsApproval) {
@@ -2914,14 +3327,22 @@ export class CampaignManager {
       }
 
       campaign.updatedAt = milestone.updatedAt;
+      committedCampaign = structuredClone(campaign);
+      participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
       return d;
     });
     if (approvalTimeout && timeoutResult === 'skipped') {
       // Nothing was decided for this request: report the persisted state as it is.
-      return { ...this.load(projectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId), approvalTimeoutResult: 'skipped' };
+      return { ...this.load(ownerProjectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId), approvalTimeoutResult: 'skipped' };
     }
     if (approvalTimeout && timeoutResult === 'escalated') {
-      this._appendEvent(projectId, {
+      const syncedSecondary = this._reconcileSecondaryProjects(
+        ownerProjectId,
+        campaignId,
+        committedCampaign,
+        participatingProjectIds,
+      );
+      this._appendEvent(ownerProjectId, {
         action: 'approval_timeout_escalated',
         campaignId,
         milestoneId,
@@ -2933,11 +3354,13 @@ export class CampaignManager {
       });
       if (this._onEvent) {
         this._onEvent('campaign:approval_timeout_escalated', {
-          projectId, campaignId, milestoneId, blastClass: timeoutBlastClass, timeoutMs: approvalTimeout.timeoutMs,
+          projectId: ownerProjectId, campaignId, milestoneId, blastClass: timeoutBlastClass, timeoutMs: approvalTimeout.timeoutMs,
         });
       }
-      this._renderCampaignMd(projectId);
-      const held = this.load(projectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId);
+      for (const targetProjectId of [ownerProjectId, ...syncedSecondary]) {
+        this._renderCampaignMd(targetProjectId);
+      }
+      const held = this.load(ownerProjectId).campaigns.find(c => c.id === campaignId)?.milestones.find(m => m.id === milestoneId);
       return { ...held, approvalTimeoutResult: 'escalated' };
     }
 
@@ -2950,11 +3373,12 @@ export class CampaignManager {
       }, campaignTraceContext);
 
       // Store spanContext for child spans (tasks) to reference
-      this._saveWithRetry(projectId, (d) => {
+      this._saveWithRetry(ownerProjectId, (d) => {
         const campaign = d.campaigns.find(c => c.id === campaignId);
         const ms = campaign?.milestones.find(m => m.id === milestoneId);
         if (ms) {
           ms.traceContext = span.spanContext();
+          committedCampaign = structuredClone(campaign);
         }
         return d;
       });
@@ -2962,6 +3386,14 @@ export class CampaignManager {
       // Keep span in memory for adding events and ending on completion
       activeMilestoneSpans.set(milestoneId, span);
     }
+
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
+      campaignId,
+      committedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
 
     // OTel: Add span event for status transition
     const span = activeMilestoneSpans.get(milestoneId);
@@ -2979,13 +3411,15 @@ export class CampaignManager {
       }
     }
 
-    this._appendEvent(projectId, {
-      action: 'milestone_status_changed',
-      campaignId,
-      milestoneId,
-      agent: 'system',
-      reason: reason || `Status: ${committedStatus}`,
-    });
+    for (const targetProjectId of allProjects) {
+      this._appendEvent(targetProjectId, {
+        action: 'milestone_status_changed',
+        campaignId,
+        milestoneId,
+        agent: 'system',
+        reason: reason || `Status: ${committedStatus}`,
+      });
+    }
 
     // Auto-pause logic: if we intercepted an activation and paused for approval
      if (autoPaused) {
@@ -2993,14 +3427,14 @@ export class CampaignManager {
        if (this.checkpointManager) {
          try {
            this.checkpointManager.createCheckpoint({
-             projectId,
+             projectId: ownerProjectId,
              campaignId,
              taskId: null,
              subtaskId: null,
            });
          } catch (checkpointErr) {
            log.warn('Checkpoint creation failed on auto-pause (non-blocking)', {
-             projectId,
+             projectId: ownerProjectId,
              campaignId,
              milestoneId,
              error: checkpointErr.message,
@@ -3010,20 +3444,20 @@ export class CampaignManager {
 
        // Emit PAUSED event for monitoring
        if (this._onEvent) {
-         this._onEvent('campaign:approval_requested', { projectId, campaignId, milestoneId, reason: 'Auto-paused for approval' });
-         this._onEvent('campaign:milestone_paused', { projectId, campaignId, milestoneId });
-         this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'awaiting_approval' });
+         this._onEvent('campaign:approval_requested', { projectId: ownerProjectId, campaignId, milestoneId, reason: 'Auto-paused for approval' });
+         this._onEvent('campaign:milestone_paused', { projectId: ownerProjectId, campaignId, milestoneId });
+         this._onEvent('campaign:status_changed', { projectId: ownerProjectId, campaignId, status: 'awaiting_approval' });
        }
 
        // Append approval_requested event and campaign status change
-       this._appendEvent(projectId, {
+       this._appendEvent(ownerProjectId, {
          action: 'approval_requested',
          campaignId,
          milestoneId,
          agent: 'system',
          reason: 'Auto-paused for approval',
        });
-       this._appendEvent(projectId, {
+       this._appendEvent(ownerProjectId, {
          action: 'campaign_status_changed',
          campaignId,
          agent: 'system',
@@ -3033,21 +3467,23 @@ export class CampaignManager {
       // Normal event emission for non-auto-pause transitions
       if (this._onEvent) {
         if (committedStatus === 'completed') {
-          this._onEvent('campaign:milestone_completed', { projectId, campaignId, milestoneId });
+          this._onEvent('campaign:milestone_completed', { projectId: ownerProjectId, campaignId, milestoneId });
         } else if (committedStatus === 'active') {
-          this._onEvent('campaign:milestone_activated', { projectId, campaignId, milestoneId });
+          this._onEvent('campaign:milestone_activated', { projectId: ownerProjectId, campaignId, milestoneId });
         }
       }
     }
 
-    this._renderCampaignMd(projectId);
+    for (const targetProjectId of allProjects) {
+      this._renderCampaignMd(targetProjectId);
+    }
 
     // Re-fetch to get the latest state including traceContext from second save
-    const finalData = this.load(projectId);
+    const finalData = this.load(ownerProjectId);
     const milestone = finalData.campaigns.find(c => c.id === campaignId)
       ?.milestones.find(m => m.id === milestoneId);
     if (approvalTimeout && milestone) {
-      this._appendEvent(projectId, {
+      this._appendEvent(ownerProjectId, {
         action: 'approval_timeout_resolved',
         campaignId,
         milestoneId,
@@ -3056,11 +3492,11 @@ export class CampaignManager {
         resolution: timeoutResult,
       });
       if (resumedCampaign) {
-        this._appendEvent(projectId, {
+        this._appendEvent(ownerProjectId, {
           action: 'campaign_status_changed', campaignId, agent: APPROVAL_TIMEOUT_PRINCIPAL,
           reason: 'Campaign resumed after approval timeout (low-blast gate)',
         });
-        if (this._onEvent) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
+        if (this._onEvent) this._onEvent('campaign:status_changed', { projectId: ownerProjectId, campaignId, status: 'active' });
       }
       return { ...milestone, approvalTimeoutResult: timeoutResult };
     }
@@ -3353,9 +3789,17 @@ export class CampaignManager {
     const now = new Date().toISOString();
     let previousStatus = null;
 
-    this._saveWithRetryScoped(projectId, userId,
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+    let committedCampaign = null;
+
+    this._saveWithRetryScoped(ownerProjectId, userId,
       (d) => d.campaigns.find(c => c.id === campaignId),
       (d) => {
+        committedCampaign = null;
         const campaign = d.campaigns.find(c => c.id === campaignId);
         if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -3393,21 +3837,31 @@ export class CampaignManager {
         }
 
         campaign.updatedAt = now;
+        committedCampaign = structuredClone(campaign);
+        participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
         return d;
       });
+
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
+      campaignId,
+      committedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
 
     // Create checkpoint to persist state across restarts
     if (this.checkpointManager) {
       try {
         this.checkpointManager.createCheckpoint({
-          projectId,
+          projectId: ownerProjectId,
           campaignId,
           taskId: null,
           subtaskId: null,
         });
       } catch (checkpointErr) {
         log.warn('Checkpoint creation failed on approval request (non-blocking)', {
-          projectId,
+          projectId: ownerProjectId,
           campaignId,
           milestoneId,
           error: checkpointErr.message,
@@ -3415,20 +3869,24 @@ export class CampaignManager {
       }
     }
 
-    this._appendEvent(projectId, {
-      action: 'approval_requested',
-      campaignId,
-      milestoneId,
-      agent: userId || 'system',
-      reason: reason || 'Approval requested',
-    });
-
-    if (this._onEvent) {
-      this._onEvent('campaign:approval_requested', { projectId, campaignId, milestoneId, reason });
-      this._onEvent('campaign:milestone_paused', { projectId, campaignId, milestoneId });
+    for (const targetProjectId of allProjects) {
+      this._appendEvent(targetProjectId, {
+        action: 'approval_requested',
+        campaignId,
+        milestoneId,
+        agent: userId || 'system',
+        reason: reason || 'Approval requested',
+      });
     }
 
-    this._renderCampaignMd(projectId);
+    if (this._onEvent) {
+      this._onEvent('campaign:approval_requested', { projectId: ownerProjectId, campaignId, milestoneId, reason });
+      this._onEvent('campaign:milestone_paused', { projectId: ownerProjectId, campaignId, milestoneId });
+    }
+
+    for (const targetProjectId of allProjects) {
+      this._renderCampaignMd(targetProjectId);
+    }
   }
 
   /**
@@ -3507,6 +3965,12 @@ export class CampaignManager {
    */
   _grantMilestoneApproval(projectId, campaignId, milestoneId, { reason, approverId, policy = null, actorId = approverId, consent = null, liveDescriptor = null, revalidate = null }) {
     const now = new Date().toISOString();
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+    let committedCampaign = null;
     // Committed outcome of the winning attempt only (announced after the write).
     let campaignResumed = false;
     let consumedConsent = null;
@@ -3516,11 +3980,13 @@ export class CampaignManager {
       spentConsentKey = null;
       consumedConsent = null;
       campaignResumed = false;
+      committedCampaign = null;
     };
 
-    this._saveWithRetryScoped(projectId, actorId,
+    this._saveWithRetryScoped(ownerProjectId, actorId,
       (d) => d.campaigns.find(c => c.id === campaignId),
       (d) => {
+        committedCampaign = null;
         const campaign = d.campaigns.find(c => c.id === campaignId);
         if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -3565,36 +4031,50 @@ export class CampaignManager {
           campaignResumed = true;
         }
         campaign.updatedAt = now;
+        committedCampaign = structuredClone(campaign);
+        participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
         return d;
       }, releaseSpentConsent);
 
-    this._appendEvent(projectId, {
-      action: 'approval_granted',
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
       campaignId,
-      milestoneId,
-      agent: approverId,
-      reason: reason || 'Approval granted',
-      ...(policy ? { policy } : {}),
-      ...(consumedConsent ? { exactCallConsent: consumedConsent } : {}),
-    });
+      committedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
 
-    if (campaignResumed) {
-      // Append campaign status change event if resumed
-      this._appendEvent(projectId, {
-        action: 'campaign_status_changed',
+    for (const targetProjectId of allProjects) {
+      this._appendEvent(targetProjectId, {
+        action: 'approval_granted',
         campaignId,
+        milestoneId,
         agent: approverId,
-        reason: 'Campaign resumed after approval',
+        reason: reason || 'Approval granted',
+        ...(policy ? { policy } : {}),
+        ...(consumedConsent ? { exactCallConsent: consumedConsent } : {}),
       });
+
+      if (campaignResumed) {
+        // Append campaign status change event if resumed
+        this._appendEvent(targetProjectId, {
+          action: 'campaign_status_changed',
+          campaignId,
+          agent: approverId,
+          reason: 'Campaign resumed after approval',
+        });
+      }
     }
 
     if (this._onEvent) {
-      this._onEvent('campaign:approval_granted', { projectId, campaignId, milestoneId, approverId, reason, ...(policy ? { policy } : {}) });
-      if (campaignResumed) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
-      this._onEvent('campaign:milestone_activated', { projectId, campaignId, milestoneId });
+      this._onEvent('campaign:approval_granted', { projectId: ownerProjectId, campaignId, milestoneId, approverId, reason, ...(policy ? { policy } : {}) });
+      if (campaignResumed) this._onEvent('campaign:status_changed', { projectId: ownerProjectId, campaignId, status: 'active' });
+      this._onEvent('campaign:milestone_activated', { projectId: ownerProjectId, campaignId, milestoneId });
     }
 
-    this._renderCampaignMd(projectId);
+    for (const targetProjectId of allProjects) {
+      this._renderCampaignMd(targetProjectId);
+    }
   }
 
   /**
@@ -3758,12 +4238,19 @@ export class CampaignManager {
 
    rejectMilestone(projectId, campaignId, milestoneId, reason, userId = null) {
      const now = new Date().toISOString();
+     const callerData = this.load(projectId);
+     const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+     if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+     const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+     let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+     let committedCampaign = null;
      // Committed outcome of the winning attempt only.
      let campaignResumed = false;
 
-     this._saveWithRetryScoped(projectId, userId,
+     this._saveWithRetryScoped(ownerProjectId, userId,
        (d) => d.campaigns.find(c => c.id === campaignId),
        (d) => {
+         committedCampaign = null;
          const campaign = d.campaigns.find(c => c.id === campaignId);
          if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -3782,8 +4269,8 @@ export class CampaignManager {
 
          campaignResumed = false;
 
-        // A rejected request's evidence is spent with it.
-        milestone.evidence = null;
+         // A rejected request's evidence is spent with it.
+         milestone.evidence = null;
          milestone.approvalState = 'rejected';
          milestone.approverId = userId || 'system';
          milestone.approvalReason = reason || null;
@@ -3796,33 +4283,47 @@ export class CampaignManager {
            campaignResumed = true;
          }
          campaign.updatedAt = now;
+         committedCampaign = structuredClone(campaign);
+         participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
          return d;
        });
 
-     this._appendEvent(projectId, {
-      action: 'approval_rejected',
-      campaignId,
-      milestoneId,
-      agent: userId || 'system',
-      reason: reason || 'Approval rejected',
-    });
+     const syncedSecondary = this._reconcileSecondaryProjects(
+       ownerProjectId,
+       campaignId,
+       committedCampaign,
+       participatingProjectIds,
+     );
+     const allProjects = [ownerProjectId, ...syncedSecondary];
 
-    if (campaignResumed) {
-      // Append campaign status change event if resumed
-      this._appendEvent(projectId, {
-        action: 'campaign_status_changed',
-        campaignId,
-        agent: userId || 'system',
-        reason: 'Campaign resumed after approval rejection',
-      });
-    }
+     for (const targetProjectId of allProjects) {
+       this._appendEvent(targetProjectId, {
+         action: 'approval_rejected',
+         campaignId,
+         milestoneId,
+         agent: userId || 'system',
+         reason: reason || 'Approval rejected',
+       });
 
-    if (this._onEvent) {
-      this._onEvent('campaign:approval_rejected', { projectId, campaignId, milestoneId, approverId: userId, reason });
-      if (campaignResumed) this._onEvent('campaign:status_changed', { projectId, campaignId, status: 'active' });
-    }
+       if (campaignResumed) {
+         // Append campaign status change event if resumed
+         this._appendEvent(targetProjectId, {
+           action: 'campaign_status_changed',
+           campaignId,
+           agent: userId || 'system',
+           reason: 'Campaign resumed after approval rejection',
+         });
+       }
+     }
 
-     this._renderCampaignMd(projectId);
+     if (this._onEvent) {
+       this._onEvent('campaign:approval_rejected', { projectId: ownerProjectId, campaignId, milestoneId, approverId: userId, reason });
+       if (campaignResumed) this._onEvent('campaign:status_changed', { projectId: ownerProjectId, campaignId, status: 'active' });
+     }
+
+     for (const targetProjectId of allProjects) {
+       this._renderCampaignMd(targetProjectId);
+     }
    }
 
   /** Replace a milestone's dependency list (ids must exist in the same campaign). */
@@ -3858,7 +4359,15 @@ export class CampaignManager {
   }
 
   linkTaskToMilestone(projectId, campaignId, milestoneId, taskId) {
-    this._saveWithRetry(projectId, (d) => {
+    const callerData = this.load(projectId);
+    const callerCampaign = callerData.campaigns.find(c => c.id === campaignId);
+    if (!callerCampaign) throw new Error(`Campaign not found: ${campaignId}`);
+    const ownerProjectId = this._resolveCampaignOwner(projectId, callerCampaign);
+    let participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, callerCampaign, projectId);
+    let committedCampaign = null;
+
+    this._saveWithRetry(ownerProjectId, (d) => {
+      committedCampaign = null;
       const campaign = d.campaigns.find(c => c.id === campaignId);
       if (!campaign) throw new Error(`Campaign not found: ${campaignId}`);
 
@@ -3870,17 +4379,29 @@ export class CampaignManager {
         milestone.updatedAt = new Date().toISOString();
         campaign.updatedAt = milestone.updatedAt;
       }
+      committedCampaign = structuredClone(campaign);
+      participatingProjectIds = this._collectParticipatingProjects(ownerProjectId, campaign, projectId);
       return d;
     });
 
-    this._appendEvent(projectId, {
-      action: 'task_linked',
+    const syncedSecondary = this._reconcileSecondaryProjects(
+      ownerProjectId,
       campaignId,
-      milestoneId,
-      taskId,
-      agent: 'system',
-      reason: `Task ${taskId} linked to milestone ${milestoneId}`,
-    });
+      committedCampaign,
+      participatingProjectIds,
+    );
+    const allProjects = [ownerProjectId, ...syncedSecondary];
+
+    for (const targetProjectId of allProjects) {
+      this._appendEvent(targetProjectId, {
+        action: 'task_linked',
+        campaignId,
+        milestoneId,
+        taskId,
+        agent: 'system',
+        reason: `Task ${taskId} linked to milestone ${milestoneId}`,
+      });
+    }
   }
 
   /**
@@ -3953,20 +4474,29 @@ export class CampaignManager {
 
   // --- Progress Tracking ---
 
+  _buildMilestoneTaskMap(projectId, taskManager) {
+    if (typeof taskManager?.listTasks !== 'function') return null;
+    const tasks = taskManager.listTasks(projectId);
+    if (!Array.isArray(tasks)) return null;
+    return new Map(tasks.map(t => [t.id, t]));
+  }
+
   /**
    * Check milestone progress by examining linked task statuses.
    * @param {TaskManager} taskManager - the task manager instance
+   * @param {Map<string, Object>} [taskMap] - optional preloaded taskId -> task map
    */
-  checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager) {
+  checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager, taskMap = null) {
     const campaign = this.getCampaign(projectId, campaignId);
     if (!campaign) return null;
 
     const milestone = campaign.milestones.find(m => m.id === milestoneId);
     if (!milestone) return null;
 
+    const lookup = taskMap || this._buildMilestoneTaskMap(projectId, taskManager);
     let total = 0, done = 0, failed = 0, executing = 0, cancelled = 0;
     for (const taskId of milestone.tasks) {
-      const task = taskManager.getTask(projectId, taskId);
+      const task = lookup ? lookup.get(taskId) : taskManager.getTask(projectId, taskId);
       if (!task) continue;
       total++;
       if (task.status === 'done' || task.status === 'completed') done++;
@@ -3982,8 +4512,8 @@ export class CampaignManager {
    * Check if a milestone is complete (at least one task done and all remaining
    * tasks either done or cancelled — cancelled duplicates do not deadlock).
    */
-  isMilestoneComplete(projectId, campaignId, milestoneId, taskManager) {
-    const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager);
+  isMilestoneComplete(projectId, campaignId, milestoneId, taskManager, taskMap = null) {
+    const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager, taskMap);
     if (!progress || progress.total === 0) return false;
     return progress.done > 0 && (progress.done + progress.cancelled) === progress.total;
   }
@@ -3991,12 +4521,43 @@ export class CampaignManager {
   /**
    * Check if a milestone has unrecoverable failures.
    */
-  isMilestoneFailed(projectId, campaignId, milestoneId, taskManager) {
-    const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager);
+  isMilestoneFailed(projectId, campaignId, milestoneId, taskManager, taskMap = null) {
+    const progress = this.checkMilestoneProgress(projectId, campaignId, milestoneId, taskManager, taskMap);
     if (!progress) return false;
     // Failed if all tasks are terminal and some failed
     const allTerminal = (progress.done + progress.failed + progress.cancelled) === progress.total;
     return allTerminal && progress.failed > 0;
+  }
+
+  /**
+   * Resolve maxParallelMilestones for a campaign: per-campaign override (clamped 1..5),
+   * falling back to config.campaigns.maxParallelMilestones (clamped 1..5), else 2.
+   */
+  _resolveMaxParallelMilestones(campaign) {
+    const override = normalizeMaxParallelMilestones(campaign?.maxParallelMilestones);
+    if (override !== null) return override;
+    const configured = normalizeMaxParallelMilestones(this._config?.campaigns?.maxParallelMilestones);
+    return configured !== null ? configured : DEFAULT_PARALLEL_MILESTONES;
+  }
+
+  /**
+   * Get all explicitly active milestones (by order, then age).
+   */
+  getActiveMilestones(projectId, campaignId) {
+    const campaign = this.getCampaign(projectId, campaignId);
+    if (!campaign || !Array.isArray(campaign.milestones)) return [];
+    return campaign.milestones
+      .filter(m => m.status === 'active')
+      .sort((a, b) => (a.order - b.order) || (new Date(a.createdAt) - new Date(b.createdAt)));
+  }
+
+  /**
+   * Get all pending milestones whose blockers are all resolved.
+   */
+  getUnblockedMilestones(projectId, campaignId) {
+    const campaign = this.getCampaign(projectId, campaignId);
+    if (!campaign) return [];
+    return this._allUnblockedMilestones(campaign);
   }
 
   /**
@@ -4025,6 +4586,12 @@ export class CampaignManager {
 
   /** The first pending milestone (by order, then age) whose blockers are all completed or skipped. */
   _firstUnblockedMilestone(campaign) {
+    return this._allUnblockedMilestones(campaign)[0] || null;
+  }
+
+  /** All pending milestones (by order, then age) whose blockers are all completed or skipped. */
+  _allUnblockedMilestones(campaign) {
+    if (!campaign || !Array.isArray(campaign.milestones)) return [];
     const completedOrSkipped = new Set(
       campaign.milestones
         .filter(m => m.status === 'completed' || m.status === 'skipped')
@@ -4033,15 +4600,13 @@ export class CampaignManager {
 
     // Sort by order, then by creation time
     const pending = campaign.milestones
-      .filter(m => m.status === 'pending' && !isBoundaryHeld(m))
+      .filter(m => m.status === 'pending' && m.approvalState !== 'rejected' && !isBoundaryHeld(m))
       .sort((a, b) => (a.order - b.order) || (new Date(a.createdAt) - new Date(b.createdAt)));
 
-    for (const ms of pending) {
-      const blocked = ms.blockedBy.some(depId => !completedOrSkipped.has(depId));
-      if (!blocked) return ms;
-    }
-
-    return null;
+    return pending.filter(ms => {
+      const blockedBy = Array.isArray(ms.blockedBy) ? ms.blockedBy : [];
+      return !blockedBy.some(depId => !completedOrSkipped.has(depId));
+    });
   }
 
   /**
@@ -4078,7 +4643,9 @@ export class CampaignManager {
     if (!campaign) return null;
 
     const completed = campaign.milestones.filter(m => m.status === 'completed');
-    const active = campaign.milestones.find(m => m.status === 'active');
+    const activeMilestones = campaign.milestones
+      .filter(m => m.status === 'active')
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const pending = campaign.milestones.filter(m => m.status === 'pending');
     const total = campaign.milestones.length;
     const doneCount = completed.length;
@@ -4100,14 +4667,22 @@ export class CampaignManager {
       }
     }
 
-    if (active) {
+    if (activeMilestones.length === 1) {
+      const active = activeMilestones[0];
       lines.push('', `Current milestone: ${active.title}`);
       if (active.doneCriteria) lines.push(`  Done when: ${active.doneCriteria}`);
       if (active.contingency) lines.push(`  If blocked: ${active.contingency}`);
+    } else if (activeMilestones.length > 1) {
+      lines.push('', `Current milestones (${activeMilestones.length} active):`);
+      for (const ms of activeMilestones) {
+        lines.push(`  [~] ${ms.title}`);
+        if (ms.doneCriteria) lines.push(`      Done when: ${ms.doneCriteria}`);
+        if (ms.contingency) lines.push(`      If blocked: ${ms.contingency}`);
+      }
     }
 
-    const nextUp = pending.sort((a, b) => a.order - b.order)[0];
-    if (nextUp && nextUp !== active) {
+    const nextUp = pending.sort((a, b) => (a.order ?? 0) - (b.order ?? 0))[0];
+    if (nextUp && !activeMilestones.some(m => m.id === nextUp.id)) {
       const blockerText = nextUp.blockedBy.length > 0
         ? ` (blocked by ${nextUp.blockedBy.join(', ')})`
         : '';
@@ -4128,12 +4703,20 @@ export class CampaignManager {
     const total = campaign.milestones.length;
     const done = campaign.milestones.filter(m => m.status === 'completed').length;
     const failed = campaign.milestones.filter(m => m.status === 'failed').length;
-    const active = campaign.milestones.find(m => m.status === 'active');
+    const activeMilestones = campaign.milestones
+      .filter(m => m.status === 'active')
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
     // Progress bar
     const barLen = 20;
     const filled = total > 0 ? Math.round((done / total) * barLen) : 0;
     const bar = '█'.repeat(filled) + '░'.repeat(barLen - filled);
+
+    const activeLine = activeMilestones.length === 1
+      ? `Active: ${activeMilestones[0].title}`
+      : activeMilestones.length > 1
+        ? `Active (${activeMilestones.length}): ${activeMilestones.map(m => m.title).join(', ')}`
+        : null;
 
     const lines = [
       `**${campaign.title}** [${campaign.status.toUpperCase()}]`,
@@ -4141,6 +4724,7 @@ export class CampaignManager {
       `Goal: ${campaign.doneCriteria || campaign.description}`,
       campaign.contingency ? `Contingency: ${campaign.contingency}` : null,
       `Progress: [${bar}] ${done}/${total} milestones${failed > 0 ? ` (${failed} failed)` : ''}`,
+      activeLine,
       `Created: ${campaign.createdAt?.split('T')[0]}`,
       campaign.lastReviewAt ? `Last review: ${campaign.lastReviewAt?.split('T')[0]}` : null,
       campaign.nextAction ? `Next action: ${campaign.nextAction}` : null,

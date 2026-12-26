@@ -17,8 +17,9 @@
  *   open camp. Every campaign that is not completed or retired.
  *   gate       A waiting_approval milestone whose decision is still pending.
  *   attention  Distinct decisions in a scope: gates + campaign-level
- *              awaiting_approval without a gate + recovery verdicts + failed
- *              campaigns (one each) + failed tasks (once per scoped key),
+ *              awaiting_approval without a gate + recovery verdicts +
+ *              sign-off verdicts + failed campaigns (one each) + failed
+ *              tasks (once per scoped key),
  *              each only while undismissed; dead-campaign gates never count.
  *              A deliberate pause is never attention.
  *   history    Completed and retired campaigns — always a separate count.
@@ -34,8 +35,9 @@
  * @exports {
  *   FINISHED_TASK_STATUSES, TERMINAL_CAMPAIGN_STATUSES, RUNNING_TASK_STATUSES,
  *   taskKey, campaignKey, standaloneKey, parseKey,
- *   milestoneTaskIds, isGate, isFinishedTask, isTaskPaused, isTaskFailed,
+ *   isFinishedTask, isTaskPaused, isTaskFailed, isTaskAwaitingOperator,
  *   isTaskDismissed, isCampaignFailed, isCampaignFailureAcknowledged, isCampaignDead,
+ *   campaignSignoffKind, decisionKindText, campaignSignoffPresentation,
  *   countLabel, formatScope, milestoneProgress, milestoneBlockers,
  *   createWorkspaceModel, createWorkspaceStore, retryAfterMs
  * }
@@ -87,6 +89,10 @@ export function isTaskFailed(task) {
   return task?.status === 'failed';
 }
 
+export function isTaskAwaitingOperator(task) {
+  return task?.status === 'awaiting_operator';
+}
+
 /** A failure the operator acknowledged: bound to the failure it acknowledged (status + completion time), so a re-run that fails again counts again. */
 export function isTaskDismissed(task) {
   return Boolean(task?.dismissed) && task.dismissed.status === task.status
@@ -109,6 +115,18 @@ export function isCampaignDead(campaign, projectState = 'active') {
   return TERMINAL_CAMPAIGN_STATUSES.has(campaign?.status) || isCampaignFailed(campaign) || DEAD_PROJECT_STATES.has(projectState);
 }
 
+/**
+ * Which operator decision a campaign's review flags call for: 'recovery' when
+ * recoveryStatus is needs_review (wins even when status is also needs_review),
+ * 'signoff' when status is needs_review and recoveryStatus is not, else null.
+ * Dead/terminal campaigns are excluded by the callers, never here.
+ */
+export function campaignSignoffKind(campaign) {
+  if (campaign?.recoveryStatus === 'needs_review') return 'recovery';
+  if (campaign?.status === 'needs_review') return 'signoff';
+  return null;
+}
+
 const campaignTitle = (campaign) => campaign.title || campaign.name || campaign.id;
 
 /** A waiting_approval milestone still waiting for its operator. A missing decision counts as pending. */
@@ -124,10 +142,26 @@ export function isGate(milestone) {
  * Entries are id strings or `{ id }` / `{ taskId }` refs. Order is kept, duplicates dropped.
  */
 export function milestoneTaskIds(milestone) {
+  const tasksList = milestone?.tasks;
+  const taskIdsList = milestone?.taskIds;
+  const hasTasks = Array.isArray(tasksList) && tasksList.length > 0;
+  const hasTaskIds = Array.isArray(taskIdsList) && taskIdsList.length > 0;
+  if (!hasTasks && !hasTaskIds) return [];
+  if (hasTasks !== hasTaskIds) {
+    const only = hasTasks ? tasksList : taskIdsList;
+    if (only.length === 1) {
+      const ref = only[0];
+      const value = typeof ref === 'string' ? ref : ref && typeof ref === 'object' ? (ref.taskId ?? ref.id) : null;
+      return typeof value === 'string' && value !== '' ? [value] : [];
+    }
+  }
   const out = [];
   const seen = new Set();
-  for (const list of [milestone?.tasks, milestone?.taskIds]) {
-    for (const ref of listOf(list)) {
+  for (let pass = 0; pass < 2; pass++) {
+    const list = pass === 0 ? tasksList : taskIdsList;
+    if (!Array.isArray(list)) continue;
+    for (let i = 0; i < list.length; i++) {
+      const ref = list[i];
       const value = typeof ref === 'string' ? ref : ref && typeof ref === 'object' ? (ref.taskId ?? ref.id) : null;
       if (typeof value !== 'string' || value === '' || seen.has(value)) continue;
       seen.add(value);
@@ -156,19 +190,83 @@ export function formatScope(here, overall) {
 
 /** completed/total from explicit statuses only; skipped is reported separately, never folded in. */
 export function milestoneProgress(campaign) {
-  const milestones = listOf(campaign?.milestones);
-  const completed = milestones.filter(m => m?.status === 'completed').length;
-  const skipped = milestones.filter(m => m?.status === 'skipped').length;
-  const total = milestones.length;
+  const milestones = campaign?.milestones;
+  const total = Array.isArray(milestones) ? milestones.length : 0;
+  let completed = 0;
+  let skipped = 0;
+  for (let i = 0; i < total; i++) {
+    const s = milestones[i]?.status;
+    if (s === 'completed') completed++;
+    else if (s === 'skipped') skipped++;
+  }
   // No milestones: the server's own figure, never an inference.
   const pct = total > 0 ? Math.round((completed / total) * 100) : Math.max(0, Math.min(100, Number(campaign?.percentComplete) || 0));
   return { completed, skipped, total, pct };
 }
 
+/**
+ * Work-queue kind sentence. Recovery is always the interrupted-recovery
+ * sentence, even when progress is also passed. Sign-off is "Ready to approve",
+ * plus " · completed/total" only when milestone progress has total > 0.
+ * An empty milestone list never invents a fraction from percentComplete.
+ */
+export function decisionKindText(kind, progress) {
+  if (kind === 'recovery') return 'Interrupted recovery — review before resuming';
+  if (kind !== 'signoff') return '';
+  const completed = progress?.completed;
+  const total = progress?.total;
+  if (typeof total === 'number' && total > 0 && typeof completed === 'number') {
+    return `Ready to approve · ${completed}/${total}`;
+  }
+  return 'Ready to approve';
+}
+
+/**
+ * Operator sign-off copy and primary action for a campaign card or banner.
+ * Null unless the campaign is sign-off (recoveryStatus needs_review always
+ * wins, including when status is also needs_review). The primary action is
+ * `merge` when a gate branch or gate PR is open, else `complete`.
+ */
+export function campaignSignoffPresentation(campaign) {
+  if (campaignSignoffKind(campaign) !== 'signoff') return null;
+  const { completed, total } = milestoneProgress(campaign);
+  return {
+    kind: 'signoff',
+    label: total > 0 ? `Ready to approve (${completed}/${total})` : 'Ready to approve',
+    explanation: 'Final operator sign-off — approve to close this campaign, or reject to mark it failed.',
+    primaryAction: campaign?.branch || campaign?.gatePrId ? 'merge' : 'complete',
+  };
+}
+
+function milestoneBlockersFromMap(statusById, milestone) {
+  const blockedBy = milestone?.blockedBy;
+  if (!Array.isArray(blockedBy) || blockedBy.length === 0) return [];
+  let out = null;
+  for (let i = 0; i < blockedBy.length; i++) {
+    const depId = blockedBy[i];
+    const s = statusById.get(depId);
+    if (s !== 'completed' && s !== 'skipped') {
+      if (!out) out = [];
+      out.push(depId);
+    }
+  }
+  return out || [];
+}
+
+function hasMilestoneBlocker(statusById, milestone) {
+  const blockedBy = milestone?.blockedBy;
+  if (!Array.isArray(blockedBy) || blockedBy.length === 0) return false;
+  for (let i = 0; i < blockedBy.length; i++) {
+    const s = statusById.get(blockedBy[i]);
+    if (s !== 'completed' && s !== 'skipped') return true;
+  }
+  return false;
+}
+
 /** Ids in `blockedBy` whose predecessor is neither completed nor skipped (src/campaigns.js:3285). */
 export function milestoneBlockers(campaign, milestone) {
   const byId = new Map(listOf(campaign?.milestones).map(m => [m?.id, m?.status]));
-  return listOf(milestone?.blockedBy).filter(depId => byId.get(depId) !== 'completed' && byId.get(depId) !== 'skipped');
+  return milestoneBlockersFromMap(byId, milestone);
 }
 
 /** A milestone whose boundary gate is currently held (src/campaigns.js boundaryGate). */
@@ -190,12 +288,40 @@ export const MILESTONE_RECONCILE_STATUSES = ['pending', 'active', 'paused', 'com
 function emptyRollup() {
   return {
     openCampaigns: 0, openTasks: 0, openTasksLowerBound: false,
-    running: 0, paused: 0, failedTasks: 0, failedCampaigns: 0,
+    running: 0, paused: 0, failedTasks: 0, awaitingOperatorTasks: 0, failedCampaigns: 0,
     dismissedTasks: 0, dismissedCampaigns: 0,
-    gates: 0, awaitingApproval: 0, approval: 0, recovery: 0, blocked: 0,
+    gates: 0, awaitingApproval: 0, approval: 0, recovery: 0, signoff: 0, blocked: 0,
     attention: 0, history: 0, exceptions: 0,
     decisions: [],
   };
+}
+
+function cloneRollup(r) {
+  return { ...r, decisions: r.decisions.slice() };
+}
+
+function mergeRollup(target, src) {
+  target.openCampaigns += src.openCampaigns;
+  target.openTasks += src.openTasks;
+  target.openTasksLowerBound = target.openTasksLowerBound || src.openTasksLowerBound;
+  target.running += src.running;
+  target.paused += src.paused;
+  target.failedTasks += src.failedTasks;
+  target.awaitingOperatorTasks += src.awaitingOperatorTasks;
+  target.failedCampaigns += src.failedCampaigns;
+  target.dismissedTasks += src.dismissedTasks;
+  target.dismissedCampaigns += src.dismissedCampaigns;
+  target.gates += src.gates;
+  target.awaitingApproval += src.awaitingApproval;
+  target.approval += src.approval;
+  target.recovery += src.recovery;
+  target.signoff += src.signoff;
+  target.blocked += src.blocked;
+  target.attention += src.attention;
+  target.history += src.history;
+  target.exceptions += src.exceptions;
+  const dec = src.decisions;
+  for (let i = 0; i < dec.length; i++) target.decisions.push(dec[i]);
 }
 
 function taskNode(key, entry, exceptionKeys) {
@@ -203,43 +329,76 @@ function taskNode(key, entry, exceptionKeys) {
     key, task: entry.task, projectId: entry.projectId, campaignId: entry.campaignId,
     open: !isFinishedTask(entry.task),
     paused: isTaskPaused(entry.task), failed: isTaskFailed(entry.task),
+    awaitingOperator: isTaskAwaitingOperator(entry.task),
     dismissed: isTaskDismissed(entry.task),
     running: RUNNING_TASK_STATUSES.has(entry.task.status),
     underTerminal: exceptionKeys.has(key),
   };
 }
 
-function campaignNode(campaign, projectId, tasks, exceptionKeys, projectState = 'active') {
+function campaignNode(campaign, projectId, tasks, exceptionKeys, projectState = 'active', idx = null, nodeFor = null) {
   const dead = isCampaignDead(campaign, projectState);
-  const milestones = listOf(campaign.milestones).map(m => {
+  const cKey = campaignKey(projectId, campaign.id);
+  const statusById = idx?.milestoneStatusById.get(cKey) ?? new Map(listOf(campaign.milestones).map(m => [m?.id, m?.status]));
+  const toNode = nodeFor ?? ((key, entry) => taskNode(key, entry, exceptionKeys));
+  const rawMilestones = listOf(campaign.milestones);
+  const milestones = new Array(rawMilestones.length);
+  const gates = [];
+  const cPrefix = `${cKey}${SEP}`;
+  for (let i = 0; i < rawMilestones.length; i++) {
+    const m = rawMilestones[i];
     const taskIds = milestoneTaskIds(m);
-    const at = (tid) => tasks.get(taskKey(projectId, campaign.id, tid));
-    return {
+    const resolved = [];
+    const unavailable = [];
+    for (let j = 0; j < taskIds.length; j++) {
+      const tid = taskIds[j];
+      const tKey = `${cPrefix}${tid}`;
+      const entry = tasks.get(tKey);
+      if (entry) resolved.push(toNode(tKey, entry));
+      else unavailable.push(tid);
+    }
+    const gate = isGate(m);
+    const liveGate = gate && !dead;
+    if (liveGate) gates.push(m);
+    milestones[i] = {
       milestone: m, taskIds,
-      resolved: taskIds.map(at).filter(Boolean).map(e => taskNode(taskKey(projectId, campaign.id, e.task.id), e, exceptionKeys)),
+      resolved,
       // Referenced but not in the open list: an id only, never a title borrowed from elsewhere.
-      unavailable: taskIds.filter(tid => !tasks.has(taskKey(projectId, campaign.id, tid))),
-      blockers: milestoneBlockers(campaign, m),
+      unavailable,
+      blockers: milestoneBlockersFromMap(statusById, m),
       boundaryHeld: isMilestoneBoundaryHeld(m),
-      gate: isGate(m),
+      gate,
       // A dead campaign's waiting milestone is a record of what was pending, never a decision.
-      liveGate: isGate(m) && !dead,
+      liveGate,
     };
-  });
+  }
+  // Only active, non-dead campaigns can carry a live recovery or sign-off decision.
+  const signoffKind = projectState === 'active' && !dead ? campaignSignoffKind(campaign) : null;
   const node = {
-    key: campaignKey(projectId, campaign.id), id: campaign.id, projectId, campaign,
+    key: cKey, id: campaign.id, projectId, campaign,
     title: campaignTitle(campaign), status: campaign.status,
     open: !TERMINAL_CAMPAIGN_STATUSES.has(campaign.status),
-    gates: milestones.filter(m => m.liveGate).map(m => m.milestone),
+    gates,
     dead,
     failureAcknowledged: isCampaignFailureAcknowledged(campaign),
-    recovery: campaign.recoveryStatus === 'needs_review' || campaign.status === 'needs_review',
+    recovery: signoffKind === 'recovery',
+    signoff: signoffKind === 'signoff',
     progress: milestoneProgress(campaign),
     milestones, tasks: [],
   };
-  for (const [key, entry] of tasks) {
-    if (entry.projectId === projectId && entry.campaignId === campaign.id && !isFinishedTask(entry.task)) {
-      node.tasks.push(taskNode(key, entry, exceptionKeys));
+  if (idx) {
+    const campaignTasks = idx.tasksByProjectCampaign.get(cKey);
+    if (campaignTasks) {
+      for (let i = 0; i < campaignTasks.length; i++) {
+        const entry = campaignTasks[i];
+        if (!isFinishedTask(entry.task)) node.tasks.push(toNode(entry.key, entry));
+      }
+    }
+  } else {
+    for (const [key, entry] of tasks) {
+      if (entry.projectId === projectId && entry.campaignId === campaign.id && !isFinishedTask(entry.task)) {
+        node.tasks.push(toNode(key, entry));
+      }
     }
   }
   return node;
@@ -272,13 +431,243 @@ export function createWorkspaceModel() {
     for (const [key, entry] of [...campaigns]) if (entry.projectId === projectId) campaigns.delete(key);
   };
 
+  // Monotonic version counter incremented at the end of every mutator to invalidate indexes and memoized queries.
+  let version = 0;
+  let indexVersion = -1;
+  let indexes = null;
+  let cachedExceptions = null;
+  let cachedExceptionsVersion = -1;
+  let cachedExceptionKeySet = null;
+  let cachedExceptionsByProject = null;
+  const rollupCache = new Map(); // `${version}\u0000${scopeKey}` → computed rollup (cleared on bumpVersion)
+  let cachedTree = null;
+  let cachedTreeVersion = -1;
+
+  const bumpVersion = () => {
+    version++;
+    indexVersion = -1;
+    indexes = null;
+    cachedExceptions = null;
+    cachedExceptionsVersion = -1;
+    cachedExceptionKeySet = null;
+    cachedExceptionsByProject = null;
+    rollupCache.clear();
+    cachedTree = null;
+    cachedTreeVersion = -1;
+  };
+
+  const ensureIndexes = () => {
+    if (indexVersion === version && indexes) return indexes;
+    const tasksByProject = new Map();         // projectId → Array<{ key, task, projectId, campaignId }>
+    const tasksByProjectCampaign = new Map(); // campaignKey(projectId, campaignId) → Array<{ key, task, projectId, campaignId }>
+    const campaignOf = new Map();             // campaignKey(projectId, campaignId) → { campaign, projectId }
+    const campaignsByProject = new Map();     // projectId → Array<{ key, campaign, projectId }>
+    const milestoneStatusById = new Map();    // campaignKey(projectId, campaignId) → Map<milestoneId, status>
+    const completedByProject = new Map();     // projectId → Array<{ key, task, projectId, campaignId }> (sorted desc)
+
+    for (const [key, entry] of tasks) {
+      const pid = entry.projectId;
+      let pEntries = tasksByProject.get(pid);
+      if (!pEntries) { pEntries = []; tasksByProject.set(pid, pEntries); }
+      pEntries.push(entry);
+
+      if (entry.campaignId) {
+        const cKey = `${pid}${SEP}${entry.campaignId}`;
+        let cEntries = tasksByProjectCampaign.get(cKey);
+        if (!cEntries) { cEntries = []; tasksByProjectCampaign.set(cKey, cEntries); }
+        cEntries.push(entry);
+      }
+    }
+
+    for (const [cKey, entry] of campaigns) {
+      campaignOf.set(cKey, entry);
+      const pid = entry.projectId;
+      let pCampaigns = campaignsByProject.get(pid);
+      if (!pCampaigns) { pCampaigns = []; campaignsByProject.set(pid, pCampaigns); }
+      pCampaigns.push(entry);
+
+      const statusById = new Map();
+      const ms = listOf(entry.campaign.milestones);
+      for (let i = 0; i < ms.length; i++) {
+        const m = ms[i];
+        if (m) statusById.set(m.id, m.status);
+      }
+      milestoneStatusById.set(cKey, statusById);
+    }
+
+    for (const [key, entry] of completedTasks) {
+      const pid = entry.projectId;
+      let list = completedByProject.get(pid);
+      if (!list) { list = []; completedByProject.set(pid, list); }
+      list.push(entry);
+    }
+    for (const list of completedByProject.values()) {
+      if (list.length > 1) list.sort((a, b) => completedTs(b.task).localeCompare(completedTs(a.task)));
+    }
+
+    indexes = {
+      tasksByProject,
+      tasksByProjectCampaign,
+      campaignOf,
+      campaignsByProject,
+      milestoneStatusById,
+      completedByProject,
+    };
+    indexVersion = version;
+    return indexes;
+  };
+
+  const ensureExceptions = () => {
+    if (cachedExceptionsVersion === version && cachedExceptions) {
+      return { list: cachedExceptions, set: cachedExceptionKeySet, byProject: cachedExceptionsByProject };
+    }
+    const idx = ensureIndexes();
+    const list = [];
+    const set = new Set();
+    const byProject = new Map();
+    for (const [cKey, cEntries] of idx.tasksByProjectCampaign) {
+      const parent = idx.campaignOf.get(cKey);
+      if (!parent || !TERMINAL_CAMPAIGN_STATUSES.has(parent.campaign.status)) continue;
+      for (let i = 0; i < cEntries.length; i++) {
+        const entry = cEntries[i];
+        if (isFinishedTask(entry.task)) continue;
+        list.push(entry.key);
+        set.add(entry.key);
+        let pList = byProject.get(entry.projectId);
+        if (!pList) { pList = []; byProject.set(entry.projectId, pList); }
+        pList.push(entry.key);
+      }
+    }
+    cachedExceptions = list;
+    cachedExceptionKeySet = set;
+    cachedExceptionsByProject = byProject;
+    cachedExceptionsVersion = version;
+    return { list, set, byProject };
+  };
+
+  const computeRollup = (scopeList) => {
+    const idx = ensureIndexes();
+    const { set: exceptionKeys } = ensureExceptions();
+    const total = emptyRollup();
+    const visitTask = (key, entry, projectActive) => {
+      if (isFinishedTask(entry.task)) return;
+      total.openTasks++;
+      if (RUNNING_TASK_STATUSES.has(entry.task.status)) total.running++;
+      if (isTaskPaused(entry.task)) total.paused++;
+      const label = entry.task.title || entry.task.id;
+      if (projectActive && isTaskFailed(entry.task)) {
+        if (isTaskDismissed(entry.task)) total.dismissedTasks++;
+        else {
+          total.failedTasks++;
+          const decision = { kind: 'failed-task', key, label };
+          const rawSummary = typeof entry.task.errorSummary === 'string' && entry.task.errorSummary.trim()
+            ? entry.task.errorSummary.trim()
+            : (typeof entry.task.failureReason === 'string' && entry.task.failureReason.trim()
+                ? entry.task.failureReason.trim().replace(/\s+/g, ' ')
+                : '');
+          if (rawSummary) {
+            decision.errorSummary = rawSummary.length > 140 ? rawSummary.slice(0, 139).trimEnd() + '…' : rawSummary;
+          }
+          total.decisions.push(decision);
+        }
+      } else if (projectActive && isTaskAwaitingOperator(entry.task)) {
+        total.awaitingOperatorTasks++;
+        const decision = { kind: 'awaiting-operator-task', key, label };
+        const rawSummary = typeof entry.task.errorSummary === 'string' && entry.task.errorSummary.trim()
+          ? entry.task.errorSummary.trim()
+          : (typeof entry.task.metadata?.hardStop?.reason === 'string' && entry.task.metadata.hardStop.reason.trim()
+              ? entry.task.metadata.hardStop.reason.trim().replace(/\s+/g, ' ')
+              : (typeof entry.task.failureReason === 'string' && entry.task.failureReason.trim()
+                  ? entry.task.failureReason.trim().replace(/\s+/g, ' ')
+                  : ''));
+        if (rawSummary) {
+          decision.errorSummary = rawSummary.length > 140 ? rawSummary.slice(0, 139).trimEnd() + '…' : rawSummary;
+        }
+        total.decisions.push(decision);
+      }
+      if (exceptionKeys.has(key)) {
+        total.exceptions++;
+        if (projectActive) total.decisions.push({ kind: 'exception', key, label });
+      }
+    };
+    const visitCampaign = (key, entry, state, projectActive) => {
+      const c = entry.campaign;
+      const dead = isCampaignDead(c, state);
+      if (TERMINAL_CAMPAIGN_STATUSES.has(c.status)) { total.history++; return; }
+      total.openCampaigns++;
+      // Only active, non-dead campaigns/projects can have live decisions (gates, approvals, recovery, sign-off, failures).
+      const ms = c.milestones;
+      const hasMs = Array.isArray(ms) && ms.length > 0;
+      const checkLive = projectActive && !dead;
+      let gateCount = 0;
+      if (hasMs) {
+        const statusById = idx.milestoneStatusById.get(key);
+        const cTitle = campaignTitle(c);
+        for (let mIdx = 0; mIdx < ms.length; mIdx++) {
+          const m = ms[mIdx];
+          if (checkLive && isGate(m)) {
+            gateCount++;
+            total.decisions.push({ kind: 'gate', key, milestoneId: m.id, label: `${cTitle} › ${m.title}` });
+          }
+          if (statusById ? hasMilestoneBlocker(statusById, m) : milestoneBlockers(c, m).length > 0) total.blocked++;
+        }
+      }
+      total.gates += gateCount;
+      const signoffKind = checkLive ? campaignSignoffKind(c) : null;
+      const awaiting = checkLive && c.status === 'awaiting_approval' && gateCount === 0;
+      if (awaiting) { total.awaitingApproval++; total.decisions.push({ kind: 'awaiting', key, label: campaignTitle(c) }); }
+      if (signoffKind === 'recovery') { total.recovery++; total.decisions.push({ kind: 'recovery', key, label: campaignTitle(c) }); }
+      else if (signoffKind === 'signoff') { total.signoff++; total.decisions.push({ kind: 'signoff', key, label: campaignTitle(c) }); }
+      if (projectActive && isCampaignFailed(c)) {
+        if (isCampaignFailureAcknowledged(c)) total.dismissedCampaigns++;
+        else { total.failedCampaigns++; total.decisions.push({ kind: 'failed-campaign', key, label: campaignTitle(c) }); }
+      }
+    };
+
+    for (let i = 0; i < scopeList.length; i++) {
+      const pid = scopeList[i];
+      const state = model.projectState(pid);
+      const projectActive = state === 'active';
+      const pTasks = idx.tasksByProject.get(pid);
+      if (pTasks) {
+        for (let j = 0; j < pTasks.length; j++) visitTask(pTasks[j].key, pTasks[j], projectActive);
+      }
+      const pCampaigns = idx.campaignsByProject.get(pid);
+      if (pCampaigns) {
+        for (let j = 0; j < pCampaigns.length; j++) visitCampaign(pCampaigns[j].key, pCampaigns[j], state, projectActive);
+      }
+    }
+    total.openTasksLowerBound = taskState.truncated && scopeList.some(p => taskState.lowerBound.has(p));
+    total.approval = total.gates + total.awaitingApproval;
+    total.attention = total.gates + total.awaitingApproval + total.recovery + total.signoff + total.failedCampaigns + total.failedTasks + total.awaitingOperatorTasks;
+    return total;
+  };
+
+  const getOrComputeProjectRollup = (projectId) => {
+    const cacheKey = `${version}${SEP}P${SEP}${projectId}`;
+    let cached = rollupCache.get(cacheKey);
+    if (!cached) {
+      cached = computeRollup([projectId]);
+      rollupCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+
   const model = {
     get projects() { return projectOrder.map(projectId => projects.get(projectId)); },
     get layout() { return layout; },
     inScope,
     get taskCount() { return tasks.size; },
     get campaignCount() { return campaigns.size; },
-    campaignsOf(projectId) { return [...campaigns.values()].filter(e => e.projectId === id(projectId)).map(e => e.campaign); },
+    campaignsOf(projectId) {
+      const pCampaigns = ensureIndexes().campaignsByProject.get(id(projectId));
+      return pCampaigns ? pCampaigns.map(e => e.campaign) : [];
+    },
+    /** Title of one loaded campaign, or null when that project's list has not loaded or lacks it. */
+    campaignTitleOf(projectId, campaignId) {
+      const entry = ensureIndexes().campaignOf.get(campaignKey(projectId, campaignId));
+      return entry ? campaignTitle(entry.campaign) : null;
+    },
     /** { projectId: [campaign…] } for every project whose list has loaded. */
     campaignsByProject() {
       return Object.fromEntries(projectOrder.filter(p => campaignState.has(p)).map(p => [p, this.campaignsOf(p)]));
@@ -286,7 +675,11 @@ export function createWorkspaceModel() {
     /** { projectId: [task…] } for every project in scope that has tasks. */
     tasksByProject() {
       const out = {};
-      for (const entry of tasks.values()) (out[entry.projectId] ??= []).push(entry.task);
+      for (const [projectId, entries] of ensureIndexes().tasksByProject) {
+        const list = new Array(entries.length);
+        for (let i = 0; i < entries.length; i++) list[i] = entries[i].task;
+        out[projectId] = list;
+      }
       return out;
     },
 
@@ -306,6 +699,7 @@ export function createWorkspaceModel() {
       projectOrder.length = 0;
       for (const [projectId, project] of next) { projects.set(projectId, project); projectOrder.push(projectId); }
       layout = treeLayout ?? null;
+      bumpVersion();
     },
 
     projectState(projectId) {
@@ -332,7 +726,7 @@ export function createWorkspaceModel() {
           const campaignId = task.campaignId == null || task.campaignId === '' ? null : id(task.campaignId);
           // A repeated id inside one project + campaign is one row: last write wins.
           const key = taskKey(projectId, campaignId, task.id);
-          tasks.set(key, { task, projectId, campaignId });
+          tasks.set(key, { key, task, projectId, campaignId });
           if (!isFinishedTask(task)) completedTasks.delete(key);
         }
       }
@@ -349,6 +743,7 @@ export function createWorkspaceModel() {
         // The cap is per project. When no project shows it the cut cannot be attributed: flag every mentioned project.
         for (const p of atCap.length ? atCap : Object.keys(incoming)) taskState.lowerBound.add(p);
       }
+      bumpVersion();
     },
 
     /** Record a newly completed task (WS task_completed / detail) without changing openTasks counts. */
@@ -391,8 +786,9 @@ export function createWorkspaceModel() {
         threadId: input.threadId ?? prev?.threadId ?? null,
       };
       const key = taskKey(projectId, campaignId, task.id);
-      completedTasks.set(key, { task, projectId, campaignId });
+      completedTasks.set(key, { key, task, projectId, campaignId });
       trimCompleted(projectId);
+      bumpVersion();
       return task;
     },
 
@@ -407,18 +803,21 @@ export function createWorkspaceModel() {
           if (!task || task.id == null) continue;
           if (task.status !== 'done' && task.status !== 'completed') continue;
           const campaignId = task.campaignId == null || task.campaignId === '' ? null : id(task.campaignId);
-          completedTasks.set(taskKey(projectId, campaignId, task.id), { task, projectId, campaignId });
+          const key = taskKey(projectId, campaignId, task.id);
+          completedTasks.set(key, { key, task, projectId, campaignId });
         }
         trimCompleted(projectId);
       }
       const after = [...completedTasks.entries()].map(([k, v]) => `${k}:${v.task?.status}:${v.task?.completedAt || ''}`).join('|');
+      bumpVersion();
       return before !== after;
     },
 
     completedTasksByProject() {
       const out = {};
-      for (const entry of completedTasks.values()) (out[entry.projectId] ??= []).push(entry.task);
-      for (const list of Object.values(out)) list.sort((a, b) => completedTs(b).localeCompare(completedTs(a)));
+      for (const [projectId, list] of ensureIndexes().completedByProject) {
+        out[projectId] = list.map(entry => entry.task);
+      }
       return out;
     },
 
@@ -427,9 +826,10 @@ export function createWorkspaceModel() {
       if (!inScope(projectId) || !Array.isArray(list)) return;
       this.ingestTasks({ [projectId]: list }, { total: taskState.total, returned: taskState.returned, truncated: taskState.truncated, limit: taskState.limit, now: taskState.fetchedAt });
       taskState.lowerBound.delete(projectId);
+      bumpVersion();
     },
 
-    markTasksStale(error = null) { taskState.stale = true; taskState.error = error; },
+    markTasksStale(error = null) { taskState.stale = true; taskState.error = error; bumpVersion(); },
 
     get tasksMeta() {
       return { total: taskState.total, returned: taskState.returned, truncated: taskState.truncated, limit: taskState.limit,
@@ -442,9 +842,11 @@ export function createWorkspaceModel() {
       dropCampaigns(projectId);
       for (const campaign of list) {
         if (!campaign || campaign.id == null) continue;
-        campaigns.set(campaignKey(projectId, campaign.id), { campaign, projectId });
+        const key = campaignKey(projectId, campaign.id);
+        campaigns.set(key, { key, campaign, projectId });
       }
       campaignState.set(projectId, { status: 'ready', at, error: null, stale: false });
+      bumpVersion();
     },
 
     /**
@@ -457,69 +859,55 @@ export function createWorkspaceModel() {
       if (status === 'denied' || status === 'missing') dropCampaigns(projectId);
       const stale = status !== 'ready' && status !== 'denied' && status !== 'missing' && previous?.status === 'ready';
       campaignState.set(projectId, { status, at, error, stale });
+      bumpVersion();
     },
 
     campaignLoadState(projectId) { return campaignState.get(projectId) ?? { status: 'empty', at: null, error: null, stale: false }; },
 
+    /** True while a project's campaign list is not settled: never loaded, stale, or failed. */
+    campaignLoadPending(projectId) {
+      const status = this.campaignLoadState(projectId).status;
+      return status === 'empty' || status === 'stale' || status === 'failed' || status === 'rate_limited';
+    },
+
     // ── derived ──
     /** Scoped keys of every open task that sits under a terminal campaign. */
     exceptions() {
-      const out = [];
-      for (const [key, entry] of tasks) {
-        if (isFinishedTask(entry.task) || !entry.campaignId) continue;
-        const parent = campaigns.get(campaignKey(entry.projectId, entry.campaignId));
-        if (parent && TERMINAL_CAMPAIGN_STATUSES.has(parent.campaign.status)) out.push(key);
-      }
-      return out;
+      return ensureExceptions().list.slice();
     },
 
     /** Rollup of the whole scope, one project id, or a list of project ids. */
     rollup(scope = null) {
-      const scopeList = scope == null ? projectOrder : (Array.isArray(scope) ? scope : [scope]).map(id).filter(inScope);
-      const total = emptyRollup();
-      const exceptionKeys = new Set(this.exceptions());
-      for (const [key, entry] of tasks) {
-        if (!scopeList.includes(entry.projectId) || isFinishedTask(entry.task)) continue;
-        const projectActive = this.projectState(entry.projectId) === 'active';
-        total.openTasks++;
-        if (RUNNING_TASK_STATUSES.has(entry.task.status)) total.running++;
-        if (isTaskPaused(entry.task)) total.paused++;
-        const label = entry.task.title || entry.task.id;
-        if (projectActive && isTaskFailed(entry.task)) {
-          if (isTaskDismissed(entry.task)) total.dismissedTasks++;
-          else { total.failedTasks++; total.decisions.push({ kind: 'failed-task', key, label }); }
+      const isWholeScope = scope == null;
+      let scopeKey;
+      let scopeList;
+      if (isWholeScope) {
+        scopeKey = '';
+        scopeList = projectOrder;
+      } else if (!Array.isArray(scope)) {
+        const pid = id(scope);
+        if (inScope(pid)) {
+          scopeList = [pid];
+          scopeKey = `P${SEP}${pid}`;
+        } else {
+          scopeList = [];
+          scopeKey = '[]';
         }
-        if (exceptionKeys.has(key)) {
-          total.exceptions++;
-          if (projectActive) total.decisions.push({ kind: 'exception', key, label });
+      } else {
+        const unique = new Set();
+        for (let i = 0; i < scope.length; i++) {
+          const pid = id(scope[i]);
+          if (inScope(pid)) unique.add(pid);
         }
+        scopeList = [...unique];
+        scopeKey = scopeList.length === 1 ? `P${SEP}${scopeList[0]}` : JSON.stringify(scopeList.slice().sort());
       }
-      total.openTasksLowerBound = taskState.truncated && scopeList.some(p => taskState.lowerBound.has(p));
-      for (const [key, entry] of campaigns) {
-        if (!scopeList.includes(entry.projectId)) continue;
-        const c = entry.campaign;
-        const state = this.projectState(entry.projectId);
-        const projectActive = state === 'active';
-        const dead = isCampaignDead(c, state);
-        if (TERMINAL_CAMPAIGN_STATUSES.has(c.status)) { total.history++; continue; }
-        total.openCampaigns++;
-        // Only active, non-dead campaigns/projects can have live decisions (gates, approvals, recovery, failures).
-        const gates = !projectActive || dead ? [] : listOf(c.milestones).filter(isGate);
-        const recovery = projectActive && !dead && (c.recoveryStatus === 'needs_review' || c.status === 'needs_review');
-        const awaiting = projectActive && !dead && c.status === 'awaiting_approval' && gates.length === 0;
-        total.gates += gates.length;
-        for (const gate of gates) total.decisions.push({ kind: 'gate', key, milestoneId: gate.id, label: `${campaignTitle(c)} › ${gate.title}` });
-        if (awaiting) { total.awaitingApproval++; total.decisions.push({ kind: 'awaiting', key, label: campaignTitle(c) }); }
-        if (recovery) { total.recovery++; total.decisions.push({ kind: 'recovery', key, label: campaignTitle(c) }); }
-        if (projectActive && isCampaignFailed(c)) {
-          if (isCampaignFailureAcknowledged(c)) total.dismissedCampaigns++;
-          else { total.failedCampaigns++; total.decisions.push({ kind: 'failed-campaign', key, label: campaignTitle(c) }); }
-        }
-        for (const m of listOf(c.milestones)) if (milestoneBlockers(c, m).length) total.blocked++;
-      }
-      total.approval = total.gates + total.awaitingApproval;
-      total.attention = total.gates + total.awaitingApproval + total.recovery + total.failedCampaigns + total.failedTasks;
-      return total;
+      const cacheKey = `${version}${SEP}${scopeKey}`;
+      const hit = rollupCache.get(cacheKey);
+      if (hit) return cloneRollup(hit);
+      const computed = computeRollup(scopeList);
+      rollupCache.set(cacheKey, computed);
+      return cloneRollup(computed);
     },
 
     /** Scoped figures for "2 here · 6 overall". */
@@ -540,45 +928,75 @@ export function createWorkspaceModel() {
      * standalone bucket, history, and exceptions. Nothing is dropped.
      */
     tree() {
-      const exceptionKeys = new Set(this.exceptions());
+      if (cachedTreeVersion === version && cachedTree) {
+        return {
+          projects: cachedTree.projects.slice(),
+          totals: cloneRollup(cachedTree.totals),
+          tasksMeta: this.tasksMeta,
+        };
+      }
+      const idx = ensureIndexes();
+      const { set: exceptionKeys, byProject: exceptionsByProject } = ensureExceptions();
+      const nodeByKey = new Map();
+      const nodeFor = (key, entry) => {
+        let n = nodeByKey.get(key);
+        if (!n) { n = taskNode(key, entry, exceptionKeys); nodeByKey.set(key, n); }
+        return n;
+      };
+      const totals = emptyRollup();
+      const projectNodes = projectOrder.map(projectId => {
+        const state = this.projectState(projectId);
+        const pCampaigns = idx.campaignsByProject.get(projectId) || [];
+        const openCampaigns = [];
+        const historyCampaigns = [];
+        const loaded = pCampaigns.length ? new Set() : null;
+        for (let i = 0; i < pCampaigns.length; i++) {
+          const node = campaignNode(pCampaigns[i].campaign, projectId, tasks, exceptionKeys, state, idx, nodeFor);
+          loaded.add(node.id);
+          if (node.open) openCampaigns.push(node);
+          else historyCampaigns.push(node);
+        }
+        const standalone = [];
+        const unresolved = new Map();
+        const pTasks = idx.tasksByProject.get(projectId) || [];
+        for (let i = 0; i < pTasks.length; i++) {
+          const entry = pTasks[i];
+          if (isFinishedTask(entry.task)) continue;
+          if (!entry.campaignId) { standalone.push(nodeFor(entry.key, entry)); continue; }
+          if (loaded && loaded.has(entry.campaignId)) continue;
+          let uList = unresolved.get(entry.campaignId);
+          if (!uList) { uList = []; unresolved.set(entry.campaignId, uList); }
+          uList.push(nodeFor(entry.key, entry));
+        }
+        const completed = (idx.completedByProject.get(projectId) || []).map(entry => ({
+          key: entry.key,
+          task: entry.task,
+          projectId,
+          campaignId: entry.campaignId,
+          open: false, paused: false, failed: false, dismissed: false, running: false, underTerminal: false,
+        }));
+        const pExceptionKeys = exceptionsByProject.get(projectId) || [];
+        const pRollup = getOrComputeProjectRollup(projectId);
+        mergeRollup(totals, pRollup);
+        return {
+          id: projectId, project: projects.get(projectId), state,
+          sealed: this.isSealed(projectId), campaignState: this.campaignLoadState(projectId),
+          campaigns: openCampaigns,
+          history: historyCampaigns,
+          completedTasks: completed,
+          // Title stays null until that campaign's project list is loaded: never guess across projects.
+          unresolved: [...unresolved].map(([campaignId, list]) => ({ campaignId, title: null, tasks: list })),
+          standalone,
+          exceptions: pExceptionKeys.map(k => nodeFor(k, tasks.get(k))),
+          rollup: cloneRollup(pRollup),
+        };
+      });
+      rollupCache.set(`${version}${SEP}`, totals);
+      cachedTree = { projects: projectNodes, totals };
+      cachedTreeVersion = version;
       return {
-        projects: projectOrder.map(projectId => {
-          const campaignNodes = [...campaigns.values()].filter(e => e.projectId === projectId)
-            .map(e => campaignNode(e.campaign, projectId, tasks, exceptionKeys, this.projectState(projectId)));
-          const loaded = new Set(campaignNodes.map(n => n.id));
-          const standalone = [];
-          const unresolved = new Map();
-          for (const [key, entry] of tasks) {
-            if (entry.projectId !== projectId || isFinishedTask(entry.task)) continue;
-            if (!entry.campaignId) { standalone.push(taskNode(key, entry, exceptionKeys)); continue; }
-            if (loaded.has(entry.campaignId)) continue;
-            if (!unresolved.has(entry.campaignId)) unresolved.set(entry.campaignId, []);
-            unresolved.get(entry.campaignId).push(taskNode(key, entry, exceptionKeys));
-          }
-          const completed = [...completedTasks.values()]
-            .filter(entry => entry.projectId === projectId)
-            .sort((a, b) => completedTs(b.task).localeCompare(completedTs(a.task)))
-            .map(entry => ({
-              key: taskKey(projectId, entry.campaignId, entry.task.id),
-              task: entry.task,
-              projectId,
-              campaignId: entry.campaignId,
-              open: false, paused: false, failed: false, dismissed: false, running: false, underTerminal: false,
-            }));
-          return {
-            id: projectId, project: projects.get(projectId), state: this.projectState(projectId),
-            sealed: this.isSealed(projectId), campaignState: this.campaignLoadState(projectId),
-            campaigns: campaignNodes.filter(n => n.open),
-            history: campaignNodes.filter(n => !n.open),
-            completedTasks: completed,
-            // Title stays null until that campaign's project list is loaded: never guess across projects.
-            unresolved: [...unresolved].map(([campaignId, list]) => ({ campaignId, title: null, tasks: list })),
-            standalone,
-            exceptions: [...exceptionKeys].filter(k => tasks.get(k)?.projectId === projectId).map(k => taskNode(k, tasks.get(k), exceptionKeys)),
-            rollup: this.rollup(projectId),
-          };
-        }),
-        totals: this.rollup(),
+        projects: projectNodes.slice(),
+        totals: cloneRollup(totals),
         tasksMeta: this.tasksMeta,
       };
     },
@@ -684,6 +1102,7 @@ export function createWorkspaceStore({
   function run(projectId, gen, controller) {
     return (async () => {
       try {
+        if (!current(projectId, gen) || controller.signal.aborted) return model.campaignLoadState(projectId);
         const data = await fetchCampaigns(projectId, controller.signal);
         if (!current(projectId, gen) || controller.signal.aborted) return model.campaignLoadState(projectId);
         const list = Array.isArray(data) ? data : Array.isArray(data?.campaigns) ? data.campaigns : [];
@@ -826,6 +1245,7 @@ export function createWorkspaceStore({
       }
       const state = model.campaignLoadState(projectId);
       if (!force && (state.status === 'ready' || state.status === 'denied')) return Promise.resolve(state);
+      if (signal?.aborted) return Promise.resolve(state);
       const gen = (generation.get(projectId) ?? 0) + 1;
       generation.set(projectId, gen);
       const controller = new AbortController();
@@ -833,15 +1253,29 @@ export function createWorkspaceStore({
       const abortOuter = () => controller.abort();
       signal?.addEventListener('abort', abortOuter, { once: true });
       let promise;
-      const job = () => { signal?.removeEventListener('abort', abortOuter); return run(projectId, gen, controller); };
+      let settled = false;
+      const cleanupListener = () => { signal?.removeEventListener('abort', abortOuter); };
+      const job = () => { cleanupListener(); return run(projectId, gen, controller); };
       promise = new Promise(resolve => {
+        const settle = (value) => {
+          if (settled) return;
+          settled = true;
+          cleanupListener();
+          resolve(value);
+        };
         // The queued function hands the run promise back to pump(), which tracks it.
         const queued = () => {
           pending.delete(projectId);
-          const running = job();
-          running.finally(() => { if (inflight.get(projectId) === promise) inflight.delete(projectId); });
-          resolve(running);
-          return running;
+          const runningPromise = job();
+          runningPromise.finally(() => { if (inflight.get(projectId) === promise) inflight.delete(projectId); });
+          settle(runningPromise);
+          return runningPromise;
+        };
+        queued.cancel = () => {
+          if (controllers.get(projectId) === controller) controllers.delete(projectId);
+          if (inflight.get(projectId) === promise) inflight.delete(projectId);
+          controller.abort();
+          settle(model.campaignLoadState(projectId));
         };
         pending.set(projectId, queued);
         if (visible) queue.unshift(queued); else queue.push(queued);
@@ -849,6 +1283,26 @@ export function createWorkspaceStore({
       });
       inflight.set(projectId, promise);
       return promise;
+    },
+
+    /**
+     * Load campaign lists for the Work scope: one project when `projectId` is
+     * given, otherwise every non-sealed project in scope (active projects first).
+     * Coalesces with in-flight requests; `force` refreshes lists that already loaded.
+     */
+    hydrateCampaigns({ projectId = '', force = false } = {}) {
+      const pid = id(projectId);
+      const targets = pid
+        ? (model.inScope(pid) && !model.isSealed(pid) ? [pid] : [])
+        : model.projects
+          .filter(p => p && p.id != null && !p.sealed && !model.isSealed(p.id))
+          .map(p => id(p.id))
+          .sort((a, b) => (model.projectState(b) === 'active') - (model.projectState(a) === 'active'));
+      if (!targets.length) return Promise.resolve([]);
+      return Promise.all(targets.map(target => {
+        if (force && model.campaignLoadState(target).status !== 'empty') store.invalidate(target);
+        return store.ensureCampaigns(target, { force, visible: target === pid });
+      }));
     },
 
     /** Abort the project's request and forget freshness; the next ensureCampaigns() refetches. */
@@ -862,6 +1316,7 @@ export function createWorkspaceStore({
       generation.set(projectId, (generation.get(projectId) ?? 0) + 1);
       const state = model.campaignLoadState(projectId);
       if (state.status === 'ready') model.setCampaignState(projectId, 'stale', { at: state.at });
+      queued?.cancel?.();
     },
 
     /** Coalesce a burst of WS/poll signals for one project into a single refresh. */
@@ -895,14 +1350,17 @@ export function createWorkspaceStore({
     revokeScope(allowedIds = null) {
       const allowed = new Set(listOf(allowedIds).map(id));
       const projects = model.projects.filter(p => allowed.has(id(p.id)));
-      for (const projectId of [...controllers.keys()]) {
-        if (allowed.has(projectId)) continue;
-        controllers.get(projectId).abort();
+      const dropped = new Set();
+      for (const projectId of controllers.keys()) if (!allowed.has(projectId)) dropped.add(projectId);
+      for (const projectId of pending.keys()) if (!allowed.has(projectId)) dropped.add(projectId);
+      for (const projectId of dropped) {
+        controllers.get(projectId)?.abort();
         controllers.delete(projectId);
         inflight.delete(projectId);
         const queued = pending.get(projectId);
         if (queued) { const at = queue.indexOf(queued); if (at >= 0) queue.splice(at, 1); pending.delete(projectId); }
         generation.set(projectId, (generation.get(projectId) ?? 0) + 1);
+        queued?.cancel?.();
       }
       for (const [key, entry] of [...details]) if (!allowed.has(entry.projectId)) details.delete(key);
       model.setProjects(projects, allowed.size ? model.layout : null);
@@ -914,8 +1372,15 @@ export function createWorkspaceStore({
       for (const controller of controllers.values()) controller.abort();
       controllers.clear();
       inflight.clear();
+      const cancelled = [...pending.values()];
       queue.length = 0;
       pending.clear();
+      for (const timer of touched.values()) clearTimeout(timer);
+      touched.clear();
+      for (const projectId of [...generation.keys()]) {
+        generation.set(projectId, (generation.get(projectId) ?? 0) + 1);
+      }
+      for (const queued of cancelled) queued?.cancel?.();
       taskController?.abort();
       taskGeneration++;
     },
@@ -929,8 +1394,9 @@ if (typeof window !== 'undefined') {
     FINISHED_TASK_STATUSES, TERMINAL_CAMPAIGN_STATUSES, RUNNING_TASK_STATUSES,
     taskKey, campaignKey, standaloneKey, parseKey,
     milestoneTaskIds, isGate, isMilestoneBoundaryHeld, milestoneBoundaryGate, MILESTONE_RECONCILE_STATUSES,
-    isFinishedTask, isTaskPaused, isTaskFailed,
+    isFinishedTask, isTaskPaused, isTaskFailed, isTaskAwaitingOperator,
     isTaskDismissed, isCampaignFailed, isCampaignFailureAcknowledged, isCampaignDead,
+    campaignSignoffKind, decisionKindText, campaignSignoffPresentation,
     countLabel, formatScope, milestoneProgress, milestoneBlockers,
     createWorkspaceModel, createWorkspaceStore,
   };

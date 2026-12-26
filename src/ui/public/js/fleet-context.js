@@ -94,6 +94,31 @@ function isHistoricalNode(node) {
   return false;
 }
 
+function isSharedPoolsSnapshot(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (value.pools && typeof value.pools === 'object') return true;
+  if (value.defaultLimit != null && Number.isFinite(Number(value.defaultLimit))) return true;
+  return false;
+}
+
+function renderSharedPoolsSlot(root, state) {
+  if (!root || !state) return;
+  const healthApi = typeof window !== 'undefined' ? window.SynapseHealth : null;
+  const existing = typeof root.querySelector === 'function' ? root.querySelector('.fleet-shared-pools-slot') : null;
+  if (!isSharedPoolsSnapshot(state.sharedPools) || !healthApi || typeof healthApi.buildSharedPoolsSectionHtml !== 'function') {
+    if (existing && typeof existing.remove === 'function') existing.remove();
+    return;
+  }
+  const slot = existing || el('div', 'fleet-shared-pools-slot');
+  slot.innerHTML = healthApi.buildSharedPoolsSectionHtml(state.sharedPools);
+  if (typeof healthApi.wireSharedPoolActions === 'function') {
+    healthApi.wireSharedPoolActions(slot, () => {
+      void loadPools(root, state);
+    });
+  }
+  if (!existing) root.appendChild(slot);
+}
+
 export function renderFleet(root, dag, state) {
   const data = dag && Array.isArray(dag.nodes) ? dag : emptyDag();
   const totals = data.totals || emptyDag().totals;
@@ -104,6 +129,7 @@ export function renderFleet(root, dag, state) {
     const banner = el('div', 'fleet-error', state.error);
     banner.setAttribute('role', 'alert');
     root.appendChild(banner);
+    renderSharedPoolsSlot(root, state);
     return;
   }
 
@@ -141,6 +167,7 @@ export function renderFleet(root, dag, state) {
     }
     graph.appendChild(empty);
     root.appendChild(graph);
+    renderSharedPoolsSlot(root, state);
     return;
   }
 
@@ -174,10 +201,12 @@ export function renderFleet(root, dag, state) {
     head.appendChild(el('span', 'fleet-node-label', node.label || node.id));
     const status = el('span', `fleet-status fleet-status-${node.contextPressure?.status || 'ok'}`, node.status || 'idle');
     head.appendChild(status);
-    const pct = Number(node.contextPressure?.pct || 0).toFixed(1);
-    head.appendChild(el('span', 'fleet-pct', `${pct}%`));
+    const pctValue = node.contextPressure && typeof node.contextPressure.pct === 'number' ? node.contextPressure.pct : null;
+    head.appendChild(el('span', 'fleet-pct', pctValue == null ? '—' : `${pctValue.toFixed(1)}%`));
+    const messagesValue = node.messageCount != null && Number.isFinite(Number(node.messageCount)) ? Number(node.messageCount) : null;
+    head.appendChild(el('span', 'fleet-messages', messagesValue == null ? '—' : `${messagesValue} ${messagesValue === 1 ? 'message' : 'messages'}`));
     button.appendChild(head);
-    button.appendChild(renderBar(node.contextBreakdown));
+    if (node.contextBreakdown) button.appendChild(renderBar(node.contextBreakdown));
     const chips = mcpChips(node.contextBreakdown);
     const reclaim = (data.edges || []).find(edge => edge.kind === 'compact' && edge.to === node.id && edge.reclaimed > 0);
     if (chips.length || reclaim) {
@@ -211,11 +240,30 @@ export function renderFleet(root, dag, state) {
     graph.appendChild(history);
   }
   root.appendChild(graph);
+  renderSharedPoolsSlot(root, state);
+}
+
+async function fetchPoolsSnapshot() {
+  try {
+    const res = await authFetch('/api/pools');
+    if (!res || !res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return isSharedPoolsSnapshot(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadPools(root, state) {
+  state.sharedPools = await fetchPoolsSnapshot();
+  renderSharedPoolsSlot(root, state);
+  return state.sharedPools;
 }
 
 // Tab/panel switching is owned by shell-nav; this module loads on the view event.
 async function loadFleet(root, state) {
   state.error = null;
+  const poolsPromise = fetchPoolsSnapshot();
   try {
     const res = await authFetch('/api/fleet/context');
     if (!res || !res.ok) {
@@ -234,6 +282,7 @@ async function loadFleet(root, state) {
     state.error = 'Fleet context failed to load.';
     state.dag = null;
   }
+  state.sharedPools = await poolsPromise;
   renderFleet(root, state.dag, state);
 }
 
@@ -241,7 +290,7 @@ function init() {
   const root = document.getElementById('fleet-view');
   const tab = document.getElementById('nav-tab-fleet');
   if (!root || !tab) return;
-  const state = { selected: null, historicalOpen: false, dag: emptyDag() };
+  const state = { selected: null, historicalOpen: false, dag: emptyDag(), sharedPools: null };
   renderFleet(root, state.dag, state);
   window.addEventListener('synapse:view-changed', ev => {
     if (ev?.detail?.view === 'fleet') void loadFleet(root, state);
@@ -250,6 +299,11 @@ function init() {
     init: () => {},
     open: () => { window.SynapseShellNav?.show('fleet'); },
     render: dag => renderFleet(root, dag, state),
+    renderPools: sharedPools => {
+      state.sharedPools = isSharedPoolsSnapshot(sharedPools) ? sharedPools : null;
+      renderSharedPoolsSlot(root, state);
+    },
+    refreshPools: () => loadPools(root, state),
   };
 }
 

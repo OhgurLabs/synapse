@@ -1,8 +1,8 @@
 // Governance system — two-key cross-ecosystem verification for governance file changes.
 // Constitutional invariants enforced in code, not by vote.
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, statSync, readdirSync } from 'fs';
-import { join, relative, resolve } from 'path';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, statSync, readdirSync, renameSync, unlinkSync } from 'fs';
+import { basename, dirname, join, relative, resolve } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
 import { assertSafeProjectId } from './safe-id.js';
@@ -14,22 +14,22 @@ const SCHEMA_VERSION = '1';
 // ─── Governance Paths ────────────────────────────────────────────
 // Files that control agent identity, permissions, security, and configuration.
 // These are protected during task execution and require two-key verification to modify.
-const GOVERNANCE_GLOBS = [
+export const GOVERNANCE_GLOBS = [
   '.synapse/agents.json',
   '.synapse/config.json',
   '.synapse/auth.json',
   '.env',
 ];
 // Persona files are matched by prefix (dynamic per agent)
-const GOVERNANCE_PREFIXES = [
+export const GOVERNANCE_PREFIXES = [
   '.synapse/agents/',
 ];
 
 // ─── Source File Protection ─────────────────────────────────────
-// Critical source files locked (chmod 444) during agent execution when
+// Critical source files locked (read-only, refcounted) during agent execution when
 // the agent is working on the Synapse project itself. Prevents agent commits
 // from corrupting the orchestrator (see: commit 06bcb4a incident).
-const GOVERNANCE_SOURCE_FILES = [
+export const GOVERNANCE_SOURCE_FILES = [
   'src/orchestrator.js',
   'src/governance.js',
   'src/sandbox.js',
@@ -94,7 +94,63 @@ export function getGovernanceFiles(baseDir) {
 }
 
 // ─── File Locking ────────────────────────────────────────────────
-// chmod 444 (read-only) during task execution, 644 (read-write) after.
+// Refcounted read-only locking (originalMode & ~0o222) so secret files (0600)
+// lock to 0400 rather than world-readable 0444, and concurrent executions keep
+// files locked until the final unlock restores originalMode.
+
+/** @type {Map<string, { count: number, originalMode: number }>} */
+const fileLockRefcounts = new Map();
+
+function isSecretGovernanceFile(absPath) {
+  const normalized = absPath.replace(/\\/g, '/');
+  return (
+    normalized === '.env' ||
+    normalized.endsWith('/.env') ||
+    normalized === '.synapse/auth.json' ||
+    normalized.endsWith('/.synapse/auth.json')
+  );
+}
+
+export function normalizeOriginalMode(absPath, rawMode) {
+  if (!(rawMode & 0o200)) {
+    // Normalize any stale non-writable mode (0o400, 0o444, etc.) left by an
+    // un-cleaned run or crash: keep secret files owner-only 0o600 and restore
+    // all other governance/source files to 0o644.
+    return isSecretGovernanceFile(absPath) ? 0o600 : 0o644;
+  }
+  return rawMode;
+}
+
+function lockFileReadOnly(filePath) {
+  const abs = resolve(filePath);
+  const existing = fileLockRefcounts.get(abs);
+  if (existing) {
+    existing.count += 1;
+    return { path: abs, originalMode: existing.originalMode };
+  }
+  const st = statSync(abs);
+  const originalMode = normalizeOriginalMode(abs, st.mode & 0o777);
+  const lockedMode = originalMode & ~0o222;
+  chmodSync(abs, lockedMode);
+  fileLockRefcounts.set(abs, { count: 1, originalMode });
+  return { path: abs, originalMode };
+}
+
+function unlockFileReadOnly(filePath) {
+  const abs = resolve(filePath);
+  const entry = fileLockRefcounts.get(abs);
+  if (!entry) return false;
+  entry.count -= 1;
+  if (entry.count <= 0) {
+    try {
+      chmodSync(abs, entry.originalMode);
+    } finally {
+      fileLockRefcounts.delete(abs);
+    }
+    return true;
+  }
+  return false;
+}
 
 /**
  * Lock all governance files (read-only).
@@ -106,10 +162,7 @@ export function lockGovernanceFiles(baseDir) {
   const locked = [];
   for (const abs of getGovernanceFiles(baseDir)) {
     try {
-      const st = statSync(abs);
-      const originalMode = st.mode & 0o777;
-      chmodSync(abs, 0o444);
-      locked.push({ path: abs, originalMode });
+      locked.push(lockFileReadOnly(abs));
     } catch (err) {
       log.warn('Failed to lock governance file', { path: abs, error: err.message });
     }
@@ -121,19 +174,149 @@ export function lockGovernanceFiles(baseDir) {
 }
 
 /**
- * Unlock previously locked governance files (restore original permissions).
+ * Unlock previously locked governance files (restore original permissions on final unlock).
  * @param {{ path: string, originalMode: number }[]} locked
  */
 export function unlockGovernanceFiles(locked) {
-  for (const { path, originalMode } of locked) {
+  let unlockedCount = 0;
+  for (const { path } of locked) {
     try {
-      chmodSync(path, originalMode);
+      if (unlockFileReadOnly(path)) unlockedCount += 1;
     } catch (err) {
       log.warn('Failed to unlock governance file', { path, error: err.message });
     }
   }
-  if (locked.length > 0) {
-    log.info('Governance files unlocked', { count: locked.length });
+  if (unlockedCount > 0) {
+    log.info('Governance files unlocked', { count: unlockedCount });
+  }
+}
+
+/**
+ * Perform an atomic governance-safe write to `filePath`.
+ *
+ * Flow: unlock target file (if currently locked / read-only) -> run `fn(tmpPath)`
+ * -> atomically rename `tmpPath` onto `filePath` -> re-lock ONLY if the target's
+ * refcount in `fileLockRefcounts` is still > 0 (otherwise restore normalized
+ * original permissions so secret files stay 0600 and stale 0400/0444 modes heal).
+ *
+ * `fn` may:
+ *  - write directly to the provided `tmpPath` (preferred atomic path),
+ *  - return a string/Buffer/Uint8Array (written to `tmpPath` and renamed), or
+ *  - write directly to `filePath` if it ignores `tmpPath` and returns undefined.
+ *
+ * Supports both synchronous and async `fn` callbacks. If `fn` throws/rejects,
+ * `tmpPath` is removed best-effort and lock/mode state is restored.
+ *
+ * @template T
+ * @param {string} filePath
+ * @param {(tmpPath: string) => T} fn
+ * @returns {T}
+ */
+export function withGovernanceWrite(filePath, fn) {
+  const abs = resolve(filePath);
+  const dir = dirname(abs);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.${basename(abs)}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
+
+  const entryAtStart = fileLockRefcounts.get(abs);
+  const existed = existsSync(abs);
+  const originalMode = entryAtStart
+    ? entryAtStart.originalMode
+    : (existed ? normalizeOriginalMode(abs, statSync(abs).mode & 0o777) : null);
+
+  // Unlock target file before invoking writer callback so even callers that
+  // touch or inspect `abs` see it unlocked during the write window.
+  if (existed) {
+    const writableMode = originalMode | 0o200;
+    try {
+      const currentMode = statSync(abs).mode & 0o777;
+      if ((currentMode & 0o200) === 0 || currentMode !== writableMode) {
+        chmodSync(abs, writableMode);
+      }
+    } catch (err) {
+      log.warn('withGovernanceWrite: failed to unlock governance file', { path: abs, error: err.message });
+    }
+  }
+
+  const resolveFinalMode = (fallbackMode) => {
+    const current = fileLockRefcounts.get(abs);
+    if (current && current.count > 0) {
+      return current.originalMode & ~0o222;
+    }
+    if (originalMode !== null) {
+      return originalMode;
+    }
+    if (isSecretGovernanceFile(abs)) {
+      return 0o600;
+    }
+    return fallbackMode;
+  };
+
+  const cleanupTmp = () => {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch { /* best-effort */ }
+  };
+
+  const restoreExistingMode = () => {
+    if (!existed || !existsSync(abs)) return;
+    try {
+      const targetMode = resolveFinalMode(originalMode);
+      if (typeof targetMode === 'number') chmodSync(abs, targetMode);
+    } catch (err) {
+      log.warn('withGovernanceWrite: failed to restore governance file mode', { path: abs, error: err.message });
+    }
+  };
+
+  const commitWrite = (result) => {
+    if (!existsSync(tmpPath) && (typeof result === 'string' || Buffer.isBuffer(result) || result instanceof Uint8Array)) {
+      writeFileSync(tmpPath, result, { mode: isSecretGovernanceFile(abs) ? 0o600 : 0o644 });
+    }
+    if (existsSync(tmpPath)) {
+      const tmpMode = statSync(tmpPath).mode & 0o777;
+      const targetMode = resolveFinalMode(tmpMode);
+      if (typeof targetMode === 'number') chmodSync(tmpPath, targetMode);
+      renameSync(tmpPath, abs);
+    } else {
+      restoreExistingMode();
+    }
+    return result;
+  };
+
+  let result;
+  try {
+    result = fn(tmpPath);
+  } catch (err) {
+    cleanupTmp();
+    restoreExistingMode();
+    throw err;
+  }
+
+  if (result && typeof result.then === 'function') {
+    return result.then(
+      (resolved) => {
+        try {
+          return commitWrite(resolved);
+        } catch (err) {
+          cleanupTmp();
+          restoreExistingMode();
+          throw err;
+        }
+      },
+      (err) => {
+        cleanupTmp();
+        restoreExistingMode();
+        throw err;
+      },
+    );
+  }
+
+  try {
+    return commitWrite(result);
+  } catch (err) {
+    cleanupTmp();
+    restoreExistingMode();
+    throw err;
   }
 }
 
@@ -182,14 +365,7 @@ export function lockSourceFiles(baseDir, workingDir) {
     const abs = join(baseDir, rel);
     try {
       if (!existsSync(abs)) continue;
-      const st = statSync(abs);
-      // If already 444 (stuck from a previous un-cleaned run), treat 644 as the original.
-      // Blindly recording 444 as originalMode would make unlock a no-op, permanently
-      // preventing further dispatch until files are manually fixed.
-      const rawMode = st.mode & 0o777;
-      const originalMode = rawMode === 0o444 ? 0o644 : rawMode;
-      chmodSync(abs, 0o444);
-      locked.push({ path: abs, originalMode });
+      locked.push(lockFileReadOnly(abs));
     } catch (err) {
       log.warn('Failed to lock source file', { path: abs, error: err.message });
     }
@@ -201,20 +377,95 @@ export function lockSourceFiles(baseDir, workingDir) {
 }
 
 /**
- * Unlock previously locked source files (restore original permissions).
+ * Unlock previously locked source files (restore original permissions on final unlock).
  * @param {{ path: string, originalMode: number }[]} locked
  */
 export function unlockSourceFiles(locked) {
-  for (const { path, originalMode } of locked) {
+  let unlockedCount = 0;
+  for (const { path } of locked) {
     try {
-      chmodSync(path, originalMode);
+      if (unlockFileReadOnly(path)) unlockedCount += 1;
     } catch (err) {
       log.warn('Failed to unlock source file', { path, error: err.message });
     }
   }
-  if (locked.length > 0) {
-    log.info('Source files unlocked', { count: locked.length });
+  if (unlockedCount > 0) {
+    log.info('Source files unlocked', { count: unlockedCount });
   }
+}
+
+/**
+ * Force-release every active governance/source lock in fileLockRefcounts
+ * (intended for shutdown so interrupted tasks never leave read-only files behind).
+ * @returns {{ unlocked: number, failed: number, paths: string[] }}
+ */
+export function unlockAllGovernanceLocks() {
+  let unlocked = 0;
+  let failed = 0;
+  const paths = [];
+  for (const [abs, entry] of [...fileLockRefcounts.entries()]) {
+    try {
+      const targetMode = normalizeOriginalMode(abs, entry.originalMode);
+      chmodSync(abs, targetMode);
+      unlocked += 1;
+      paths.push(abs);
+    } catch (err) {
+      failed += 1;
+      log.warn('Failed to force-unlock file during shutdown', { path: abs, error: err.message });
+    } finally {
+      fileLockRefcounts.delete(abs);
+    }
+  }
+  if (unlocked > 0) {
+    log.info('All governance/source locks released', { count: unlocked, failed });
+  }
+  return { unlocked, failed, paths };
+}
+
+/**
+ * Heal stale read-only governance and critical source files left behind by an
+ * unclean exit. Secret files (.env, .synapse/auth.json) restore to 0o600;
+ * other governance/source files restore to 0o644.
+ * @param {string} baseDir - Synapse / project root directory
+ * @returns {{ healed: string[], failed: { path: string, error: string }[] }}
+ */
+export function healStaleGovernancePermissions(baseDir) {
+  const healed = [];
+  const failed = [];
+  if (!baseDir) return { healed, failed };
+
+  const candidates = new Set();
+  for (const abs of getGovernanceFiles(baseDir)) {
+    candidates.add(resolve(abs));
+  }
+  for (const rel of getSourceFiles(baseDir)) {
+    const abs = resolve(join(baseDir, rel));
+    if (existsSync(abs)) candidates.add(abs);
+  }
+
+  for (const abs of candidates) {
+    if (fileLockRefcounts.has(abs)) continue;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile()) continue;
+      const mode = st.mode & 0o777;
+      if (!(mode & 0o200)) {
+        const targetMode = normalizeOriginalMode(abs, mode);
+        chmodSync(abs, targetMode);
+        healed.push(abs);
+      }
+    } catch (err) {
+      failed.push({ path: abs, error: err.message });
+      log.warn('Failed to heal stale file permissions', { path: abs, error: err.message });
+    }
+  }
+
+  if (healed.length > 0) {
+    log.info('Healed stale read-only governance/source file permissions', {
+      count: healed.length,
+    });
+  }
+  return { healed, failed };
 }
 
 // ─── Integrity Verification ─────────────────────────────────────

@@ -141,11 +141,19 @@ export class VaultWriter {
     this._config = {
       staleAfterDays: config.staleAfterDays ?? 30,
       patternThreshold: config.patternThreshold ?? 3,
+      healthCacheTtlMs: config.healthCacheTtlMs ?? 30_000,
     };
     // slug → filePath index for dedup
     this._slugIndex = new Map();
     // contentHash → slug for learning dedup
     this._learningHashes = new Map();
+    // Optional write-hook callbacks (projectId, filePath) => void for index invalidation
+    this._onWriteCallbacks = new Set();
+    if (typeof config.onWrite === 'function') {
+      this._onWriteCallbacks.add(config.onWrite);
+    }
+    // Per-project cached health/staleness snapshot: projectId → { health, staleness, computedAt }
+    this._healthCache = new Map();
   }
 
   /**
@@ -199,14 +207,62 @@ export class VaultWriter {
     return dir;
   }
 
+  // ─── Write invalidation hooks ───────────────────────────────
+
+  /**
+   * Register a callback invoked after any vault write/move: (projectId, filePath) => void.
+   * Returns an unsubscribe function.
+   */
+  onWrite(callback) {
+    if (typeof callback !== 'function') return () => {};
+    this._onWriteCallbacks.add(callback);
+    return () => this._onWriteCallbacks.delete(callback);
+  }
+
+  /**
+   * Invalidate the cached health/staleness snapshot for a project (or all projects).
+   */
+  invalidateHealth(projectId) {
+    if (projectId) {
+      this._healthCache.delete(projectId);
+    } else {
+      this._healthCache.clear();
+    }
+  }
+
+  _extractProjectIdFromPath(filePath) {
+    const projectsDir = this._stateManager?.projectsDir;
+    if (!projectsDir || !filePath) return null;
+    const rel = relative(projectsDir, filePath);
+    if (!rel || rel.startsWith('..')) return null;
+    const parts = rel.split(/[\\/]/);
+    if (parts.length >= 2 && parts[1] === 'vault') {
+      return parts[0];
+    }
+    return null;
+  }
+
+  _notifyWrite(projectId, filePath) {
+    const pid = projectId || this._extractProjectIdFromPath(filePath);
+    this.invalidateHealth(pid);
+    for (const cb of this._onWriteCallbacks) {
+      try {
+        cb(pid, filePath);
+      } catch (err) {
+        log.warn('Vault onWrite callback failed', { projectId: pid, filePath, error: err.message });
+      }
+    }
+  }
+
   // ─── Atomic write ──────────────────────────────────────────
 
-  _atomicWrite(filePath, content) {
+  _atomicWrite(filePath, content, projectId = null) {
     const dir = dirname(filePath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmp = `${filePath}.tmp.${process.pid}`;
     writeFileSync(tmp, content);
     renameSync(tmp, filePath);
+    this._notifyWrite(projectId, filePath);
   }
 
   // ─── Resolve / create note path ────────────────────────────
@@ -287,17 +343,17 @@ export class VaultWriter {
 
   /**
    * Create/update module notes from git diff after subtask completion.
-   * @param {object} opts - { projectId, taskId, subtaskId, agentId, result, workingDir }
+   * @param {object} opts - { projectId, taskId, subtaskId, agentId, result, workingDir, changedFiles }
    */
-  onSubtaskComplete({ projectId, taskId, subtaskId, agentId, result, workingDir }) {
+  onSubtaskComplete({ projectId, taskId, subtaskId, agentId, result, workingDir, changedFiles = undefined }) {
     try {
-      const changedFiles = this._getChangedFiles(workingDir);
-      if (changedFiles.length === 0) return;
+      const files = Array.isArray(changedFiles) ? changedFiles : this._getChangedFiles(workingDir);
+      if (files.length === 0) return;
 
       const today = new Date().toISOString().split('T')[0];
       let notesWritten = 0;
 
-      for (const filePath of changedFiles) {
+      for (const filePath of files) {
         // Skip non-code files
         const ext = extname(filePath);
         if (['.md', '.json', '.jsonl', '.lock', '.log', '.sqlite'].includes(ext)) continue;
@@ -321,7 +377,7 @@ export class VaultWriter {
         this._updateModuleMap(projectId);
       }
 
-      log.info('Vault: subtask complete', { projectId, taskId, subtaskId, notesWritten, files: changedFiles.length });
+      log.info('Vault: subtask complete', { projectId, taskId, subtaskId, notesWritten, files: files.length });
     } catch (err) {
       log.warn('Vault write failed on subtask complete', { projectId, taskId, error: err.message });
     }
@@ -654,6 +710,7 @@ export class VaultWriter {
       // Update index
       const key = `${projectId}:${slug}`;
       this._slugIndex.set(key, archivePath);
+      this._notifyWrite(projectId, archivePath);
 
       log.info('Vault: campaign archived', { projectId, campaignId, slug });
     } catch (err) {
@@ -710,31 +767,54 @@ export class VaultWriter {
     return [...tags];
   }
 
-  // ─── Staleness check (for heartbeat) ──────────────────────
+  // ─── Single-pass cached health & staleness ────────────────
 
   /**
-   * Scan vault for stale notes.
-   * @param {string} projectId
-   * @returns {{ staleCount: number, totalCount: number, staleNotes: string[] }}
+   * Compute both health and staleness metrics in a single directory scan,
+   * cached per project for healthCacheTtlMs (default 30s) and invalidated on write.
    */
-  checkStaleness(projectId) {
+  _computeHealthAndStaleness(projectId) {
     const vaultDir = this._vaultDir(projectId);
-    if (!existsSync(vaultDir)) return { staleCount: 0, totalCount: 0, staleNotes: [] };
+    const now = Date.now();
+    const cached = this._healthCache.get(projectId);
+    if (cached && (now - cached.computedAt) < this._config.healthCacheTtlMs) {
+      return cached;
+    }
 
+    if (!existsSync(vaultDir)) {
+      const staleness = { staleCount: 0, totalCount: 0, staleNotes: [] };
+      const health = { exists: false, noteCount: 0, byType: {}, staleness: { staleCount: 0, totalCount: 0 }, notesGrowth: {} };
+      const entry = { health, staleness, computedAt: now };
+      this._healthCache.set(projectId, entry);
+      return entry;
+    }
+
+    const byType = { module: 0, incident: 0, learning: 0, pattern: 0, campaign: 0, decision: 0 };
+    const notesGrowth = {}; // notes with large ## Notes section
     const staleAfterDays = this._config.staleAfterDays;
-    const cutoff = Date.now() - (staleAfterDays * 24 * 60 * 60 * 1000);
+    const cutoff = now - (staleAfterDays * 24 * 60 * 60 * 1000);
     const staleNotes = [];
-    let totalCount = 0;
+    let noteCount = 0;
 
     const scanDir = (dir) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (entry.isDirectory() && !entry.name.startsWith('_')) {
           scanDir(join(dir, entry.name));
         } else if (entry.name.endsWith('.md') && !entry.name.startsWith('_')) {
-          totalCount++;
+          noteCount++;
           try {
             const content = readFileSync(join(dir, entry.name), 'utf8');
             const note = parseNote(content);
+            const type = note.frontmatter.type;
+            if (type && byType[type] !== undefined) byType[type]++;
+
+            // Check ## Notes section growth
+            const notesSection = note.sections.Notes || '';
+            if (notesSection.length > 200) {
+              notesGrowth[entry.name.replace(/\.md$/, '')] = notesSection.length;
+            }
+
+            // Check staleness
             const lastVerified = note.frontmatter.lastVerified;
             if (lastVerified) {
               const verifiedDate = new Date(lastVerified).getTime();
@@ -748,7 +828,25 @@ export class VaultWriter {
     };
 
     scanDir(vaultDir);
-    return { staleCount: staleNotes.length, totalCount, staleNotes };
+    const staleness = { staleCount: staleNotes.length, totalCount: noteCount, staleNotes };
+    const health = { exists: true, noteCount, byType, staleness, notesGrowth };
+    const entry = { health, staleness, computedAt: now };
+    this._healthCache.set(projectId, entry);
+    return entry;
+  }
+
+  /**
+   * Scan vault for stale notes (cached single-pass with getHealth).
+   * @param {string} projectId
+   * @returns {{ staleCount: number, totalCount: number, staleNotes: string[] }}
+   */
+  checkStaleness(projectId) {
+    const { staleness } = this._computeHealthAndStaleness(projectId);
+    return {
+      staleCount: staleness.staleCount,
+      totalCount: staleness.totalCount,
+      staleNotes: [...staleness.staleNotes],
+    };
   }
 
   /**
@@ -780,43 +878,29 @@ export class VaultWriter {
   // ─── Health metrics ───────────────────────────────────────
 
   /**
-   * Get vault health stats for /api/vault/health.
+   * Get vault health stats for /api/vault/health (cached single-pass with checkStaleness).
    */
   getHealth(projectId) {
-    const vaultDir = this._vaultDir(projectId);
-    if (!existsSync(vaultDir)) {
-      return { exists: false, noteCount: 0, byType: {}, staleness: { staleCount: 0, totalCount: 0 }, notesGrowth: {} };
+    const { health } = this._computeHealthAndStaleness(projectId);
+    if (!health.exists) {
+      return {
+        exists: false,
+        noteCount: 0,
+        byType: {},
+        staleness: { staleCount: 0, totalCount: 0 },
+        notesGrowth: {},
+      };
     }
-
-    const byType = { module: 0, incident: 0, learning: 0, pattern: 0, campaign: 0, decision: 0 };
-    const notesGrowth = {}; // notes with large ## Notes section
-    let noteCount = 0;
-
-    const scanDir = (dir) => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.isDirectory() && !entry.name.startsWith('_')) {
-          scanDir(join(dir, entry.name));
-        } else if (entry.name.endsWith('.md') && !entry.name.startsWith('_')) {
-          noteCount++;
-          try {
-            const content = readFileSync(join(dir, entry.name), 'utf8');
-            const note = parseNote(content);
-            const type = note.frontmatter.type;
-            if (type && byType[type] !== undefined) byType[type]++;
-
-            // Check ## Notes section growth
-            const notesSection = note.sections.Notes || '';
-            if (notesSection.length > 200) {
-              notesGrowth[entry.name.replace(/\.md$/, '')] = notesSection.length;
-            }
-          } catch { /* skip */ }
-        }
-      }
+    return {
+      exists: true,
+      noteCount: health.noteCount,
+      byType: { ...health.byType },
+      staleness: {
+        staleCount: health.staleness.staleCount,
+        totalCount: health.staleness.totalCount,
+        staleNotes: [...health.staleness.staleNotes],
+      },
+      notesGrowth: { ...health.notesGrowth },
     };
-
-    scanDir(vaultDir);
-    const staleness = this.checkStaleness(projectId);
-
-    return { exists: true, noteCount, byType, staleness, notesGrowth };
   }
 }

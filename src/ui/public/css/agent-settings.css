@@ -360,6 +360,7 @@
 .td-subtask .st-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .td-subtask .st-role { font-size: 10px; color: var(--text-faint); }
 .td-subtask .st-agent { font-size: 10px; color: var(--accent); }
+.td-subtask .st-resumed { font-size: 10px; font-weight: 600; text-transform: uppercase; padding: 1px 5px; border-radius: 3px; flex-shrink: 0; white-space: nowrap; color: var(--info-text); background: var(--info-bg); border: 1px solid var(--info-border); }
 .td-finding { padding: 6px 8px; font-size: 12px; border-left: 2px solid var(--warning); margin-bottom: 4px; color: var(--text-muted); background: rgba(245,158,11,0.05); border-radius: 0 4px 4px 0; }
 .td-finding .finding-severity { font-weight: 600; text-transform: uppercase; font-size: 10px; }
 .td-finding .finding-severity.high { color: var(--danger); }

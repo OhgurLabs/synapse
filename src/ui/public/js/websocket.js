@@ -45,11 +45,125 @@ import { renderDrainBanner } from './drain-banner.js';
   const WS_MAX_BACKOFF = 30000;
   const WS_MAX_RETRIES = 50;
   let wsReconnectTimer = null;
+  let wsReconnectSuspended = false;
   let connStatus = null;
   let campaignsBooted = false;
+  let taskRefreshTimer = null;
+  let visibilityResumeTimer = null;
+  let visibilityBound = false;
+  const TASK_REFRESH_DEBOUNCE_MS = 600;
+  const VISIBILITY_RESUME_THRESHOLD_MS = 10_000;
+  const VISIBILITY_JITTER_MIN_MS = 150;
+  const VISIBILITY_JITTER_MAX_MS = 500;
+
+  function isDocHidden() {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  }
+
+  let hiddenAt = isDocHidden() ? Date.now() : null;
+
+  function wsOpenState() {
+    return (typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number') ? WebSocket.OPEN : 1;
+  }
+
+  function wsClosedState() {
+    return (typeof WebSocket !== 'undefined' && typeof WebSocket.CLOSED === 'number') ? WebSocket.CLOSED : 3;
+  }
+
+  function isConnected() {
+    return Boolean(ws && ws.readyState === wsOpenState());
+  }
+
+  function scheduleTaskRefresh() {
+    if (taskRefreshTimer) clearTimeout(taskRefreshTimer);
+    taskRefreshTimer = setTimeout(() => {
+      taskRefreshTimer = null;
+      window.SynapseTasks?.refreshTasks?.();
+    }, TASK_REFRESH_DEBOUNCE_MS);
+  }
+
+  function normalizeTarget(msg) {
+    const projectId = msg.projectId ?? msg.project;
+    const channelId = msg.channelId ?? msg.channel;
+    return {
+      projectId: projectId === '' ? undefined : projectId,
+      channelId: channelId === '' ? undefined : channelId,
+    };
+  }
+
+  function matchesActiveTarget(input, projectId, channelId) {
+    if (!input) return true;
+    if (projectId != null && input.activeProject && projectId !== input.activeProject) return false;
+    if (channelId != null && input.activeChannel && channelId !== input.activeChannel) return false;
+    return true;
+  }
+
+  function refreshActiveSurface() {
+    if (isDocHidden()) return;
+    const activeView = window.SynapseShellNav?.current || 'projects';
+    if (activeView === 'work') {
+      window.SynapseTasks?.refreshTasks?.();
+      window.SynapseCampaigns?.refreshCampaigns?.({ force: false });
+    } else if (activeView === 'projects') {
+      if (window.SynapseInput?.activeProject) {
+        window.SynapseInput.refreshProjectTree?.().catch?.(() => {});
+      }
+      window.SynapseConversation?.refetchIfOpen?.();
+    } else if (activeView === 'fleet') {
+      window.SynapseHealth?.renderHealthPanel?.();
+    }
+    // Single coalesced /api/health refresh (2s TTL + inflight dedup).
+    window.SynapseAgents?.refreshAgentHealth?.();
+  }
+
+  function resumeReconnectNow() {
+    wsReconnectSuspended = false;
+    wsBackoff = 1000;
+    wsRetries = 0;
+    connectWS();
+  }
+
+  function handleVisibilityChange() {
+    if (isDocHidden()) {
+      if (hiddenAt === null) hiddenAt = Date.now();
+      if (visibilityResumeTimer) {
+        clearTimeout(visibilityResumeTimer);
+        visibilityResumeTimer = null;
+      }
+      return;
+    }
+    const elapsed = hiddenAt === null ? 0 : (Date.now() - hiddenAt);
+    hiddenAt = null;
+    if (elapsed < VISIBILITY_RESUME_THRESHOLD_MS) {
+      if (!isConnected() && (!ws || ws.readyState === wsClosedState()) && (wsReconnectSuspended || !wsReconnectTimer)) {
+        resumeReconnectNow();
+      }
+      return;
+    }
+    if (visibilityResumeTimer) clearTimeout(visibilityResumeTimer);
+    const jitter = VISIBILITY_JITTER_MIN_MS + Math.floor(
+      Math.random() * (VISIBILITY_JITTER_MAX_MS - VISIBILITY_JITTER_MIN_MS + 1)
+    );
+    visibilityResumeTimer = setTimeout(() => {
+      visibilityResumeTimer = null;
+      if (isDocHidden()) return;
+      if (!isConnected() && (!ws || ws.readyState === wsClosedState())) {
+        resumeReconnectNow();
+      }
+      refreshActiveSurface();
+    }, jitter);
+  }
+
+  function bindVisibilityCoordinator() {
+    if (visibilityBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    visibilityBound = true;
+    hiddenAt = isDocHidden() ? Date.now() : null;
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
 
   setInterval(() => {
-    if (document.visibilityState === 'visible' && window.SynapseInput?.activeProject) {
+    if (isDocHidden()) return;
+    if (window.SynapseInput?.activeProject) {
       window.SynapseInput.refreshProjectTree?.().catch(() => {});
     }
   }, 60_000);
@@ -115,6 +229,7 @@ import { renderDrainBanner } from './drain-banner.js';
       if (msg.reset?.kind === 'auto_claim') window.SynapseMessages?.showToast?.('Banked reset applied to ' + msg.bucketKey, 'info');
     } else if (type === 'init') {
       renderDrainBanner(msg.drain || { draining: false });
+      window.SynapseUiUpdateBanner?.checkUiBundleHash?.(msg.uiBundleHash);
       window.SynapseOperatorName = msg.operatorName || 'operator';
       if (window.SynapseAuth) {
         window.SynapseAuth.init({
@@ -134,22 +249,37 @@ import { renderDrainBanner } from './drain-banner.js';
         const projects = msg.projects || [];
         window.SynapseInput.projects = projects;
 
+        function hasServerChannel(pId, cId) {
+          if (!pId || !cId) return false;
+          const projObj = projects.find(p => p.id === pId);
+          return Boolean(projObj && (projObj.channels || []).some(c => (typeof c === 'string' ? c : c.id) === cId));
+        }
+
         // Channel resolution priority:
-        //   1. localStorage 'synapse_last_channel' if it still references
+        //   1. tab-local activeProject + activeChannel if they still exist
+        //      server-side (prevents another tab writing localStorage from
+        //      hijacking a reconnecting tab)
+        //   2. localStorage 'synapse_last_channel' if it still references
         //      a project + channel that exist server-side
-        //   2. server-suggested activeProject + activeChannel from init
-        //   3. first project's 'general' channel as a final fallback so
+        //   3. server-suggested activeProject + activeChannel from init
+        //   4. first project's 'general' channel as a final fallback so
         //      the user always lands on something rather than empty chat
-        let proj = msg.activeProject || null;
-        let chan = msg.activeChannel || null;
-        try {
-          const saved = JSON.parse(localStorage.getItem('synapse_last_channel') || 'null');
-          if (saved && saved.project && saved.channel) {
-            const projObj = projects.find(p => p.id === saved.project);
-            const channelExists = projObj && (projObj.channels || []).some(c => (typeof c === 'string' ? c : c.id) === saved.channel);
-            if (channelExists) { proj = saved.project; chan = saved.channel; }
-          }
-        } catch { /* localStorage / JSON failure — ignore and use server defaults */ }
+        let proj = null;
+        let chan = null;
+        if (hasServerChannel(window.SynapseInput.activeProject, window.SynapseInput.activeChannel)) {
+          proj = window.SynapseInput.activeProject;
+          chan = window.SynapseInput.activeChannel;
+        } else {
+          proj = msg.activeProject || null;
+          chan = msg.activeChannel || null;
+          try {
+            const saved = JSON.parse(localStorage.getItem('synapse_last_channel') || 'null');
+            if (saved && hasServerChannel(saved.project, saved.channel)) {
+              proj = saved.project;
+              chan = saved.channel;
+            }
+          } catch { /* localStorage / JSON failure — ignore and use server defaults */ }
+        }
 
         if ((!proj || !chan) && projects.length > 0) {
           proj = projects[0].id;
@@ -170,7 +300,10 @@ import { renderDrainBanner } from './drain-banner.js';
           window.SynapseInput.updateContextLabel();
         }
       }
-      if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
+      if (window.SynapseHealth) {
+        window.SynapseHealth.renderHealthPanel();
+        window.SynapseHealth.refreshAlerts?.();
+      }
       if (window.SynapseTasks) window.SynapseTasks.refreshTasks();
       const isInitialCampaignBoot = !campaignsBooted;
       campaignsBooted = true;
@@ -180,26 +313,46 @@ import { renderDrainBanner } from './drain-banner.js';
       });
       window.SynapseWorkspaceModel?.store?.loadCompletedTasks?.();
     } else if (type === 'channel_history') {
+      const input = window.SynapseInput;
+      const { projectId, channelId } = normalizeTarget(msg);
+      if (!matchesActiveTarget(input, projectId, channelId)) return;
       if (window.SynapseMessages) {
         window.SynapseMessages.clearMessages();
-        const chProj = msg.project || window.SynapseInput?.activeProject || null;
-        const chName = msg.channel || window.SynapseInput?.activeChannel || 'general';
+        const chProj = projectId ?? input?.activeProject ?? null;
+        const chName = channelId ?? input?.activeChannel ?? 'general';
         if (Array.isArray(msg.messages)) {
-          msg.messages.forEach(m => window.SynapseMessages.appendMessage({
-            ...m,
-            projectId: m.projectId || m.project || chProj,
-            channel: m.channel || m.channelId || chName,
-          }));
+          msg.messages.forEach(m => {
+            const msgTarget = normalizeTarget(m);
+            const msgProj = msgTarget.projectId ?? chProj;
+            const msgChan = msgTarget.channelId ?? chName;
+            window.SynapseMessages.appendMessage({
+              ...m,
+              projectId: msgProj,
+              channelId: msgChan,
+              channel: msgChan,
+              historical: true,
+            });
+          });
         }
       }
     } else if (type === 'message_delta' || type === 'message_delta_end') {
       const input = window.SynapseInput;
-      if (!input || (msg.projectId === input.activeProject && msg.channelId === input.activeChannel)) {
+      const { projectId, channelId } = normalizeTarget(msg);
+      if (matchesActiveTarget(input, projectId, channelId)) {
         if (type === 'message_delta') window.SynapseMessages?.appendDelta(msg);
         else window.SynapseMessages?.endDelta(msg.turnId);
       }
     } else if (type === 'message') {
-      if (window.SynapseMessages) window.SynapseMessages.appendMessage(msg);
+      const input = window.SynapseInput;
+      const { projectId, channelId } = normalizeTarget(msg);
+      if (!matchesActiveTarget(input, projectId, channelId)) return;
+      if (window.SynapseMessages) {
+        window.SynapseMessages.appendMessage(
+          projectId != null || channelId != null
+            ? { ...msg, projectId: projectId ?? msg.projectId, channelId: channelId ?? msg.channelId, channel: msg.channel ?? channelId }
+            : msg
+        );
+      }
       // Real-time conversation routing: if this message belongs to a thread
       // and the conversation panel is currently open for that thread, append
       // it live. Otherwise, mark the thread as unread if it has a threadId.
@@ -211,15 +364,27 @@ import { renderDrainBanner } from './drain-banner.js';
         }
       }
     } else if (type === 'system') {
+      const input = window.SynapseInput;
+      const { projectId, channelId } = normalizeTarget(msg);
+      if (!matchesActiveTarget(input, projectId, channelId)) return;
       // Field is 'content' on the wire (transcript.jsonl, channel_history,
       // messages.js appendMessage system branch all use 'content').
       // 'text' was a typo that silently rendered every live system message
       // as an empty 28x20 div — including 'New thread: ...', 'Agent X
       // couldn't introduce itself', and any other server-emitted notice.
-      if (window.SynapseMessages) window.SynapseMessages.appendSystem(msg.content, msg.threadId, { timestamp: msg.timestamp });
+      if (window.SynapseMessages) {
+        window.SynapseMessages.appendSystem(msg.content, msg.threadId, {
+          timestamp: msg.timestamp,
+          channel: channelId,
+          projectId,
+        });
+      }
     } else if (type === 'vote_result') {
       if (window.SynapseMessages) window.SynapseMessages.appendVoteResult(msg);
     } else if (type === 'deadlock') {
+      const input = window.SynapseInput;
+      const { projectId, channelId } = normalizeTarget(msg);
+      if (!matchesActiveTarget(input, projectId, channelId)) return;
       if (window.SynapseMessages) window.SynapseMessages.appendDeadlockNotice(msg);
     } else if (type === 'conversation_status_updated') {
       // Live conversation resolution / escalation broadcast from
@@ -323,7 +488,7 @@ import { renderDrainBanner } from './drain-banner.js';
       }
       window.dispatchEvent(new CustomEvent('synapse:task-completed-preview', { detail: msg }));
       if (window.SynapseTasks) {
-        window.SynapseTasks.refreshTasks();
+        scheduleTaskRefresh();
         window.SynapseTasks.refreshOpenDetailIfMatching?.(msg.taskId, msg.projectId);
       }
       if (msg.projectId && window.SynapseCampaigns) {
@@ -336,13 +501,17 @@ import { renderDrainBanner } from './drain-banner.js';
       }
     } else if (type && type.startsWith('task_')) {
       if (window.SynapseTasks) {
-        window.SynapseTasks.refreshTasks();
+        scheduleTaskRefresh();
         window.SynapseTasks.refreshOpenDetailIfMatching?.(msg.taskId, msg.projectId);
       }
     } else if (type && type.startsWith('campaign_')) {
       if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns({ force: true, projectId: msg.projectId || null });
     } else if (type === 'health:update' || type === 'health:agents_updated' || type === 'health:circuit_breaker_updated') {
       if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
+    } else if (type === 'health:alerts_updated') {
+      window.SynapseHealth?.refreshAlerts?.();
+    } else if (type === 'health:routing_weights_updated') {
+      window.SynapseHealth?.fetchRoutingWeights?.();
     } else if (type === 'budget_updated') {
       if (window.SynapseBudget) window.SynapseBudget.updateBudgetDisplay(msg.data);
     } else if (type === 'unread') {
@@ -404,6 +573,11 @@ import { renderDrainBanner } from './drain-banner.js';
 
   // --- Connect ---
   function connectWS() {
+    wsReconnectSuspended = false;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const token = getAuthToken();
     const wsUrl = protocol + '//' + location.host + '/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
@@ -411,6 +585,11 @@ import { renderDrainBanner } from './drain-banner.js';
     ws = new WebSocket(wsUrl);
 
     ws.onopen = function () {
+      wsReconnectSuspended = false;
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
       wsBackoff = 1000;
       wsRetries = 0;
       updateConnectionStatus('connected');
@@ -429,9 +608,13 @@ import { renderDrainBanner } from './drain-banner.js';
         window.SynapseInput?.restoreComposerDraft?.();
         wsBackoff = 1000;
       }
-      if (wsRetries >= WS_MAX_RETRIES) return;
-      wsRetries++;
+      if (isDocHidden() && wsRetries >= WS_MAX_RETRIES) {
+        wsReconnectSuspended = true;
+        return;
+      }
+      if (wsRetries < WS_MAX_RETRIES) wsRetries++;
       wsBackoff = Math.min(wsBackoff * 2, WS_MAX_BACKOFF);
+      if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
       wsReconnectTimer = setTimeout(connectWS, wsBackoff);
     };
 
@@ -442,14 +625,15 @@ import { renderDrainBanner } from './drain-banner.js';
 
   function init() {
     connStatus = document.getElementById('conn-status');
+    bindVisibilityCoordinator();
     connectWS();
-    if (window.SynapseHealth) window.SynapseHealth.connectErrorStream();
   }
 
   // --- Public API ---
   window.SynapseWebSocket = {
     authFetch,
     wsSend,
+    isConnected,
     updateConnectionStatus,
     connectWS,
     renderDrainBanner,

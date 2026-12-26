@@ -73,7 +73,43 @@ export function saveSettingsOverride(synapseDir, section, patch) {
     throw new Error(`Refusing to persist reserved settings section '${section}'`);
   }
   const current = loadSettingsOverrides(synapseDir);
-  current[section] = { ...(current[section] || {}), ...patch };
+  if (section === 'pools') {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('Pools settings override must be an object');
+    }
+    for (const key of Object.keys(patch)) {
+      if (FORBIDDEN_SECTIONS.has(key)) {
+        throw new Error(`Refusing to persist reserved pools key '${key}'`);
+      }
+    }
+    const prev = (current.pools && typeof current.pools === 'object' && !Array.isArray(current.pools))
+      ? current.pools
+      : {};
+    const nextPools = { ...prev };
+    for (const [key, value] of Object.entries(patch)) {
+      if (key === 'poolLimits') continue;
+      nextPools[key] = value;
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'poolLimits') && patch.poolLimits !== undefined) {
+      if (!patch.poolLimits || typeof patch.poolLimits !== 'object' || Array.isArray(patch.poolLimits)) {
+        throw new Error('pools.poolLimits override must be an object');
+      }
+      const prevLimits = (prev.poolLimits && typeof prev.poolLimits === 'object' && !Array.isArray(prev.poolLimits))
+        ? prev.poolLimits
+        : {};
+      const nextLimits = { ...prevLimits };
+      for (const [poolKey, limitVal] of Object.entries(patch.poolLimits)) {
+        if (FORBIDDEN_SECTIONS.has(poolKey)) {
+          throw new Error(`Refusing to persist reserved pool key '${poolKey}'`);
+        }
+        nextLimits[poolKey] = limitVal;
+      }
+      nextPools.poolLimits = nextLimits;
+    }
+    current.pools = nextPools;
+  } else {
+    current[section] = { ...(current[section] || {}), ...patch };
+  }
   const p = overridesPath(synapseDir);
   mkdirSync(dirname(p), { recursive: true });
   const tmp = `${p}.tmp`;
@@ -98,7 +134,7 @@ const SECTION_TARGETS = Object.assign(Object.create(null), {
 });
 
 // Re-applied by a different mechanism, so silence here is correct.
-const HANDLED_ELSEWHERE = new Set(['pace']);
+const HANDLED_ELSEWHERE = new Set(['pace', 'pools', 'selfHeal']);
 
 /**
  * Re-apply persisted overrides over config defaults at boot.
@@ -170,4 +206,53 @@ export function applyPaceOverrides(overrides, setPaceOverride) {
   }
   if (applied) log.info('Persisted pace overrides re-applied', { count: applied });
   return applied;
+}
+
+/**
+ * Re-apply persisted shared-pool limit overrides onto the live
+ * SharedPoolArbiter. NEVER writes to frozen config.executionContract.
+ */
+export function applyPoolOverrides(overrides, poolArbiter) {
+  if (!poolArbiter || typeof poolArbiter.setLimits !== 'function') return false;
+  const pools = overrides?.pools;
+  if (!pools || typeof pools !== 'object' || Array.isArray(pools)) return false;
+
+  const patch = {};
+  if (Object.prototype.hasOwnProperty.call(pools, 'maxConcurrentPoolSessions') && pools.maxConcurrentPoolSessions !== undefined) {
+    patch.maxConcurrentPoolSessions = pools.maxConcurrentPoolSessions;
+  }
+  if (Object.prototype.hasOwnProperty.call(pools, 'poolLimits') && pools.poolLimits !== undefined) {
+    if (!pools.poolLimits || typeof pools.poolLimits !== 'object' || Array.isArray(pools.poolLimits)) {
+      log.warn('Ignoring invalid persisted pools.poolLimits override (expected object)');
+    } else {
+      const safeLimits = {};
+      let skipped = 0;
+      for (const [key, value] of Object.entries(pools.poolLimits)) {
+        if (FORBIDDEN_SECTIONS.has(key)) {
+          skipped++;
+          continue;
+        }
+        safeLimits[key] = value;
+      }
+      if (skipped) {
+        log.warn('Ignored forbidden keys in persisted pools.poolLimits override', { skipped });
+      }
+      if (Object.keys(safeLimits).length > 0) {
+        patch.poolLimits = safeLimits;
+      }
+    }
+  }
+
+  if (Object.keys(patch).length === 0) return false;
+  try {
+    poolArbiter.setLimits(patch);
+    log.info('Persisted pool overrides re-applied', {
+      hasDefaultLimit: patch.maxConcurrentPoolSessions !== undefined,
+      poolLimitCount: patch.poolLimits ? Object.keys(patch.poolLimits).length : 0,
+    });
+    return true;
+  } catch (e) {
+    log.warn('Failed to re-apply persisted pool overrides — using defaults', { error: e.message });
+    return false;
+  }
 }

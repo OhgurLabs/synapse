@@ -1,6 +1,6 @@
 // Project-local snapshot envelopes for campaign, task, and channel state.
 import {
-  readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync,
+  readFileSync, writeFileSync, readdirSync, lstatSync, fstatSync, mkdirSync, unlinkSync, renameSync, realpathSync, mkdtempSync, rmSync,
   openSync, readSync, writeSync, closeSync,
 } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
@@ -14,6 +14,11 @@ const STATE_FILES = [
   'config.json', 'campaigns.json', 'campaign-events.jsonl', 'tasks.json', 'task-events.jsonl',
   'telemetry.jsonl', 'learnings.jsonl', 'permission-audit.jsonl', 'threads.json',
 ];
+const CORE_STATE_FILES = ['config.json', 'campaigns.json', 'tasks.json', 'threads.json'];
+const APPEND_ONLY_LOG_FILES = new Set([
+  'campaign-events.jsonl', 'task-events.jsonl', 'learnings.jsonl', 'permission-audit.jsonl',
+]);
+const CACHE_STATE_FILES = new Set(['telemetry.jsonl']);
 const PROJECT_METADATA = ['displayName', 'description', 'channels', 'defaultChannel', 'vision', 'visionHistory'];
 const SNAPSHOT_ID = /^snap_\d+_[a-f0-9]{8}$/;
 const TRANSCRIPT = /^channels\/[a-zA-Z0-9_-]{1,100}\/transcript\.jsonl$/;
@@ -23,6 +28,13 @@ const TRANSCRIPT = /^channels\/[a-zA-Z0-9_-]{1,100}\/transcript\.jsonl$/;
 const EDGE_READ_BYTES = 1024 * 1024;
 const DATA_KEY_MARKER = '\n  "data": ';
 const DATA_END_MARKER = '\n  ]';
+// Default retention and regular-snapshot capture bounds (Neon P1-23).
+// Archived project evidence created via createProjectEvidence() bypasses these capture caps.
+const DEFAULT_MAX_SNAPSHOT_COUNT = 10;
+const DEFAULT_MAX_SNAPSHOT_TOTAL_BYTES = 512 * 1024 * 1024;
+const DEFAULT_MAX_TRANSCRIPT_BYTES = 1024 * 1024;
+const DEFAULT_MAX_EVENT_LOG_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 16 * 1024 * 1024;
 // Externalize large evidence attachments and data payloads into `<snapshotId>.blobs/`
 // so multi-hundred-megabyte git bundles, SQLite snapshots, and transcripts never
 // exceed V8's maximum string length (ERR_STRING_TOO_LONG, 0x1fffffe8) when
@@ -126,6 +138,77 @@ function readEdge(path, bytes, { tail = false } = {}) {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * Read up to the trailing `maxBytes` of a JSONL file, discarding any partial leading line so
+ * callers always receive complete UTF-8 JSONL records without loading oversized files into memory.
+ */
+function readFileTail(path, maxBytes) {
+  if (!assertRecoveryFile(path)) return null;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
+  const limit = Math.floor(maxBytes);
+  const fd = openSync(path, 'r');
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return '';
+    const length = Math.min(size, limit);
+    const start = size - length;
+    const buf = Buffer.alloc(length);
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const n = readSync(fd, buf, bytesRead, length - bytesRead, start + bytesRead);
+      if (n === 0) break;
+      bytesRead += n;
+    }
+    const slice = buf.subarray(0, bytesRead);
+    if (start > 0) {
+      const firstNewline = slice.indexOf(0x0a);
+      if (firstNewline === -1) return '';
+      return slice.subarray(firstNewline + 1).toString('utf8');
+    }
+    return slice.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function normalizeLimit(value, fallback, { allowInfinity = false } = {}) {
+  if (value === undefined) return fallback;
+  if (allowInfinity && value === Infinity) return Infinity;
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value));
+  return fallback;
+}
+
+function directorySizeBytes(dirPath) {
+  let total = 0;
+  let entries;
+  try { entries = readdirSync(dirPath, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    const full = join(dirPath, entry.name);
+    let stat;
+    try { stat = lstatSync(full); } catch { continue; }
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) total += directorySizeBytes(full);
+    else if (stat.isFile()) total += stat.size;
+  }
+  return total;
+}
+
+function snapshotDiskBytes(snapDir, snapshotId) {
+  const path = join(snapDir, `${snapshotId}.json`);
+  let total = 0;
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink()) return 0;
+    total += stat.size;
+  } catch { return 0; }
+  try {
+    const sidecarStat = lstatSync(digestSidecar(path));
+    if (sidecarStat.isFile() && !sidecarStat.isSymbolicLink()) total += sidecarStat.size;
+  } catch { /* no sidecar */ }
+  total += directorySizeBytes(join(snapDir, `${snapshotId}.blobs`));
+  return total;
 }
 
 function atomicWrite(path, content) {
@@ -244,10 +327,20 @@ export function createSnapshotManager({
   inlineAttachmentTotalBytes = DEFAULT_INLINE_ATTACHMENT_TOTAL_BYTES,
   inlineDataBytes = DEFAULT_INLINE_DATA_BYTES,
   inlineDataTotalBytes = DEFAULT_INLINE_DATA_TOTAL_BYTES,
+  maxCount = DEFAULT_MAX_SNAPSHOT_COUNT,
+  maxTotalBytes = DEFAULT_MAX_SNAPSHOT_TOTAL_BYTES,
+  maxTranscriptBytes = DEFAULT_MAX_TRANSCRIPT_BYTES,
+  maxEventLogBytes = DEFAULT_MAX_EVENT_LOG_BYTES,
+  maxCaptureTotalBytes = DEFAULT_MAX_CAPTURE_TOTAL_BYTES,
   bundleTimeoutMs,
   execFileImpl = execFile,
 }) {
   const bundleTimeout = bundleTimeoutMs ?? DEFAULT_BUNDLE_TIMEOUT_MS;
+  const configuredMaxCount = normalizeLimit(maxCount, DEFAULT_MAX_SNAPSHOT_COUNT, { allowInfinity: true });
+  const configuredMaxTotalBytes = normalizeLimit(maxTotalBytes, DEFAULT_MAX_SNAPSHOT_TOTAL_BYTES, { allowInfinity: true });
+  const configuredMaxTranscriptBytes = normalizeLimit(maxTranscriptBytes, DEFAULT_MAX_TRANSCRIPT_BYTES, { allowInfinity: true });
+  const configuredMaxEventLogBytes = normalizeLimit(maxEventLogBytes, DEFAULT_MAX_EVENT_LOG_BYTES, { allowInfinity: true });
+  const configuredMaxCaptureTotalBytes = normalizeLimit(maxCaptureTotalBytes, DEFAULT_MAX_CAPTURE_TOTAL_BYTES, { allowInfinity: true });
   const managed = new Map([
     ['campaigns.json', { manager: campaignManager, key: 'campaigns' }],
     ['tasks.json', { manager: taskManager, key: 'tasks' }],
@@ -276,14 +369,40 @@ export function createSnapshotManager({
       .filter(path => TRANSCRIPT.test(path));
   }
 
-  function captureFiles(projectId, paths, { blobDir = null, blobPrefix = null } = {}) {
+  function captureFiles(projectId, paths, {
+    blobDir = null,
+    blobPrefix = null,
+    skipCacheFiles = false,
+    transcriptCap = Infinity,
+    eventLogCap = Infinity,
+    totalCap = Infinity,
+    sortTranscriptsByMtime = false,
+  } = {}) {
     const projDir = projectDir(projectId);
     const data = [];
     const absentFiles = [];
     let inlineDataTotal = 0;
+    let capturedTotal = 0;
     // Finish path validation before loading either state manager.
     for (const path of paths) assertEntry(projDir, path);
-    for (const path of paths) {
+
+    let orderedPaths = paths;
+    if (sortTranscriptsByMtime) {
+      const nonTranscripts = paths.filter(path => !TRANSCRIPT.test(path));
+      const transcripts = paths
+        .filter(path => TRANSCRIPT.test(path))
+        .map(path => {
+          let mtimeMs = 0;
+          try { mtimeMs = lstatSync(join(projDir, path)).mtimeMs; } catch { mtimeMs = 0; }
+          return { path, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path))
+        .map(item => item.path);
+      orderedPaths = [...nonTranscripts, ...transcripts];
+    }
+
+    for (const path of orderedPaths) {
+      if (skipCacheFiles && CACHE_STATE_FILES.has(path)) continue;
       const entry = managed.get(path);
       if (entry?.manager) {
         const current = entry.manager.load(projectId);
@@ -299,6 +418,7 @@ export function createSnapshotManager({
           data.push({ path, blobPath: `${blobPrefix}/${blobName}`, size, sha256 });
         } else {
           inlineDataTotal += byteLen;
+          capturedTotal += byteLen;
           data.push({ path, content });
         }
       } else {
@@ -308,6 +428,29 @@ export function createSnapshotManager({
           continue;
         }
         const st = lstatSync(full);
+        const isTranscript = TRANSCRIPT.test(path);
+        const isAppendOnlyLog = APPEND_ONLY_LOG_FILES.has(path);
+        const hasOptionalCap = !blobDir && (isTranscript || isAppendOnlyLog) &&
+          (Number.isFinite(totalCap) || Number.isFinite(isTranscript ? transcriptCap : eventLogCap));
+
+        if (hasOptionalCap) {
+          const perFileLimit = isTranscript ? transcriptCap : eventLogCap;
+          const remaining = totalCap === Infinity ? Infinity : Math.max(0, totalCap - capturedTotal);
+          const effectiveLimit = Math.min(perFileLimit, remaining);
+          if (effectiveLimit <= 0) continue;
+          const content = st.size > effectiveLimit ? readFileTail(full, effectiveLimit) : readText(full);
+          if (content === null) {
+            absentFiles.push(path);
+            continue;
+          }
+          if (content === '' && st.size > 0) continue;
+          const byteLen = Buffer.byteLength(content, 'utf8');
+          inlineDataTotal += byteLen;
+          capturedTotal += byteLen;
+          data.push({ path, content });
+          continue;
+        }
+
         if (blobDir && blobPrefix && (st.size > inlineDataBytes || inlineDataTotal + st.size > inlineDataTotalBytes)) {
           mkdirSync(blobDir, { recursive: true, mode: 0o700 });
           const blobName = `data_${data.length}.bin`;
@@ -317,7 +460,9 @@ export function createSnapshotManager({
           const content = readText(full);
           if (content === null) absentFiles.push(path);
           else {
-            inlineDataTotal += Buffer.byteLength(content, 'utf8');
+            const byteLen = Buffer.byteLength(content, 'utf8');
+            inlineDataTotal += byteLen;
+            capturedTotal += byteLen;
             data.push({ path, content });
           }
         }
@@ -352,9 +497,20 @@ export function createSnapshotManager({
 
   function createSnapshot(projectId, { reason } = {}) {
     const projDir = projectDir(projectId);
-    const { data } = captureFiles(projectId, [...STATE_FILES, ...discoverTranscripts(projDir)]);
+    const regularPaths = [
+      ...CORE_STATE_FILES,
+      ...STATE_FILES.filter(path => APPEND_ONLY_LOG_FILES.has(path)),
+      ...discoverTranscripts(projDir),
+    ];
+    const { data } = captureFiles(projectId, regularPaths, {
+      skipCacheFiles: true,
+      transcriptCap: configuredMaxTranscriptBytes,
+      eventLogCap: configuredMaxEventLogBytes,
+      totalCap: configuredMaxCaptureTotalBytes,
+      sortTranscriptsByMtime: true,
+    });
     const metadata = writeSnapshot(projectId, { data, reason });
-    pruneSnapshots(projectId);
+    pruneSnapshots(projectId, { maxCount: configuredMaxCount, maxTotalBytes: configuredMaxTotalBytes });
     return metadata;
   }
 
@@ -720,18 +876,40 @@ export function createSnapshotManager({
   }
 
   /**
-   * Retention counts only intact, unpinned snapshots. An unverified or damaged file is neither a recovery
-   * point nor a retention slot: it is left in place (an operator decides) and can never evict a readable
+   * Retention counts only intact, unpinned snapshots against both `maxCount` and `maxTotalBytes`
+   * (contiguous newest-prefix retention). An unverified or damaged file is neither a recovery point
+   * nor a retention slot: it is left in place (an operator decides) and can never evict a readable
    * older backup. Never parses a snapshot body.
    */
-  function pruneSnapshots(projectId, maxCount = 10) {
+  function pruneSnapshots(projectId, options = {}) {
+    const countArg = typeof options === 'number' ? options : options?.maxCount;
+    const bytesArg = typeof options === 'number' ? undefined : options?.maxTotalBytes;
+    const effectiveMaxCount = normalizeLimit(countArg, configuredMaxCount, { allowInfinity: true });
+    const effectiveMaxTotalBytes = normalizeLimit(bytesArg, configuredMaxTotalBytes, { allowInfinity: true });
+
     let deleted = 0;
     const intactCache = new Map();
-    const eligible = listSnapshots(projectId)
-      .filter(snapshot => !snapshot.pinned && isSnapshotIntact(projectId, snapshot.snapshotId, intactCache))
-      .slice(maxCount);
-    for (const { snapshotId } of eligible) {
-      if (deleteSnapshot(projectId, snapshotId)) deleted++;
+    const snapDir = snapshotsDir(projectId);
+    const intact = listSnapshots(projectId)
+      .filter(snapshot => !snapshot.pinned && isSnapshotIntact(projectId, snapshot.snapshotId, intactCache));
+
+    let keptCount = 0;
+    let keptBytes = 0;
+    let budgetExhausted = false;
+    for (const { snapshotId } of intact) {
+      const size = snapshotDiskBytes(snapDir, snapshotId);
+      const overCount = keptCount >= effectiveMaxCount;
+      const zeroBudget = effectiveMaxTotalBytes === 0;
+      const overBytes = effectiveMaxTotalBytes !== Infinity &&
+        keptCount > 0 &&
+        keptBytes + size > effectiveMaxTotalBytes;
+      if (budgetExhausted || overCount || zeroBudget || overBytes) {
+        budgetExhausted = true;
+        if (deleteSnapshot(projectId, snapshotId)) deleted++;
+        continue;
+      }
+      keptCount++;
+      keptBytes += size;
     }
     return deleted;
   }

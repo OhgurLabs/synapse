@@ -23,6 +23,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
   // --- State ---
   let reviewerMetricsPanel = null;
+  let activityReviewsDetails = null;
+  let pollIntervalId = null;
   let reviewerAccuracyData = [];
   let teamWideAccuracy = null;
   let metricsWindow = '30d';
@@ -222,6 +224,18 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     renderReviewerMetrics();
   }
 
+  function isMetricsVisible() {
+    if (document.visibilityState !== 'visible') return false;
+    if (activityReviewsDetails) return activityReviewsDetails.open === true;
+    return true;
+  }
+
+  function handleMetricsVisibilityChange() {
+    if (isMetricsVisible()) {
+      refreshReviewerMetrics();
+    }
+  }
+
   // --- Initialization ---
   function init() {
     reviewerMetricsPanel = document.getElementById('reviewer-metrics-panel');
@@ -230,11 +244,39 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       return;
     }
 
-    // Initial fetch
-    refreshReviewerMetrics();
+    if (pollIntervalId !== null) {
+      clearInterval(pollIntervalId);
+      pollIntervalId = null;
+    }
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handleMetricsVisibilityChange);
+    }
+    if (activityReviewsDetails && typeof activityReviewsDetails.removeEventListener === 'function') {
+      activityReviewsDetails.removeEventListener('toggle', handleMetricsVisibilityChange);
+    }
 
-    // Refresh periodically (every 60 seconds)
-    setInterval(refreshReviewerMetrics, 60000);
+    activityReviewsDetails = (typeof reviewerMetricsPanel.closest === 'function'
+      ? reviewerMetricsPanel.closest('details#activity-reviews')
+      : null) || document.getElementById('activity-reviews');
+
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleMetricsVisibilityChange);
+    }
+    if (activityReviewsDetails && typeof activityReviewsDetails.addEventListener === 'function') {
+      activityReviewsDetails.addEventListener('toggle', handleMetricsVisibilityChange);
+    }
+
+    // Initial fetch only when tab is visible and enclosing Reviews panel is open
+    if (isMetricsVisible()) {
+      refreshReviewerMetrics();
+    }
+
+    // Refresh periodically (every 60 seconds) only when visible and open
+    pollIntervalId = setInterval(() => {
+      if (isMetricsVisible()) {
+        refreshReviewerMetrics();
+      }
+    }, 60000);
   }
 
   // --- Exports ---

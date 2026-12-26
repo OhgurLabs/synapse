@@ -16,6 +16,7 @@ export function initSettings() {
     pacing: 'Spend and rate ceilings per provider bucket.',
     circuitbreaker: 'When a failing provider is paused and for how long.',
     escalation: 'Who is consulted and when work escalates.',
+    selfheal: 'Bounded remediation, daily heal budget, cooldowns, and Tier-1/Tier-2 merge policy.',
     providers: 'Provider health and remaining quota.',
     apikeys: 'Scoped keys for automation.',
     access: 'Users, roles and permissions. Admins only.',
@@ -34,6 +35,16 @@ export function initSettings() {
   const sessionIsNonAdmin = () => {
     const auth = window.SynapseAuth;
     return !!auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin';
+  };
+  // Self-heal mutation controls stay disabled for read-only/non-operator roles
+  // (viewer, support, or authenticated non-admin/non-operator userId !== 'default').
+  // Missing identity is left for the authoritative server RBAC check (A07).
+  const sessionIsNonOperatorForSelfHeal = () => {
+    const auth = window.SynapseAuth;
+    if (!auth) return false;
+    const role = typeof auth.userRole === 'string' ? auth.userRole.toLowerCase() : '';
+    if (NO_KEY_ROLES.includes(role)) return true;
+    return !!auth.userId && auth.userId !== 'default' && role !== 'admin' && role !== 'operator';
   };
   const tabLabel = (tab) => document.querySelector(`.settings-tab[data-tab="${tab}"]`)?.textContent?.trim() || '';
 
@@ -101,17 +112,59 @@ export function initSettings() {
     return document.querySelector(`.settings-tab[data-tab="${last}"]`) && !disabled[last] ? last : 'projects';
   }
 
+  let escapeListenerAttached = false;
+
+  function hasActiveInnerOverlayOrMenu(e) {
+    if (document.querySelector('dialog[open]')) return true;
+    if (document.querySelector('.modal-base-overlay.visible')) return true;
+    if (document.querySelector('.ac-overlay')) return true;
+    if (document.querySelector('[role="menu"]:not([hidden]), [role="listbox"]:not([hidden])')) return true;
+    if (typeof e.target?.closest === 'function' && e.target.closest('[aria-expanded="true"]')) return true;
+    const overlay = document.getElementById('modal-settings');
+    const visibleLegacyModals = Array.from(document.querySelectorAll('.modal-overlay.visible'));
+    if (visibleLegacyModals.length > 0 && visibleLegacyModals[visibleLegacyModals.length - 1] !== overlay) {
+      return true;
+    }
+    return false;
+  }
+
+  function onSettingsEscapeKeyDown(e) {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    const overlay = document.getElementById('modal-settings');
+    if (!overlay || !overlay.classList.contains('visible')) {
+      detachEscapeListener();
+      return;
+    }
+    if (hasActiveInnerOverlayOrMenu(e)) return;
+    const search = document.getElementById('settings-search');
+    if (search && e.target === search && search.value) return;
+    e.preventDefault();
+    e.stopImmediatePropagation?.();
+    closeSettingsModal();
+  }
+
+  function attachEscapeListener() {
+    if (escapeListenerAttached) return;
+    document.addEventListener('keydown', onSettingsEscapeKeyDown);
+    escapeListenerAttached = true;
+  }
+
+  function detachEscapeListener() {
+    if (!escapeListenerAttached) return;
+    document.removeEventListener('keydown', onSettingsEscapeKeyDown);
+    escapeListenerAttached = false;
+  }
+
   // Opens on `initialTab` when given, else the last-used tab on desktop or the
   // nav list on phone.
   function openSettingsModal(initialTab) {
+    const overlay = document.getElementById('modal-settings');
+    if (!overlay) return;
     // Delegate to the shared modal machinery so scroll-lock, initial focus,
     // and focus-restore all apply (direct classList toggling bypassed them).
     if (window.openModal) { window.openModal('modal-settings'); }
-    else {
-      const overlay = document.getElementById('modal-settings');
-      if (!overlay) return;
-      overlay.classList.add('visible');
-    }
+    else { overlay.classList.add('visible'); }
+    attachEscapeListener();
     const disabled = applyAdminGating();
     const wanted = initialTab && !disabled[initialTab] ? initialTab : '';
     clearSettingsSearch();
@@ -128,6 +181,7 @@ export function initSettings() {
   }
 
   function closeSettingsModal() {
+    detachEscapeListener();
     showNavList();
     if (window.closeModal) { window.closeModal('modal-settings'); return; }
     const overlay = document.getElementById('modal-settings');
@@ -251,7 +305,7 @@ export function initSettings() {
     const loaders = {
       providers: () => renderProviders(document.getElementById('settings-panel-providers')),
       chat: () => renderChatSettings(document.getElementById('settings-panel-chat')),
-      projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, escalation: loadEscalation, timezone: loadTimezone, apikeys: loadApiKeys,
+      projects: loadProjects, pacing: loadPacing, routing: loadRouting, circuitbreaker: loadCircuitBreaker, tasks: loadTasks, escalation: loadEscalation, selfheal: loadSelfHeal, timezone: loadTimezone, apikeys: loadApiKeys,
       access: () => renderAccessControl(document.getElementById('settings-panel-access')),
     };
     if (loaders[tab]) loaders[tab]();
@@ -406,8 +460,8 @@ export function initSettings() {
       container.querySelectorAll('.proj-save-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
           const proj = btn.dataset.project;
-          const modeSelect = container.querySelector(`select[data-project="${proj}"][data-field="mode"]`);
-          const allocInput = container.querySelector(`input[data-project="${proj}"][data-field="allocation"]`);
+          const modeSelect = container.querySelector(`select[data-project="${CSS.escape(proj)}"][data-field="mode"]`);
+          const allocInput = container.querySelector(`input[data-project="${CSS.escape(proj)}"][data-field="allocation"]`);
           const mode = modeSelect ? modeSelect.value : '';
           const allocation = parseInt(allocInput?.value || '0', 10);
           if (!Number.isFinite(allocation) || allocation < 0 || allocation > 100) {
@@ -422,10 +476,10 @@ export function initSettings() {
           btn.textContent = '...';
           try {
             if (modeSelect) {
-              const modeRes = await af(`/api/projects/${proj}/mode`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
+              const modeRes = await af(`/api/projects/${encodeURIComponent(proj)}/mode`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
               if (!modeRes.ok) throw new Error('mode: ' + modeRes.status);
             }
-            const allocRes = await af(`/api/projects/${proj}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allocation }) });
+            const allocRes = await af(`/api/projects/${encodeURIComponent(proj)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allocation }) });
             if (!allocRes.ok) throw new Error('alloc: ' + allocRes.status);
             toast(`${proj} updated`, 'success');
             btn.disabled = false;
@@ -440,12 +494,12 @@ export function initSettings() {
       container.querySelectorAll('.repo-save-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
           const proj = btn.dataset.project;
-          const modeRadio = container.querySelector(`input[name="repo-mode-${proj}"]:checked`);
-          const branchIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="branch"]`);
-          const remoteIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="remote"]`);
-          const remoteNameIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="remoteName"]`);
-          const workingDirIn = container.querySelector(`.repo-input[data-project="${proj}"][data-field="workingDir"]`);
-          const autoInit = container.querySelector(`.repo-autoinit[data-project="${proj}"]`);
+          const modeRadio = container.querySelector(`input[name="repo-mode-${CSS.escape(proj)}"]:checked`);
+          const branchIn = container.querySelector(`.repo-input[data-project="${CSS.escape(proj)}"][data-field="branch"]`);
+          const remoteIn = container.querySelector(`.repo-input[data-project="${CSS.escape(proj)}"][data-field="remote"]`);
+          const remoteNameIn = container.querySelector(`.repo-input[data-project="${CSS.escape(proj)}"][data-field="remoteName"]`);
+          const workingDirIn = container.querySelector(`.repo-input[data-project="${CSS.escape(proj)}"][data-field="workingDir"]`);
+          const autoInit = container.querySelector(`.repo-autoinit[data-project="${CSS.escape(proj)}"]`);
           const repoConfig = {
             mode: modeRadio?.value || 'local',
             branch: (branchIn?.value || '').trim() || 'main',
@@ -457,7 +511,7 @@ export function initSettings() {
           btn.disabled = true;
           btn.textContent = '...';
           try {
-            const res = await af(`/api/projects/${proj}`, {
+            const res = await af(`/api/projects/${encodeURIComponent(proj)}`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ repoConfig }),
@@ -480,12 +534,12 @@ export function initSettings() {
       container.querySelectorAll('.vision-save-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
           const proj = btn.dataset.project;
-          const ta = container.querySelector(`.vision-input[data-project="${proj}"]`);
+          const ta = container.querySelector(`.vision-input[data-project="${CSS.escape(proj)}"]`);
           const vision = (ta?.value || '').trim();
           btn.disabled = true;
           btn.textContent = '...';
           try {
-            const res = await af(`/api/projects/${proj}`, {
+            const res = await af(`/api/projects/${encodeURIComponent(proj)}`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ vision }),
@@ -503,8 +557,8 @@ export function initSettings() {
 
       // Show/enable the remote URL and remote name for github and git.
       const refreshRemoteVisibility = (proj) => {
-        const checked = container.querySelector(`input[name="repo-mode-${proj}"]:checked`);
-        const row = container.querySelector(`.repo-config-row[data-project="${proj}"]`);
+        const checked = container.querySelector(`input[name="repo-mode-${CSS.escape(proj)}"]:checked`);
+        const row = container.querySelector(`.repo-config-row[data-project="${CSS.escape(proj)}"]`);
         if (!row) return;
         const mode = checked?.value || 'local';
         const showRemote = mode === 'github' || mode === 'git';
@@ -521,7 +575,7 @@ export function initSettings() {
       container.querySelectorAll('.repo-config-row').forEach(row => {
         const proj = row.dataset.project;
         refreshRemoteVisibility(proj);
-        row.querySelectorAll(`input[name="repo-mode-${proj}"]`).forEach(r => {
+        row.querySelectorAll(`input[name="repo-mode-${CSS.escape(proj)}"]`).forEach(r => {
           r.addEventListener('change', () => refreshRemoteVisibility(proj));
         });
       });
@@ -712,30 +766,114 @@ export function initSettings() {
     if (!container) return;
     container.innerHTML = '<div class="settings-loading">Loading...</div>';
     try {
-      const res = await af('/api/settings/tasks');
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
+      const [tasksRes, poolsRes] = await Promise.all([
+        af('/api/settings/tasks'),
+        Promise.resolve().then(() => af('/api/pools')).catch((err) => ({ ok: false, status: 0, _error: err?.message || 'Network error' })),
+      ]);
+      if (!tasksRes.ok) throw new Error('HTTP ' + tasksRes.status);
+      const data = await tasksRes.json();
       const pickupSlots = data.pickupSlots ?? 3;
       const stuckTimeout = Math.round((data.stuckSubtaskTimeoutMs ?? 600000) / 1000);
       const maxRequeues = data.maxRequeues ?? 1;
+
+      let currentPoolSessions = null;
+      let poolsError = '';
+      if (poolsRes && poolsRes.ok) {
+        const poolsData = await poolsRes.json().catch(() => ({}));
+        const rawDefault = poolsData?.defaultLimit ?? poolsData?.maxConcurrentPoolSessions;
+        if (Number.isInteger(rawDefault) && rawDefault >= 1) {
+          currentPoolSessions = rawDefault;
+        }
+      } else if (poolsRes) {
+        const errBody = typeof poolsRes.json === 'function' ? await poolsRes.json().catch(() => ({})) : {};
+        poolsError = errBody?.error || errBody?.message || poolsRes._error || (poolsRes.status ? ('HTTP ' + poolsRes.status) : 'Unavailable');
+      }
+      const initialPoolValue = currentPoolSessions !== null ? String(currentPoolSessions) : '';
+      const poolHint = poolsError
+        ? `Default cap across shared provider pools (could not load: ${esc(poolsError)}).`
+        : 'Default cap across shared provider pools (leave blank to keep current value).';
+
       container.innerHTML = `
         <div class="settings-section-title">Tasks & Lifecycle</div>
         <div class="settings-hint">Controls task execution concurrency and timeouts.</div>
         <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
-        <tr><td>Pickup Slots (concurrent)</td><td><input type="number" class="pace-input" id="task-slots" value="${pickupSlots}" min="1" max="20" step="1" style="width:70px"></td><td rowspan="3"><button class="pace-save-btn" id="task-save">Save</button></td></tr>
-        <tr><td>Stuck Timeout (seconds)<div class="settings-hint" style="margin:2px 0 0">Local OpenAI-compatible servers use a longer built-in override (30 min) — this value applies to cloud providers.</div></td><td><input type="number" class="pace-input" id="task-stuck" value="${stuckTimeout}" min="60" max="3600" step="30" style="width:70px"></td></tr>
-        <tr><td>Max Requeues</td><td><input type="number" class="pace-input" id="task-requeues" value="${maxRequeues}" min="0" max="5" step="1" style="width:70px"></td></tr>
+        <tr><td>Pickup Slots (concurrent)</td><td><input type="number" class="pace-input" id="task-slots" value="${esc(pickupSlots)}" min="1" max="20" step="1" style="width:70px"></td><td rowspan="4"><button class="pace-save-btn" id="task-save">Save</button></td></tr>
+        <tr><td>Stuck Timeout (seconds)<div class="settings-hint" style="margin:2px 0 0">Local OpenAI-compatible servers use a longer built-in override (30 min) — this value applies to cloud providers.</div></td><td><input type="number" class="pace-input" id="task-stuck" value="${esc(stuckTimeout)}" min="60" max="3600" step="30" style="width:70px"></td></tr>
+        <tr><td>Max Requeues</td><td><input type="number" class="pace-input" id="task-requeues" value="${esc(maxRequeues)}" min="0" max="5" step="1" style="width:70px"></td></tr>
+        <tr><td>Max Concurrent Pool Sessions<div class="settings-hint" style="margin:2px 0 0">${poolHint}</div><div class="field-error" id="task-pool-error" role="alert" hidden></div></td><td><input type="number" class="pace-input" id="task-pool-sessions" value="${esc(initialPoolValue)}" min="1" max="64" step="1" placeholder="Unchanged" style="width:70px"></td></tr>
         </tbody></table>`;
       document.getElementById('task-save')?.addEventListener('click', async () => {
         const btn = document.getElementById('task-save');
+        const poolInput = document.getElementById('task-pool-sessions');
+        const poolErrorEl = document.getElementById('task-pool-error');
+        const setPoolError = (msg) => {
+          if (!poolErrorEl) return;
+          poolErrorEl.textContent = msg;
+          poolErrorEl.hidden = !msg;
+        };
+        setPoolError('');
+        const rawPool = String(poolInput?.value ?? '').trim();
+        let nextPoolSessions = null;
+        if (rawPool !== '') {
+          const parsed = /^\d+$/.test(rawPool) ? parseInt(rawPool, 10) : NaN;
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 64) {
+            const msg = 'Max concurrent pool sessions must be a whole number (1–64).';
+            setPoolError(msg);
+            toast(msg, 'error');
+            return;
+          }
+          if (parsed !== currentPoolSessions) {
+            nextPoolSessions = parsed;
+          }
+        }
         btn.disabled = true; btn.textContent = '...';
+        let tasksSaved = false;
         try {
           const payload = { pickupSlots: parseInt(document.getElementById('task-slots')?.value || '3', 10), stuckSubtaskTimeoutMs: parseInt(document.getElementById('task-stuck')?.value || '600', 10) * 1000, maxRequeues: parseInt(document.getElementById('task-requeues')?.value || '1', 10) };
           const res = await af('/api/settings/tasks', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          toast('Task settings saved', 'success');
-        } catch (e) { toast('Failed: ' + e.message, 'error'); }
-        btn.disabled = false; btn.textContent = 'Save';
+          if (!res.ok) {
+            const body = typeof res.json === 'function' ? await res.json().catch(() => ({})) : {};
+            throw new Error(body?.error || body?.message || ('HTTP ' + res.status));
+          }
+          tasksSaved = true;
+          if (nextPoolSessions !== null) {
+            const poolPatchRes = await af('/api/pools/config', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ maxConcurrentPoolSessions: nextPoolSessions }),
+            });
+            const poolBody = typeof poolPatchRes.json === 'function' ? await poolPatchRes.json().catch(() => ({})) : {};
+            if (!poolPatchRes.ok) {
+              const poolErrMsg = poolBody?.error || poolBody?.message || ('HTTP ' + poolPatchRes.status);
+              setPoolError('Pool sessions not saved: ' + poolErrMsg);
+              toast('Task settings saved; pool sessions failed: ' + poolErrMsg, 'error');
+              return;
+            }
+            const persisted = poolBody?.defaultLimit ?? poolBody?.maxConcurrentPoolSessions ?? poolBody?.sharedPools?.defaultLimit ?? nextPoolSessions;
+            if (Number.isInteger(persisted) && persisted >= 1) {
+              currentPoolSessions = persisted;
+              if (poolInput) poolInput.value = String(persisted);
+            }
+            if (poolBody?.persisted === false) {
+              const warnMsg = poolBody.warning || 'Pool override was not persisted and will revert on restart.';
+              setPoolError(warnMsg);
+              toast('Task settings saved; pool sessions NOT persisted: ' + warnMsg, 'error');
+              return;
+            }
+            toast(`Task & pool settings saved (max ${currentPoolSessions ?? nextPoolSessions} pool sessions)`, 'success');
+          } else {
+            toast('Task settings saved', 'success');
+          }
+        } catch (e) {
+          if (tasksSaved) {
+            setPoolError('Pool sessions not saved: ' + e.message);
+            toast('Task settings saved; pool sessions failed: ' + e.message, 'error');
+          } else {
+            toast('Failed: ' + e.message, 'error');
+          }
+        } finally {
+          btn.disabled = false; btn.textContent = 'Save';
+        }
       });
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
   }
@@ -862,8 +1000,274 @@ export function initSettings() {
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
   }
 
+  // ── Self-Heal — bounded remediation policy & Pause-all status ──────────
+  function normalizeSelfHealLimits(limits) {
+    const pick = (entry, fallbackMin, fallbackMax) => {
+      const min = Number.isFinite(entry?.min) ? entry.min : fallbackMin;
+      const max = Number.isFinite(entry?.max) ? entry.max : fallbackMax;
+      return { min, max };
+    };
+    return {
+      maxHealsPerDay: pick(limits?.maxHealsPerDay, 0, 100),
+      cooldownHours: pick(limits?.cooldownHours, 0, 8760),
+    };
+  }
 
-  // ── Timezone — the zone schedules are evaluated and displayed in ───────
+  function formatPausedTargetSummary(entry) {
+    if (typeof entry === 'string') return entry;
+    if (!entry || typeof entry !== 'object') return 'unknown target';
+    const parts = [];
+    if (entry.projectId) parts.push(String(entry.projectId));
+    if (entry.targetBranch) parts.push(`branch ${entry.targetBranch}`);
+    if (entry.error) parts.push(`(${entry.error})`);
+    else if (entry.reason) parts.push(`(${entry.reason})`);
+    return parts.length ? parts.join(' · ') : 'unknown target';
+  }
+
+  function renderSelfHealPanel(container, data) {
+    const cfg = (data && typeof data.config === 'object' && data.config) ? data.config : (data || {});
+    const limits = normalizeSelfHealLimits(data?.limits);
+    const selfHealEnabled = cfg.selfHealEnabled === true;
+    const allowP2 = cfg.allowP2 === true;
+    const tier1AutoMergeEnabled = cfg.tier1AutoMergeEnabled === true;
+    const maxHealsPerDay = Number.isFinite(Number(cfg.maxHealsPerDay)) ? Number(cfg.maxHealsPerDay) : 3;
+    const cooldownHours = Number.isFinite(Number(cfg.cooldownHours)) ? Number(cfg.cooldownHours) : 24;
+    const pauseAllActive = data?.pauseAllActive === true || data?.paused === true;
+    const pausedTargets = Array.isArray(data?.pausedTargets) ? data.pausedTargets : [];
+    const readOnly = sessionIsNonOperatorForSelfHeal();
+    const disabledAttr = readOnly ? ' disabled' : '';
+
+    const targetsHtml = pausedTargets.length === 0
+      ? '<div class="selfheal-paused-targets-empty">No target branches paused for auto-merge.</div>'
+      : `<ul class="selfheal-paused-targets">${pausedTargets.map((t, idx) => {
+        const projectId = (t && typeof t === 'object' && typeof t.projectId === 'string') ? t.projectId.trim() : '';
+        const targetBranch = (t && typeof t === 'object' && typeof t.targetBranch === 'string') ? t.targetBranch.trim() : '';
+        const canResume = Boolean(projectId && targetBranch);
+        const resumeBtnHtml = canResume
+          ? `<button type="button" class="selfheal-resume-btn" data-selfheal-resume-idx="${idx}" data-project-id="${esc(projectId)}" data-target-branch="${esc(targetBranch)}"${disabledAttr}>Resume auto-merge</button>`
+          : '';
+        return `<li class="selfheal-paused-target-item"><span class="selfheal-paused-target-summary">${esc(formatPausedTargetSummary(t))}</span>${resumeBtnHtml}</li>`;
+      }).join('')}</ul>`;
+
+    const statusBadgeClass = pauseAllActive ? 'selfheal-status-badge is-halted' : 'selfheal-status-badge is-ready';
+    const statusBadgeLabel = pauseAllActive ? 'Halted — Pause all active' : 'Pause all inactive';
+    const statusDetail = pauseAllActive
+      ? 'Active and queued self-heals are halted immediately until Pause all is cleared.'
+      : (selfHealEnabled
+        ? 'Self-heal dispatch is enabled within daily budget and cooldown bounds.'
+        : 'Self-heal dispatch is currently disabled (fail-closed default).');
+
+    container.innerHTML = `
+      <div class="settings-section-title">Self-Heal</div>
+      <div class="settings-hint">Bounded remediation creates campaign-linked repair tasks in isolated worktrees with cross-provider independent review.</div>
+      ${readOnly ? '<div class="settings-forbidden" role="status"><strong>Read-only access</strong><span>Your role cannot modify self-heal settings. Server access control enforces permissions.</span></div>' : ''}
+      <div class="selfheal-status${pauseAllActive ? ' is-halted' : ''}" id="selfheal-status" role="status" aria-live="polite">
+        <div class="selfheal-status-row">
+          <span class="${statusBadgeClass}" id="selfheal-pause-indicator">${esc(statusBadgeLabel)}</span>
+          <span class="selfheal-status-detail">${esc(statusDetail)}</span>
+        </div>
+        <div class="selfheal-targets-block">
+          <div class="selfheal-targets-title">Paused targets (${pausedTargets.length})</div>
+          ${targetsHtml}
+        </div>
+      </div>
+      <div class="selfheal-tier-warning" id="selfheal-tier2-warning" role="note">
+        <strong>Tier-2 operator-only gate (D06/A13):</strong> Protected paths (auth, RBAC, governance, sandbox/containment, config/secrets, and unmapped/ambiguous paths) unconditionally reject auto-merge/auto-promote and require explicit operator Approve &amp; Close even when Tier-1 auto-merge is enabled.
+      </div>
+      <div class="selfheal-form">
+        <label class="selfheal-toggle-row" for="selfheal-enabled">
+          <input type="checkbox" id="selfheal-enabled"${selfHealEnabled ? ' checked' : ''}${disabledAttr}>
+          <span class="selfheal-toggle-copy">
+            <span class="selfheal-toggle-title">Enable Self-Heal remediation</span>
+            <span class="selfheal-toggle-desc">Allows dispatching campaign-linked red-to-green repair tasks.</span>
+          </span>
+        </label>
+        <label class="selfheal-toggle-row" for="selfheal-allow-p2">
+          <input type="checkbox" id="selfheal-allow-p2"${allowP2 ? ' checked' : ''}${disabledAttr}>
+          <span class="selfheal-toggle-copy">
+            <span class="selfheal-toggle-title">Allow P2 findings (opt-in)</span>
+            <span class="selfheal-toggle-desc">When off, only P0 and P1 findings are eligible for automated remediation.</span>
+          </span>
+        </label>
+        <label class="selfheal-toggle-row" for="selfheal-tier1-automerge">
+          <input type="checkbox" id="selfheal-tier1-automerge"${tier1AutoMergeEnabled ? ' checked' : ''}${disabledAttr}>
+          <span class="selfheal-toggle-copy">
+            <span class="selfheal-toggle-title">Enable Tier-1 auto-merge (opt-in)</span>
+            <span class="selfheal-toggle-desc">Eligible Tier-1 fixes auto-merge with a 5-minute /api/health canary rollback guard. Tier-2 paths remain operator-only.</span>
+          </span>
+        </label>
+        <div class="selfheal-number-grid">
+          <div class="selfheal-field">
+            <label for="selfheal-max-per-day">Max heals per day</label>
+            <input type="number" class="pace-input selfheal-input" id="selfheal-max-per-day" value="${esc(String(maxHealsPerDay))}" min="${esc(String(limits.maxHealsPerDay.min))}" max="${esc(String(limits.maxHealsPerDay.max))}" step="1"${disabledAttr}>
+            <span class="selfheal-field-hint">Integer between ${esc(String(limits.maxHealsPerDay.min))} and ${esc(String(limits.maxHealsPerDay.max))}.</span>
+          </div>
+          <div class="selfheal-field">
+            <label for="selfheal-cooldown-hours">Cooldown (hours)</label>
+            <input type="number" class="pace-input selfheal-input" id="selfheal-cooldown-hours" value="${esc(String(cooldownHours))}" min="${esc(String(limits.cooldownHours.min))}" max="${esc(String(limits.cooldownHours.max))}" step="any"${disabledAttr}>
+            <span class="selfheal-field-hint">Number between ${esc(String(limits.cooldownHours.min))} and ${esc(String(limits.cooldownHours.max))}.</span>
+          </div>
+        </div>
+        <p class="field-error selfheal-error" id="selfheal-error" role="alert" hidden></p>
+        <div class="selfheal-actions">
+          <button type="button" class="pace-save-btn selfheal-save-btn" id="selfheal-save"${disabledAttr}>Save</button>
+        </div>
+      </div>`;
+
+    const saveBtn = document.getElementById('selfheal-save');
+    const errorEl = document.getElementById('selfheal-error');
+    const maxInput = document.getElementById('selfheal-max-per-day');
+    const cooldownInput = document.getElementById('selfheal-cooldown-hours');
+
+    const clearFieldError = () => {
+      if (errorEl) {
+        errorEl.hidden = true;
+        errorEl.textContent = '';
+      }
+      maxInput?.classList.remove('is-invalid');
+      maxInput?.removeAttribute('aria-invalid');
+      cooldownInput?.classList.remove('is-invalid');
+      cooldownInput?.removeAttribute('aria-invalid');
+    };
+
+    const showFieldError = (message, fieldEl) => {
+      if (errorEl) {
+        errorEl.hidden = false;
+        errorEl.textContent = String(message);
+      }
+      if (fieldEl) {
+        fieldEl.classList.add('is-invalid');
+        fieldEl.setAttribute('aria-invalid', 'true');
+        fieldEl.focus?.();
+      }
+    };
+
+    container.querySelectorAll('.selfheal-resume-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (sessionIsNonOperatorForSelfHeal()) return;
+        const projectId = btn.getAttribute('data-project-id') || '';
+        const targetBranch = btn.getAttribute('data-target-branch') || '';
+        if (!projectId || !targetBranch) return;
+        const af = authFetch();
+        if (!af) return;
+
+        clearFieldError();
+        btn.disabled = true;
+        btn.textContent = 'Resuming...';
+        try {
+          const res = await af(`/api/self-heal/targets/${encodeURIComponent(targetBranch)}/resume`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId }),
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+          toast(`Auto-merge resumed for ${targetBranch}`, 'success');
+
+          const reread = await af('/api/self-heal/config');
+          if (reread.ok) {
+            const fresh = await reread.json().catch(() => null);
+            if (fresh) {
+              renderSelfHealPanel(container, fresh);
+              return;
+            }
+          }
+          renderSelfHealPanel(container, {
+            ...data,
+            pausedTargets: Array.isArray(body.pausedTargets) ? body.pausedTargets : [],
+            pauseAllActive: typeof body.pauseAllActive === 'boolean' ? body.pauseAllActive : pauseAllActive,
+            paused: typeof body.paused === 'boolean' ? body.paused : pauseAllActive,
+          });
+        } catch (e) {
+          const msg = e?.message || 'Resume failed';
+          showFieldError(msg, null);
+          toast('Failed: ' + msg, 'error');
+        } finally {
+          if (btn.isConnected !== false) {
+            btn.disabled = sessionIsNonOperatorForSelfHeal();
+            btn.textContent = 'Resume auto-merge';
+          }
+        }
+      });
+    });
+
+    saveBtn?.addEventListener('click', async () => {
+      if (sessionIsNonOperatorForSelfHeal()) return;
+      clearFieldError();
+
+      const rawMax = String(maxInput?.value ?? '').trim();
+      const parsedMax = rawMax === '' ? NaN : Number(rawMax);
+      if (!Number.isInteger(parsedMax) || parsedMax < limits.maxHealsPerDay.min || parsedMax > limits.maxHealsPerDay.max) {
+        const msg = `Max heals per day must be an integer between ${limits.maxHealsPerDay.min} and ${limits.maxHealsPerDay.max}.`;
+        showFieldError(msg, maxInput);
+        toast(msg, 'error');
+        return;
+      }
+
+      const rawCooldown = String(cooldownInput?.value ?? '').trim();
+      const parsedCooldown = rawCooldown === '' ? NaN : Number(rawCooldown);
+      if (!Number.isFinite(parsedCooldown) || parsedCooldown < limits.cooldownHours.min || parsedCooldown > limits.cooldownHours.max) {
+        const msg = `Cooldown hours must be a number between ${limits.cooldownHours.min} and ${limits.cooldownHours.max}.`;
+        showFieldError(msg, cooldownInput);
+        toast(msg, 'error');
+        return;
+      }
+
+      const af = authFetch();
+      if (!af) return;
+
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving...';
+      try {
+        const payload = {
+          selfHealEnabled: document.getElementById('selfheal-enabled')?.checked === true,
+          allowP2: document.getElementById('selfheal-allow-p2')?.checked === true,
+          tier1AutoMergeEnabled: document.getElementById('selfheal-tier1-automerge')?.checked === true,
+          maxHealsPerDay: parsedMax,
+          cooldownHours: parsedCooldown,
+        };
+        const saved = await af('/api/self-heal/config', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const body = await saved.json().catch(() => ({}));
+        if (!saved.ok) throw new Error(body.error || ('HTTP ' + saved.status));
+        toast('Self-Heal settings saved', 'success');
+
+        const reread = await af('/api/self-heal/config');
+        if (reread.ok) {
+          const fresh = await reread.json().catch(() => body);
+          renderSelfHealPanel(container, fresh);
+          return;
+        }
+        renderSelfHealPanel(container, body);
+      } catch (e) {
+        const msg = e?.message || 'Save failed';
+        showFieldError(msg, null);
+        toast('Failed: ' + msg, 'error');
+      } finally {
+        if (saveBtn.isConnected !== false) {
+          saveBtn.disabled = sessionIsNonOperatorForSelfHeal();
+          saveBtn.textContent = 'Save';
+        }
+      }
+    });
+  }
+
+  async function loadSelfHeal() {
+    const af = authFetch();
+    if (!af) return;
+    const container = document.getElementById('settings-panel-selfheal');
+    if (!container) return;
+    container.innerHTML = '<div class="settings-loading">Loading...</div>';
+    try {
+      const res = await af('/api/self-heal/config');
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+      renderSelfHealPanel(container, body);
+    } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
+  }
   // The server's own zone is not necessarily the operator's: a host on
   // Etc/UTC evaluated "0 9 * * *" as 09:00 UTC while the operator meant their
   // own 9am. This surfaces the setting AND what it currently resolves to, so
@@ -1089,13 +1493,18 @@ export function initSettings() {
   });
   initSettingsSearch();
   document.getElementById('settings-close-btn')?.addEventListener('click', closeSettingsModal);
-  // Escape and the backdrop close through modals.js, not closeSettingsModal:
-  // follow the visibility class so the phone subview state always resets.
+  // Keep the Escape listener and phone subview state in sync if the overlay is
+  // closed externally (e.g., via modals.js) instead of closeSettingsModal.
   const settingsOverlay = document.getElementById('modal-settings');
+  let settingsObserver = null;
   if (settingsOverlay) {
-    new MutationObserver(() => {
-      if (!settingsOverlay.classList.contains('visible')) showNavList();
-    }).observe(settingsOverlay, { attributes: true, attributeFilter: ['class'] });
+    settingsObserver = new MutationObserver(() => {
+      if (!settingsOverlay.classList.contains('visible')) {
+        detachEscapeListener();
+        showNavList();
+      }
+    });
+    settingsObserver.observe(settingsOverlay, { attributes: true, attributeFilter: ['class'] });
   }
   // Sign out — POST /api/auth/logout existed with zero UI callers; there was
   // no way to end a session short of clearing the cookie by hand.
@@ -1115,7 +1524,8 @@ export function initSettings() {
     if (!tab.disabled) switchTab(tab.dataset.tab);
   }));
 
-  setInterval(() => {
+  let gaugeIntervalId = setInterval(() => {
+    if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
     if (!document.getElementById('modal-settings')?.classList.contains('visible')) return;
     const tab = document.querySelector('.settings-tab.active')?.dataset.tab;
     if (tab === 'chat' || tab === 'providers') {
@@ -1123,13 +1533,27 @@ export function initSettings() {
     }
   }, 15_000);
 
+  function dispose() {
+    detachEscapeListener();
+    if (settingsObserver) {
+      settingsObserver.disconnect();
+      settingsObserver = null;
+    }
+    if (gaugeIntervalId !== null) {
+      clearInterval(gaugeIntervalId);
+      gaugeIntervalId = null;
+    }
+  }
+
   return {
     openSettingsModal,
+    closeSettingsModal,
     openTo,
     switchTab,
     toggleAllPause,
     updateAllPauseButton,
     toast,
+    dispose,
 
   };
 }

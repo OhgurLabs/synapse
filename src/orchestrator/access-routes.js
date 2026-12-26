@@ -159,17 +159,27 @@ export function tryHandleAccessRoutes(ctx) {
     return true;
   }
 
-  const finish = (fn) => {
-    try { fn(); } catch (err) {
-      const mapped = statusError(err);
+  const handleErr = (err) => {
+    const mapped = statusError(err);
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
       json(res, { error: mapped.error }, mapped.status);
     }
   };
+  const finish = (fn) => {
+    try { fn(); } catch (err) {
+      handleErr(err);
+    }
+  };
   const withBody = (fn) => {
-    handleBody(req, res, raw => {
-      try { fn(readJson(raw)); } catch (err) {
-        const mapped = statusError(err);
-        json(res, { error: mapped.error }, mapped.status);
+    return handleBody(req, res, raw => {
+      try {
+        const result = fn(readJson(raw));
+        if (result instanceof Promise) {
+          return result.catch(handleErr);
+        }
+        return result;
+      } catch (err) {
+        handleErr(err);
       }
     });
   };
@@ -196,14 +206,14 @@ export function tryHandleAccessRoutes(ctx) {
   }
 
   if (path === '/api/users' && req.method === 'POST') {
-    withBody(body => {
+    withBody(async body => {
       if (!isUnscopedAdmin(authResult, 'users_create')) {
         json(res, { error: 'Forbidden: unscoped administrator required' }, 403);
         return;
       }
       assertCallerCanGrant(authResult, body.allowActions || []);
       assertProjectsExist(stateManager, body.allowedProjects);
-      const user = users.createUser(body);
+      const user = await users.createUserAsync(body);
       json(res, { user }, 201);
     });
     return true;
@@ -211,7 +221,7 @@ export function tryHandleAccessRoutes(ctx) {
 
   const resetMatch = path.match(/^\/api\/users\/([^/]+)\/reset-password$/);
   if (resetMatch && req.method === 'POST') {
-    withBody(body => {
+    withBody(async body => {
       const id = decodePathId(resetMatch[1]);
       if (!isUnscopedAdmin(authResult, 'users_reset_password')) {
         json(res, { error: 'Forbidden: unscoped administrator required' }, 403);
@@ -221,7 +231,7 @@ export function tryHandleAccessRoutes(ctx) {
         json(res, { error: 'password is required' }, 400);
         return;
       }
-      const user = users.resetPassword(id, body.password);
+      const user = await users.resetPasswordAsync(id, body.password);
       json(res, { user });
     });
     return true;

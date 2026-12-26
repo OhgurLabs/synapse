@@ -15,6 +15,8 @@
  * }
  * @depends window.SynapseGuardrails
  */
+import { escapeHtml } from './markdown-sanitize.js';
+
 (function () {
   'use strict';
 
@@ -283,26 +285,26 @@
 
     item.innerHTML = `
       <div class="checkpoint-status ${statusClass}">
-        ${statusIcon} ${checkpoint.status}
+        ${statusIcon} ${escapeHtml(checkpoint.status)}
       </div>
       <div class="checkpoint-content">
         <div class="checkpoint-header">
-          <span class="checkpoint-id">${checkpoint.id.substring(0, 8)}...</span>
+          <span class="checkpoint-id">${escapeHtml(String(checkpoint.id ?? '').substring(0, 8))}...</span>
           <span class="checkpoint-campaign">
             <span class="campaign-icon">📁</span>
-            ${truncateText(checkpoint.campaignId, 20)}
+            ${escapeHtml(truncateText(checkpoint.campaignId, 20))}
           </span>
         </div>
         <div class="checkpoint-details">
-          <div class="checkpoint-summary">${truncateText(checkpoint.summary)}</div>
+          <div class="checkpoint-summary">${escapeHtml(truncateText(checkpoint.summary))}</div>
           <div class="checkpoint-timestamp">
             <span class="timestamp-icon">🕐</span>
-            ${formatTimestamp(checkpoint.timestamp)}
-            ${checkpoint.campaignVersion ? `<span style="margin-left:8px;color:var(--text-faint)">v${checkpoint.campaignVersion}</span>` : ''}
+            ${escapeHtml(formatTimestamp(checkpoint.timestamp))}
+            ${checkpoint.campaignVersion ? `<span style="margin-left:8px;color:var(--text-faint)">v${escapeHtml(checkpoint.campaignVersion)}</span>` : ''}
           </div>
         </div>
         ${checkpoint.error ? `
-          <div class="checkpoint-error">${truncateText(checkpoint.error)}</div>
+          <div class="checkpoint-error">${escapeHtml(truncateText(checkpoint.error))}</div>
         ` : ''}
         <button class="checkpoint-replay" title="Replay from checkpoint">↺ Replay</button>
       </div>

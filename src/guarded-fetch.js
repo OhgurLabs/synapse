@@ -221,6 +221,8 @@ export async function guardedFetch(input, init, opts = {}) {
   const location = response.headers.get('location');
   if (!REDIRECT_STATUSES.has(response.status) || !location) return response;
 
+  await response.body?.cancel?.().catch(() => {});
+
   const redirectCount = opts._redirectCount || 0;
   const maxRedirects = opts.maxRedirects ?? 5;
   if (redirectCount >= maxRedirects) {

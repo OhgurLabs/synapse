@@ -45,6 +45,7 @@
 // Side-effect imports: each IIFE attaches to window.SynapseXxx
 import './theme.js';
 import './sidebar.js';
+import './ui-update-banner.js';
 import './auth.js';
 import './health.js';
 import './agents.js';
@@ -74,6 +75,7 @@ document.addEventListener('DOMContentLoaded', function () {
   // Phase 1: Standalone UI — apply theme and restore sidebar width immediately
   if (window.SynapseTheme) window.SynapseTheme.init();
   if (window.SynapseSidebar) window.SynapseSidebar.init();
+  if (window.SynapseUiUpdateBanner) window.SynapseUiUpdateBanner.init();
 
   // Phase 2: Core Infrastructure
   if (window.SynapseHealth) window.SynapseHealth.init();

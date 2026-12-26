@@ -4,7 +4,7 @@ import { join } from 'path';
 import { createLogger } from '../logger.js';
 import { loadAlertHistory, appendAlertEntry } from './alert-history-store.js';
 import { isUnregisteredAgentAnomaly } from './agent-anomaly-registry.js';
-import { getDb, rowToCampaign, rowToMilestone, stateDbExists } from './state-db.js';
+import { withProjectStateReader, rowToCampaign, rowToMilestone, stateDbExists } from './state-db.js';
 import { assertSafeProjectId } from '../safe-id.js';
 import { rosterAllowsAgent } from '../roster.js';
 import { canRoleHandleSuggestedRole } from './lifecycle.js';
@@ -140,7 +140,7 @@ export function evaluateArchitectStarvation({ project, rosterSpec, tasks, agents
  * @returns {{starved: false} | {starved: true, structural: boolean,
  *   queuedCount: number, oldestWaitMs: number, starvedRoles: string[]}}
  */
-export function evaluateExecutionStarvation({ project, rosterSpec, tasks, agents, isPaused = () => false, now = 0, thresholdMs = 900000 }) {
+export function evaluateExecutionStarvation({ project, rosterSpec, tasks, agents, isPaused = () => false, isBusy = () => false, now = 0, thresholdMs = 900000 }) {
   if (!project || (project.allocation ?? 100) === 0 || project.sealed === true) return { starved: false };
 
   const ARCH_ROLES = new Set(['architect', 'strategist']);
@@ -170,6 +170,7 @@ export function evaluateExecutionStarvation({ project, rosterSpec, tasks, agents
       if (!a) continue;
       if (a._status === 'inactive' || a._status === 'failed') continue;
       if (isPaused(id)) continue;
+      if (isBusy(id)) continue;
       if (!rosterAllowsAgent(rosterSpec ?? null, id, a, role)) continue;
       // Roster permission alone is not capability: with no explicit roles
       // entry, the agent's global role must be able to handle the work
@@ -204,31 +205,29 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
       const loaded = loadAlertHistory(filePath, { agents: healthDeps?.agents });
       const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
 
-      // Track fired conditions and their latest alert objects
-      const firedConditions = new Map(); // condition → alert object
-      const resolvedConditions = new Set(); // conditions that have been resolved
+      // Reconstruct active state chronologically: later re-fires restore an alert
+      // after a prior resolution, and combined fired+resolved entries clear it.
+      const pendingActive = new Map(); // condition → latest unresolved alert object
 
       for (const entry of loaded) {
-        const timestamp = new Date(entry.firedAt || entry.resolvedAt).getTime();
+        const timestamp = new Date(entry.firedAt || entry.resolvedAt || entry.clearedAt).getTime();
         if (timestamp >= cutoff) {
           alertHistory.push(entry);
 
-          // Track fired/resolved state to reconstruct activeAlerts
           if (entry.firedAt) {
-            firedConditions.set(entry.condition, entry);
-          } else if (entry.resolvedAt) {
-            resolvedConditions.add(entry.condition);
+            pendingActive.set(entry.condition, entry);
+          }
+          if (entry.resolvedAt || entry.clearedAt) {
+            pendingActive.delete(entry.condition);
           }
         }
       }
 
-      // Reconstruct activeAlerts from unresolved fired entries
+      // Populate activeAlerts from unresolved pendingActive entries
       let restoredCount = 0;
-      for (const [condition, alert] of firedConditions.entries()) {
-        if (!resolvedConditions.has(condition)) {
-          activeAlerts.set(condition, alert);
-          restoredCount++;
-        }
+      for (const [condition, alert] of pendingActive.entries()) {
+        activeAlerts.set(condition, alert);
+        restoredCount++;
       }
 
       // Enforce history cap (per learnings: must cap after loading)
@@ -354,9 +353,9 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
   function evaluateAgentAnomalies() {
     if (!performanceStore) return;
     const threshold = config?.router?.alertAnomalyThreshold ?? 0.7;
-    const allRates = performanceStore.getAllRollingRates();
+    const allRates = performanceStore.getAllRollingRates(undefined, { maxAgeMs: 14 * 24 * 60 * 60 * 1000 });
 
-    for (const { agentId, category, rollingRate, dispatchCount, trend } of allRates) {
+    for (const { agentId, category, rollingRate, dispatchCount, totalDispatches, trend } of allRates) {
       if (isUnregisteredAgent(agentId)) continue;
       const condition = `agent-anomaly:${agentId}:${category}`;
 
@@ -367,7 +366,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
       }
 
       if (rollingRate < threshold) {
-        fireAnomalyAlert(agentId, category, rollingRate, dispatchCount, trend);
+        fireAnomalyAlert(agentId, category, rollingRate, dispatchCount ?? totalDispatches, trend);
       } else {
         resolveAlert(condition);
       }
@@ -458,7 +457,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
         if (!campaignsData?.campaigns) continue;
 
         for (const campaign of campaignsData.campaigns) {
-          if (campaign.status !== 'active') continue;
+          if (campaign.status !== 'active' && campaign.status !== 'awaiting_approval') continue;
 
           for (const milestone of campaign.milestones) {
             if (milestone.status !== 'waiting_approval' || !milestone.approvalRequestedAt) continue;
@@ -510,21 +509,23 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
       return null;
     }
     try {
-      const db = getDb(projectDir);
-      // Only need active campaigns for approval-timeout evaluation; filter
-      // at the SQL layer to avoid loading completed/failed campaigns.
-      const campaignRows = db
-        .prepare("SELECT * FROM campaigns WHERE project_id = ? AND status = 'active'")
-        .all(projectId);
-      const milestoneStmt = db.prepare(
-        'SELECT * FROM milestones WHERE campaign_id = ? AND project_id = ?',
-      );
-      const campaigns = campaignRows.map((row) => {
-        const campaign = rowToCampaign(row);
-        campaign.milestones = milestoneStmt.all(campaign.id, projectId).map(rowToMilestone);
-        return campaign;
-      });
-      return { campaigns };
+      return withProjectStateReader(projectDir, (db) => {
+        if (!db) return null;
+        // Only need active or awaiting_approval campaigns for approval-timeout
+        // evaluation; filter at the SQL layer to avoid loading completed/failed campaigns.
+        const campaignRows = db
+          .prepare("SELECT * FROM campaigns WHERE project_id = ? AND status IN ('active', 'awaiting_approval')")
+          .all(projectId);
+        const milestoneStmt = db.prepare(
+          'SELECT * FROM milestones WHERE campaign_id = ? AND project_id = ?',
+        );
+        const campaigns = campaignRows.map((row) => {
+          const campaign = rowToCampaign(row);
+          campaign.milestones = milestoneStmt.all(campaign.id, projectId).map(rowToMilestone);
+          return campaign;
+        });
+        return { campaigns };
+      }, { touch: false });
     } catch (err) {
       // Match the previous loadCampaigns behavior — log on real errors,
       // swallow on ENOENT-equivalent (missing DB handled above).
@@ -541,14 +542,14 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
   // campaigns block new queued tasks, while already-executing work is still
   // allowed to land (the same distinction made by seekAndExecute).
   function loadStarvationTasks(projectId) {
-    const tasks = healthDeps.taskManager.load(projectId)?.tasks || [];
+    const tasks = healthDeps.taskManager.load(projectId, { readOnly: true, touch: false })?.tasks || [];
     const manager = healthDeps.campaignManager;
     if (!manager?.getCampaign) return tasks; // legacy embedders without campaigns
     const campaigns = new Map();
     return tasks.filter(task => {
       if (!task.campaignId) return true;
       if (!campaigns.has(task.campaignId)) {
-        campaigns.set(task.campaignId, manager.getCampaign(projectId, task.campaignId));
+        campaigns.set(task.campaignId, manager.getCampaign(projectId, task.campaignId, { readOnly: true, touch: false }));
       }
       const campaign = campaigns.get(task.campaignId);
       if (!campaign || campaign.status === 'paused') return false;
@@ -594,6 +595,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
     const taskManager = healthDeps?.taskManager;
     if (!taskManager?.load) return;
     const isPaused = healthDeps?.isAgentPaused || (() => false);
+    const isBusy = healthDeps?.isBusy || (() => false);
     const thresholdMs = config?.alertMonitor?.executionStarvationMs ?? 900000;
     const now = Date.now();
     for (const p of stateManager.listProjects()) {
@@ -603,7 +605,7 @@ export function createAlertMonitor({ events, stateManager, computeSubsystemStatu
         const rosterSpec = stateManager.getProject?.(pid)?.agents ?? null;
         const tasks = loadStarvationTasks(pid);
         const r = evaluateExecutionStarvation({
-          project: p, rosterSpec, tasks, agents: healthDeps?.agents || {}, isPaused, now, thresholdMs,
+          project: p, rosterSpec, tasks, agents: healthDeps?.agents || {}, isPaused, isBusy, now, thresholdMs,
         });
         if (r.starved) {
           const mins = Math.round(r.oldestWaitMs / 60000);

@@ -69,6 +69,7 @@ function harness(t, { exactCall, governanceApprovalTimeoutMs } = {}) {
     addMessage: () => {}, broadcastToChannel: () => {}, queueTurn: () => {}, handleUserMessage: () => {},
     config: { workflows: { checkIntervalMs: 999999, ...(governanceApprovalTimeoutMs ? { governanceApprovalTimeoutMs } : {}) } },
     credentialVault: null,
+    guardedFetchOptions: { allowPrivateRanges: true },
     ...(exactCallDeps ? { exactCallConsent: exactCallDeps } : {}),
   });
   bus.on('workflow:dangerous_command_blocked', d => recorded.blocked.push(d));

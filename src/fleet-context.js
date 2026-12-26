@@ -553,13 +553,48 @@ function isRunning(id, agent, thinking) {
   return list.some(key => key === id || (typeof key === 'string' && key.endsWith(`#${id}`)));
 }
 
+// A node without a current occupancy sample has no telemetry to show. Returning
+// null lets the UI render an em dash instead of a misleading 0.0%.
 function publicPressure(pressure, maxTokens = DEFAULT_MAX_TOKENS) {
+  if (!pressure || pressure.current === false) return null;
   return {
-    usedTokens: pressure?.usedTokens || 0,
-    maxTokens: pressure?.maxTokens || maxTokens,
-    pct: pressure?.pct || 0,
-    status: pressure?.status || 'ok',
+    usedTokens: pressure.usedTokens || 0,
+    maxTokens: pressure.maxTokens || maxTokens,
+    pct: pressure.pct || 0,
+    status: pressure.status || 'ok',
+    current: true,
   };
+}
+
+const ACTIVE_TASK_STATUSES = new Set([
+  'queued', 'planning', 'executing', 'reviewing', 'deferred', 'sleeping', 'awaiting_operator',
+]);
+
+function isAgentIdentity(id) {
+  return typeof id === 'string' && id.length > 0 && id !== 'system';
+}
+
+// A task row has no context window of its own: its occupancy and message count
+// belong to the agent executing it. Resolve that agent from the live subtask or
+// the persisted dispatch breadcrumb so executing rows show real telemetry.
+function subtaskAgentId(subtask) {
+  return subtask?.meta?.lastDispatch?.agentId || subtask?.lastDispatch?.agentId || null;
+}
+
+function taskAgentId(task, byId) {
+  const subs = Array.isArray(task.subtasks) ? task.subtasks : [];
+  const activeSub = subs.find(st => st && (st.status === 'claimed' || st.status === 'executing') && isAgentIdentity(st.assignee))
+    || [...subs].reverse().find(st => st && (isAgentIdentity(st.assignee) || isAgentIdentity(subtaskAgentId(st))))
+    || null;
+  const dispatchAgent = subtaskAgentId(activeSub)
+    || subs.map(subtaskAgentId).find(isAgentIdentity)
+    || task.lastDispatch?.agentId
+    || task.meta?.lastDispatch?.agentId
+    || null;
+  for (const candidate of [activeSub?.assignee, dispatchAgent, task.assignedTo, task.agentId, task.parentId]) {
+    if (isAgentIdentity(candidate) && byId.has(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = null, now = Date.now(), allowProject = null } = {}) {
@@ -567,6 +602,8 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
   const byId = new Map();
   for (const head of store?.publicHeads?.(headOpts) || []) {
     if (!projectAllowed(head.projectId, allowProject)) continue;
+    const pressure = publicPressure(head.contextPressure);
+    const hasTelemetry = pressure !== null;
     byId.set(head.id, {
       id: head.id,
       projectId: head.projectId || null,
@@ -574,13 +611,13 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
       label: head.label || head.id,
       status: head.status || 'idle',
       kind: head.kind || (head.parentId ? 'subagent' : 'agent'),
-      tokens: head.tokens || 0,
+      tokens: hasTelemetry ? (head.tokens || 0) : null,
       costUsd: head.costUsd || 0,
       steps: head.steps || 0,
       elapsedMs: head.elapsedMs || 0,
-      messageCount: head.messageCount || 0,
-      contextPressure: publicPressure(head.contextPressure),
-      contextBreakdown: head.contextBreakdown || emptyBreakdown(head.contextPressure?.maxTokens),
+      messageCount: hasTelemetry ? (head.messageCount || 0) : ((head.messageCount || 0) > 0 ? head.messageCount : null),
+      contextPressure: pressure,
+      contextBreakdown: hasTelemetry ? (head.contextBreakdown || emptyBreakdown(head.contextPressure?.maxTokens)) : null,
     });
   }
   for (const [id, agent] of Object.entries(agents || {})) {
@@ -591,7 +628,6 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
       if (existing) byId.delete(id);
       continue;
     }
-    const maxTokens = existing?.contextPressure?.maxTokens || DEFAULT_MAX_TOKENS;
     byId.set(id, {
       id,
       projectId,
@@ -599,20 +635,43 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
       label: agent.name || agent.label || existing?.label || id,
       status: isRunning(id, agent, thinking) ? 'running' : (agent._status || agent.status || existing?.status || 'idle'),
       kind: existing?.kind || (agent.parentId ? 'subagent' : 'agent'),
-      tokens: existing?.tokens ?? 0,
+      tokens: existing?.tokens ?? null,
       costUsd: existing?.costUsd ?? 0,
       steps: existing?.steps ?? 0,
       elapsedMs: existing?.elapsedMs ?? 0,
-      messageCount: existing?.messageCount || 0,
-      contextPressure: existing?.contextPressure || publicPressure(null, maxTokens),
-      contextBreakdown: existing?.contextBreakdown || emptyBreakdown(maxTokens),
+      messageCount: existing?.messageCount ?? null,
+      contextPressure: existing?.contextPressure ?? null,
+      contextBreakdown: existing?.contextBreakdown ?? null,
     });
   }
   for (const task of tasks || []) {
     if (!task?.id || byId.has(task.id)) continue;
     const projectId = task.projectId || task.project || null;
     if (!projectAllowed(projectId, allowProject)) continue;
-    const parentId = task.parentId || task.assignedTo || task.agentId || null;
+    const telemetryAgentId = taskAgentId(task, byId);
+    const parentCandidate = task.parentId || task.assignedTo || task.agentId || telemetryAgentId;
+    const parentId = parentCandidate && byId.has(parentCandidate) ? parentCandidate : null;
+    const agentNode = telemetryAgentId ? byId.get(telemetryAgentId) : null;
+    const active = ACTIVE_TASK_STATUSES.has(String(task.status || '').toLowerCase());
+    const telemetry = active && agentNode
+      ? {
+          tokens: agentNode.tokens,
+          costUsd: agentNode.costUsd,
+          steps: agentNode.steps,
+          elapsedMs: agentNode.elapsedMs,
+          messageCount: agentNode.messageCount,
+          contextPressure: agentNode.contextPressure,
+          contextBreakdown: agentNode.contextBreakdown,
+        }
+      : {
+          tokens: null,
+          costUsd: null,
+          steps: null,
+          elapsedMs: null,
+          messageCount: null,
+          contextPressure: null,
+          contextBreakdown: null,
+        };
     byId.set(task.id, {
       id: task.id,
       projectId,
@@ -620,13 +679,7 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
       label: task.title || task.name || task.id,
       status: task.status || 'pending',
       kind: 'task',
-      tokens: 0,
-      costUsd: 0,
-      steps: 0,
-      elapsedMs: 0,
-      messageCount: 0,
-      contextPressure: publicPressure(null),
-      contextBreakdown: emptyBreakdown(),
+      ...telemetry,
     });
   }
   const nodes = [...byId.values()];
@@ -656,8 +709,10 @@ export function buildFleetDag({ agents = {}, tasks = [], thinking = [], store = 
       agents: agentNodes.length,
       running: agentNodes.filter(node => node.status === 'running' || node.status === 'thinking').length,
       workItems: nodes.filter(node => node.kind === 'task').length,
-      messages: nodes.reduce((sum, node) => sum + (node.messageCount || 0), 0),
-      tokensInContext: nodes.reduce((sum, node) => sum + (node.tokens || 0), 0),
+      // Tasks inherit their executing agent's telemetry for display; totals
+      // count the agents once so the same messages are not double-counted.
+      messages: agentNodes.reduce((sum, node) => sum + (node.messageCount || 0), 0),
+      tokensInContext: agentNodes.reduce((sum, node) => sum + (node.tokens || 0), 0),
     },
     generatedAt: new Date(now).toISOString(),
   };

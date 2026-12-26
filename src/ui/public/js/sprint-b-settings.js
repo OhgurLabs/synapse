@@ -532,6 +532,13 @@ function renderHarnessVersionsCard() {
     try {
       const data = await settingsRequest('/api/admin/harnesses/pins');
       pinEntries = Array.isArray(data?.entries) ? data.entries : [];
+      if (data?.available === false) {
+        pinsLoadedOk = false;
+        pinSaveBtn.disabled = true;
+        renderPinList();
+        pinStatus.textContent = data.reason || 'Harness updater script is not installed in this environment.';
+        return;
+      }
       pinsLoadedOk = true;
       pinSaveBtn.disabled = false;
       renderPinList();
@@ -680,4 +687,485 @@ export async function renderChatSettings(mount) {
     };
     await mount.refreshGauges();
   } catch (error) { mount.textContent = error.message; }
+}
+
+const RFC_FIELDS = [
+  { key: 'subtaskGrowthMultiplier', label: 'Subtask growth multiplier', range: '1.0-4.0', kind: 'number', min: '1', max: '4', step: '0.1', fallback: 2 },
+  { key: 'absoluteSubtaskCeiling', label: 'Absolute subtask ceiling', range: '1-200', kind: 'integer', min: '1', max: '200', step: '1', fallback: 12 },
+  { key: 'maxReviewAndMissingVerdictCycles', label: 'Max review and missing-verdict cycles', range: '0-10', kind: 'integer', min: '0', max: '10', step: '1', fallback: 2 },
+  { key: 'maxReplanCount', label: 'Max replan count', range: '0-10', kind: 'integer', min: '0', max: '10', step: '1', fallback: 2 },
+  { key: 'hardStopOnNoEligibleTier', label: 'Hard stop when no eligible tier', kind: 'boolean', fallback: true },
+];
+
+const CONSULT_DEFAULTS = {
+  enabled: true,
+  maxRetriesBeforeConsult: 2,
+  maxConsultsPerTask: 2,
+  maxEscalationHops: 2,
+  preferCrossProvider: true,
+  escalateToHumanOnL3Block: true,
+  consultTimeoutSec: 90,
+  defaultTierByRole: {
+    developer: 'L1',
+    contributor: 'L1',
+    researcher: 'L1',
+    reviewer: 'L2',
+    architect: 'L3',
+    governor: 'L3',
+  },
+};
+
+const TIER_ROLES = ['developer', 'contributor', 'researcher', 'reviewer', 'architect', 'governor'];
+const TIER_OPTIONS = ['L1', 'L2', 'L3'];
+
+const CONSULT_FIELDS = [
+  { key: 'enabled', label: 'Enabled', kind: 'boolean', fallback: true },
+  { key: 'maxRetriesBeforeConsult', label: 'Max retries before consult', range: '1-20', kind: 'integer', min: '1', max: '20', step: '1', fallback: 2 },
+  { key: 'maxConsultsPerTask', label: 'Max consults per task', range: '1-20', kind: 'integer', min: '1', max: '20', step: '1', fallback: 2 },
+  { key: 'maxEscalationHops', label: 'Max escalation hops', range: '1-10', kind: 'integer', min: '1', max: '10', step: '1', fallback: 2 },
+  { key: 'preferCrossProvider', label: 'Prefer cross-provider', kind: 'boolean', fallback: true },
+  { key: 'escalateToHumanOnL3Block', label: 'Escalate to human on L3 block', kind: 'boolean', fallback: true },
+  { key: 'consultTimeoutSec', label: 'Consult timeout (seconds)', range: '5-600', kind: 'integer', min: '5', max: '600', step: '1', fallback: 90 },
+  { key: 'defaultTierByRole', label: 'Default tier by role', kind: 'tiers' },
+];
+
+const POLICY_FIELDS = [...CONSULT_FIELDS, ...RFC_FIELDS];
+
+const POLICY_ERROR_TEXT = {
+  missing: 'Required',
+  unknown_field: 'Unknown field',
+  invalid_type: 'Must be a real value of the right type',
+  invalid_range: 'Outside the allowed range',
+  invalid_value: 'Invalid value',
+  cross_field: 'Conflicts with another escalation limit',
+  invalid: 'Invalid',
+  invalid_json: 'Invalid value',
+};
+
+function policyErrorText(key, code) {
+  if (code === 'cross_field' && key === 'absoluteSubtaskCeiling') return 'Must be at least the growth multiplier, rounded up';
+  if (code === 'cross_field' && key === 'hardStopOnNoEligibleTier') return 'Turning hard stop off requires escalate-to-human to stay on';
+  if (key === 'defaultTierByRole') return 'Each role must be L1, L2, or L3';
+  return POLICY_ERROR_TEXT[code] || 'Invalid';
+}
+
+function policyFromBody(body) {
+  if (body && typeof body.policy === 'object' && body.policy && !Array.isArray(body.policy)) return body.policy;
+  return {};
+}
+
+function fullEscalationPolicy(base, edits) {
+  const policy = {
+    ...CONSULT_DEFAULTS,
+    defaultTierByRole: { ...CONSULT_DEFAULTS.defaultTierByRole },
+  };
+  if (base && typeof base === 'object') {
+    for (const key of Object.keys(CONSULT_DEFAULTS)) {
+      if (base[key] === undefined || base[key] === null) continue;
+      policy[key] = key === 'defaultTierByRole' && base[key] && typeof base[key] === 'object'
+        ? { ...policy.defaultTierByRole, ...base[key] }
+        : base[key];
+    }
+    for (const field of RFC_FIELDS) {
+      if (base[field.key] !== undefined && base[field.key] !== null) policy[field.key] = base[field.key];
+    }
+  }
+  return { ...policy, ...edits };
+}
+
+function shownPolicyValue(field, policy, project, inheriting) {
+  const globalValue = policy?.[field.key] !== undefined && policy?.[field.key] !== null ? policy[field.key] : field.fallback;
+  if (inheriting) return globalValue;
+  const override = project?.escalationPolicy?.[field.key];
+  return override !== undefined && override !== null ? override : globalValue;
+}
+
+function isTierMap(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function tierRoles(values) {
+  const roles = [...TIER_ROLES];
+  for (const role of Object.keys(values || {})) {
+    if (roles.includes(role)) continue;
+    if (role === '__proto__' || role === 'constructor' || role === 'prototype') continue;
+    if (/^[a-z][a-z0-9_-]{0,32}$/i.test(role)) roles.push(role);
+  }
+  return roles;
+}
+
+function roleLabel(role) {
+  return role.slice(0, 1).toUpperCase() + role.slice(1);
+}
+
+function shownTierMap(policy, project, inheriting) {
+  const globalValues = {
+    ...CONSULT_DEFAULTS.defaultTierByRole,
+    ...(isTierMap(policy?.defaultTierByRole) ? policy.defaultTierByRole : {}),
+  };
+  const override = project?.escalationPolicy?.defaultTierByRole;
+  const values = !inheriting && isTierMap(override) ? { ...globalValues, ...override } : globalValues;
+  return { roles: tierRoles(values), values };
+}
+
+function policyErrorSlot(key) {
+  return element('p', {
+    class: 'field-error', role: 'alert', id: `escalation-error-${key}`, 'data-policy-error': key, hidden: true,
+  });
+}
+
+function policyField(spec, value, disabled, controls) {
+  const control = spec.kind === 'boolean'
+    ? checkbox(value === true)
+    : numeric(value, spec.min, spec.max, spec.step);
+  if (spec.kind !== 'boolean') control.classList.add('pace-input');
+  control.dataset.policyKey = spec.key;
+  control.id = `escalation-field-${spec.key}`;
+  control.disabled = disabled;
+  const labeled = field(spec.range ? `${spec.label} (${spec.range})` : spec.label, control);
+  labeled.append(policyErrorSlot(spec.key));
+  controls.set(spec.key, control);
+  return labeled;
+}
+
+function readTierMap(selects) {
+  if (!selects || typeof selects[Symbol.iterator] !== 'function') return undefined;
+  const map = {};
+  for (const select of selects) {
+    const role = select?.dataset?.tierRole;
+    const tier = select?.value;
+    if (!/^[a-z][a-z0-9_-]{0,32}$/i.test(role || '')) return undefined;
+    if (tier !== 'L1' && tier !== 'L2' && tier !== 'L3') return undefined;
+    map[role] = tier;
+  }
+  return Object.keys(map).length ? map : undefined;
+}
+
+function readPolicyControl(control, field) {
+  if (field.kind === 'tiers') return readTierMap(control);
+  if (field.kind === 'boolean') return control.checked === true;
+  if (control.value.trim() === '') return undefined;
+  if (field.kind === 'integer') {
+    const parsed = Number.parseInt(control.value, 10);
+    return Number.isInteger(parsed) ? parsed : undefined;
+  }
+  return Number.isFinite(control.valueAsNumber) ? control.valueAsNumber : undefined;
+}
+
+function applyPolicyErrors(root, errors) {
+  const known = new Set(POLICY_FIELDS.map(field => field.key));
+  let inline = false;
+  for (const field of POLICY_FIELDS) {
+    const controls = [...root.querySelectorAll(`[data-policy-key="${CSS.escape(field.key)}"]`)];
+    const slot = root.querySelector(`[data-policy-error="${CSS.escape(field.key)}"]`);
+    const code = errors?.[field.key];
+    if (!controls.length || !slot) continue;
+    if (code) {
+      inline = true;
+      slot.hidden = false;
+      slot.textContent = policyErrorText(field.key, code);
+      for (const control of controls) {
+        control.classList.add('is-invalid');
+        control.setAttribute('aria-invalid', 'true');
+        control.setAttribute('aria-describedby', slot.id);
+      }
+    } else {
+      slot.hidden = true;
+      slot.textContent = '';
+      for (const control of controls) {
+        control.classList.remove('is-invalid');
+        control.removeAttribute('aria-invalid');
+        control.removeAttribute('aria-describedby');
+      }
+    }
+  }
+  const rest = Object.entries(errors || {}).filter(([key]) => !known.has(key));
+  return { inline, rest };
+}
+
+/** 403 settings_escalation: show the banner and disable every control. */
+function lockEscalationCard(root) {
+  root.setAttribute('aria-readonly', 'true');
+  const banner = root.querySelector('[data-escalation-readonly]');
+  if (banner) banner.hidden = false;
+  for (const control of root.querySelectorAll('input, select, button')) control.disabled = true;
+}
+
+/**
+ * Escalation settings card. A missing or null project policy inherits and
+ * shows the global values with the controls disabled. Any non-null
+ * escalationPolicy is an override, including a consult-only object from the
+ * project form. Save writes that override and never sends null. Reset to
+ * global is the only clear. Global save is PUT /api/escalation-policy. 400
+ * errors render per key. 403 locks the card.
+ */
+export function escalationCardMode(scope, escalationPolicy) {
+  if (!scope) return 'override';
+  return escalationPolicy == null ? 'inherit' : 'override';
+}
+
+export async function renderEscalationPolicyCard(mount, { scope = '' } = {}) {
+  const state = {
+    scope,
+    mode: 'override',
+    policy: {},
+    projects: [],
+    readOnly: false,
+    status: '',
+  };
+
+  const load = async () => {
+    let denied = false;
+    try {
+      state.policy = policyFromBody(await settingsRequest('/api/escalation-policy'));
+    } catch (error) {
+      if (error.status === 403) {
+        denied = true;
+        state.policy = {};
+      } else throw error;
+    }
+    try {
+      const listed = await settingsRequest('/api/projects');
+      state.projects = (Array.isArray(listed) ? listed : []).filter(project => project && project.sealed !== true && project.id);
+    } catch (error) {
+      if (error.status === 403) denied = true;
+      else if (!denied) throw error;
+    }
+    if (!state.projects.some(project => project.id === state.scope)) state.scope = '';
+    state.readOnly = denied;
+    state.mode = modeFor(state);
+  };
+
+  const modeFor = current => {
+    const project = current.projects.find(item => item.id === current.scope);
+    return escalationCardMode(current.scope, project?.escalationPolicy);
+  };
+
+  const paint = () => {
+    const project = state.projects.find(item => item.id === state.scope) || null;
+    const inheriting = Boolean(state.scope) && state.mode === 'inherit';
+    const locked = state.readOnly;
+    const scopeSelect = element('select', { class: 'settings-select', 'data-escalation-scope': '' });
+    scopeSelect.append(option('Global policy', ''));
+    for (const item of state.projects) scopeSelect.append(option(item.displayName || item.id, item.id));
+    scopeSelect.value = state.scope;
+    scopeSelect.disabled = locked;
+    scopeSelect.addEventListener('change', () => {
+      state.scope = scopeSelect.value;
+      state.mode = modeFor(state);
+      state.status = '';
+      paint();
+    });
+
+    const inherit = element('input', {
+      type: 'radio', name: 'escalation-policy-mode', value: 'inherit', 'data-escalation-mode': 'inherit',
+      checked: inheriting,
+    });
+    const overrideMode = element('input', {
+      type: 'radio', name: 'escalation-policy-mode', value: 'override', 'data-escalation-mode': 'override',
+      checked: !inheriting,
+    });
+    inherit.disabled = locked;
+    overrideMode.disabled = locked;
+    inherit.addEventListener('change', () => {
+      if (!inherit.checked) return;
+      state.mode = 'inherit';
+      state.status = '';
+      paint();
+    });
+    overrideMode.addEventListener('change', () => {
+      if (!overrideMode.checked) return;
+      state.mode = 'override';
+      state.status = '';
+      paint();
+    });
+    const modeRow = state.scope ? row(
+      field('Inherit', inherit),
+      field('Override', overrideMode),
+    ) : null;
+
+    const controls = new Map();
+    const consultFields = element('div', { class: 'settings-inline-form' });
+    const tierFields = element('div', { class: 'settings-inline-form' });
+    const growthFields = element('div', { class: 'settings-inline-form' });
+    for (const spec of CONSULT_FIELDS) {
+      if (spec.kind !== 'tiers') {
+        consultFields.append(policyField(spec, shownPolicyValue(spec, state.policy, project, inheriting), inheriting, controls));
+        continue;
+      }
+      const shown = shownTierMap(state.policy, project, inheriting);
+      const selects = [];
+      for (const role of shown.roles) {
+        const select = element('select', { class: 'settings-select' }, ...TIER_OPTIONS.map(tier => option(tier, tier)));
+        const current = shown.values[role];
+        select.value = current === 'L2' || current === 'L3' ? current : 'L1';
+        select.dataset.policyKey = spec.key;
+        select.dataset.tierRole = role;
+        select.id = `escalation-field-${spec.key}-${role}`;
+        select.disabled = inheriting;
+        selects.push(select);
+        tierFields.append(field(roleLabel(role), select));
+      }
+      controls.set(spec.key, selects);
+    }
+    for (const spec of RFC_FIELDS) {
+      growthFields.append(policyField(spec, shownPolicyValue(spec, state.policy, project, inheriting), inheriting, controls));
+    }
+    const fields = element('div', {},
+      element('div', { class: 'settings-section-title', text: 'Consult' }),
+      consultFields,
+      element('div', { class: 'settings-section-title', text: 'Default tier by role' }),
+      tierFields,
+      policyErrorSlot('defaultTierByRole'),
+      element('div', { class: 'settings-section-title', text: 'Growth limits' }),
+      growthFields,
+    );
+
+    const status = element('p', { role: 'status', 'data-escalation-status': '', text: state.status });
+    const banner = element('p', {
+      class: 'settings-error',
+      'data-escalation-readonly': '',
+      hidden: true,
+      text: 'Read-only. settings_escalation is required.',
+    });
+    const save = submit(state.scope ? 'Save project override' : 'Save global policy');
+    save.dataset.escalationSave = '';
+    // Inherit is a preview. Save must not send null: that deleted consult-only
+    // overrides written by the project form. Reset to global is the clear.
+    save.disabled = locked || inheriting;
+    const reset = state.scope ? button('Reset to global', () => resetProject()) : null;
+    if (reset) {
+      reset.dataset.escalationReset = '';
+      reset.disabled = locked;
+    }
+    const form = element('form', {}, field('Scope', scopeSelect), modeRow, fields, row(save, reset), status);
+    const card = element('article', {
+      class: 'v7-card',
+      'data-escalation-policy-card': 'settings',
+      'aria-readonly': locked ? 'true' : 'false',
+    },
+      element('h3', { text: 'Escalation policy' }),
+      element('p', { class: 'settings-hint', text: 'Inherit disables these controls and shows the global policy. Override saves each consult and growth limit. Reset to global clears the project override.' }),
+      banner,
+      form,
+    );
+    mount.replaceChildren(card);
+    if (locked) lockEscalationCard(card);
+
+    const fail = error => {
+      if (error.status === 403) {
+        state.readOnly = true;
+        state.status = '';
+        paint();
+        return;
+      }
+      const errors = error.result?.errors;
+      if (error.status === 400 && errors && typeof errors === 'object') {
+        const applied = applyPolicyErrors(card, errors);
+        status.textContent = applied.rest.length
+          ? applied.rest.map(([key, code]) => `${key}: ${policyErrorText(key, code)}`).join(' ')
+          : 'Fix the highlighted fields.';
+        return;
+      }
+      status.textContent = error.message || 'Save failed';
+    };
+
+    const readEdits = () => {
+      const edits = {};
+      const errors = {};
+      for (const spec of POLICY_FIELDS) {
+        const value = readPolicyControl(controls.get(spec.key), spec);
+        if (value === undefined) errors[spec.key] = spec.kind === 'tiers' ? 'invalid_value' : 'invalid_range';
+        else edits[spec.key] = value;
+      }
+      return { edits, errors };
+    };
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (state.readOnly || (state.scope && state.mode === 'inherit')) return;
+      status.textContent = '';
+      applyPolicyErrors(card, {});
+      save.disabled = true;
+      try {
+        const { edits, errors } = readEdits();
+        if (Object.keys(errors).length) {
+          applyPolicyErrors(card, errors);
+          status.textContent = 'Fix the highlighted fields.';
+          return;
+        }
+        if (state.scope) {
+          await settingsRequest('/api/projects/' + encodeURIComponent(state.scope), 'PATCH', { escalationPolicy: edits });
+        } else {
+          await settingsRequest('/api/escalation-policy', 'PUT', { policy: fullEscalationPolicy(state.policy, edits) });
+        }
+        await load();
+        state.status = 'Saved';
+        paint();
+      } catch (error) {
+        fail(error);
+      } finally {
+        if (!state.readOnly && !(state.scope && state.mode === 'inherit')) save.disabled = false;
+      }
+    });
+
+    async function resetProject() {
+      if (!state.scope || state.readOnly) return;
+      reset.disabled = true;
+      status.textContent = '';
+      try {
+        await settingsRequest('/api/projects/' + encodeURIComponent(state.scope), 'PATCH', { escalationPolicy: null });
+        await load();
+        state.mode = 'inherit';
+        state.status = 'Reset to global';
+        paint();
+      } catch (error) {
+        fail(error);
+        if (!state.readOnly) reset.disabled = false;
+      }
+    }
+  };
+
+  mount.replaceChildren(element('p', { class: 'settings-hint', text: 'Loading escalation policy…' }));
+  await load();
+  paint();
+}
+
+function detachLegacyEscalationTable(panel) {
+  const save = panel.querySelector('#esc-save');
+  const table = save?.closest('table');
+  // settings.js owns the Active escalations queue and is the only caller of
+  // POST /api/escalations/:id/resolve. Never remove that table. The #esc-save
+  // table PUTs a flat body the { policy } envelope rejects, so the card
+  // replaces those controls only. Do not match title text.
+  if (!table || table.querySelector('.esc-resolve, .esc-note')) return;
+  const hint = table.previousElementSibling;
+  const title = hint?.previousElementSibling;
+  if (hint?.classList.contains('settings-hint') && title?.classList.contains('settings-section-title')) {
+    hint.remove();
+    title.remove();
+  }
+  table.remove();
+}
+
+function watchEscalationSettingsPanel() {
+  const panel = document.getElementById('settings-panel-escalation');
+  if (!panel || panel.dataset.escalationCardWatch === '1') return;
+  panel.dataset.escalationCardWatch = '1';
+  const paint = () => {
+    if (panel.querySelector('[data-escalation-policy-card]')) return;
+    if (panel.querySelector('.settings-loading')) return;
+    detachLegacyEscalationTable(panel);
+    const host = element('div', { 'data-escalation-policy-card': 'host' });
+    panel.prepend(host);
+    renderEscalationPolicyCard(host).catch(error => {
+      host.replaceChildren(element('p', { class: 'settings-error', text: error.message || 'Could not load escalation policy' }));
+    });
+  };
+  new MutationObserver(paint).observe(panel, { childList: true });
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watchEscalationSettingsPanel);
+  else watchEscalationSettingsPanel();
 }

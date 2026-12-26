@@ -543,17 +543,18 @@ function templateRoster(template, changes = {}) {
     agents: template.rosterSpec.roles.map((role, index) => ({ id: role, role, provider: 'provider-' + index })),
     registries: createTemplateRegistries({
       operations: { 'capture-pr-source@1': () => {}, 'read-verified-health@1': () => {},
-        'read-health-watch@1': () => {}, 'list-stale-prs@1': () => {}, 'read-campaign-progress@1': () => {} },
+        'read-health-watch@1': () => {}, 'list-stale-prs@1': () => {}, 'read-campaign-progress@1': () => {},
+        'self-audit-snapshot@1': () => {} },
     }),
     ...changes,
   };
 }
 
-test('All seven frozen template packs publish with closed schemas, registered components and disarmed schedules', async () => {
+test('All eight frozen template packs publish with closed schemas, registered components and disarmed schedules', async () => {
   assert.strictEqual(listLoopTemplates(), LOOP_TEMPLATES);
   assert.deepEqual(LOOP_TEMPLATES.map(({ id }) => id), ['multi-model-pr-review-council', 'model-benchmark-suite',
     'daily-verified-ops-loop', 'hardened-feature-pipeline', 'health-watch', 'stale-pr-nudge',
-    'campaign-progress-digest']);
+    'campaign-progress-digest', 'self-audit-bug-hunt']);
   assert.equal(getLoopTemplate('daily-verified-ops-loop', '9.0.0'), null);
   const idempotencyStore = createMemoryTemplateIdempotencyStore();
   for (const template of listLoopTemplates()) {
@@ -1564,7 +1565,8 @@ test('curated-template-packs', async (t) => {
     headers: { authorization: 'Bearer tok-op' },
   });
   assert.equal(list.status, 200);
-  assert.equal(list.json.templates.length, 7);
+  assert.equal(list.json.templates.length, 8);
+  assert.ok(list.json.templates.some((tpl) => tpl.id === 'self-audit-bug-hunt'));
 
   const viewerDenied = await sendRawHttp(srv.baseUrl, 'POST', '/api/loops/from-template', {
     headers: { authorization: 'Bearer tok-viewer', 'content-type': 'application/json' },
@@ -1944,13 +1946,13 @@ test('R2-3 (P1 #3 + Golden F-1): Production buildActiveProofForPr publishes clea
   assert.equal(gh.settings.statuses.length, 1);
 });
 
-test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publishes all 7 packs with real LoopService and durable replay', async (t) => {
+test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publishes all 8 packs with real LoopService and durable replay', async (t) => {
   const dir = await scratch(t);
   const sm = new StateManager(dir);
   sm.createProject(PROJECT, { displayName: 'Project One' });
   sm.createProject('child-a', { displayName: 'Child A' });
   sm.createProject('child-b', { displayName: 'Child B' });
-  Object.assign(sm.getProject(PROJECT), { benchmarkSuites: ['suite-1'], verifiedOperations: ['service-health', 'health-watch', 'stale-prs', 'campaign-progress'], targets: ['default'], subProjects: ['child-a', 'child-b'] });
+  Object.assign(sm.getProject(PROJECT), { benchmarkSuites: ['suite-1'], verifiedOperations: ['service-health', 'health-watch', 'stale-prs', 'campaign-progress', 'self-audit'], targets: ['default'], subProjects: ['child-a', 'child-b'] });
   Object.assign(sm.getProject('child-a'), { parentProjectId: PROJECT });
   Object.assign(sm.getProject('child-b'), { parentProjectId: PROJECT });
   const prStore = createPrStore(join(dir, '.synapse'));
@@ -1970,6 +1972,7 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
   assert.equal(tplRegs.operations['read-health-watch@1'].execute, liveReads['read-health-watch@1']);
   assert.equal(tplRegs.operations['list-stale-prs@1'].execute, liveReads['list-stale-prs@1']);
   assert.equal(tplRegs.operations['read-campaign-progress@1'].execute, liveReads['read-campaign-progress@1']);
+  assert.equal(tplRegs.operations['self-audit-snapshot@1'].execute, liveReads['self-audit-snapshot@1']);
   const agents = {
     dev1: { role: 'developer', provider: 'openai', paused: false },
     rev1: { role: 'reviewer', provider: 'anthropic', paused: false },
@@ -2005,6 +2008,7 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
     ['health-watch', 'req-live-5', { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' }],
     ['stale-pr-nudge', 'req-live-6', { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 }],
     ['campaign-progress-digest', 'req-live-7', { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' }],
+    ['self-audit-bug-hunt', 'req-live-8', { operationId: 'self-audit', baseRef: 'HEAD~1', maxFindings: 10, timeoutMs: 30_000 }],
   ];
   for (const [templateId, requestId, params] of cases) {
     const res = await sendRawHttp(srv.baseUrl, 'POST', '/api/loops/from-template', {
@@ -2028,7 +2032,7 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
   assert.equal(denied.status, 422, JSON.stringify(denied.json));
   assert.equal(denied.json.code, 'TEMPLATE_SCOPE_INVALID');
 
-  // api.js fallback registries (no injected templateRegistries) must instantiate the same three packs.
+  // api.js fallback registries (no injected templateRegistries) must instantiate the same packs.
   const fallbackApi = createHandleApi({
     stateManager: sm, agents, config: { operator: { name: 'operator' }, orchestrator: {} },
     PORT: 8080, auth: makeMockApiAuth(), prStore, taskManager, campaignManager, loopStore, loopEngine, loopService,
@@ -2042,14 +2046,17 @@ test('R2-4 (P1 #4 + P2 #3 + Golden F-2): Live POST /api/loops/from-template publ
     ['health-watch', 'req-fallback-1', { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' }],
     ['stale-pr-nudge', 'req-fallback-2', { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 }],
     ['campaign-progress-digest', 'req-fallback-3', { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' }],
+    ['self-audit-bug-hunt', 'req-fallback-4', { operationId: 'self-audit', baseRef: 'HEAD~1', maxFindings: 10, timeoutMs: 30_000 }],
   ]) {
     const res = await sendRawHttp(srvFallback.baseUrl, 'POST', '/api/loops/from-template', {
       headers, body: JSON.stringify({ templateId, projectId: PROJECT, name: 'Fallback ' + templateId, params, requestId }),
     });
     assert.equal(res.status, 201, 'fallback ' + templateId + ': ' + JSON.stringify(res.json));
     assert.equal(res.json.loop.scheduleEnabled, false);
-    assert.equal(res.json.loop.manifest.schedule.overlap, 'skip');
-    assert.equal(res.json.loop.manifest.schedule.missedRun, 'skip');
+    if (res.json.loop.manifest.schedule) {
+      assert.equal(res.json.loop.manifest.schedule.overlap, 'skip');
+      assert.equal(res.json.loop.manifest.schedule.missedRun, 'skip');
+    }
   }
 
   const srv2 = await makeSrv();
@@ -2881,4 +2888,63 @@ test('R9-1 (Sol R8 P1 #1 + P1 #3): verifyNodeTests rejects candidate stdout JUni
   execFileSync('/usr/bin/git', ['commit', '-qam', 'passing assertions with failed exit'], { cwd: dir });
   const shaFailedExit = execFileSync('/usr/bin/git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
   assert.equal(verifyNodeTests(shaFailedExit, { subjectDir: dir, allowHostFallback: true }), false);
+});
+
+test('createFileTemplateIdempotencyStore().close() closes SQLite handles, handles in-flight open, is idempotent, and blocks reuse', async (t) => {
+  const dir = await scratch(t);
+  const { default: Database } = await import('better-sqlite3');
+  const origClose = Database.prototype.close;
+  const closedInstances = new Set();
+  Database.prototype.close = function patchedClose() {
+    closedInstances.add(this);
+    return origClose.call(this);
+  };
+  try {
+    // 1. Post-open close closes the opened handle, is idempotent, and rejects post-close transact().
+    const dbPath = join(dir, 'idem-close.sqlite');
+    const store = createFileTemplateIdempotencyStore(dbPath);
+    assert.equal(typeof store.close, 'function');
+    await store.transact('proj:close-1', async (_existing, save) => {
+      save({ requestDigest: 'a'.repeat(64), loop: { loopId: 'loop-1', loopVersion: 1 } });
+    });
+    const beforeClose = closedInstances.size;
+    await store.close();
+    await store.close();
+    assert.equal(closedInstances.size, beforeClose + 1, 'close() must close the SQLite handle exactly once');
+    await assert.rejects(
+      store.transact('proj:after-close', async () => {}),
+      /TEMPLATE_IDEMPOTENCY_STORE_CLOSED/,
+    );
+
+    // 2. Close called before any transact() prevents opening on subsequent transact().
+    const neverOpenedPath = join(dir, 'idem-never-opened.sqlite');
+    const neverOpened = createFileTemplateIdempotencyStore(neverOpenedPath);
+    await neverOpened.close();
+    await assert.rejects(
+      neverOpened.transact('proj:never', async () => {}),
+      /TEMPLATE_IDEMPOTENCY_STORE_CLOSED/,
+    );
+    assert.equal(await fs.access(neverOpenedPath).then(() => true, () => false), false);
+
+    // 3. Close called mid-open never leaks a handle and rejects the in-flight transact().
+    const racingPath = join(dir, 'idem-racing.sqlite');
+    const racingStore = createFileTemplateIdempotencyStore(racingPath);
+    const inFlight = racingStore.transact('proj:race', async () => {});
+    const closePromise = racingStore.close();
+    await Promise.allSettled([inFlight]);
+    await closePromise;
+    await assert.rejects(
+      racingStore.transact('proj:after-race', async () => {}),
+      /TEMPLATE_IDEMPOTENCY_STORE_CLOSED/,
+    );
+
+    // 4. Close after failed corrupt-legacy migration resolves cleanly.
+    const corruptPath = join(dir, 'corrupt-close.json');
+    await fs.writeFile(corruptPath, '{bad-json');
+    const corruptStore = createFileTemplateIdempotencyStore(corruptPath);
+    await assert.rejects(corruptStore.transact('proj:corrupt', async () => {}), SyntaxError);
+    await corruptStore.close();
+  } finally {
+    Database.prototype.close = origClose;
+  }
 });

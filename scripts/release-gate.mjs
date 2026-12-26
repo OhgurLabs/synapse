@@ -189,6 +189,39 @@ const IP_SOURCE_EXAMPLES = new Map([
     '86e8d229900b6d718085660038a9cbf75bf9858fc6464e0762151258902ad7a2',
     '89f43765624932d2438624e650f6db106141924e42c9f81b71676b2a76a56bfc',
   ])],
+  // Delegated cgroup v2 unified hierarchy prefix parser.
+  ['src/containment.js', new Set([
+    'dfe820e6ea1efb86c0bff92cbf0d200ce61bb37eacb5790c4e7218b478043ac5',
+  ])],
+  // Loopback / wildcard bind host checks and local preview frame ancestor origin.
+  ['src/orchestrator/api.js', new Set([
+    '9f2a9b51fbdfb88748a17aeae614af597a9b45bdd3861b82dfe5f319674c91ea',
+    '23a8457607643a5d5bd0c7f93f8b7ca51546f73bf1c2fc922db0767245bc6002',
+    'd5d5670b9a6ef76fbb016bc54799f648dcc7b9060bd0a15378410fc7664df591',
+  ])],
+  // Self-heal canary loopback health URL and SSRF loopback allowlist regex.
+  ['src/orchestrator/self-heal-canary.js', new Set([
+    '2635d2e3d5fa72592fb679458d1c8cb725b5d0fb3426271e0da65b500bb75590',
+    'd21ad27fb8fecdd96d9e80ce8502a3173e24e988da295f5589b427fb8f730ff9',
+    '4b9a09895ef20ce1d95a537f20ead1ab3573fdf3513e5a4038586328252f4782',
+  ])],
+  // Local loopback/unspecified checks and placeholder examples in preview viewer UI.
+  ['src/ui/public/js/viewer.js', new Set([
+    'a1ad2dc9471b5bf003cf80baf9a6bea7e445b9a9c162b00fa7df53053455aa4d',
+    '6900230bfcbf6a74ae3e4098f922b457e6c732d4496c0b2b0dfbcb84041435a4',
+    '1c894d065a241ca10059ca174647b8f55210ddd771cfd47954333de17dc69c76',
+    '62bf14037375d17174042acc3000f1353e863c74fe4cbdc54d0cffbc15151b32',
+    '472eb0cf2ef37b9e2ffa5818e267ee8610ca1e4c758830b7c3a159bb1b62ddb0',
+  ])],
+  // Unspecified bind address documentation note (0.0.0.0, ::) in v0.1.0-beta.29 changelog.
+  ['CHANGELOG.md', new Set([
+    'f6cc2bc6410cdf6b685d2083d498877e00c0569ae27bf40a59bf5c5774f98b57',
+  ])],
+  // Ephemeral loopback test server URLs in UI bundle hash unit test.
+  ['test/unit/ui-bundle-hash.test.js', new Set([
+    '39acf3a1980aae13ae3ce52ac4a1d1c7a0558bff3b79312bf0e5f3b8889cec61',
+    '1d39e31ba3a22adc4d7c0965480f3adc41a98a9bf25166866a8c9c8d14148269',
+  ])],
 ]);
 
 function forbidden(path, directory) {
@@ -620,7 +653,7 @@ function passedTestNames(report) {
 const RENDER_DEFAULTS = `
 import { LOOP_TEMPLATES, createTemplateRegistries, createMemoryTemplateIdempotencyStore,
   instantiateLoopFromTemplate, validateTemplateParams } from './src/templates/loop-templates.js';
-if (!Array.isArray(LOOP_TEMPLATES) || LOOP_TEMPLATES.length !== 7) process.exit(1);
+if (!Array.isArray(LOOP_TEMPLATES) || LOOP_TEMPLATES.length !== 8) process.exit(1);
 const rendered = [];
 for (const template of LOOP_TEMPLATES) {
   const defaults = template.defaults;
@@ -636,6 +669,7 @@ for (const template of LOOP_TEMPLATES) {
       registries: createTemplateRegistries({ operations: {
         'capture-pr-source@1': () => {}, 'read-verified-health@1': () => {},
         'read-health-watch@1': () => {}, 'list-stale-prs@1': () => {}, 'read-campaign-progress@1': () => {},
+        'self-audit-snapshot@1': () => {},
       } }),
     },
     idempotencyStore: createMemoryTemplateIdempotencyStore(),
@@ -653,7 +687,7 @@ import { verifyGitHubWebhookSignature, renderPublicGitHubEvidence } from './src/
 import { LOOP_TEMPLATES, listLoopTemplates, validateTemplateParams, createTemplateRegistries,
   createMemoryTemplateIdempotencyStore, instantiateLoopFromTemplate, evaluateTemplateAnchor } from './src/templates/loop-templates.js';
 
-assert.equal(listLoopTemplates().length, 7);
+assert.equal(listLoopTemplates().length, 8);
 assert.equal(LOOP_TEMPLATES.every((t) => t.manifest.scheduleEnabled === false), true);
 const badParam = validateTemplateParams(LOOP_TEMPLATES[0], { prId: 'pr-1', unknownKey: 1 });
 assert.equal(badParam.valid, false);
@@ -939,7 +973,7 @@ export async function runReleaseGate({ target, policyPath, skipNpm = false, allo
     ensure(rendered.status === 0, 'TEMPLATE_DEFAULTS_INVALID');
     try {
       const manifests = JSON.parse(rendered.stdout);
-      ensure(Array.isArray(manifests) && manifests.length === 7, 'TEMPLATE_DEFAULTS_INVALID');
+      ensure(Array.isArray(manifests) && manifests.length === 8, 'TEMPLATE_DEFAULTS_INVALID');
     } catch { throw new GateError('TEMPLATE_DEFAULTS_INVALID'); }
     defaults.findings = leakFindings('rendered-template-defaults', rendered.stdout, compiled);
     ensure(!defaults.findings.length, 'TEMPLATE_DEFAULTS_LEAKS');

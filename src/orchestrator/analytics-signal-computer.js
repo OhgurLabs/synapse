@@ -430,8 +430,18 @@ export async function computeModelMetricsForWindow(timelineStore, windowStart, w
 /**
  * Compute reviewer accuracy metrics over a configurable time window.
  *
- * A review is considered incorrect if it has been overturned (COALESCE(is_overturned, 0) = 1).
+ * Reviews are tasks whose last_reviewer_id is set (state-db tasks schema).
+ * A review is incorrect when tasks.is_overturned exists and is set; databases
+ * that never added that column count every review as not overturned.
  * Accuracy is calculated as: (total_reviews - overturned_count) / total_reviews * 100
+ *
+ * The returned map is keyed by last_reviewer_id. Each record still exposes
+ * reviewer_id so GET /api/metrics/reviewer-accuracy consumers stay stable.
+ *
+ * Legacy state.sqlite files may predate last_reviewer_id or completed_at.
+ * Those windows return {} instead of throwing "no such column". The SQL never
+ * references tasks.reviewer_id, and references tasks.is_overturned only when
+ * that column is present.
  *
  * @param {string} baseDir - Base directory containing the state database (e.g., '.synapse')
  * @param {string} windowStart - ISO timestamp (inclusive)
@@ -443,25 +453,41 @@ export async function computeModelMetricsForWindow(timelineStore, windowStart, w
 export async function computeReviewerAccuracyForWindow(baseDir, windowStart, windowEnd, options = {}) {
   const { reviewerId } = options;
 
-  log.info('Computing reviewer accuracy for window', { windowStart, windowEnd, reviewerId });
+  log.debug('Computing reviewer accuracy for window', { windowStart, windowEnd, reviewerId });
 
   try {
     const db = getDb(baseDir);
+    const hasLastReviewerId = tableHasColumn(db, 'tasks', 'last_reviewer_id');
+    const hasCompletedAt = tableHasColumn(db, 'tasks', 'completed_at');
+    // tasks.reviewer_id is not in the DDL. Never SELECT it, even when a legacy
+    // file still has that column. Missing last_reviewer_id or completed_at
+    // cannot be aggregated without throwing "no such column".
+    if (!hasLastReviewerId || !hasCompletedAt) {
+      log.info('Reviewer accuracy skipped; tasks schema lacks last_reviewer_id or completed_at', {
+        baseDir,
+        hasLastReviewerId,
+        hasCompletedAt,
+      });
+      return {};
+    }
 
-    // Query tasks table for all reviews within the time window
-    // A task is considered a "review" if it has a reviewer_id set
+    // is_overturned is not in the tasks schema. Reference it only when present.
+    const overturnedSelect = tableHasColumn(db, 'tasks', 'is_overturned')
+      ? 'SUM(CASE WHEN COALESCE(is_overturned, 0) = 1 THEN 1 ELSE 0 END) as overturned_count'
+      : '0 as overturned_count';
+
     const query = `
       SELECT
-        reviewer_id,
+        last_reviewer_id,
         COUNT(*) as total_reviews,
-        SUM(CASE WHEN COALESCE(is_overturned, 0) = 1 THEN 1 ELSE 0 END) as overturned_count
+        ${overturnedSelect}
       FROM tasks
-      WHERE reviewer_id IS NOT NULL
+      WHERE last_reviewer_id IS NOT NULL
         AND completed_at IS NOT NULL
         AND completed_at >= ?
         AND completed_at <= ?
-        ${reviewerId ? 'AND reviewer_id = ?' : ''}
-      GROUP BY reviewer_id
+        ${reviewerId ? 'AND last_reviewer_id = ?' : ''}
+      GROUP BY last_reviewer_id
     `;
 
     const params = reviewerId ? [windowStart, windowEnd, reviewerId] : [windowStart, windowEnd];
@@ -469,13 +495,14 @@ export async function computeReviewerAccuracyForWindow(baseDir, windowStart, win
 
     const accuracy = {};
     for (const row of rows) {
+      const reviewerKey = row.last_reviewer_id;
       const correctReviews = row.total_reviews - row.overturned_count;
       const accuracyPct = row.total_reviews > 0
         ? +(correctReviews / row.total_reviews * 100).toFixed(2)
         : 0;
 
-      accuracy[row.reviewer_id] = {
-        reviewer_id: row.reviewer_id,
+      accuracy[reviewerKey] = {
+        reviewer_id: reviewerKey,
         total_reviews: row.total_reviews,
         overturned_count: row.overturned_count,
         correct_reviews: correctReviews,
@@ -486,7 +513,7 @@ export async function computeReviewerAccuracyForWindow(baseDir, windowStart, win
       };
     }
 
-    log.info('Reviewer accuracy computation complete', { reviewerCount: Object.keys(accuracy).length });
+    log.debug('Reviewer accuracy computation complete', { reviewerCount: Object.keys(accuracy).length });
     return accuracy;
 
   } catch (err) {

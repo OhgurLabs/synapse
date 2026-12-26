@@ -1,7 +1,7 @@
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { EventEmitter } from 'events';
-import Database from '../persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { randomUUID } from 'crypto';
 import { createLogger } from '../logger.js';
 import { createDatabaseWithRecovery } from './db-recovery.js';
@@ -76,9 +76,9 @@ const log = createLogger('monitoring-store');
  *  max_event_loop_lag    REAL              Maximum event loop lag
  * ──────────────────────────────────────────────────────────────────────
  *
- * Crash recovery: WAL journal mode + FULL synchronous ensures committed
- * writes survive process crashes. Uncommitted transactions are rolled
- * back automatically by SQLite on next open.
+ * Crash recovery: WAL journal mode + NORMAL synchronous (via applyStandardPragmas)
+ * preserves durability across process crashes under WAL. Uncommitted transactions
+ * are rolled back automatically by SQLite on next open.
  */
 class MonitoringStore {
   /**
@@ -102,7 +102,7 @@ class MonitoringStore {
     });
 
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
+    applyStandardPragmas(this.db);
 
     this._initializeSchema();
     this._prepareStatements();

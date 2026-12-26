@@ -3,13 +3,13 @@
  * Drives campaigns through: active → milestone decomposition → task creation → milestone completion.
  */
 import { createLogger } from '../logger.js';
-import { gateWaitsAfterWork, isBoundaryHeld } from '../campaigns.js';
+import { gateWaitsAfterWork, isBoundaryHeld, resolvePrimaryProjectId } from '../campaigns.js';
 import { filterEligibleAgentEntries, isAgentEligibleNow } from './agent-availability.js';
 import { parseStructuredJson } from './structured-json.js';
 import { ingestCampaignPerformance } from '../closeout-pipeline.js';
 import { isWithinTimeWindow } from '../utils/time.js';
 import { rosterAllowsAgent } from '../roster.js';
-import { quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
+import { isModelNotFoundResponse, isRateLimitResponse, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import { isLocalInference } from '../provider-capabilities.js';
 import { resolveAutoMergeBlock } from './pr-merge-dispatcher.js';
 import { runValidationPipeline } from './code-validation.js';
@@ -22,6 +22,10 @@ import { join } from 'path';
 const execFileAsync = promisify(execFile);
 
 const log = createLogger('strategist');
+
+function isCampaignOwnerProject(campaign, projectId) {
+  return resolvePrimaryProjectId(campaign, projectId) === projectId;
+}
 
 /**
  * Persist a confirmed strategist rate-limit cooldown without preventing the
@@ -277,6 +281,8 @@ export function createStrategistSystem(deps) {
   let strategistRunning = false;
   const decomposingMilestones = new Set();
   const decomposingCampaigns = new Set();
+  const activatingMilestones = new Set();
+  const evaluatingCampaigns = new Map(); // `${projectId}:${campaignId}` -> in-flight promise chain
   const providerInFlight = new Map(); // provider -> count for strategist planner/research calls
   const thinkingRequests = new Map(); // overlapping planner calls sharing one thinking key
   // Track milestone retry counts for auto-escalation (milestoneId → count)
@@ -285,8 +291,17 @@ export function createStrategistSystem(deps) {
   const MAX_BACKLOG_RETRIES = 3;           // idle-time salvage budget per task, then permanent
   const lastBacklogSweepAt = new Map();    // projectId -> timestamp
   let strategistInterval = null;
+  let strategistStopped = false;
   const STRATEGIST_INTERVAL_MS = config.campaigns.strategistIntervalMs;
   const FAILED_BACKLOG_SWEEP_COOLDOWN_MS = 60_000;
+
+  function isShuttingDown() {
+    return strategistStopped
+      || deps.isShuttingDown?.() === true
+      || deps.lifecycle?.isShuttingDown?.() === true
+      || deps.poolArbiter?.isShuttingDown === true
+      || deps.executionContract?.poolArbiter?.isShuttingDown === true;
+  }
 
   // Allocation zero is a project hold, including planning and branch-changing
   // campaign promotion. Always consult current state at async entry points:
@@ -325,6 +340,21 @@ export function createStrategistSystem(deps) {
     _paceGate = gate && typeof gate.isPaceAllowed === 'function' ? gate : null;
   }
 
+  let _wakeHooks = (typeof deps.wakeIdleAgents === 'function' || typeof deps.triggerPlanningPass === 'function')
+    ? {
+        wakeIdleAgents: typeof deps.wakeIdleAgents === 'function' ? deps.wakeIdleAgents : null,
+        triggerPlanningPass: typeof deps.triggerPlanningPass === 'function' ? deps.triggerPlanningPass : null,
+      }
+    : null;
+  function setWakeHooks(hooks) {
+    _wakeHooks = hooks && (typeof hooks.wakeIdleAgents === 'function' || typeof hooks.triggerPlanningPass === 'function')
+      ? {
+          wakeIdleAgents: typeof hooks.wakeIdleAgents === 'function' ? hooks.wakeIdleAgents : null,
+          triggerPlanningPass: typeof hooks.triggerPlanningPass === 'function' ? hooks.triggerPlanningPass : null,
+        }
+      : null;
+  }
+
   let _prStore = deps.prStore || null;
   let _dispatchReview = deps.dispatchReview || null;
   function setPrSupport({ prStore = null, dispatchReview = null } = {}) {
@@ -336,7 +366,7 @@ export function createStrategistSystem(deps) {
   function isTransientOrRateLimitError(msg) {
     const text = String(msg || '');
     if (!text) return false;
-    if (RATE_LIMIT_RE && RATE_LIMIT_RE.test(text)) return true;
+    if (RATE_LIMIT_RE && isRateLimitResponse(text, { isError: true, rateLimitRe: RATE_LIMIT_RE })) return true;
     return /rate.?limit|too many requests|\b(?:HTTP\s*)?(?:429|503)\b|service unavailable|overloaded|upstream request timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|circuit.?open|pace.?limit/i.test(text);
   }
 
@@ -438,12 +468,13 @@ export function createStrategistSystem(deps) {
   function handleStrategistRateLimit(agentRef, responseOrError, projectId, channelId, phaseLabel, opts = {}) {
     const { announce = true } = opts;
     const text = String(responseOrError || '');
+    const isErr = responseOrError instanceof Error;
     // Model-not-found is a config error, not a rate limit — don't cooldown, just fail through
-    if (MODEL_NOT_FOUND_RE.test(text)) {
+    if (isModelNotFoundResponse(text, { isError: isErr, modelNotFoundRe: MODEL_NOT_FOUND_RE })) {
       log.error('Strategist planner model not found — config error', { agent: agentRef?.name, phaseLabel });
       return true; // signal to try fallback, but don't set cooldown
     }
-    if (!RATE_LIMIT_RE.test(text)) return false;
+    if (!isRateLimitResponse(text, { isError: isErr, rateLimitRe: RATE_LIMIT_RE })) return false;
     const id = getAgentId(agentRef);
     persistStrategistCooldown(id, text, phaseLabel, setAgentCooldown);
     if (circuitBreaker && id) {
@@ -638,6 +669,36 @@ export function createStrategistSystem(deps) {
     return stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
   }
 
+  /**
+   * Build a campaignId -> status map from a healthy campaign snapshot.
+   * Returns null when campaign state cannot be read so callers can fail closed.
+   */
+  function buildCampaignStatusMap(projectId) {
+    if (typeof campaignManager?.load === 'function') {
+      const data = campaignManager.load(projectId);
+      if (!data || data._loadFailed === true || !Array.isArray(data.campaigns)) return null;
+      const map = new Map();
+      for (const c of data.campaigns) map.set(c.id, c.status);
+      return { data, map };
+    }
+    if (typeof campaignManager?.listCampaigns === 'function') {
+      const list = campaignManager.listCampaigns(projectId);
+      if (!Array.isArray(list)) return null;
+      const map = new Map();
+      for (const c of list) map.set(c.id, c.status);
+      return { data: { campaigns: list }, map };
+    }
+    return null;
+  }
+
+  function isRunnableWorkTask(task, runnableStatuses, campaignStatuses) {
+    if (!runnableStatuses.has(task.status)) return false;
+    if (!task.campaignId) return true;
+    // Fail closed when campaign state cannot be read so runnable work is not starved.
+    if (!campaignStatuses) return true;
+    return campaignStatuses.get(task.campaignId) === 'active';
+  }
+
   /** Retry a historical failed task (outside the active milestone path) when capacity permits. */
   function maybeSweepFailedBacklog(projectId) {
     const now = Date.now();
@@ -645,23 +706,6 @@ export function createStrategistSystem(deps) {
     if ((now - last) < FAILED_BACKLOG_SWEEP_COOLDOWN_MS) return;
 
     const allTasks = taskManager.listTasks(projectId);
-    const runnableStatuses = new Set(['queued', 'planning', 'reviewing', 'sleeping']);
-    const inFlightStatuses = new Set(['executing']);
-    const queuePressure = allTasks.some(t => runnableStatuses.has(t.status));
-    if (queuePressure) return;
-
-    const inFlightCount = allTasks.filter(t => inFlightStatuses.has(t.status)).length;
-    const maxConcurrent = config.tasks?.maxConcurrentTasks || 3;
-    // Keep this back-of-line: only sweep when at least one task slot is free.
-    if (inFlightCount >= maxConcurrent) return;
-
-    const deferredDueSoon = allTasks.some(t => {
-      if (t.status !== 'deferred' || !t.nextAttemptAt) return false;
-      const ts = Date.parse(t.nextAttemptAt);
-      return Number.isFinite(ts) && ts <= (now + 30_000);
-    });
-    if (deferredDueSoon) return;
-
     // A failed task is salvageable only while its campaign is running. Parked
     // campaigns (paused, awaiting_approval, completed, ...) hold their work on
     // purpose; requeueing it produced zombie `executing` rows after a restart.
@@ -677,9 +721,31 @@ export function createStrategistSystem(deps) {
     for (const c of campaignData.campaigns) {
       campaignStatuses.set(c.id, c.status);
       if (c.status !== 'active') continue;
-      const ms = c.milestones?.find(m => m.status === 'active');
-      for (const taskId of (ms?.tasks || [])) activeMilestoneTaskIds.add(taskId);
+      const activeMs = (c.milestones || []).filter(m => m.status === 'active');
+      for (const ms of activeMs) {
+        for (const taskId of (ms.tasks || [])) activeMilestoneTaskIds.add(taskId);
+      }
     }
+
+    // Exclude sleeping daemons and tasks owned by paused/non-active campaigns
+    // so idle maintenance or parked campaigns do not starve backlog salvage.
+    const runnableStatuses = new Set(['queued', 'planning', 'reviewing']);
+    const inFlightStatuses = new Set(['executing']);
+    const queuePressure = allTasks.some(t => isRunnableWorkTask(t, runnableStatuses, campaignStatuses));
+    if (queuePressure) return;
+
+    const inFlightCount = allTasks.filter(t => inFlightStatuses.has(t.status)).length;
+    const maxConcurrent = config.tasks?.maxConcurrentTasks || 3;
+    // Keep this back-of-line: only sweep when at least one task slot is free.
+    if (inFlightCount >= maxConcurrent) return;
+
+    const deferredDueSoon = allTasks.some(t => {
+      if (t.status !== 'deferred' || !t.nextAttemptAt) return false;
+      const ts = Date.parse(t.nextAttemptAt);
+      return Number.isFinite(ts) && ts <= (now + 30_000);
+    });
+    if (deferredDueSoon) return;
+
     // A task with a campaignId is campaignless-orphan work only when the
     // owner is absent from a healthy read. A present owner is swept only on
     // an explicit `active` status; undefined/unknown status parks the task.
@@ -804,21 +870,200 @@ export function createStrategistSystem(deps) {
     }
   }
 
-  /** Evaluate campaign progress and advance milestones. */
-  async function strategistEvaluate(projectId, campaignId) {
+  function clampParallelMilestones(value) {
+    if (value === null || value === undefined || typeof value === 'boolean') return null;
+    if (typeof value === 'string' && value.trim() === '') return null;
+    const n = Number(value);
+    if (!Number.isInteger(n)) return null;
+    return Math.min(5, Math.max(1, n));
+  }
+
+  function resolveMaxParallelMilestones(campaign) {
+    const override = clampParallelMilestones(campaign?.maxParallelMilestones);
+    if (override !== null) return override;
+    const configured = clampParallelMilestones(config?.campaigns?.maxParallelMilestones);
+    return configured !== null ? configured : 2;
+  }
+
+  function getUnblockedPendingMilestones(projectId, campaignId, campaign) {
+    if (typeof campaignManager.getUnblockedMilestones === 'function') {
+      const list = campaignManager.getUnblockedMilestones(projectId, campaignId);
+      if (Array.isArray(list)) return list;
+    }
+    const milestones = Array.isArray(campaign?.milestones) ? campaign.milestones : [];
+    const completedOrSkipped = new Set(
+      milestones
+        .filter(m => m.status === 'completed' || m.status === 'skipped')
+        .map(m => m.id)
+    );
+    return milestones
+      .filter(m => m.status === 'pending' && m.approvalState !== 'rejected' && !m.metadata?.boundaryGate?.held)
+      .sort((a, b) => (a.order - b.order) || (new Date(a.createdAt) - new Date(b.createdAt)))
+      .filter(m => {
+        const blockedBy = Array.isArray(m.blockedBy) ? m.blockedBy : [];
+        return !blockedBy.some(depId => !completedOrSkipped.has(depId));
+      });
+  }
+
+  /**
+   * Fill open milestone slots up to maxParallelMilestones while honoring time windows,
+   * blockedBy dependencies (D05), and before-work approval gates (D06).
+   * Newly activated milestones are decomposed concurrently via Promise.allSettled.
+   */
+  async function activateUnblockedMilestones(projectId, campaignId, {
+    channelId = 'general',
+    reason = 'Activated by strategist',
+    context = 'evaluate',
+    announcePrefix = null,
+    deferMessage = null,
+  } = {}) {
+    const empty = { activated: [], heldForApproval: [], outsideTimeWindow: false, skipReason: null, allDone: false, activeCount: 0 };
+    if (isProjectHeld(stateManager.getProject?.(projectId))) return empty;
+    const currentCampaign = campaignManager.getCampaign(projectId, campaignId);
+    if (!currentCampaign || currentCampaign.status !== 'active') return empty;
+    const milestones = Array.isArray(currentCampaign.milestones) ? currentCampaign.milestones : [];
+    if (milestones.length === 0) return empty;
+
+    const activeCount = milestones.filter(m => m.status === 'active').length;
+    const maxParallel = resolveMaxParallelMilestones(currentCampaign);
+    const slots = Math.max(0, maxParallel - activeCount);
+    const unblocked = getUnblockedPendingMilestones(projectId, campaignId, currentCampaign);
+
+    if (slots === 0 || unblocked.length === 0) {
+      const allDone = activeCount === 0 && milestones.every(m =>
+        m.status === 'completed' || m.status === 'skipped'
+      );
+      return { ...empty, activeCount, allDone };
+    }
+
+    if (!isCampaignWithinTimeWindow(currentCampaign)) {
+      const skipReason = getTimeWindowSkipReason(currentCampaign);
+      const nextMs = unblocked[0];
+      log.info('Campaign outside time window — deferring milestone activation', {
+        projectId, campaignId, context, nextMilestoneId: nextMs.id, skipReason,
+      });
+      const msg = deferMessage
+        ? deferMessage(currentCampaign, nextMs, skipReason)
+        : `Campaign "${currentCampaign.title}" is outside its configured time window. Deferring milestone "**${nextMs.title}**". Reason: ${skipReason}`;
+      addMessage(projectId, channelId, 'System', msg, 'system');
+      return { ...empty, outsideTimeWindow: true, skipReason, activeCount };
+    }
+
+    const candidates = unblocked
+      .filter(ms => !activatingMilestones.has(ms.id))
+      .slice(0, slots);
+    // Match campaigns.js updateCampaignStatus and updateMilestoneStatus auto-pause interception:
+    // if ANY candidate in the batch is a before-work approval gate, hold only the gate(s) so
+    // transitioning the campaign to awaiting_approval never leaves a sibling milestone active.
+    const isBeforeWorkGate = (m) => m?.requireApproval === true && m.approvalPoint !== 'after_work';
+    const gateCandidates = candidates.filter(isBeforeWorkGate);
+    const targets = gateCandidates.length > 0 ? gateCandidates : candidates;
+    const activated = [];
+    const heldForApproval = [];
+
+    for (const ms of targets) {
+      if (isProjectHeld(stateManager.getProject?.(projectId))) break;
+      const latestCampaign = campaignManager.getCampaign(projectId, campaignId);
+      const allowAwaitingHold = gateCandidates.length > 0 && heldForApproval.length > 0 && latestCampaign?.status === 'awaiting_approval';
+      if (!latestCampaign || (latestCampaign.status !== 'active' && !allowAwaitingHold)) break;
+      const latestMs = latestCampaign.milestones?.find(m => m.id === ms.id);
+      if (!latestMs || latestMs.status !== 'pending' || latestMs.approvalState === 'rejected') continue;
+      if (gateCandidates.length === 0 && isBeforeWorkGate(latestMs)) break;
+      if (activatingMilestones.has(ms.id)) continue;
+
+      activatingMilestones.add(ms.id);
+      try {
+        // Let updateMilestoneStatus intercept unapproved before-work requireApproval: true
+        // milestones into waiting_approval (D06). Never bypass an existing waiting_approval.
+        const updated = campaignManager.updateMilestoneStatus(projectId, campaignId, ms.id, 'active', reason);
+        const reloaded = campaignManager.getCampaign(projectId, campaignId)?.milestones?.find(m => m.id === ms.id);
+        const resultingStatus = updated?.status || reloaded?.status;
+        if (resultingStatus === 'waiting_approval') {
+          heldForApproval.push(reloaded || updated || ms);
+          log.info('Milestone activation intercepted by approval gate', {
+            projectId, campaignId, milestoneId: ms.id, title: ms.title, context,
+          });
+        } else if (resultingStatus === 'active') {
+          activated.push(reloaded || updated || ms);
+        }
+      } finally {
+        activatingMilestones.delete(ms.id);
+      }
+    }
+
+    if (activated.length > 0 && announcePrefix !== false) {
+      const prefix = announcePrefix || `Campaign "${currentCampaign.title}": activating`;
+      const labels = activated.map(m => `**${m.title}**`).join(', ');
+      addMessage(projectId, channelId, 'System',
+        `${prefix} milestone${activated.length > 1 ? 's' : ''} ${labels}`, 'system');
+    }
+
+    if (activated.length > 0) {
+      const results = await Promise.allSettled(
+        activated.map(ms => strategistDecompose(projectId, campaignId, ms.id))
+      );
+      for (let i = 0; i < results.length; i++) {
+        if (results[i].status === 'rejected') {
+          log.error('Parallel milestone decomposition failed', {
+            projectId, campaignId, milestoneId: activated[i].id, error: results[i].reason?.message || String(results[i].reason),
+          });
+        }
+      }
+    }
+
+    const postCampaign = campaignManager.getCampaign(projectId, campaignId);
+    const postMilestones = Array.isArray(postCampaign?.milestones) ? postCampaign.milestones : milestones;
+    const postActiveCount = postMilestones.filter(m => m.status === 'active').length;
+    const allDone = postActiveCount === 0 && postMilestones.length > 0 && postMilestones.every(m =>
+      m.status === 'completed' || m.status === 'skipped'
+    );
+    return { activated, heldForApproval, outsideTimeWindow: false, skipReason: null, allDone, activeCount: postActiveCount };
+  }
+
+  /** Evaluate campaign progress and advance milestones (serialized per projectId+campaignId). */
+  function strategistEvaluate(projectId, campaignId) {
+    const key = `${projectId}:${campaignId}`;
+    const prev = evaluatingCampaigns.get(key) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => _strategistEvaluateImpl(projectId, campaignId));
+    evaluatingCampaigns.set(key, run);
+    const cleanup = () => {
+      if (evaluatingCampaigns.get(key) === run) evaluatingCampaigns.delete(key);
+    };
+    run.then(cleanup, cleanup);
+    return run;
+  }
+
+  async function _strategistEvaluateImpl(projectId, campaignId) {
     if (isProjectHeld(stateManager.getProject?.(projectId))) return;
     const campaign = campaignManager.getCampaign(projectId, campaignId);
     if (!campaign || campaign.status !== 'active') return;
+    if (!isCampaignOwnerProject(campaign, projectId)) {
+      log.debug('Skipping strategist evaluation on secondary multi-project replica', {
+        projectId, ownerProjectId: resolvePrimaryProjectId(campaign, projectId), campaignId,
+      });
+      return;
+    }
     const channelId = 'general';
     const activeMilestones = campaign.milestones.filter(m => m.status === 'active');
+    const completedMilestones = [];
 
     for (const activeMilestone of activeMilestones) {
+      const allProjectTasks = typeof taskManager?.listTasks === 'function'
+        ? taskManager.listTasks(projectId)
+        : null;
+      const taskById = Array.isArray(allProjectTasks)
+        ? new Map(allProjectTasks.map(t => [t.id, t]))
+        : null;
+      const getLoadedTask = (taskId) => taskById
+        ? (taskById.get(taskId) || null)
+        : taskManager.getTask(projectId, taskId);
+
       const progress = campaignManager.checkMilestoneProgress(
-        projectId, campaignId, activeMilestone.id, taskManager
+        projectId, campaignId, activeMilestone.id, taskManager, taskById
       );
       if (!progress) continue;
       const milestoneTasks = activeMilestone.tasks
-        .map(taskId => taskManager.getTask(projectId, taskId))
+        .map(getLoadedTask)
         .filter(Boolean);
       const milestoneStatuses = milestoneTasks.map(t => t.status);
       const milestoneHasDeferred = milestoneStatuses.includes('deferred');
@@ -844,7 +1089,7 @@ export function createStrategistSystem(deps) {
       // after-work approval transitions, but keep evaluating siblings.
       if (isBoundaryHeld(activeMilestone)) continue;
 
-      if (campaignManager.isMilestoneComplete(projectId, campaignId, activeMilestone.id, taskManager)) {
+      if (campaignManager.isMilestoneComplete(projectId, campaignId, activeMilestone.id, taskManager, taskById)) {
         // An after-work gate is decided once its work is complete, not before it starts: it waits
         // here for the operator (or the evidence policy) instead of completing the milestone.
         if (gateWaitsAfterWork(activeMilestone, milestoneTasks)) {
@@ -872,65 +1117,35 @@ export function createStrategistSystem(deps) {
             });
           } catch (vErr) { log.warn('Vault milestone write failed', { error: vErr.message }); }
         }
-                  broadcastToChannel(projectId, channelId, {
-                    type: 'campaign_milestone_completed', campaignId, milestoneId: activeMilestone.id,
-                  });
-        
-                  // Reload campaign to get updated milestone statuses
-                  const currentCampaign = campaignManager.getCampaign(projectId, campaignId);
-                  const nextMs = campaignManager.getNextUnblockedMilestone(projectId, campaignId);
-                  if (nextMs) {
-                    if (!isCampaignWithinTimeWindow(currentCampaign)) {
-                      const skipReason = getTimeWindowSkipReason(currentCampaign);
-                      log.info('Campaign outside time window after milestone completion — deferring next milestone', {
-                        projectId, campaignId, nextMilestoneId: nextMs.id, skipReason,
-                      });
-                      addMessage(projectId, channelId, 'System',
-                        `Campaign "${currentCampaign.title}" is outside its configured time window. Deferring next milestone "**${nextMs.title}**". Reason: ${skipReason}`, 'system');
-                      campaignManager.updateCampaignReview(projectId, campaignId, {
-                        lastReviewSummary: `Milestone "${activeMilestone.title}" completed but outside time window`,
-                        nextAction: `Waiting for time window to open`,
-                      });
-                      continue;
-                    }
-                    campaignManager.updateMilestoneStatus(projectId, campaignId, nextMs.id, 'active',
-                      'Unblocked — previous milestone completed');
-                    addMessage(projectId, channelId, 'System',
-                      `Campaign advancing: activating milestone **${nextMs.title}**`, 'system');
-                    await strategistDecompose(projectId, campaignId, nextMs.id);
-                  } else {
-                    const allDone = currentCampaign.milestones.every(m =>
-                      m.status === 'completed' || m.status === 'skipped'
-                    );
-                    if (allDone) await handleCampaignAllDone(projectId, campaignId, channelId);
-        }
-        campaignManager.updateCampaignReview(projectId, campaignId, {
-          lastReviewSummary: `Milestone "${activeMilestone.title}" completed. ${nextMs ? `Activated: "${nextMs.title}"` : 'All milestones done.'}`,
-          nextAction: nextMs ? `Executing milestone: ${nextMs.title}` : null,
+        broadcastToChannel(projectId, channelId, {
+          type: 'campaign_milestone_completed', campaignId, milestoneId: activeMilestone.id,
         });
+        completedMilestones.push(activeMilestone);
 
       } else if (
-        campaignManager.isMilestoneFailed(projectId, campaignId, activeMilestone.id, taskManager) ||
+        campaignManager.isMilestoneFailed(projectId, campaignId, activeMilestone.id, taskManager, taskById) ||
         milestoneFailedDeferredIdle
       ) {
         const retryConfig = config.campaigns.autoRetryFailedTasks;
         const maxRetries = config.campaigns.maxAutoRetries;
         const retryCount = milestoneRetryCounts.get(activeMilestone.id) || 0;
-        const hasVerbatimFailedSubtask = activeMilestone.tasks.some(tid => {
-          const t = taskManager.getTask(projectId, tid);
-          return t && t.status === 'failed' && t.subtasks?.some(st => st.meta?.verbatim === true);
-        });
+        const hasVerbatimFailedSubtask = milestoneTasks.some(
+          t => t.status === 'failed' && t.subtasks?.some(st => st.meta?.verbatim === true)
+        );
         if (retryConfig && campaign.type !== 'verbatim' && !hasVerbatimFailedSubtask && retryCount < maxRetries) {
           // Keep failed-task retries at the back of the line for runnable work.
           // If the only remaining work is deferred far in the future (cooldowns),
           // allow failed-task retries to avoid the system sitting idle.
           const failedTaskIds = new Set(
-            activeMilestone.tasks.filter(taskId => taskManager.getTask(projectId, taskId)?.status === 'failed')
+            milestoneTasks.filter(t => t.status === 'failed').map(t => t.id)
           );
-          const allTasks = taskManager.listTasks(projectId);
-          const runnableStatuses = new Set(['queued', 'planning', 'executing', 'reviewing', 'sleeping']);
+          const allTasks = Array.isArray(allProjectTasks)
+            ? allProjectTasks
+            : taskManager.listTasks(projectId);
+          const runnableStatuses = new Set(['queued', 'planning', 'executing', 'reviewing']);
+          const campaignStatuses = buildCampaignStatusMap(projectId)?.map || null;
           const otherRunnableWork = allTasks.filter(t =>
-            !failedTaskIds.has(t.id) && runnableStatuses.has(t.status)
+            !failedTaskIds.has(t.id) && isRunnableWorkTask(t, runnableStatuses, campaignStatuses)
           );
           if (otherRunnableWork.length > 0) {
             log.info('Milestone failed but deferring auto-retry until other work completes', {
@@ -987,26 +1202,44 @@ export function createStrategistSystem(deps) {
             continue;
           }
           const escalateComplexity = retryCount >= 1; // Only escalate after first retry fails
+          let requeuedCount = 0;
           for (const taskId of activeMilestone.tasks) {
-            const task = taskManager.getTask(projectId, taskId);
-            if (task && task.status === 'failed') {
-              if (task.subtasks) {
-                for (const st of task.subtasks) {
-                  if (st.status === 'failed') {
-                    const transientFail = isTransientOrRateLimitError(st.error || task.lastError);
-                    const updates = { status: 'queued', error: `Campaign auto-retry #${retryCount + 1}` };
-                    if (escalateComplexity && !transientFail) updates.complexity = 'high';
-                    taskManager.updateSubtask(projectId, taskId, st.id, updates, 'strategist');
-                  }
-                }
-              }
+            const task = getLoadedTask(taskId);
+            if (!task || task.status !== 'failed') continue;
+            try {
+              // Un-terminalize parent task BEFORE resetting subtasks because
+              // TaskManager.updateSubtask rejects terminal tasks.
               taskManager.updateTaskStatus(projectId, taskId, 'queued', 'strategist',
                 `Auto-retry #${retryCount + 1} from campaign strategist${escalateComplexity ? ' (escalated)' : ''}`);
+              requeuedCount++;
+            } catch (err) {
+              log.warn('Campaign auto-retry failed to requeue task', {
+                projectId, campaignId, milestoneId: activeMilestone.id, taskId, error: err.message,
+              });
+              continue;
+            }
+            if (Array.isArray(task.subtasks)) {
+              for (const st of task.subtasks) {
+                if (st.status !== 'failed') continue;
+                try {
+                  const transientFail = isTransientOrRateLimitError(st.error || task.lastError);
+                  const updates = { status: 'queued', error: `Campaign auto-retry #${retryCount + 1}` };
+                  if (escalateComplexity && !transientFail) updates.complexity = 'high';
+                  taskManager.updateSubtask(projectId, taskId, st.id, updates, 'strategist');
+                } catch (err) {
+                  log.warn('Campaign auto-retry failed to reset subtask', {
+                    projectId, campaignId, milestoneId: activeMilestone.id, taskId, subtaskId: st.id, error: err.message,
+                  });
+                }
+              }
             }
           }
-          milestoneRetryCounts.set(activeMilestone.id, retryCount + 1);
-          addMessage(projectId, channelId, 'System',
-            `Campaign milestone "${activeMilestone.title}" has ${progress.failed} failed task(s). Auto-retrying (#${retryCount + 1}/${maxRetries})${escalateComplexity ? ' with escalated complexity' : ''}...`, 'system');
+          if (requeuedCount > 0) {
+            _wakeHooks?.triggerPlanningPass?.(projectId);
+            milestoneRetryCounts.set(activeMilestone.id, retryCount + 1);
+            addMessage(projectId, channelId, 'System',
+              `Campaign milestone "${activeMilestone.title}" has ${progress.failed} failed task(s). Auto-retrying (#${retryCount + 1}/${maxRetries})${escalateComplexity ? ' with escalated complexity' : ''}...`, 'system');
+          }
         } else {
           const contingencyMsg = activeMilestone.contingency
             ? `\nContingency plan: ${activeMilestone.contingency}`
@@ -1054,48 +1287,79 @@ export function createStrategistSystem(deps) {
         }
       }
     }
-    if (activeMilestones.length === 0) {
-      // No milestones at all — campaign needs initial decomposition
-      if (campaign.milestones.length === 0) {
-        log.info('Active campaign has no milestones — triggering decomposition', { projectId, campaignId });
-        await strategistDecomposeCampaign(projectId, campaignId);
-        return;
+    const currentCampaign = campaignManager.getCampaign(projectId, campaignId);
+    if (!currentCampaign || currentCampaign.status !== 'active') return;
+
+    // No milestones at all — campaign needs initial decomposition
+    if (currentCampaign.milestones.length === 0) {
+      log.info('Active campaign has no milestones — triggering decomposition', { projectId, campaignId });
+      await strategistDecomposeCampaign(projectId, campaignId);
+      return;
+    }
+
+    // Fill open parallel slots (both idle/startup ticks and post-completion refills)
+    const activationReason = completedMilestones.length > 0
+      ? 'Unblocked — previous milestone completed'
+      : 'Activated by strategist — open parallel milestone slot';
+    const announcePrefix = completedMilestones.length > 0
+      ? 'Campaign advancing: activating'
+      : `Campaign "${currentCampaign.title}": activating`;
+    const completedNames = completedMilestones.map(m => `"${m.title}"`).join(', ');
+    const activation = await activateUnblockedMilestones(projectId, campaignId, {
+      channelId,
+      reason: activationReason,
+      context: completedMilestones.length > 0 ? 'post-completion' : 'evaluate',
+      announcePrefix,
+      deferMessage: completedMilestones.length > 0
+        ? (c, nextMs, skipReason) => `Campaign "${c.title}" is outside its configured time window. Deferring next milestone "**${nextMs.title}**". Reason: ${skipReason}`
+        : undefined,
+    });
+
+    if (activation.outsideTimeWindow) {
+      campaignManager.updateCampaignReview?.(projectId, campaignId, {
+        lastReviewSummary: completedMilestones.length > 0
+          ? `Milestone ${completedNames} completed but outside time window`
+          : 'Outside time window — deferring activation',
+        nextAction: 'Waiting for time window to open',
+      });
+      return;
+    }
+
+    const activatedNames = activation.activated.map(m => `"${m.title}"`).join(', ');
+    const heldNames = activation.heldForApproval.map(m => `"${m.title}"`).join(', ');
+
+    if (activation.allDone) {
+      if (completedMilestones.length === 0) {
+        log.info('All milestones completed (no active milestone) — triggering closeout', { projectId, campaignId });
       }
-      // No active milestone — try to activate next unblocked one
-      const nextMs = campaignManager.getNextUnblockedMilestone(projectId, campaignId);
-      if (nextMs) {
-        if (!isCampaignWithinTimeWindow(campaign)) {
-          const skipReason = getTimeWindowSkipReason(campaign);
-          log.info('Campaign outside time window — deferring milestone activation', {
-            projectId, campaignId, milestoneId: nextMs.id, skipReason,
-          });
-          addMessage(projectId, channelId, 'System',
-            `Campaign "${campaign.title}" is outside its configured time window. Deferring milestone "**${nextMs.title}**". Reason: ${skipReason}`, 'system');
-          campaignManager.updateCampaignReview(projectId, campaignId, {
-            lastReviewSummary: `Outside time window — deferring activation`,
-            nextAction: `Waiting for time window to open`,
-          });
-          return;
-        }
-        campaignManager.updateMilestoneStatus(projectId, campaignId, nextMs.id, 'active',
-          'Activated by strategist — no active milestone');
-        addMessage(projectId, channelId, 'System',
-          `Campaign "${campaign.title}": activating milestone **${nextMs.title}**`, 'system');
-        await strategistDecompose(projectId, campaignId, nextMs.id);
-        campaignManager.updateCampaignReview(projectId, campaignId, {
-          lastReviewSummary: `Activated milestone: "${nextMs.title}"`,
-          nextAction: `Executing milestone: ${nextMs.title}`,
+      await handleCampaignAllDone(projectId, campaignId, channelId);
+      if (completedMilestones.length > 0) {
+        campaignManager.updateCampaignReview?.(projectId, campaignId, {
+          lastReviewSummary: `Milestone ${completedNames} completed. All milestones done.`,
+          nextAction: null,
         });
-      } else {
-        // All milestones done but campaign still active — trigger closeout
-        const allDone = campaign.milestones.every(m =>
-          m.status === 'completed' || m.status === 'skipped'
-        );
-        if (allDone) {
-          log.info('All milestones completed (no active milestone) — triggering closeout', { projectId, campaignId });
-          await handleCampaignAllDone(projectId, campaignId, channelId);
-        }
       }
+      return;
+    }
+
+    if (completedMilestones.length > 0 || activation.activated.length > 0) {
+      const outcomeParts = [];
+      if (activation.activated.length > 0) outcomeParts.push(`Activated: ${activatedNames}`);
+      if (activation.heldForApproval.length > 0) outcomeParts.push(`Awaiting approval: ${heldNames}`);
+      if (outcomeParts.length === 0 && activation.activeCount > 0) {
+        outcomeParts.push(`${activation.activeCount} active milestone(s) in progress.`);
+      }
+      const nextAction = activation.activated.length > 0
+        ? `Executing milestone${activation.activated.length > 1 ? 's' : ''}: ${activation.activated.map(m => m.title).join(', ')}`
+        : activation.heldForApproval.length > 0
+          ? `Awaiting approval for: ${activation.heldForApproval.map(m => m.title).join(', ')}`
+          : null;
+      campaignManager.updateCampaignReview?.(projectId, campaignId, {
+        lastReviewSummary: completedMilestones.length > 0
+          ? `Milestone ${completedNames} completed.${outcomeParts.length > 0 ? ` ${outcomeParts.join(' ')}` : ''}`
+          : outcomeParts.join(' '),
+        nextAction,
+      });
     }
   }
 
@@ -1105,7 +1369,13 @@ export function createStrategistSystem(deps) {
    */
   async function handleCampaignAllDone(projectId, campaignId, channelId) {
     const campaign = campaignManager.getCampaign(projectId, campaignId);
-    if (!campaign) return;
+    if (!campaign || campaign.status !== 'active') return;
+    if (!isCampaignOwnerProject(campaign, projectId)) {
+      log.debug('Skipping campaign closeout/cycle on secondary multi-project replica', {
+        projectId, ownerProjectId: resolvePrimaryProjectId(campaign, projectId), campaignId,
+      });
+      return;
+    }
 
     const campaignType = campaign.type || 'standard';
 
@@ -1160,7 +1430,7 @@ export function createStrategistSystem(deps) {
               if (!tracked) execFileSync('rm', ['-f', f], { cwd: projDir });
             }
           } catch { /* best-effort pre-clean */ }
-          const merged = mergeCampaignBranch(projDir, campaignId, campaign.title, repoCfg);
+          const merged = await mergeCampaignBranch(projDir, campaignId, campaign.title, repoCfg);
           if (!merged?.success && !merged?.skipped) {
             log.warn('Verbatim campaign branch merge failed — result stays on branch', { projectId, campaignId, error: merged?.error });
             addMessage(projectId, channelId, 'System',
@@ -1289,6 +1559,13 @@ export function createStrategistSystem(deps) {
       }
 
       let pr = _prStore.findOpenPRForBranch(projectId, campaign.branch);
+      const postValidationCampaign = campaignManager.getCampaign(projectId, campaignId);
+      if (!postValidationCampaign || postValidationCampaign.status !== 'active' || isProjectHeld(stateManager.getProject?.(projectId))) {
+        log.info('Skipping campaign gate PR / needs_review update — campaign is no longer active after validation await', {
+          projectId, campaignId, status: postValidationCampaign?.status || 'missing',
+        });
+        return;
+      }
       if (pr && pr.campaignId && pr.campaignId !== campaignId) {
         log.warn('Existing open PR on branch belongs to a different campaign — refusing to bind', {
           projectId, campaignId, prId: pr.id, prCampaignId: pr.campaignId,
@@ -1339,11 +1616,19 @@ export function createStrategistSystem(deps) {
         }
       }
 
+      const preGateUpdate = campaignManager.getCampaign(projectId, campaignId);
+      if (!preGateUpdate || preGateUpdate.status !== 'active' || isProjectHeld(stateManager.getProject?.(projectId))) {
+        log.info('Skipping campaign gatePrId/needs_review update — campaign is no longer active', {
+          projectId, campaignId, prId: pr.id, status: preGateUpdate?.status || 'missing',
+        });
+        return;
+      }
+
       // Bind the designated gate PR ID onto the campaign so pr:merged only completes on THIS PR
       try {
         campaignManager._saveWithRetry?.(projectId, (d) => {
           const c = d.campaigns?.find(x => x.id === campaignId);
-          if (c) {
+          if (c && c.status === 'active') {
             c.gatePrId = pr.id;
             c.updatedAt = new Date().toISOString();
           }
@@ -1452,6 +1737,12 @@ export function createStrategistSystem(deps) {
     }
     const campaign = campaignManager.getCampaign(projectId, campaignId);
     if (!campaign || campaign.status !== 'active') return 0;
+    if (!isCampaignOwnerProject(campaign, projectId)) {
+      log.debug('Skipping milestone decomposition on secondary multi-project replica', {
+        projectId, ownerProjectId: resolvePrimaryProjectId(campaign, projectId), campaignId, milestoneId,
+      });
+      return 0;
+    }
     const milestone = campaign.milestones.find(m => m.id === milestoneId);
     if (!milestone || milestone.status !== 'active') return 0;
     // A milestone that ships with its tasks (a project template) is never decomposed.
@@ -1470,6 +1761,17 @@ export function createStrategistSystem(deps) {
     const completedMs = campaign.milestones.filter(m => m.status === 'completed');
     const vision = stateManager.getProjectVision(projectId);
     const ragContext = await queryRAG(projectId, `${milestone.title} ${milestone.description || ''}`);
+    if (isProjectHeld(stateManager.getProject?.(projectId))) return 0;
+    const postRagCampaign = campaignManager.getCampaign(projectId, campaignId);
+    const postRagMilestone = postRagCampaign?.milestones?.find(m => m.id === milestoneId);
+    if (!postRagCampaign || postRagCampaign.status !== 'active' || !postRagMilestone || postRagMilestone.status !== 'active') {
+      log.info('Skipping milestone decomposition — campaign or milestone no longer active after RAG await', {
+        projectId, campaignId, milestoneId,
+        campaignStatus: postRagCampaign?.status || 'missing',
+        milestoneStatus: postRagMilestone?.status || 'missing',
+      });
+      return 0;
+    }
     addMessage(projectId, channelId, 'System',
       `Decomposing milestone **${milestone.title}** into tasks...`, 'system');
 
@@ -1561,7 +1863,21 @@ export function createStrategistSystem(deps) {
         addMessage(projectId, channelId, 'System', `Milestone decomposition failed — invalid JSON.`, 'system');
       },
     });
-    if (!sendResult || isProjectHeld(stateManager.getProject?.(projectId))) return;
+    if (!sendResult || isProjectHeld(stateManager.getProject?.(projectId))) return 0;
+    const postSendCampaign = campaignManager.getCampaign(projectId, campaignId);
+    if (!postSendCampaign || postSendCampaign.status !== 'active') {
+      log.info('Skipping task creation — campaign is no longer active after decomposition await', {
+        projectId, campaignId, milestoneId, status: postSendCampaign?.status || 'missing',
+      });
+      return 0;
+    }
+    const postSendMilestone = postSendCampaign.milestones?.find(m => m.id === milestoneId);
+    if (!postSendMilestone || postSendMilestone.status !== 'active') {
+      log.info('Skipping task creation — milestone is no longer active after decomposition await', {
+        projectId, campaignId, milestoneId, status: postSendMilestone?.status || 'missing',
+      });
+      return 0;
+    }
     const { response } = sendResult;
 
     try {
@@ -1614,6 +1930,7 @@ export function createStrategistSystem(deps) {
            }
          }
        }
+      if (createdTasks.length > 0) _wakeHooks?.triggerPlanningPass?.(projectId);
       const taskList = createdTasks.map((t, i) => `${i + 1}. ${t.title}`).join('\n');
       addMessage(projectId, channelId, 'System',
         `Milestone **${milestone.title}** decomposed into ${createdTasks.length} tasks:\n${taskList}\n\nTasks entering heartbeat pipeline.`, 'system');
@@ -1682,6 +1999,7 @@ export function createStrategistSystem(deps) {
       }], 'system');
       // Straight to executing: the subtask is pre-planned by definition.
       taskManager.updateTaskStatus(projectId, task.id, 'executing', 'system', 'Verbatim one-shot: single pre-planned subtask');
+      _wakeHooks?.wakeIdleAgents?.({ projectId, roles: ['developer'] });
       addMessage(projectId, channelId, 'System',
         `One-shot campaign created: **${campaign.title}**. The vision will be dispatched verbatim to one agent — no decomposition, no review. Wall-clock is recorded as a result.`, 'system');
       broadcastToChannel(projectId, channelId, { type: 'campaign_created', campaignId: campaign.id });
@@ -1693,6 +2011,10 @@ export function createStrategistSystem(deps) {
 
   /** Periodic tick — catches edge cases the event-driven triggers miss. */
   async function strategistTick() {
+    if (isShuttingDown()) {
+      log.debug('Shutdown in progress: skipping strategist tick');
+      return;
+    }
     if (deps.drainController?.isDraining?.()) {
       log.info('Drain mode: skipping strategist tick — no new tasks or campaigns');
       return;
@@ -1702,24 +2024,26 @@ export function createStrategistSystem(deps) {
     try {
       const projects = stateManager.listProjects();
       for (const proj of projects) {
+        if (isShuttingDown() || deps.drainController?.isDraining?.()) break;
         if (isProjectHeld(stateManager.getProject?.(proj.id) ?? proj)) continue;
         const maxActive = config.campaigns.maxActiveCampaigns;
-        const campaigns = campaignManager.listCampaigns(proj.id, 'active');
+        const ownedCampaigns = (list) => list.filter(c => isCampaignOwnerProject(c, proj.id));
+        const campaigns = ownedCampaigns(campaignManager.listCampaigns(proj.id, 'active'));
         const channelId = proj.defaultChannel || 'general';
 
         // Promote queued campaigns up to the per-project cap.
         // Do NOT auto-generate a second campaign from vision — only promote already-queued ones.
         // The second slot absorbs agent capacity during Campaign 1 time-gates (48h/72h shadow runs etc.)
         const awaitingReviewOrApproval = [
-          ...campaignManager.listCampaigns(proj.id, 'needs_review'),
-          ...campaignManager.listCampaigns(proj.id, 'awaiting_approval'),
+          ...ownedCampaigns(campaignManager.listCampaigns(proj.id, 'needs_review')),
+          ...ownedCampaigns(campaignManager.listCampaigns(proj.id, 'awaiting_approval')),
         ];
         if (awaitingReviewOrApproval.length > 0) {
           log.info('Project has campaign(s) awaiting operator review/merge — holding new campaign promotion/generation', {
             projectId: proj.id, count: awaitingReviewOrApproval.length,
           });
         } else if (campaigns.length < maxActive) {
-          const queued = campaignManager.listCampaigns(proj.id, 'queued');
+          const queued = ownedCampaigns(campaignManager.listCampaigns(proj.id, 'queued'));
           if (queued.length > 0) {
             log.info('Project below active campaign cap — promoting queued campaign', {
               projectId: proj.id, active: campaigns.length, maxActive, queuedCount: queued.length,
@@ -1731,7 +2055,7 @@ export function createStrategistSystem(deps) {
             // campaign in a continuous project made the strategist see an
             // empty queue and spawn a fresh replacement campaign — the pause
             // lever was generating MORE work (found live, 2026-08-01).
-            const paused = campaignManager.listCampaigns(proj.id, 'paused');
+            const paused = ownedCampaigns(campaignManager.listCampaigns(proj.id, 'paused'));
             if (paused.length > 0) {
               log.info('No active campaigns but a paused campaign exists — honoring operator pause, not generating', { projectId: proj.id, paused: paused.length });
             } else {
@@ -1742,7 +2066,7 @@ export function createStrategistSystem(deps) {
             // Verbatim one-shot (A/B parity mode): runs exactly ONCE. Any
             // existing campaign — completed, paused, failed — means the shot
             // was fired; never regenerate.
-            const anyCampaign = campaignManager.listCampaigns(proj.id);
+            const anyCampaign = ownedCampaigns(campaignManager.listCampaigns(proj.id));
             if (anyCampaign.length === 0) {
               log.info('One-shot project with no campaign — creating verbatim campaign', { projectId: proj.id });
               await createVerbatimCampaign(proj, channelId);
@@ -1753,20 +2077,27 @@ export function createStrategistSystem(deps) {
           // If 1 active + 0 queued: don't auto-generate a second — let Campaign 1 finish first.
         }
 
-        // Evaluate all active campaigns (milestone completion, time-gate checks, task decomposition).
+        // Evaluate all active campaigns owned by this project (skip secondary multi-project replicas).
         // Isolate failures per campaign so one broken campaign cannot skip siblings or later projects.
-        for (const campaign of campaignManager.listCampaigns(proj.id, 'active')) {
+        for (const campaign of ownedCampaigns(campaignManager.listCampaigns(proj.id, 'active'))) {
+          if (isShuttingDown() || deps.drainController?.isDraining?.()) break;
           try {
             await strategistEvaluate(proj.id, campaign.id);
           } catch (err) {
+            if (isShuttingDown()) {
+              log.info('Suppressing campaign evaluation error during shutdown', {
+                projectId: proj.id, campaignId: campaign.id, error: err.message,
+              });
+              break;
+            }
             log.error('Campaign evaluation error', {
               projectId: proj.id, campaignId: campaign.id, error: err.message,
             });
           }
         }
 
-        // Resume approved cycling (evergreen) campaigns
-        const allCampaigns = campaignManager.listCampaigns(proj.id);
+        // Resume approved cycling (evergreen) campaigns owned by this project
+        const allCampaigns = ownedCampaigns(campaignManager.listCampaigns(proj.id));
         const cyclingCampaigns = allCampaigns.filter(c => c.status === 'cycling');
         for (const campaign of cyclingCampaigns) {
           if (!campaign.cycleApproved) continue;
@@ -1795,7 +2126,7 @@ export function createStrategistSystem(deps) {
           }
 
           // Check active slot availability (cycling does NOT count as active)
-          const activeCampaigns = campaignManager.listCampaigns(proj.id, 'active');
+          const activeCampaigns = ownedCampaigns(campaignManager.listCampaigns(proj.id, 'active'));
           if (activeCampaigns.length >= maxActive) {
             log.debug('Cycling campaign approved but active cap reached — deferring', {
               projectId: proj.id, campaignId: campaign.id, active: activeCampaigns.length, maxActive,
@@ -1827,7 +2158,11 @@ export function createStrategistSystem(deps) {
         }
       }
     } catch (err) {
-      log.error('Periodic tick error', { error: err.message });
+      if (isShuttingDown()) {
+        log.info('Suppressing strategist tick error during shutdown', { error: err.message });
+      } else {
+        log.error('Periodic tick error', { error: err.message });
+      }
     } finally {
       strategistRunning = false;
     }
@@ -1909,7 +2244,13 @@ export function createStrategistSystem(deps) {
       return;
     }
     const campaign = campaignManager.getCampaign(projectId, campaignId);
-    if (!campaign) return;
+    if (!campaign || campaign.status !== 'active') return;
+    if (!isCampaignOwnerProject(campaign, projectId)) {
+      log.debug('Skipping campaign decomposition on secondary multi-project replica', {
+        projectId, ownerProjectId: resolvePrimaryProjectId(campaign, projectId), campaignId,
+      });
+      return;
+    }
     decomposingCampaigns.add(campaignId);
     try {
     const channelId = 'general';
@@ -1921,6 +2262,14 @@ export function createStrategistSystem(deps) {
     }
 
     const ragContext = await queryRAG(projectId, `${campaign.title} ${campaign.description || ''}`);
+    if (isProjectHeld(stateManager.getProject?.(projectId))) return;
+    const postRagCampaign = campaignManager.getCampaign(projectId, campaignId);
+    if (!postRagCampaign || postRagCampaign.status !== 'active') {
+      log.info('Skipping campaign decomposition — campaign is no longer active after RAG await', {
+        projectId, campaignId, status: postRagCampaign?.status || 'missing',
+      });
+      return;
+    }
     const learningsCtx = learningsManager ? learningsManager.buildDecompositionContext(projectId) : '';
 
     // Cycle context for evergreen campaigns
@@ -2020,10 +2369,10 @@ export function createStrategistSystem(deps) {
       '  Do not stretch a one-sitting build into a week of milestones — these prompts',
       '  are meant to be REPRODUCED, and reproduction includes the pace.',
       '- Order them logically (order field = execution priority)',
-      '- PARALLELISM IS PREFERRED: default to blockedBy: [] unless a milestone genuinely cannot begin without output from another',
-      '- Only use blockedBy when a milestone literally needs the artifact, data, or live system from a prior milestone to function',
-      '  Examples that REQUIRE blockedBy: "Deploy service" needs "Build service"; "Run live validation" needs "Deploy to staging"',
-      '  Examples that do NOT need blockedBy: "Write tests" alongside "Write feature"; dashboard work alongside background validation; independent strategy tracks',
+      '- DO NOT default to a linear waterfall chain (never chain 1 -> 2 -> 3 just because of order); leave independent milestones unblocked with blockedBy: []',
+      '- Only emit blockedBy edges for genuine code, file, or data dependencies where a milestone literally cannot begin without the artifact, data, or live system produced by a prior milestone',
+      '  Examples that REQUIRE blockedBy: "Deploy service" needs "Build service"; "Run live validation" needs "Deploy to staging"; a UI wiring task editing the same new API contract file',
+      '  Examples that do NOT need blockedBy: "Write tests" alongside "Write feature"; dashboard work alongside background validation; independent modules or strategy tracks',
       '- A time-gated milestone (e.g. "run shadow validation for Xh") should NEVER block unrelated work — run it in parallel',
       '- Use blockedBy to express dependencies (reference titles of earlier milestones)',
       '- Include a contingency plan for each: what to do if it fails or gets blocked',
@@ -2077,6 +2426,13 @@ export function createStrategistSystem(deps) {
       },
     });
     if (!sendResult || isProjectHeld(stateManager.getProject?.(projectId))) return;
+    const postSendCampaign = campaignManager.getCampaign(projectId, campaignId);
+    if (!postSendCampaign || postSendCampaign.status !== 'active') {
+      log.info('Skipping milestone creation — campaign is no longer active after decomposition await', {
+        projectId, campaignId, status: postSendCampaign?.status || 'missing',
+      });
+      return;
+    }
     const { architect } = sendResult;
 
       let msDefs = sendResult.validated.parsed.value;
@@ -2092,8 +2448,12 @@ export function createStrategistSystem(deps) {
       const maxMs = config.campaigns.maxMilestonesPerCampaign;
       if (msDefs.length > maxMs) msDefs.length = maxMs;
 
-      // Skip if campaign already has milestones (prevents duplicate creation on re-run)
+      // Skip if campaign is no longer active or already has milestones (prevents duplicate creation on re-run)
       const existing = campaignManager.getCampaign(projectId, campaignId);
+      if (!existing || existing.status !== 'active') {
+        log.info('Skipping milestone creation — campaign is no longer active', { projectId, campaignId, status: existing?.status || 'missing' });
+        return;
+      }
       if (existing?.milestones?.length > 0) {
         log.info('Campaign already has milestones, skipping creation', { projectId, campaignId, count: existing.milestones.length });
         return;
@@ -2133,22 +2493,24 @@ export function createStrategistSystem(deps) {
       addMessage(projectId, channelId, 'System',
         `Campaign **${campaign.title}** decomposed into ${createdMs.length} milestones:\n${msDisplay}`, 'system');
 
-      // Activate first unblocked milestone and decompose it into tasks
-      const firstMs = campaignManager.getNextUnblockedMilestone(projectId, campaignId);
-      if (firstMs) {
-        const updatedCampaign = campaignManager.getCampaign(projectId, campaignId);
-        if (!isCampaignWithinTimeWindow(updatedCampaign)) {
-          const skipReason = getTimeWindowSkipReason(updatedCampaign);
-          log.info('Campaign outside time window after decomposition — deferring first milestone', {
-            projectId, campaignId, firstMilestoneId: firstMs.id, skipReason,
-          });
-          addMessage(projectId, channelId, 'System',
-            `Campaign **${campaign.title}** decomposed but is outside its configured time window. Deferring first milestone "**${firstMs.title}**". Reason: ${skipReason}`, 'system');
-          return;
-        }
-        campaignManager.updateMilestoneStatus(projectId, campaignId, firstMs.id, 'active', 'First unblocked milestone');
-        await strategistDecompose(projectId, campaignId, firstMs.id);
+      // Re-check campaign status before activating newly created milestones
+      const preActivate = campaignManager.getCampaign(projectId, campaignId);
+      if (!preActivate || preActivate.status !== 'active' || isProjectHeld(stateManager.getProject?.(projectId))) {
+        log.info('Skipping milestone activation — campaign is no longer active after milestone creation', {
+          projectId, campaignId, status: preActivate?.status || 'missing',
+        });
+        return;
       }
+
+      // Activate unblocked milestones up to maxParallelMilestones and decompose them concurrently
+      await activateUnblockedMilestones(projectId, campaignId, {
+        channelId,
+        reason: 'Unblocked milestone after campaign decomposition',
+        context: 'post-decomposition',
+        announcePrefix: false,
+        deferMessage: (c, nextMs, skipReason) =>
+          `Campaign **${campaign.title}** decomposed but is outside its configured time window. Deferring first milestone "**${nextMs.title}**". Reason: ${skipReason}`,
+      });
     } catch (err) {
       addMessage(projectId, channelId, 'System', `Campaign decomposition error: ${err.message}`, 'system');
       log.error('Campaign decomposition failed', { projectId, campaignId, error: err.message });
@@ -2161,6 +2523,12 @@ export function createStrategistSystem(deps) {
   async function strategistCloseout(projectId, campaignId) {
     const campaign = campaignManager.getCampaign(projectId, campaignId);
     if (!campaign) return;
+    if (!isCampaignOwnerProject(campaign, projectId)) {
+      log.debug('Skipping campaign closeout on secondary multi-project replica', {
+        projectId, ownerProjectId: resolvePrimaryProjectId(campaign, projectId), campaignId,
+      });
+      return;
+    }
     const channelId = 'general';
     const vision = stateManager.getProjectVision(projectId);
 
@@ -2269,7 +2637,7 @@ export function createStrategistSystem(deps) {
         addMessage(projectId, channelId, 'System',
           `Research phase: ${researcher.name} analyzing product state and landscape...`, 'system');
         const rawResearchReport = await sendPlanner(researcher, researchPrompt, projectId);
-        if (!RATE_LIMIT_RE.test(String(rawResearchReport?.text ?? rawResearchReport))) recordProviderTurn(stateManager, researcher, rawResearchReport);
+        if (!isRateLimitResponse(String(rawResearchReport?.text ?? rawResearchReport), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, researcher, rawResearchReport);
         // Normalize ResponseObject → string before researchReport feeds the
         // subsequent architect prompt (it gets concatenated into the next
         // dispatch's context). [object Object] in the architect's prompt
@@ -2447,6 +2815,10 @@ export function createStrategistSystem(deps) {
 
       log.info('Campaign closeout completed', { projectId, campaignId, title: campaign.title });
     } catch (err) {
+      if (isShuttingDown()) {
+        log.info('Suppressing campaign closeout error during shutdown', { projectId, campaignId, error: err.message });
+        return;
+      }
       log.error('Campaign closeout failed', { projectId, campaignId, error: err.message });
       addMessage(projectId, channelId, 'System',
         `Campaign completed but strategic review failed: ${err.message}\n\nUse \`/campaign show ${campaignId}\` to see final state.`, 'system');
@@ -2637,6 +3009,10 @@ export function createStrategistSystem(deps) {
           `Create one manually with \`/campaign create <title>\`.`, 'system');
       }
     } catch (err) {
+      if (isShuttingDown()) {
+        log.info('Suppressing vision-based campaign generation error during shutdown', { projectId, error: err.message });
+        return;
+      }
       log.error('Vision-based campaign generation failed', { projectId, error: err.message });
       addMessage(projectId, channelId, 'System',
         `Campaign generation failed: ${err.message}. Create one manually with \`/campaign create <title>\`.`, 'system');
@@ -2647,6 +3023,7 @@ export function createStrategistSystem(deps) {
   let strategistStartupTimer = null;
   function startStrategist() {
     if (strategistInterval) return;
+    strategistStopped = false;
     strategistInterval = setInterval(strategistTick, STRATEGIST_INTERVAL_MS);
     log.info('Campaign strategist started', { intervalSec: STRATEGIST_INTERVAL_MS / 1000 });
     // Startup scan: catch active campaigns/milestones that need work.
@@ -2657,6 +3034,7 @@ export function createStrategistSystem(deps) {
 
   /** Stop the strategist interval (graceful shutdown / testing). */
   function stopStrategist() {
+    strategistStopped = true;
     if (strategistInterval) { clearInterval(strategistInterval); strategistInterval = null; }
     if (strategistStartupTimer) { clearTimeout(strategistStartupTimer); strategistStartupTimer = null; }
   }
@@ -2666,6 +3044,7 @@ export function createStrategistSystem(deps) {
     strategistDecomposeCampaign, strategistInject, strategistCloseout,
     generateProjectVision, promoteAndDecompose, startStrategist, stopStrategist,
     setPaceGate,
+    setWakeHooks,
     setPrSupport,
     finalizeCampaignCompletion,
   };

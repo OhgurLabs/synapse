@@ -17,7 +17,7 @@
  * ownerUserId, expiresAt, and description. A legacy scopedProjectId is treated
  * as allowedProjects: [scopedProjectId] at verify time.
  */
-import { readFileSync, writeFileSync, renameSync, existsSync, chmodSync } from 'fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, chmodSync, statSync } from 'fs';
 import { join } from 'path';
 import { randomBytes, createHash, timingSafeEqual } from 'crypto';
 import { createLogger } from '../logger.js';
@@ -97,14 +97,54 @@ function assertNoEscalation(role, allowActions) {
 
 export function createApiKeyStore(synapseDir) {
   const path = join(synapseDir, FILE);
+  let cachedKeys = null;
+  let cachedKey = null;
 
-  function load() {
+  function fileKey() {
     try {
-      const data = JSON.parse(readFileSync(path, 'utf8'));
-      return Array.isArray(data) ? data : [];
+      const st = statSync(path);
+      return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
     } catch {
+      return null;
+    }
+  }
+
+  function invalidateCache() {
+    cachedKeys = null;
+    cachedKey = null;
+  }
+
+  function cloneRecord(record) {
+    const copy = { ...record };
+    if (Array.isArray(record.allowedProjects)) copy.allowedProjects = [...record.allowedProjects];
+    if (Array.isArray(record.allowActions)) copy.allowActions = [...record.allowActions];
+    if (Array.isArray(record.denyActions)) copy.denyActions = [...record.denyActions];
+    return copy;
+  }
+
+  function loadRaw() {
+    const key = fileKey();
+    if (!key) {
+      invalidateCache();
       return [];
     }
+    if (cachedKey === key && cachedKeys !== null) {
+      return cachedKeys;
+    }
+    try {
+      const data = JSON.parse(readFileSync(path, 'utf8'));
+      const normalized = Array.isArray(data) ? data : [];
+      cachedKeys = normalized;
+      cachedKey = key;
+      return normalized;
+    } catch {
+      invalidateCache();
+      return [];
+    }
+  }
+
+  function load() {
+    return loadRaw().map(cloneRecord);
   }
 
   function save(keys) {
@@ -112,6 +152,13 @@ export function createApiKeyStore(synapseDir) {
     writeFileSync(tmp, JSON.stringify(keys, null, 2), { mode: 0o600 });
     renameSync(tmp, path);
     try { chmodSync(path, 0o600); } catch { /* best effort on non-POSIX */ }
+    const key = fileKey();
+    if (key) {
+      cachedKeys = keys.map(cloneRecord);
+      cachedKey = key;
+    } else {
+      invalidateCache();
+    }
   }
 
   function hashKey(key) {
@@ -288,8 +335,9 @@ export function createApiKeyStore(synapseDir) {
   function verify(bearer) {
     if (typeof bearer !== 'string' || !bearer.startsWith('syn_')) return null;
     const candidate = Buffer.from(hashKey(bearer));
-    const keys = load();
-    for (const k of keys) {
+    const keys = loadRaw();
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
       if (k.revokedAt) continue;
       const stored = Buffer.from(k.hash || '');
       if (stored.length !== candidate.length || !timingSafeEqual(stored, candidate)) continue;
@@ -301,20 +349,22 @@ export function createApiKeyStore(synapseDir) {
       if ((lastUsedFlush.get(k.id) || 0) < now - 60_000) {
         lastUsedFlush.set(k.id, now);
         try {
-          k.lastUsedAt = new Date().toISOString();
-          save(keys);
+          const nextKeys = keys.map(cloneRecord);
+          nextKeys[i].lastUsedAt = new Date().toISOString();
+          save(nextKeys);
         } catch { /* stat tracking is best-effort */ }
       }
       const scopedProjectId = k.scopedProjectId
         || (Array.isArray(k.allowedProjects) && k.allowedProjects.length === 1 ? k.allowedProjects[0] : null);
+      const allowedProjects = effectiveScope(k, k.scopedProjectId);
       return {
         name: k.name,
         role: k.role,
         keyId: k.id,
         scopedProjectId: scopedProjectId || null,
-        allowedProjects: effectiveScope(k, k.scopedProjectId),
-        allowActions: Array.isArray(k.allowActions) ? k.allowActions : [],
-        denyActions: Array.isArray(k.denyActions) ? k.denyActions : [],
+        allowedProjects: Array.isArray(allowedProjects) ? [...allowedProjects] : allowedProjects,
+        allowActions: Array.isArray(k.allowActions) ? [...k.allowActions] : [],
+        denyActions: Array.isArray(k.denyActions) ? [...k.denyActions] : [],
         granular: k.granular === true,
         expiresAt: k.expiresAt || null,
         ownerUserId: k.ownerUserId || null,

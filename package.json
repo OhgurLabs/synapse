@@ -1,6 +1,6 @@
 {
   "name": "synapse",
-  "version": "0.1.0-beta.28",
+  "version": "0.1.0-beta.29",
   "description": "The nervous system between AI agent ecosystems — any harness, any provider, subscription or API, local or cloud. Agent-agnostic multi-agent orchestrator.",
   "homepage": "https://github.com/ohgurlabs/synapse#readme",
   "repository": {
@@ -16,20 +16,9 @@
     "synapse": "src/cli.js"
   },
   "scripts": {
-    "start": "node --env-file=.env src/orchestrator.js",
-    "dev": "node --env-file=.env src/orchestrator.js --dev",
-    "test": "node test.mjs",
-    "test:ui": "playwright test",
-    "migrate:timeline": "node scripts/run-migrations.js up",
-    "migrate:timeline:status": "node scripts/run-migrations.js status",
-    "verify:recovery": "bash scripts/verify-recovery-artifacts.sh",
-    "verify:docs": "bash scripts/verify-doc-endpoints.sh",
-    "verify:tasks": "bash scripts/verify-task-claims.sh",
-    "verify:runtime-guardrails": "node scripts/runtime-guardrails.js",
-    "validate:openapi": "node scripts/validate-openapi.mjs",
-    "check:openapi-completeness": "node scripts/check-openapi-completeness.mjs",
-    "test:gate": "node scripts/pre-push-feature-gate.mjs --mode=push",
-    "test:release": "node scripts/pre-push-feature-gate.mjs --mode=release"
+    "start": "node --env-file-if-exists=.env src/orchestrator.js",
+    "dev": "node --env-file-if-exists=.env src/orchestrator.js --dev",
+    "test": "node test.mjs"
   },
   "files": [
     "src",

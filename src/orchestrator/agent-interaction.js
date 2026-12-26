@@ -97,7 +97,7 @@ export async function dispatchRecordedConsult({
         if (dispatchSignal.aborted) onAbort();
       })]);
       const text = raw?.text ?? raw;
-      if (text && !RATE_LIMIT_RE.test(String(text))) recordProviderTurn(stateManager, consultant, raw, record.id);
+      if (text && !isRateLimitResponse(String(text), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, consultant, raw, record.id);
       const parsed = parseStructuredJson(text, 'object');
       if (!parsed?.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
         throw new Error('Consultant did not return a JSON object');
@@ -153,10 +153,10 @@ const MODEL_NOT_FOUND_RE = /ModelNotFoundError|model.?not.?found|Requested entit
 // 122h38m8s"), Claude/Codex "usage limit reached", "resets in <dur>", Google
 // RESOURCE_EXHAUSTED/QUOTA_EXHAUSTED, and billing (402 / balance exhausted) —
 // each of which previously fell through to 'unknown' and caused retry storms.
-const RATE_LIMIT_RE = /you've hit your(?: usage)? limit|(?:usage|rate|individual)?\s*(?:limit|quota) (?:reached|exceeded|hit)|rate limit exceeded|too many requests|HTTP 429|status(?::| code)? 429|\b429\b.*(?:resource_exhausted|quota|rate)|resource_exhausted|quota_exhausted|exceeded.*quota|quota exceeded|terminal.?quota.?error|exhausted your capacity on this model|limit.*exhausted|limit will reset|try again at \d{1,2}:\d{2}|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)|resets? (?:in|after|at) \d|reset(?:s)? after \d+[hms]|retry-?after|error_code.*130[25]|code.?:.?1302|code.?:.?1305|payment required|status(?::| code)? 402|\b402\b.*(?:payment|balance|billing)|balance (?:is )?exhausted|insufficient (?:credits?|balance|funds|quota)|billing (?:hard )?limit/i;
+const RATE_LIMIT_RE = /you've hit your(?: usage)? limit|(?:usage|rate|individual)?\s*(?:limit|quota) (?:reached|exceeded|hit)|rate limit exceeded|too many requests|HTTP 429|status(?::| code)? 429|\b429\b.*(?:resource_exhausted|quota|rate)|resource_exhausted|quota_exhausted|exceeded.*quota|quota exceeded|terminal.?quota.?error|exhausted your capacity on this model|limit.*exhausted|limit will reset|try again at \d{1,2}:\d{2}|resets? \d{1,2}(?::\d{2})?\s*(?:am|pm)|resets? (?:in|after|at) \d|reset(?:s)? after \d+[hms]|retry-?after|error_code.*130[25]|code.?:.?1302|code.?:.?1305|payment required|HTTP 402|status(?::| code)? 402|\b402\b.*(?:payment|balance|billing|spending[- ]limit|personal-team-blocked)|balance (?:is )?exhausted|insufficient (?:credits?|balance|funds|quota)|billing (?:hard )?limit|spending[- ]limit|personal-team-blocked/i;
 // Billing/balance (not a time-boxed quota): no reset time exists — the operator
 // must top up. Cooldown is long, provider-wide, and loud.
-const BILLING_RE = /payment required|status(?::| code)? 402|\b402\b.*(?:payment|balance|billing)|balance (?:is )?exhausted|insufficient (?:credits?|balance|funds)|billing (?:hard )?limit/i;
+const BILLING_RE = /payment required|HTTP 402|status(?::| code)? 402|\b402\b.*(?:payment|balance|billing|spending[- ]limit|personal-team-blocked)|balance (?:is )?exhausted|insufficient (?:credits?|balance|funds)|billing (?:hard )?limit|spending[- ]limit|personal-team-blocked/i;
 const TRANSIENT_ERROR_RE = /service unavailable|overloaded|try again later|503|upstream request timeout/i;
 // NOTE: This regex intentionally excludes patterns that appear in status/usage output
 // to avoid false positives from Codex showing "weekly limit: 70% left" or "resets 16:22"
@@ -165,6 +165,57 @@ const HANDOFF_MAX_HOPS = 2;
 
 // Default billing cooldown for providers whose semantics entry has none.
 const BILLING_COOLDOWN_DEFAULT_MS = 6 * 60 * 60 * 1000;
+
+// Cap propagated soft/unverified cooldowns to 5 minutes so a single unverified
+// soft signal never wipes out an entire sibling bucket for hours.
+const SOFT_PROPAGATED_COOLDOWN_CAP_MS = 5 * 60 * 1000;
+const EXIT0_RATE_LIMIT_MAX_CHARS = 600;
+const EXIT0_RATE_LIMIT_MAX_LINES = 12;
+const WORK_PROSE_RE = /```|^#{1,6}\s|\b(?:Completed subtask|node --test|git commit|PASS\b|Running `)/im;
+
+/**
+ * Determine whether a response or error text is an actual provider rate-limit
+ * or billing error rather than exit-0 agent engineering prose that merely
+ * mentions rate-limit / billing terms (e.g. test summaries or diffs).
+ */
+export function isRateLimitResponse(text, { isError = false, rateLimitRe = RATE_LIMIT_RE } = {}) {
+  if (text == null) return false;
+  const str = typeof text === 'string' ? text : String(text);
+  const trimmed = str.trim();
+  if (!trimmed) return false;
+  const re = rateLimitRe || RATE_LIMIT_RE;
+  if (isError) return re.test(trimmed);
+
+  // Compact JSON error envelope (e.g. {"error":{"code":429,"message":"..."}})
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.length <= 2048) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const hasErrorField = parsed.error != null || parsed.error_code != null || (typeof parsed.status === 'number' && (parsed.status === 429 || parsed.status === 402 || parsed.status === 404));
+        const hasNormalContent = parsed.choices != null || (typeof parsed.result === 'string' && parsed.result.length > EXIT0_RATE_LIMIT_MAX_CHARS);
+        if (hasErrorField && !hasNormalContent) return re.test(trimmed);
+        return false;
+      }
+    } catch { /* fall through to plain-text check */ }
+  }
+
+  // Exit-0 plain text: real CLI rate-limit errors are short, terse messages —
+  // never multi-paragraph markdown summaries, fenced code, or test output.
+  if (trimmed.length > EXIT0_RATE_LIMIT_MAX_CHARS) return false;
+  if (trimmed.split('\n').length > EXIT0_RATE_LIMIT_MAX_LINES) return false;
+  if (WORK_PROSE_RE.test(trimmed)) return false;
+  return re.test(trimmed);
+}
+
+/**
+ * Determine whether an exit-0 response or error text is a genuine provider
+ * model-not-found error rather than engineering prose mentioning MODEL_NOT_FOUND_RE
+ * or "model not found" (e.g., planning/implementing error-handling code).
+ */
+export function isModelNotFoundResponse(text, { isError = false, modelNotFoundRe = MODEL_NOT_FOUND_RE } = {}) {
+  return isRateLimitResponse(text, { isError, rateLimitRe: modelNotFoundRe || MODEL_NOT_FOUND_RE });
+}
+
 
 export function recordProviderTurn(stateManager, agent, response, dispatchId) {
   const quota = stateManager?.providerQuotas;
@@ -382,7 +433,7 @@ export function createLoopVerbatimDispatch({ agents, stateManager, setAgentCoold
       signal,
     });
     const text = typeof raw === 'string' ? raw : String(raw?.text ?? '');
-    if (RATE_LIMIT_RE.test(text)) setAgentCooldown(assignment.agentId, text);
+    if (isRateLimitResponse(text, { rateLimitRe: RATE_LIMIT_RE })) setAgentCooldown(assignment.agentId, text);
     else recordProviderTurn(stateManager, agent, raw);
     if (checkerDispatch) {
       const parsed = parseCheckerOutput(text);
@@ -1054,26 +1105,32 @@ export function createAgentInteraction(deps) {
       }
     } else if (semantics?.propagate === 'bucket' && provider && isRateLimitReason) {
       const bucket = quotaBucketKey(provider, model);
+      const propagatedUntil = confidence === 'hard'
+        ? until
+        : Math.min(until, Date.now() + SOFT_PROPAGATED_COOLDOWN_CAP_MS);
       if (bucket) {
         for (const [id, a] of Object.entries(agents)) {
           if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket) {
             const existing = agentCooldowns.get(id);
-            if (!existing || existing.until < until) {
-              agentCooldowns.set(id, { until, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
-              log.info('Rate limit propagated (same quota bucket)', { agent: id, from: agentName, provider, bucket, model: a.model, confidence });
+            if (!existing || existing.until < propagatedUntil) {
+              agentCooldowns.set(id, { until: propagatedUntil, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
+              log.info('Rate limit propagated (same quota bucket)', { agent: id, from: agentName, provider, bucket, model: a.model, confidence, cappedSoft: confidence !== 'hard' && propagatedUntil < until });
             }
           }
         }
       }
     } else if (semantics?.propagate === 'provider' && provider && isRateLimitReason) {
-      // Propagate all cooldowns (hard and soft) provider-wide for shared buckets
-      // Codex and GLM share provider-wide rate limit buckets (ChatGPT Plus, 5h/weekly limits)
+      // Propagate hard cooldowns for full reset; cap soft propagated cooldowns so an
+      // unverified match cannot freeze the whole sibling fleet for hours.
+      const propagatedUntil = confidence === 'hard'
+        ? until
+        : Math.min(until, Date.now() + SOFT_PROPAGATED_COOLDOWN_CAP_MS);
       for (const [id, a] of Object.entries(agents)) {
         if (id !== agentName && a.provider === provider) {
           const existing = agentCooldowns.get(id);
-          if (!existing || existing.until < until) {
-            agentCooldowns.set(id, { until, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
-            log.info('Rate limit propagated (same provider)', { agent: id, from: agentName, provider, model: a.model, confidence });
+          if (!existing || existing.until < propagatedUntil) {
+            agentCooldowns.set(id, { until: propagatedUntil, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
+            log.info('Rate limit propagated (same provider)', { agent: id, from: agentName, provider, model: a.model, confidence, cappedSoft: confidence !== 'hard' && propagatedUntil < until });
           }
         }
       }
@@ -1107,8 +1164,8 @@ export function createAgentInteraction(deps) {
       if (semantics?.propagate === 'provider') {
         for (const [id, a] of Object.entries(agents)) {
           if (id !== agentName && a.provider === provider && !agentCooldowns.has(id)) {
-            agentCooldowns.set(id, { until: entry.until, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model });
-            log.info('Rate limit propagated on load (same provider)', { agent: id, from: agentName, provider });
+            agentCooldowns.set(id, { until: entry.until, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model, confidence: entry.confidence, source: 'propagated' });
+            log.info('Rate limit propagated on load (same provider)', { agent: id, from: agentName, provider, confidence: entry.confidence });
           }
         }
       } else if (semantics?.propagate === 'bucket') {
@@ -1116,8 +1173,8 @@ export function createAgentInteraction(deps) {
         if (bucket) {
           for (const [id, a] of Object.entries(agents)) {
             if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket && !agentCooldowns.has(id)) {
-              agentCooldowns.set(id, { until: entry.until, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model });
-              log.info('Rate limit propagated on load (same quota bucket)', { agent: id, from: agentName, provider, bucket });
+              agentCooldowns.set(id, { until: entry.until, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model, confidence: entry.confidence, source: 'propagated' });
+              log.info('Rate limit propagated on load (same quota bucket)', { agent: id, from: agentName, provider, bucket, confidence: entry.confidence });
             }
           }
         }
@@ -1162,7 +1219,7 @@ export function createAgentInteraction(deps) {
         agent.send('Reply with exactly: RATE_PROBE_OK', PROJECT_DIR, { bypassPermissions: false }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('probe timeout')), 25_000)),
       ]);
-      if (response && RATE_LIMIT_RE.test(response)) {
+      if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
         // Still rate limited — parse fresh reset time
         const mins = setAgentCooldown(agentName, response);
         log.info('Rate limit probe: refreshed (still limited)', { agent: agentName, cooldownMins: mins });
@@ -1206,7 +1263,7 @@ export function createAgentInteraction(deps) {
         agent.send('Reply with exactly: RATE_PROBE_OK', PROJECT_DIR, { bypassPermissions: false }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('probe timeout')), 25_000)),
       ]);
-      if (response && RATE_LIMIT_RE.test(response)) {
+      if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
         const mins = setAgentCooldown(agentName, response);
         log.info('Rate limit discovery: sibling is limited', { agent: agentName, cooldownMins: mins });
       }
@@ -1363,7 +1420,9 @@ export function createAgentInteraction(deps) {
     let confidence;
     let source;
 
-    const isBilling = BILLING_RE.test(String(response || ''));
+    const rawStr = String(response || '');
+    const isExplicitErrText = /^(?:Error|ProviderError|HTTPError|ApiError|CLI error):/i.test(rawStr.trim());
+    const isBilling = BILLING_RE.test(rawStr) && isRateLimitResponse(rawStr, { isError: isExplicitErrText, rateLimitRe: BILLING_RE });
     if (resetInfo) {
       const key = quotaKeyForAgent(agent);
       if (key && stateManager?.providerQuotas) {
@@ -1474,6 +1533,7 @@ export function createAgentInteraction(deps) {
           hardCeilingMs: watchdogOpts.hardCeilingMs ?? ms,
           label,
           checkActivity: watchdogOpts.checkActivity || null,
+          onProgress: watchdogOpts.onProgress || null,
           onTimeout: triggerTimeout,
         });
         watchdogOpts.onWatchdog?.(watchdog);
@@ -1980,7 +2040,7 @@ export function createAgentInteraction(deps) {
           confidence = null;
         }
 
-        if (response && !RATE_LIMIT_RE.test(String(response))) recordProviderTurn(stateManager, agent, rawResponse);
+        if (response && !isRateLimitResponse(String(response), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, agent, rawResponse);
 
         // --- Memory Write-Back: Explicit Memory.save() ---
         if (!threadMeta.chatOnly && memoryWriteBackService && parseExplicitMemoryCommands) {
@@ -2010,11 +2070,11 @@ export function createAgentInteraction(deps) {
           fallbackStates.delete(name);
         }
 
-        if (response && MODEL_NOT_FOUND_RE.test(response)) {
+        if (response && isModelNotFoundResponse(response, { modelNotFoundRe: MODEL_NOT_FOUND_RE })) {
           throw new Error(`Model not found: ${model}`);
         }
 
-        if (response && RATE_LIMIT_RE.test(response)) {
+        if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
           throw new Error(`Rate limit exceeded: ${response}`);
         }
         
@@ -2398,4 +2458,4 @@ export function createAgentInteraction(deps) {
 }
 
 // Export error classification utilities and regex patterns for use across orchestrator
-export { classifyError, classifyAndLog, CATEGORIES, RATE_LIMIT_RE, BILLING_RE, MODEL_NOT_FOUND_RE, TRANSIENT_ERROR_RE, RATE_LIMIT_SEMANTICS, parseRateLimitReset, parseDurationMs };
+export { classifyError, classifyAndLog, CATEGORIES, RATE_LIMIT_RE, BILLING_RE, MODEL_NOT_FOUND_RE, TRANSIENT_ERROR_RE, RATE_LIMIT_SEMANTICS, SOFT_PROPAGATED_COOLDOWN_CAP_MS, parseRateLimitReset, parseDurationMs };

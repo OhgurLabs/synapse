@@ -21,6 +21,7 @@ const KEY_LENGTH = 32;      // 256 bits
 const IV_LENGTH = 16;       // 128 bits
 const TAG_LENGTH = 16;      // 128 bits auth tag
 const SALT_LENGTH = 16;     // for key derivation
+const DEFAULT_DERIVED_KEY_CACHE_MAX = 64;
 const MAX_CREDENTIALS = 100;
 const MAX_NAME_LENGTH = 64;
 const MAX_VALUE_LENGTH = 8192;
@@ -29,32 +30,106 @@ function deriveKey(masterSecret, salt) {
   return scryptSync(masterSecret, salt, KEY_LENGTH);
 }
 
-function encrypt(plaintext, masterSecret) {
+function encrypt(plaintext, masterSecret, keyCache = null) {
   const salt = randomBytes(SALT_LENGTH);
-  const key = deriveKey(masterSecret, salt);
-  const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv(ALGORITHM, key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  // Format: salt:iv:tag:ciphertext (all hex)
-  return [salt, iv, tag, encrypted].map(b => b.toString('hex')).join(':');
+  const wasCached = keyCache ? keyCache.has(salt) : false;
+  const key = keyCache ? keyCache.getOrDerive(salt) : deriveKey(masterSecret, salt);
+  try {
+    const iv = randomBytes(IV_LENGTH);
+    const cipher = createCipheriv(ALGORITHM, key, iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    if (keyCache && !wasCached) keyCache.store(salt, key);
+    // Format: salt:iv:tag:ciphertext (all hex)
+    return [salt, iv, tag, encrypted].map(b => b.toString('hex')).join(':');
+  } catch (err) {
+    if (!wasCached) key.fill(0);
+    throw err;
+  }
 }
 
-function decrypt(encoded, masterSecret) {
+function decrypt(encoded, masterSecret, keyCache = null) {
   const parts = encoded.split(':');
   if (parts.length !== 4) throw new Error('Invalid encrypted format');
   const [salt, iv, tag, ciphertext] = parts.map(p => Buffer.from(p, 'hex'));
-  const key = deriveKey(masterSecret, salt);
-  const decipher = createDecipheriv(ALGORITHM, key, iv);
-  decipher.setAuthTag(tag);
-  return decipher.update(ciphertext) + decipher.final('utf-8');
+  const wasCached = keyCache ? keyCache.has(salt) : false;
+  const key = keyCache ? keyCache.getOrDerive(salt) : deriveKey(masterSecret, salt);
+  try {
+    const decipher = createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = decipher.update(ciphertext) + decipher.final('utf-8');
+    if (keyCache && !wasCached) keyCache.store(salt, key);
+    return plaintext;
+  } catch (err) {
+    if (!wasCached) key.fill(0);
+    throw err;
+  }
 }
 
 export class CredentialVault {
-  constructor(baseDir, masterSecret) {
+  constructor(baseDir, masterSecret, options = {}) {
     this.baseDir = baseDir;
     if (!masterSecret) throw new Error('CredentialVault requires a masterSecret');
     this._masterSecret = masterSecret;
+    const max = options?.derivedKeyCacheMax;
+    this._derivedKeyCacheMax = Number.isInteger(max) && max > 0 ? max : DEFAULT_DERIVED_KEY_CACHE_MAX;
+    this._derivedKeyCache = new Map();
+    this._tokenCacheVersion = 0;
+    this._keyCacheOps = {
+      has: (salt) => this._derivedKeyCache.has(salt.toString('hex')),
+      getOrDerive: (salt) => this._getOrDeriveKey(salt),
+      store: (salt, key) => this._storeDerivedKey(salt, key),
+    };
+  }
+
+  _getOrDeriveKey(salt) {
+    const saltHex = salt.toString('hex');
+    const cached = this._derivedKeyCache.get(saltHex);
+    if (cached) {
+      this._derivedKeyCache.delete(saltHex);
+      this._derivedKeyCache.set(saltHex, cached);
+      return cached;
+    }
+    return deriveKey(this._masterSecret, salt);
+  }
+
+  _storeDerivedKey(salt, key) {
+    const saltHex = salt.toString('hex');
+    const existing = this._derivedKeyCache.get(saltHex);
+    if (existing) {
+      this._derivedKeyCache.delete(saltHex);
+      if (existing !== key && Buffer.isBuffer(existing)) existing.fill(0);
+    }
+    this._derivedKeyCache.set(saltHex, key);
+    while (this._derivedKeyCache.size > this._derivedKeyCacheMax) {
+      const oldestKey = this._derivedKeyCache.keys().next().value;
+      const oldestBuf = this._derivedKeyCache.get(oldestKey);
+      this._derivedKeyCache.delete(oldestKey);
+      if (Buffer.isBuffer(oldestBuf)) oldestBuf.fill(0);
+    }
+  }
+
+  _evictDerivedKeyForEncoded(encoded) {
+    if (typeof encoded !== 'string') return;
+    const colon = encoded.indexOf(':');
+    if (colon <= 0) return;
+    const saltHex = encoded.slice(0, colon);
+    const existing = this._derivedKeyCache.get(saltHex);
+    if (existing) {
+      this._derivedKeyCache.delete(saltHex);
+      if (Buffer.isBuffer(existing)) existing.fill(0);
+    }
+  }
+
+  _clearDerivedKeyCache() {
+    for (const buf of this._derivedKeyCache.values()) {
+      if (Buffer.isBuffer(buf)) buf.fill(0);
+    }
+    this._derivedKeyCache.clear();
+  }
+
+  getMutationVersion() {
+    return this._tokenCacheVersion;
   }
 
   _path(projectId) {
@@ -103,10 +178,11 @@ export class CredentialVault {
 
     const data = this._load(projectId);
     const now = new Date().toISOString();
-    const encrypted = encrypt(value, this._masterSecret);
+    const encrypted = encrypt(value, this._masterSecret, this._keyCacheOps);
     const existing = data.credentials.find(c => c.name === name);
 
     if (existing) {
+      this._evictDerivedKeyForEncoded(existing.encrypted);
       existing.encrypted = encrypted;
       existing.description = description ?? existing.description;
       existing.updatedAt = now;
@@ -126,6 +202,7 @@ export class CredentialVault {
     }
 
     this._save(projectId, data);
+    this._tokenCacheVersion++;
     return { name, description: description || existing?.description || null };
   }
 
@@ -135,7 +212,7 @@ export class CredentialVault {
     const cred = data.credentials.find(c => c.name === name);
     if (!cred) return null;
     try {
-      return decrypt(cred.encrypted, this._masterSecret);
+      return decrypt(cred.encrypted, this._masterSecret, this._keyCacheOps);
     } catch (err) {
       log.error('Credential decrypt failed', { projectId, name, error: err.message });
       return null;
@@ -149,6 +226,8 @@ export class CredentialVault {
     if (idx === -1) return false;
     data.credentials.splice(idx, 1);
     this._save(projectId, data);
+    this._clearDerivedKeyCache();
+    this._tokenCacheVersion++;
     log.info('Credential removed', { projectId, name });
     return true;
   }
@@ -247,7 +326,7 @@ export class CredentialVault {
     const cred = (data.credentials || []).find(c => c.name === name);
     if (!cred) return null;
     try {
-      return decrypt(cred.encrypted, this._masterSecret);
+      return decrypt(cred.encrypted, this._masterSecret, this._keyCacheOps);
     } catch (err) {
       log.error('Global agent token decrypt failed', { name, error: err.message });
       return null;
@@ -280,11 +359,12 @@ export class CredentialVault {
       };
     }
 
-    const encrypted = encrypt(secret, this._masterSecret);
+    const encrypted = encrypt(secret, this._masterSecret, this._keyCacheOps);
     this._withGlobalTokensLock(() => {
       const data = this._loadGlobalAgentTokens();
       const existing = data.credentials.find(c => c.name === credName);
       if (existing) {
+        this._evictDerivedKeyForEncoded(existing.encrypted);
         existing.encrypted = encrypted;
         existing.description = description || existing.description || `Global MCP agent bearer token for ${cleanName}`;
         existing.updatedAt = now;
@@ -299,6 +379,7 @@ export class CredentialVault {
       }
       this._saveGlobalAgentTokens(data);
     });
+    this._tokenCacheVersion++;
     log.info('Global agent token provisioned', { credName });
     return {
       name: credName,
@@ -326,6 +407,8 @@ export class CredentialVault {
       if (idx === -1) return false;
       data.credentials.splice(idx, 1);
       this._saveGlobalAgentTokens(data);
+      this._clearDerivedKeyCache();
+      this._tokenCacheVersion++;
       log.info('Global agent token revoked', { credName });
       return true;
     });

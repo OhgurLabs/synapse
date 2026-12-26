@@ -26,6 +26,7 @@ const ajv = new Ajv({ allErrors: true, strict: false });
 export const LOOP_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
 export const GIT_SHA_RE = /^[0-9a-f]{40,64}$/;
+export const DEFAULT_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
 
 /**
  * Deterministic canonical JSON (recursive lexicographically sorted object keys).
@@ -157,10 +158,12 @@ export function resolveLoopParams(manifest, {
 }
 
 export class LoopStore {
-  constructor(synapseDir) {
+  constructor(synapseDir, { maxArtifactBytes = DEFAULT_MAX_ARTIFACT_BYTES } = {}) {
     if (!synapseDir || typeof synapseDir !== 'string') {
       throw new Error('LoopStore requires synapseDir');
     }
+    const cap = Number(maxArtifactBytes);
+    this.maxArtifactBytes = Number.isFinite(cap) && cap > 0 ? Math.floor(cap) : DEFAULT_MAX_ARTIFACT_BYTES;
     this.synapseDir = synapseDir;
     this.dbPath = join(synapseDir, 'loops.sqlite');
     this.artifactsDir = join(synapseDir, 'loop-artifacts');
@@ -309,8 +312,23 @@ export class LoopStore {
 
   // ─── Immutable Content-Addressed Artifact Storage ──────────────────
 
-  writeArtifactBytes(logicalPath, rawBytes) {
-    const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(String(rawBytes), 'utf8');
+  writeArtifactBytes(logicalPath, rawBytes, { maxBytes = this.maxArtifactBytes } = {}) {
+    const rawCap = Number(maxBytes);
+    const limit = Number.isFinite(rawCap) && rawCap > 0 ? Math.floor(rawCap) : this.maxArtifactBytes;
+    const isBuf = Buffer.isBuffer(rawBytes);
+    const str = isBuf ? null : String(rawBytes);
+    const byteLength = isBuf ? rawBytes.length : Buffer.byteLength(str, 'utf8');
+    if (byteLength > limit) {
+      const err = new Error(
+        `Artifact "${logicalPath}" exceeds max size limit (${byteLength} bytes > ${limit} bytes)`
+      );
+      err.code = 'ARTIFACT_TOO_LARGE';
+      err.statusCode = 413;
+      err.bytes = byteLength;
+      err.maxBytes = limit;
+      throw err;
+    }
+    const buf = isBuf ? rawBytes : Buffer.from(str, 'utf8');
     const digest = sha256Buffer(buf);
     const dest = join(this.artifactsDir, digest);
     if (!existsSync(dest)) {
@@ -401,7 +419,7 @@ export class LoopStore {
       };
     });
 
-    return tx();
+    return tx.immediate();
   }
 
   getLoopVersion(loopId, loopVersion = null) {
@@ -476,7 +494,20 @@ export class LoopStore {
       const now = new Date().toISOString();
       const scheduleId = existing?.schedule_id || `lsched_${loopId}`;
       const eff = String(effectiveFrom || now);
-      const cur = cursorUtc ? String(cursorUtc) : (existing?.cursor_utc || eff);
+      const effMs = Date.parse(eff);
+      let cur;
+      if (cursorUtc != null && cursorUtc !== '') {
+        cur = String(cursorUtc);
+      } else if (existing?.cursor_utc) {
+        const existingCurMs = Date.parse(existing.cursor_utc);
+        // Reset invalid, stale (< effectiveFrom), or future (> effectiveFrom) cursors when arming/re-arming
+        // so schedules neither backfill dead downtime nor stall forever waiting for a future cursor.
+        const invalidOrOutOfRange = Number.isNaN(existingCurMs)
+          || (enabled && !Number.isNaN(effMs) && (existingCurMs < effMs || existingCurMs > effMs));
+        cur = invalidOrOutOfRange ? eff : existing.cursor_utc;
+      } else {
+        cur = eff;
+      }
 
       if (existing) {
         this.db.prepare(`
@@ -492,7 +523,7 @@ export class LoopStore {
       }
       return this.getLoopSchedule(loopId);
     });
-    return tx();
+    return tx.immediate();
   }
 
   getLoopSchedule(loopId) {
@@ -748,8 +779,8 @@ export class LoopStore {
 
   listRuns(loopId = null) {
     const rows = loopId
-      ? this.db.prepare('SELECT run_json FROM loop_runs WHERE loop_id = ? ORDER BY created_at ASC').all(loopId)
-      : this.db.prepare('SELECT run_json FROM loop_runs ORDER BY created_at ASC').all();
+      ? this.db.prepare('SELECT run_json FROM loop_runs WHERE loop_id = ? ORDER BY created_at DESC, rowid DESC').all(loopId)
+      : this.db.prepare('SELECT run_json FROM loop_runs ORDER BY created_at DESC, rowid DESC').all();
     return rows.map(r => JSON.parse(r.run_json));
   }
 
@@ -1063,8 +1094,8 @@ export class LoopStore {
   }
 }
 
-export function createLoopStore(synapseDir) {
-  return new LoopStore(synapseDir);
+export function createLoopStore(synapseDir, options) {
+  return new LoopStore(synapseDir, options);
 }
 
 function rowToReceipt(row) {

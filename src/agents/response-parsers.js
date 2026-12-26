@@ -197,14 +197,17 @@ function parseStdoutEventStream(ctx /*, desc */) {
 }
 
 // ─── Strategy 7: stdout-omp-json (oh-my-pi --mode json NDJSON) ──────────────
-// omp v18+ emits newline-delimited JSON events (`session`, `turn_end`,
-// `agent_end`). Each `turn_end` carries an assistant `message` with `content`
-// blocks (`thinking`, `toolCall`, `text`) plus `stopReason` / `errorMessage`.
+// omp v18+ emits newline-delimited JSON events (`session`, `message_end`,
+// `turn_end`, `agent_end`). Each `message_end` / `turn_end` carries an assistant
+// `message` with `content` blocks (`thinking`, `toolCall`, `text`) plus
+// `stopReason` / `errorMessage`.
 // Pre-loop CLI failures (unknown model, unauthenticated) exit 1 with plain text
 // and zero JSON events — never mistake raw non-JSON error text for a reply.
 function parseStdoutOmpJson(ctx /*, desc */) {
   const stdout = ctx.stdout || '';
   let lastText = '';
+  let currentTurnDelta = '';
+  let lastDeltaText = '';
   let sessionId = null;
   let error = null;
   let sawEvent = false;
@@ -232,7 +235,21 @@ function parseStdoutOmpJson(ctx /*, desc */) {
     sawEvent = true;
     if (evt.type === 'session' && typeof evt.id === 'string') {
       sessionId = evt.id;
+    } else if (evt.type === 'turn_start') {
+      if (currentTurnDelta.length > 0) lastDeltaText = currentTurnDelta;
+      currentTurnDelta = '';
+    } else if (
+      evt.type === 'message_update' &&
+      evt.assistantMessageEvent?.type === 'text_delta' &&
+      typeof evt.assistantMessageEvent.delta === 'string' &&
+      (!evt.message || evt.message.role === 'assistant')
+    ) {
+      currentTurnDelta += evt.assistantMessageEvent.delta;
+    } else if (evt.type === 'message_end') {
+      extractAssistantMessage(evt.message);
     } else if (evt.type === 'turn_end') {
+      if (currentTurnDelta.length > 0) lastDeltaText = currentTurnDelta;
+      currentTurnDelta = '';
       extractAssistantMessage(evt.message);
     } else if (evt.type === 'agent_end' && Array.isArray(evt.messages)) {
       for (const m of evt.messages) extractAssistantMessage(m);
@@ -244,13 +261,26 @@ function parseStdoutOmpJson(ctx /*, desc */) {
 
   if (!sawEvent) {
     const rawErr = ((ctx.stderr || '').trim() || stdout.trim()) || null;
-    return { text: '', sessionId: null, error: rawErr };
+    return { text: '', sessionId: null, error: rawErr, sawEvent: false };
   }
-  if (!lastText && !error && (ctx.stderr || '').trim()) {
-    error = ctx.stderr.trim();
+  const stderrTrimmed = (ctx.stderr || '').trim();
+  let stderrWarning = null;
+  if (!lastText && !error && stderrTrimmed) {
+    if (ctx.exitCode === 0) {
+      stderrWarning = stderrTrimmed;
+    } else {
+      error = stderrTrimmed;
+    }
   }
+  const finalText = lastText || (error ? '' : (currentTurnDelta || lastDeltaText));
 
-  return { text: lastText, sessionId, error };
+  return {
+    text: finalText,
+    sessionId,
+    error,
+    sawEvent: true,
+    ...(stderrWarning ? { stderrWarning } : {}),
+  };
 }
 
 function parseClaudeEvents({ stdout = '' }) {
@@ -354,9 +384,9 @@ const STRATEGIES = {
 
 /**
  * Parse a CLI dispatch's stdout/stderr into a response payload.
- * @param {object} ctx - { stdout, stderr }
+ * @param {object} ctx - { stdout, stderr, exitCode? }
  * @param {object} desc - the full harness descriptor
- * @returns { text, sessionId, error }
+ * @returns { text, sessionId, error, sawEvent?, stderrWarning? }
  */
 export function parseResponse(ctx, desc) {
   const strat = STRATEGIES[desc.responseSource];

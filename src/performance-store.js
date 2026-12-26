@@ -404,11 +404,20 @@ export class PerformanceStore {
     return { rollingRate, dispatchCount, trend };
   }
 
-  getAllRollingRates(windowSize) {
+  getAllRollingRates(windowSize, { maxAgeMs } = {}) {
     const allRates = [];
     const effectiveWindowSize = windowSize || config.router.alertWindowSize;
+    const cutoff = (typeof maxAgeMs === 'number' && Number.isFinite(maxAgeMs) && maxAgeMs > 0)
+      ? Date.now() - maxAgeMs
+      : null;
     for (const record of Object.values(this._data.byAgentCategory)) {
-      const history = record.dispatchHistory || [];
+      const rawHistory = record.dispatchHistory || [];
+      const history = cutoff !== null
+        ? rawHistory.filter((entry) => {
+            const ts = typeof entry.timestamp === 'number' ? entry.timestamp : Date.parse(entry.timestamp);
+            return Number.isFinite(ts) && ts >= cutoff;
+          })
+        : rawHistory;
       const dispatchCount = history.length;
       
       let rollingRate = null;

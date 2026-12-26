@@ -2,8 +2,8 @@
 // CAS-protected JSON + append-only JSONL events (same pattern as tasks.js, campaigns.js).
 // Zero npm dependencies — cron parsing is hand-rolled (standard 5-field subset).
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync } from 'fs';
-import { join } from 'path';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, renameSync, openSync, closeSync, unlinkSync, statSync } from 'fs';
+import { join, dirname } from 'path';
 import { randomBytes } from 'crypto';
 import { createLogger } from './logger.js';
 import config from './config.js';
@@ -20,6 +20,10 @@ export function instanceTimezone() {
 
 const MAX_CAS_RETRIES = 3;
 const SCHEMA_VERSION = '1';
+const LOCK_TIMEOUT_MS = 5000;
+const LOCK_STALE_AGE_MS = 30_000;
+const LOCK_DEAD_PID_AGE_MS = 2_000;
+const LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 const SCHEDULE_STATUSES = ['active', 'paused', 'completed', 'failed'];
 
@@ -27,11 +31,15 @@ const SCHEDULE_STATUSES = ['active', 'paused', 'completed', 'failed'];
 // Supports: *, N, N-M, */N, N/N, comma-separated lists
 // Does NOT support: @yearly, @monthly, etc. (use explicit cron instead)
 
+const MAX_DAYS_BY_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
 function parseCronField(field, min, max) {
+  if (typeof field !== 'string' || field.length === 0) return null;
   const parts = field.split(',');
   const values = new Set();
 
   for (const part of parts) {
+    if (part.length === 0) return null;
     if (part === '*') {
       for (let i = min; i <= max; i++) values.add(i);
       continue;
@@ -39,11 +47,14 @@ function parseCronField(field, min, max) {
 
     const stepMatch = part.match(/^(\*|(\d+)-(\d+))\/(\d+)$/);
     if (stepMatch) {
-      const step = parseInt(stepMatch[4]);
+      const step = Number(stepMatch[4]);
+      if (!Number.isSafeInteger(step) || step <= 0) return null;
       let start = min, end = max;
       if (stepMatch[2] !== undefined) {
-        start = parseInt(stepMatch[2]);
-        end = parseInt(stepMatch[3]);
+        start = Number(stepMatch[2]);
+        end = Number(stepMatch[3]);
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
+        if (start < min || end > max || start > end) return null;
       }
       for (let i = start; i <= end; i += step) values.add(i);
       continue;
@@ -51,20 +62,31 @@ function parseCronField(field, min, max) {
 
     const rangeMatch = part.match(/^(\d+)-(\d+)$/);
     if (rangeMatch) {
-      const a = parseInt(rangeMatch[1]), b = parseInt(rangeMatch[2]);
+      const a = Number(rangeMatch[1]), b = Number(rangeMatch[2]);
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;
+      if (a < min || b > max || a > b) return null;
       for (let i = a; i <= b; i++) values.add(i);
       continue;
     }
 
-    const num = parseInt(part);
-    if (!isNaN(num) && num >= min && num <= max) values.add(num);
+    if (/^\d+$/.test(part)) {
+      const num = Number(part);
+      if (!Number.isSafeInteger(num) || num < min || num > max) return null;
+      values.add(num);
+      continue;
+    }
+
+    return null;
   }
 
-  return values;
+  return values.size > 0 ? values : null;
 }
 
 export function parseCron(expr) {
-  const fields = expr.trim().split(/\s+/);
+  if (typeof expr !== 'string') return null;
+  const trimmed = expr.trim();
+  if (!trimmed) return null;
+  const fields = trimmed.split(/\s+/);
   if (fields.length !== 5) return null;
 
   const minutes  = parseCronField(fields[0], 0, 59);
@@ -73,9 +95,23 @@ export function parseCron(expr) {
   const months   = parseCronField(fields[3], 1, 12);
   const dows     = parseCronField(fields[4], 0, 6); // 0 = Sunday
 
-  if (minutes.size === 0 || hours.size === 0 || doms.size === 0 || months.size === 0 || dows.size === 0) {
+  if (!minutes || !hours || !doms || !months || !dows) {
     return null;
   }
+
+  // Reject impossible calendar dates (e.g. Feb 30/31, Apr/Jun/Sep/Nov 31) while keeping Feb 29 valid.
+  let hasValidCalendarDate = false;
+  for (const m of months) {
+    const maxDom = MAX_DAYS_BY_MONTH[m];
+    for (const d of doms) {
+      if (d <= maxDom) {
+        hasValidCalendarDate = true;
+        break;
+      }
+    }
+    if (hasValidCalendarDate) break;
+  }
+  if (!hasValidCalendarDate) return null;
 
   return { minutes, hours, doms, months, dows };
 }
@@ -83,6 +119,8 @@ export function parseCron(expr) {
 // Wall-clock fields for `date` in `tz`. With no timezone specified, use
 // the server's local zone. Pass a timezone for schedules tied to local time.
 const DOW = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+const UTC_ZONES = new Set(['UTC', 'Etc/UTC', 'GMT']);
+const _wallClockPartsFmtCache = new Map();
 function wallClockParts(date, tz) {
   if (!tz) {
     return {
@@ -90,15 +128,86 @@ function wallClockParts(date, tz) {
       month: date.getMonth() + 1, dow: date.getDay(),
     };
   }
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz, hour12: false,
-    minute: 'numeric', hour: 'numeric', day: 'numeric', month: 'numeric', weekday: 'short',
-  }).formatToParts(date).reduce((acc, p) => (acc[p.type] = p.value, acc), {});
-  return {
+  if (UTC_ZONES.has(tz)) {
+    return {
+      minute: date.getUTCMinutes(), hour: date.getUTCHours(), day: date.getUTCDate(),
+      month: date.getUTCMonth() + 1, dow: date.getUTCDay(),
+    };
+  }
+  let fmt = _wallClockPartsFmtCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour12: false,
+      minute: 'numeric', hour: 'numeric', day: 'numeric', month: 'numeric', weekday: 'short',
+    });
+    _wallClockPartsFmtCache.set(tz, fmt);
+  }
+  const parts = fmt.formatToParts(date);
+  let minute, hour, day, month, dow;
+  for (const p of parts) {
+    if (p.type === 'minute') minute = Number(p.value);
     // hour can come back as "24" at midnight in some ICU versions
-    minute: Number(parts.minute), hour: Number(parts.hour) % 24,
-    day: Number(parts.day), month: Number(parts.month), dow: DOW[parts.weekday],
-  };
+    else if (p.type === 'hour') hour = Number(p.value) % 24;
+    else if (p.type === 'day') day = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'weekday') dow = DOW[p.value];
+  }
+  return { minute, hour, day, month, dow };
+}
+
+function effectiveOffsetMinutes(date, tz) {
+  if (!tz) return -date.getTimezoneOffset();
+  if (UTC_ZONES.has(tz)) return 0;
+  return tzUtcOffsetMinutes(date, tz);
+}
+
+// Advance safely across non-matching month/day/hour without ever skipping a
+// DST transition or valid wall-clock minute.
+function nextCandidateStepMinutes(parsed, candidate, tz, w) {
+  const monthMismatch = !parsed.months.has(w.month);
+  const needsDaySkip = monthMismatch
+    || !parsed.doms.has(w.day)
+    || !parsed.dows.has(w.dow);
+  const curOffset = needsDaySkip || !parsed.hours.has(w.hour)
+    ? effectiveOffsetMinutes(candidate, tz)
+    : 0;
+  const baseMs = candidate.getTime();
+
+  if (monthMismatch && w.day < 27) {
+    const jumpMin = (27 - w.day) * 1440;
+    const probe = new Date(baseMs + jumpMin * 60_000);
+    if (effectiveOffsetMinutes(probe, tz) === curOffset) {
+      const pw = wallClockParts(probe, tz);
+      if (pw.month === w.month && pw.day > w.day && pw.day <= 27) {
+        return jumpMin;
+      }
+    }
+  }
+  if (needsDaySkip) {
+    const remDay = (23 - w.hour) * 60 + (60 - w.minute);
+    if (remDay > 1) {
+      const probe = new Date(baseMs + remDay * 60_000);
+      if (effectiveOffsetMinutes(probe, tz) === curOffset) {
+        const pw = wallClockParts(probe, tz);
+        if (pw.hour === 0 && pw.minute === 0 && (pw.day !== w.day || pw.month !== w.month)) {
+          return remDay;
+        }
+      }
+    }
+  }
+  if (needsDaySkip || !parsed.hours.has(w.hour)) {
+    const remHour = 60 - w.minute;
+    if (remHour > 1) {
+      const probe = new Date(baseMs + remHour * 60_000);
+      if (effectiveOffsetMinutes(probe, tz) === curOffset) {
+        const pw = wallClockParts(probe, tz);
+        if (pw.minute === 0 && pw.hour !== w.hour) {
+          return remHour;
+        }
+      }
+    }
+  }
+  return 1;
 }
 
 export function isValidTimezone(tz) {
@@ -117,21 +226,37 @@ export function cronMatches(parsed, date, tz = null) {
 }
 
 // Calculate the next fire time from `after` date for a parsed cron.
-// Brute-force minute-by-minute scan (max 527040 = 366 days in minutes).
+// Skips non-matching days/hours safely (DST-aware) and scans up to 5 years
+// so leap-day schedules (e.g. 0 0 29 2 *) resolve their next fire date.
 export function nextCronFire(parsed, after, tz = null) {
+  if (!parsed || !parsed.minutes?.size || !parsed.hours?.size || !parsed.doms?.size
+    || !parsed.months?.size || !parsed.dows?.size) {
+    return null;
+  }
   const candidate = new Date(after);
+  if (Number.isNaN(candidate.getTime())) return null;
   candidate.setSeconds(0, 0);
   candidate.setMinutes(candidate.getMinutes() + 1); // at least 1 minute from now
 
-  const limit = 527040; // ~366 days
-  for (let i = 0; i < limit; i++) {
-    if (cronMatches(parsed, candidate, tz)) return candidate;
-    candidate.setMinutes(candidate.getMinutes() + 1);
+  const maxIterations = 5 * 366 * 1440; // ~5 years in minutes
+  const maxTime = candidate.getTime() + maxIterations * 60_000;
+  for (let i = 0; i < maxIterations && candidate.getTime() < maxTime; i++) {
+    const w = wallClockParts(candidate, tz);
+    if (
+      parsed.minutes.has(w.minute)
+      && parsed.hours.has(w.hour)
+      && parsed.doms.has(w.day)
+      && parsed.months.has(w.month)
+      && parsed.dows.has(w.dow)
+    ) {
+      return candidate;
+    }
+    const step = nextCandidateStepMinutes(parsed, candidate, tz, w);
+    candidate.setTime(candidate.getTime() + step * 60_000);
   }
-  // Reachable in one real case: a DST spring-forward can delete the wall-clock
-  // hour a daily cron targets, so that day has no match. Scanning a full year
-  // means a daily schedule still finds tomorrow; only a cron pinned to a date
-  // AND an hour that never exists returns null.
+  // Reachable for schedules with no match inside the 5-year horizon (for
+  // example Feb 29 crossing a skipped century leap year, or a cron pinned to
+  // a date and DST-deleted wall-clock hour).
   return null;
 }
 
@@ -175,44 +300,123 @@ export class ScheduleManager {
 
   load(projectId) {
     const path = this._schedulesPath(projectId);
-    if (!existsSync(path)) {
-      return { schemaVersion: SCHEMA_VERSION, version: 0, schedules: [] };
-    }
+    let raw;
     try {
-      return JSON.parse(readFileSync(path, 'utf-8'));
-    } catch {
-      return { schemaVersion: SCHEMA_VERSION, version: 0, schedules: [] };
+      raw = readFileSync(path, 'utf-8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return { schemaVersion: SCHEMA_VERSION, version: 0, schedules: [] };
+      }
+      throw err;
     }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.schedules)) {
+      throw new Error(`Invalid schedules file format at ${path}`);
+    }
+    return parsed;
   }
 
   _save(projectId, data) {
     const path = this._schedulesPath(projectId);
-    mkdirSync(join(this.stateManager.projectsDir, projectId), { recursive: true });
-    const tmp = path + '.tmp.' + process.pid;
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
-    renameSync(tmp, path);
+    mkdirSync(dirname(path), { recursive: true });
+    const tmp = `${path}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
+      renameSync(tmp, path);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* ignore cleanup errors */ }
+      throw err;
+    }
+  }
+
+  _withProjectLock(projectId, fn) {
+    const path = this._schedulesPath(projectId);
+    const lockPath = `${path}.lock`;
+    mkdirSync(dirname(path), { recursive: true });
+    const ownerToken = `${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`;
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    let fd = null;
+    while (fd === null) {
+      try {
+        fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, ownerToken, 'utf8');
+        } catch (writeErr) {
+          try { closeSync(fd); } catch {}
+          fd = null;
+          try { unlinkSync(lockPath); } catch {}
+          throw writeErr;
+        }
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          if (Date.now() >= deadline) throw err;
+          mkdirSync(dirname(path), { recursive: true });
+          continue;
+        }
+        if (err?.code !== 'EEXIST') throw err;
+        try {
+          const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+          const holderRaw = readFileSync(lockPath, 'utf8').trim();
+          const holderPid = Number(holderRaw.split(':')[0]);
+          let holderAlive = false;
+          if (Number.isInteger(holderPid) && holderPid > 1) {
+            try { process.kill(holderPid, 0); holderAlive = true; } catch (e) { holderAlive = e?.code === 'EPERM'; }
+          }
+          const isStale = !holderAlive && (
+            (holderRaw.length > 0 && ageMs > LOCK_DEAD_PID_AGE_MS)
+            || ageMs > LOCK_STALE_AGE_MS
+          );
+          if (isStale) {
+            try {
+              if (readFileSync(lockPath, 'utf8').trim() === holderRaw) unlinkSync(lockPath);
+            } catch {}
+            continue;
+          }
+        } catch {}
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out locking schedules for project "${projectId}" (${lockPath})`);
+        }
+        try {
+          Atomics.wait(LOCK_WAIT_BUFFER, 0, 0, 5);
+        } catch {
+          const waitUntil = Date.now() + 5;
+          while (Date.now() < waitUntil) { /* spin fallback */ }
+        }
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try { closeSync(fd); } catch {}
+      try {
+        if (readFileSync(lockPath, 'utf8') === ownerToken) unlinkSync(lockPath);
+      } catch {}
+    }
   }
 
   _withCAS(projectId, mutator) {
     this.stateManager.assertProjectCommittedWritable?.(projectId);
-    for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
-      const data = this.load(projectId);
-      const oldVersion = data.version;
-      const result = mutator(data);
-      if (result === null) return null; // mutator signaled abort
-      data.version = oldVersion + 1;
+    return this._withProjectLock(projectId, () => {
+      for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+        const data = this.load(projectId);
+        const oldVersion = Number.isInteger(data.version) ? data.version : 0;
+        const result = mutator(data);
+        if (result === null) return null; // mutator signaled abort
+        data.version = oldVersion + 1;
 
-      // CAS check
-      const current = this.load(projectId);
-      if (current.version !== oldVersion) {
-        log.warn('CAS conflict, retrying', { projectId, attempt, expected: oldVersion, actual: current.version });
-        continue;
+        // Re-check version inside lock to guard against external non-locking writers.
+        const current = this.load(projectId);
+        const currentVersion = Number.isInteger(current.version) ? current.version : 0;
+        if (currentVersion !== oldVersion) {
+          log.warn('CAS conflict, retrying', { projectId, attempt, expected: oldVersion, actual: currentVersion });
+          continue;
+        }
+
+        this._save(projectId, data);
+        return result;
       }
-
-      this._save(projectId, data);
-      return result;
-    }
-    throw new Error('CAS conflict after max retries');
+      throw new Error('CAS conflict after max retries');
+    });
   }
 
   _logEvent(projectId, event) {
@@ -397,7 +601,16 @@ export class ScheduleManager {
 
     for (const proj of projects) {
       if (this.stateManager.isProjectAdmittedForAutonomousWork?.(proj.id, now) === false) continue;
-      const data = this.load(proj.id);
+      let data;
+      try {
+        data = this.load(proj.id);
+      } catch (err) {
+        log.error('Failed to load schedules for project; skipping', {
+          projectId: proj.id,
+          error: err?.message || String(err),
+        });
+        continue;
+      }
       for (const schedule of data.schedules) {
         if (schedule.status !== 'active') continue;
         if (!schedule.nextFireAt) continue;
@@ -421,29 +634,48 @@ export function createSchedulerLoop(deps) {
   const CHECK_INTERVAL_MS = config.scheduler?.checkIntervalMs || 30000; // 30s default
   let intervalHandle = null;
   let running = false;
+  let stopped = false;
   let lastTickAt = null;
+
+  function isShuttingDown() {
+    return stopped
+      || deps.isShuttingDown?.() === true
+      || deps.lifecycle?.isShuttingDown?.() === true
+      || deps.poolArbiter?.isShuttingDown === true
+      || deps.executionContract?.poolArbiter?.isShuttingDown === true;
+  }
 
   async function tick() {
     lastTickAt = Date.now();
+    if (isShuttingDown()) {
+      log.debug('Shutdown in progress: skipping scheduler tick');
+      return;
+    }
     if (running) return; // single-flight
     running = true;
 
     try {
       const stateManager = scheduleManager.stateManager;
       await stateManager?.projectLifecycle?.advancePending?.();
+      if (isShuttingDown()) return;
       stateManager?.providerQuotas?.tickAutoClaims?.();
       const isAdmitted = (id, now) => stateManager?.isProjectAdmittedForAutonomousWork?.(id, now) !== false;
       const due = scheduleManager.getDueSchedules();
-      const draining = deps.drainController?.isDraining?.() === true;
+      const draining = deps.drainController?.isDraining?.() === true || isShuttingDown();
       if (draining) {
         log.info('Drain mode: skipping new scheduled tasks, campaigns, and loop occurrences', {
           dueSchedules: due.length,
         });
       } else {
         for (const { projectId, schedule } of due) {
+          if (isShuttingDown() || deps.drainController?.isDraining?.() === true) break;
           try {
             if (isAdmitted(projectId)) await fireSchedule(projectId, schedule);
           } catch (err) {
+            if (isShuttingDown()) {
+              log.info('Suppressing schedule fire error during shutdown', { projectId, scheduleId: schedule.id, error: err.message });
+              break;
+            }
             log.error('Schedule fire error', { projectId, scheduleId: schedule.id, error: err.message });
           }
         }
@@ -451,14 +683,24 @@ export function createSchedulerLoop(deps) {
 
       // Phase 2A (Sol P1 #12): Drain cancel-prior targets, claim occurrences, and dispatch FIFO queued runs.
       // While draining, already-running loop runs finish on their own; do not claim new occurrences.
-      if (deps.loopStore && !draining) {
+      if (deps.loopStore && !draining && !isShuttingDown()) {
         try {
-          sweepStrandedRunningRuns({ loopStore: deps.loopStore, loopEngine: deps.loopEngine || null, isAdmitted });
+          sweepStrandedRunningRuns({
+            loopStore: deps.loopStore,
+            loopEngine: deps.loopEngine || null,
+            isAdmitted,
+            isShuttingDown,
+          });
         } catch (sweepErr) {
-          log.error('Stranded Loop run sweep error', { error: sweepErr.message });
+          if (isShuttingDown()) {
+            log.info('Suppressing stranded loop sweep error during shutdown', { error: sweepErr.message });
+          } else {
+            log.error('Stranded Loop run sweep error', { error: sweepErr.message });
+          }
         }
         const armedLoops = deps.loopStore.listArmedLoopSchedules();
         for (const armed of armedLoops) {
+          if (isShuttingDown() || deps.drainController?.isDraining?.() === true) break;
           try {
             await tickArmedLoopSchedule({
               loopStore: deps.loopStore,
@@ -467,31 +709,47 @@ export function createSchedulerLoop(deps) {
               nowDate: new Date(),
               awaitExecution: false,
               isAdmitted,
+              isShuttingDown,
             });
           } catch (loopSchedErr) {
+            if (isShuttingDown()) {
+              log.info('Suppressing loop schedule tick error during shutdown', { loopId: armed.loopId, error: loopSchedErr.message });
+              break;
+            }
             log.error('Loop schedule tick error', { loopId: armed.loopId, error: loopSchedErr.message });
           }
         }
-        if (deps.loopEngine?.isRunAdmitted) {
+        if (deps.loopEngine?.isRunAdmitted && !isShuttingDown() && deps.drainController?.isDraining?.() !== true) {
           const armedIds = new Set(armedLoops.map(({ loopId }) => loopId));
           const pending = new Map();
           const busy = new Set();
-          for (const run of deps.loopStore.listRuns()) {
+          const runs = deps.loopStore.listRuns();
+          for (let i = runs.length - 1; i >= 0; i--) {
+            const run = runs[i];
             const loopId = run.pin?.loopId;
             if (!loopId || armedIds.has(loopId) || run.phase === 'terminal') continue;
             if (run.phase !== 'queued') busy.add(loopId);
             else if (!pending.has(loopId)) pending.set(loopId, run);
           }
           for (const [loopId, run] of pending) {
+            if (isShuttingDown() || deps.drainController?.isDraining?.() === true) break;
             if (busy.has(loopId) || deps.loopStore.findUnresolvedEffectForLoop(loopId) || !deps.loopEngine.isRunAdmitted(run)) continue;
             deps.loopEngine.executeRun(run.runId).catch(error => {
+              if (isShuttingDown()) {
+                log.info('Suppressing queued loop execution error during shutdown', { loopId, runId: run.runId, error: error.message });
+                return;
+              }
               log.error('Queued Loop execution error', { loopId, runId: run.runId, error: error.message });
             });
           }
         }
       }
     } catch (err) {
-      log.error('Scheduler tick error', { error: err.message });
+      if (isShuttingDown()) {
+        log.info('Suppressing scheduler tick error during shutdown', { error: err.message });
+      } else {
+        log.error('Scheduler tick error', { error: err.message });
+      }
     } finally {
       running = false;
     }
@@ -535,14 +793,57 @@ export function createSchedulerLoop(deps) {
       events.emit('schedule:fired', { projectId, scheduleId: schedule.id, actionType: 'task', taskId: task.id }).catch(() => {});
 
     } else if (action.type === 'prompt') {
-      // Send a prompt that triggers agent dispatch (goes through handleUserMessage)
-      addMessage(projectId, channel, 'Scheduler', action.content, 'message', {
-        scheduleId: schedule.id,
-        scheduledAction: true,
-      });
+      // Send a prompt that triggers agent dispatch.
+      // handleUserMessage() records the incoming message itself, so only post
+      // directly when handleUserMessage is unavailable to avoid duplicate entries.
       broadcastToChannel(projectId, channel, {
         type: 'schedule_fired', scheduleId: schedule.id, title: schedule.title,
       });
+
+      const content = typeof action.content === 'string' ? action.content : '';
+      const { queueTurn, handleUserMessage } = deps;
+      if (!content.trim()) {
+        log.warn('Prompt schedule missing content; skipping agent dispatch', {
+          projectId,
+          scheduleId: schedule.id,
+        });
+      } else if (typeof queueTurn === 'function' && typeof handleUserMessage === 'function') {
+        const turnPromise = queueTurn(projectId, channel, () =>
+          handleUserMessage(
+            content,
+            projectId,
+            channel,
+            { intent: 'autonomous', scheduleId: schedule.id, scheduledAction: true },
+            action.speaker || 'Scheduler',
+          )
+        );
+        if (turnPromise && typeof turnPromise.catch === 'function') {
+          turnPromise.catch((err) => {
+            log.error('Scheduled prompt dispatch failed', { projectId, scheduleId: schedule.id, error: err.message });
+          });
+        }
+      } else if (typeof handleUserMessage === 'function') {
+        Promise.resolve(
+          handleUserMessage(
+            content,
+            projectId,
+            channel,
+            { intent: 'autonomous', scheduleId: schedule.id, scheduledAction: true },
+            action.speaker || 'Scheduler',
+          )
+        ).catch((err) => {
+          log.error('Scheduled prompt dispatch failed', { projectId, scheduleId: schedule.id, error: err.message });
+        });
+      } else {
+        addMessage(projectId, channel, 'Scheduler', action.content, 'message', {
+          scheduleId: schedule.id,
+          scheduledAction: true,
+        });
+        log.warn('Prompt schedule missing queueTurn/handleUserMessage dispatch deps', {
+          projectId,
+          scheduleId: schedule.id,
+        });
+      }
 
       events.emit('schedule:fired', { projectId, scheduleId: schedule.id, actionType: 'prompt' }).catch(() => {});
 
@@ -578,6 +879,7 @@ export function createSchedulerLoop(deps) {
 
   function start() {
     if (intervalHandle) return;
+    stopped = false;
     intervalHandle = setInterval(tick, CHECK_INTERVAL_MS);
     log.info('Scheduler loop started', { intervalSec: CHECK_INTERVAL_MS / 1000 });
     // Run immediately on start
@@ -585,6 +887,7 @@ export function createSchedulerLoop(deps) {
   }
 
   function stop() {
+    stopped = true;
     if (intervalHandle) {
       clearInterval(intervalHandle);
       intervalHandle = null;
@@ -768,17 +1071,32 @@ export function nextLoopFires(cadence, afterDate, tz = null, count = 1) {
   if (tz && !isValidTimezone(tz)) throw new Error(`Invalid IANA timezone: "${tz}"`);
 
   const out = [];
+  if (!Number.isFinite(count) || count <= 0) return out;
   const candidate = new Date(afterDate);
+  if (Number.isNaN(candidate.getTime())) return out;
   candidate.setUTCSeconds(0, 0);
   candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
 
   // Scan up to 5 years for sparse expressions (e.g. Feb 29 leap year)
-  const limit = 5 * 366 * 1440;
-  for (let i = 0; i < limit && out.length < count; i++) {
-    if (cronMatchesStrictDst(parsed, candidate, tz)) {
-      out.push(new Date(candidate.getTime()).toISOString());
+  const maxIterations = 5 * 366 * 1440;
+  const maxTime = candidate.getTime() + maxIterations * 60_000;
+  for (let i = 0; i < maxIterations && candidate.getTime() < maxTime && out.length < count; i++) {
+    const w = wallClockParts(candidate, tz);
+    if (
+      parsed.minutes.has(w.minute)
+      && parsed.hours.has(w.hour)
+      && parsed.doms.has(w.day)
+      && parsed.months.has(w.month)
+      && parsed.dows.has(w.dow)
+    ) {
+      if (isEarlierFoldOccurrence(candidate, tz)) {
+        out.push(new Date(candidate.getTime()).toISOString());
+      }
+      candidate.setTime(candidate.getTime() + 60_000);
+      continue;
     }
-    candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
+    const step = nextCandidateStepMinutes(parsed, candidate, tz, w);
+    candidate.setTime(candidate.getTime() + step * 60_000);
   }
   return out;
 }
@@ -826,15 +1144,41 @@ export function claimLoopOccurrence({
     const parsed = parseCron(cronExpr);
     if (!parsed) throw new Error(`Invalid cron expression "${cronExpr}" on loop "${loopId}"`);
 
-    const cursorMs = floorToUtcMinute(new Date(armed.cursorUtc)).getTime();
+    const rawCursorMs = new Date(armed.cursorUtc).getTime();
     // P2 #6: Ceil sub-minute effectiveFrom to the NEXT whole UTC minute so a slot BEFORE effectiveFrom never fires!
     const rawEffMs = new Date(armed.effectiveFrom || armed.cursorUtc).getTime();
     const effectiveFromMs = Math.ceil(rawEffMs / 60_000) * 60_000;
-    if (nowFloorMs <= cursorMs || nowFloorMs < effectiveFromMs) {
+    if (nowFloorMs < effectiveFromMs) {
       return { claimed: false, reason: 'already_up_to_date', occurrences: [], cursorUtc: armed.cursorUtc };
     }
 
-    const lowerBoundMs = Math.max(cursorMs + 60_000, effectiveFromMs);
+    const cursorMs = Number.isNaN(rawCursorMs)
+      ? NaN
+      : floorToUtcMinute(new Date(rawCursorMs)).getTime();
+    // Recover cleanly when cursor_utc is invalid or strictly ahead of nowFloorMs while effectiveFrom is active.
+    const isStaleFutureCursor = Number.isNaN(cursorMs) || cursorMs > nowFloorMs;
+    if (isStaleFutureCursor) {
+      log.warn('Recovering loop schedule from stale-future/invalid cursor_utc', {
+        loopId,
+        scheduleId: armed.scheduleId,
+        cursorUtc: armed.cursorUtc,
+        nowIso,
+      });
+    }
+    const isExactEffectiveMinuteCursor = !isStaleFutureCursor && cursorMs === effectiveFromMs && rawEffMs === effectiveFromMs;
+    const includeExactEffectiveSlot = isExactEffectiveMinuteCursor && !loopStore.db.prepare(
+      'SELECT 1 FROM schedule_occurrences WHERE schedule_id = ? AND scheduled_slot_iso = ?'
+    ).get(armed.scheduleId, new Date(effectiveFromMs).toISOString());
+
+    if (!isStaleFutureCursor && nowFloorMs <= cursorMs && !(nowFloorMs === effectiveFromMs && includeExactEffectiveSlot)) {
+      return { claimed: false, reason: 'already_up_to_date', occurrences: [], cursorUtc: armed.cursorUtc };
+    }
+
+    const lowerBoundMs = isStaleFutureCursor
+      ? Math.max(effectiveFromMs, nowFloorMs)
+      : (includeExactEffectiveSlot
+          ? effectiveFromMs
+          : Math.max(cursorMs + 60_000, effectiveFromMs));
     const scanWindowStartMs = nowFloorMs - maxScanMinutes * 60_000;
     const effectiveStartMs = Math.max(lowerBoundMs, scanWindowStartMs);
 
@@ -949,7 +1293,9 @@ export function claimLoopOccurrence({
     }
 
     const activeRuns = loopStore.listActiveRuns(loopId);
-    const runningRuns = activeRuns.filter(r => r.phase === 'running' || r.phase === 'cancelling' || r.phase === 'awaiting_approval' || r.phase === 'finalizing');
+    const runningRuns = activeRuns.filter(
+      r => r.phase === 'running' || r.phase === 'cancelling' || r.phase === 'awaiting_approval' || r.phase === 'finalizing' || Boolean(r._promotionClaimed)
+    );
 
     // P1 #12: Check unresolved external effects across ALL phases (including terminal flagged runs!)
     const unresolvedEffect = loopStore.findUnresolvedEffectForLoop(loopId);
@@ -972,30 +1318,81 @@ export function claimLoopOccurrence({
         disposition = 'queued';
         reason = `Queued behind active run (${activeRuns[0].runId})`;
       } else if (overlapPolicy === 'cancel-prior') {
-        cancelTargetRunIds = activeRuns.map(r => r.runId);
+        cancelTargetRunIds = [];
+        const protectedRunIds = [];
+        let sawActiveInTx = false;
         for (const prevRun of activeRuns) {
+          // Finalizing and promotion-claimed runs are non-cancellable active runs.
+          if (prevRun.phase === 'finalizing' || prevRun._promotionClaimed) {
+            protectedRunIds.push(prevRun.runId);
+            continue;
+          }
           if (prevRun.phase === 'queued') {
+            let superseded = false;
+            let protectedInTx = false;
+            let markedCancelling = false;
             loopStore.updateRunAtomic(prevRun.runId, (r) => {
-              r.phase = 'terminal';
-              r.verdict = 'cancelled';
-              r.reasonCode = 'SUPERSEDED';
-              r.provenance.endedAt = new Date().toISOString();
+              if (r.phase === 'finalizing' || r._promotionClaimed) {
+                protectedInTx = true;
+                return r;
+              }
+              if (r.phase === 'queued') {
+                r.phase = 'terminal';
+                r.verdict = 'cancelled';
+                r.reasonCode = 'SUPERSEDED';
+                r.provenance.endedAt = new Date().toISOString();
+                superseded = true;
+                return r;
+              }
+              if (r.phase !== 'terminal') {
+                r.phase = 'cancelling';
+                markedCancelling = true;
+                sawActiveInTx = true;
+              }
               return r;
             });
-            if (prevRun.provenance?.trigger?.occurrenceKey) {
-              loopStore.db.prepare(
-                `UPDATE schedule_occurrences SET disposition = 'superseded', reason = ? WHERE occurrence_key = ?`
-              ).run(`Superseded by ${occurrenceKey}`, prevRun.provenance.trigger.occurrenceKey);
+            if (protectedInTx) {
+              protectedRunIds.push(prevRun.runId);
+            } else if (superseded) {
+              cancelTargetRunIds.push(prevRun.runId);
+              if (prevRun.provenance?.trigger?.occurrenceKey) {
+                loopStore.db.prepare(
+                  `UPDATE schedule_occurrences SET disposition = 'superseded', reason = ? WHERE occurrence_key = ?`
+                ).run(`Superseded by ${occurrenceKey}`, prevRun.provenance.trigger.occurrenceKey);
+              }
+            } else if (markedCancelling) {
+              cancelTargetRunIds.push(prevRun.runId);
             }
           } else if (prevRun.phase !== 'terminal') {
+            let protectedInTx = false;
+            let markedCancelling = false;
             loopStore.updateRunAtomic(prevRun.runId, (r) => {
+              if (r.phase === 'terminal') return r;
+              if (r.phase === 'finalizing' || r._promotionClaimed) {
+                protectedInTx = true;
+                return r;
+              }
               r.phase = 'cancelling';
+              markedCancelling = true;
               return r;
             });
+            if (protectedInTx) {
+              protectedRunIds.push(prevRun.runId);
+            } else if (markedCancelling) {
+              cancelTargetRunIds.push(prevRun.runId);
+            }
           }
         }
-        disposition = runningRuns.length > 0 ? 'queued' : 'admitted';
-        reason = runningRuns.length > 0 ? `Waiting for quiescence of ${runningRuns[0].runId}` : null;
+        const hasBlockingRun = runningRuns.length > 0 || protectedRunIds.length > 0 || sawActiveInTx;
+        disposition = hasBlockingRun ? 'queued' : 'admitted';
+        if (hasBlockingRun) {
+          const blockerId = protectedRunIds[0] || runningRuns[0]?.runId;
+          reason = protectedRunIds.length > 0
+            ? `Waiting for finalization/promotion of ${blockerId}`
+            : `Waiting for quiescence of ${blockerId}`;
+        } else {
+          reason = null;
+        }
       }
     }
 
@@ -1045,7 +1442,7 @@ export function claimLoopOccurrence({
     };
   });
 
-  return tx();
+  return typeof tx.immediate === 'function' ? tx.immediate() : tx();
 }
 
 /**
@@ -1062,7 +1459,11 @@ export async function tickArmedLoopSchedule({
   executeOptions = {},
   awaitExecution = false,
   isAdmitted = () => true,
+  isShuttingDown = () => false,
 } = {}) {
+  if (isShuttingDown?.() === true) {
+    return { claim: null, cancelledIds: [], dispatchedRunId: null, executionPromise: null };
+  }
   const claim = claimLoopOccurrence({
     loopStore,
     loopId,
@@ -1074,10 +1475,37 @@ export async function tickArmedLoopSchedule({
   // Complete cancellation quiescence for any cancelling runs (newly flagged or stranded across restart)
   const cancelling = loopStore.listCancellingRuns(loopId);
   const cancelledIds = [];
-  if (loopEngine) {
+  if (loopEngine && isShuttingDown?.() !== true) {
     for (const cRun of cancelling) {
-      await loopEngine.cancelRun(cRun.runId);
-      cancelledIds.push(cRun.runId);
+      if (isShuttingDown?.() === true) break;
+      if (cRun.phase === 'finalizing' || cRun._promotionClaimed) {
+        log.warn('Skipping cancellation for non-cancellable run during schedule tick', {
+          loopId,
+          runId: cRun.runId,
+          phase: cRun.phase,
+          promotionClaimed: Boolean(cRun._promotionClaimed),
+        });
+        continue;
+      }
+      try {
+        await loopEngine.cancelRun(cRun.runId);
+        cancelledIds.push(cRun.runId);
+      } catch (err) {
+        if (
+          err?.code === 'PROMOTION_IN_PROGRESS'
+          || err?.code === 'FINALIZATION_IN_PROGRESS'
+          || err?.code === 'RUN_CANCELLED'
+        ) {
+          log.warn('Cancellation deferred for protected run during schedule tick', {
+            loopId,
+            runId: cRun.runId,
+            code: err.code,
+            error: err.message,
+          });
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
@@ -1086,7 +1514,7 @@ export async function tickArmedLoopSchedule({
   // other armed loops or a subsequent cancel-prior tick!
   let dispatchedRunId = null;
   let executionPromise = null;
-  if (loopEngine && !loopStore.findUnresolvedEffectForLoop(loopId)) {
+  if (loopEngine && isShuttingDown?.() !== true && !loopStore.findUnresolvedEffectForLoop(loopId)) {
     const active = loopStore.listActiveRuns(loopId);
     const busy = active.filter(r => r.phase !== 'queued');
     if (busy.length === 0) {
@@ -1097,6 +1525,10 @@ export async function tickArmedLoopSchedule({
         executionPromise = Promise.resolve()
           .then(() => loopEngine.executeRun(dispatchedRunId, executeOptions))
           .catch(err => {
+            if (isShuttingDown?.() === true) {
+              log.info('Suppressing scheduled loop execution error during shutdown', { loopId, runId: dispatchedRunId, error: err.message });
+              return;
+            }
             log.error('Scheduled Loop execution error', { loopId, runId: dispatchedRunId, error: err.message });
           });
         if (awaitExecution) {
@@ -1110,7 +1542,13 @@ export async function tickArmedLoopSchedule({
 }
 
 const TRANSIENT_RECLAIM_CODES = new Set([
-  'RUN_ALREADY_EXECUTING', 'RUN_NOT_FOUND', 'PROJECT_NOT_ADMITTED', 'LOOP_ALREADY_ACTIVE',
+  'RUN_ALREADY_EXECUTING',
+  'RUN_NOT_FOUND',
+  'PROJECT_NOT_ADMITTED',
+  'LOOP_ALREADY_ACTIVE',
+  'PROMOTION_IN_PROGRESS',
+  'FINALIZATION_IN_PROGRESS',
+  'RUN_CANCELLED',
 ]);
 
 export function sweepStrandedRunningRuns({
@@ -1119,8 +1557,10 @@ export function sweepStrandedRunningRuns({
   isAdmitted = () => true,
   isProcessAlive = null,
   nowDate = new Date(),
+  isShuttingDown = () => false,
 } = {}) {
   const result = { reclaimed: [], failed: [], skipped: 0 };
+  if (isShuttingDown?.() === true) return result;
   if (typeof loopStore?.listRunningRunOwners !== 'function') return result;
 
   const nowMs = nowDate.getTime();
@@ -1131,8 +1571,13 @@ export function sweepStrandedRunningRuns({
     return loopStore.listRunningRunOwners().find(entry => entry.runId === runId)?.executionOwner ?? null;
   };
   for (const row of loopStore.listRunningRunOwners()) {
+    if (isShuttingDown?.() === true) break;
     const owner = row.executionOwner;
     if (owner && loopStore.isExecutionOwnerAlive(owner, isProcessAlive)) {
+      result.skipped++;
+      continue;
+    }
+    if (row.run?.phase === 'finalizing' || row.run?._promotionClaimed) {
       result.skipped++;
       continue;
     }
@@ -1143,9 +1588,10 @@ export function sweepStrandedRunningRuns({
     }
 
     const fail = (reasonCode, error) => {
+      if (isShuttingDown?.() === true) return;
       let terminalized = false;
       loopStore.updateRunAtomic(row.runId, (r) => {
-        if (r.phase !== 'running') return r;
+        if (r.phase !== 'running' || r._promotionClaimed) return r;
         const holder = executionOwnerOf(row.runId);
         if (holder && holder !== owner && loopStore.isExecutionOwnerAlive(holder, isProcessAlive)) return r;
         terminalized = true;
@@ -1170,6 +1616,7 @@ export function sweepStrandedRunningRuns({
     }
 
     const onReclaimError = (err) => {
+      if (isShuttingDown?.() === true) return;
       if (TRANSIENT_RECLAIM_CODES.has(err?.code)) return;
       log.error('Stranded Loop run reclaim failed', { runId: row.runId, error: err.message });
       try { fail(err?.code || 'STRANDED_RUN_RECLAIM_FAILED', err); } catch {}

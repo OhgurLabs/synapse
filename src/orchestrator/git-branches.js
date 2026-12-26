@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, writeFileSync, realpathSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'fs';
 import { join, dirname, resolve as pathResolve, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { createLogger } from '../logger.js';
@@ -39,6 +39,49 @@ export function assertNotRuntimeTree(projectDir, op) {
       `in .synapse/projects/<id>/config.json.`
     );
   }
+}
+
+/** @type {Map<string, Promise<any>>} per-repo async integration mutex */
+const repoIntegrationLocks = new Map();
+
+function realpathOrResolve(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return pathResolve(String(p || ''));
+  }
+}
+
+function normalizeRepoKey(projectDir) {
+  return realpathOrResolve(projectDir);
+}
+
+/**
+ * Run `fn` under a per-repository async mutex so concurrent subtask integrations,
+ * campaign merges, PR merges, and orphan worktree pruning never interleave git
+ * index/HEAD mutations.
+ */
+export async function withRepoIntegrationLock(projectDir, fn) {
+  const key = normalizeRepoKey(projectDir);
+  const prev = repoIntegrationLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const chain = prev.then(() => current, () => current);
+  repoIntegrationLocks.set(key, chain);
+
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoIntegrationLocks.get(key) === chain) {
+      repoIntegrationLocks.delete(key);
+    }
+  }
+}
+
+export function isRepoIntegrationBusy(projectDir) {
+  return Boolean(projectDir && repoIntegrationLocks.has(normalizeRepoKey(projectDir)));
 }
 
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
@@ -161,6 +204,12 @@ export function pendingTrackedRemovals(projectDir) {
 //
 // Escape hatch: SYNAPSE_ALLOW_DESTRUCTIVE_AUTO_COMMIT=true restores the old
 // behaviour. Guarded by git-branches-prebranch-nondestructive.test.js.
+// SQLite database/WAL/SHM runtime files must never be staged by the
+// pre-branch auto-commit, even when a repository lacks a .gitignore.
+const SQLITE_RUNTIME_PATHSPEC_EXCLUDES = Object.freeze([
+  ':!*.sqlite*',
+]);
+
 function commitAllIfStaged(projectDir, message) {
   if (process.env.SYNAPSE_ALLOW_DESTRUCTIVE_AUTO_COMMIT !== 'true') {
     const { staged, worktree } = pendingTrackedRemovals(projectDir);
@@ -182,7 +231,7 @@ function commitAllIfStaged(projectDir, message) {
       );
     }
   }
-  runGit(projectDir, ['add', '-A']);
+  runGit(projectDir, ['add', '-A', '--', '.', ...SQLITE_RUNTIME_PATHSPEC_EXCLUDES]);
   if (gitExitCode(projectDir, ['diff', '--cached', '--quiet']) !== 0) {
     runGit(projectDir, ['commit', '-m', message]);
     return true;
@@ -228,6 +277,42 @@ export function isGitRepo(projectDir) {
  * commits with a synapse-attributed author so operator's normal git identity
  * is preserved when they take over later.
  */
+/**
+ * Ensure `<gitCommonDir>/info/exclude` ignores local Synapse runtime artifacts
+ * (worktree dir and Python bytecode caches) without mutating any tracked `.gitignore`.
+ */
+export function ensureLocalInfoExcludes(projectDir, { dirName = '.synapse-worktrees', patterns = [] } = {}) {
+  try {
+    const commonDirRaw = runGit(projectDir, ['rev-parse', '--git-common-dir']);
+    const commonDir = pathResolve(projectDir, commonDirRaw);
+    const infoDir = join(commonDir, 'info');
+    mkdirSync(infoDir, { recursive: true });
+    const excludePath = join(infoDir, 'exclude');
+    const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
+    const present = new Set(existing.split('\n').map(line => line.trim()).filter(Boolean));
+    const additions = [];
+    const entry = `/${dirName}/`;
+    const entryNoSlash = `${dirName}/`;
+    if (dirName && !present.has(entry) && !present.has(entryNoSlash) && !present.has(dirName)) {
+      additions.push(entry);
+    }
+    if (!present.has('__pycache__/') && !present.has('/__pycache__/') && !present.has('__pycache__')) {
+      additions.push('__pycache__/');
+    }
+    for (const pattern of patterns) {
+      if (pattern && !present.has(pattern)) additions.push(pattern);
+    }
+    if (additions.length > 0) {
+      const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+      writeFileSync(excludePath, `${existing}${prefix}${additions.join('\n')}\n`, 'utf8');
+    }
+  } catch (err) {
+    log.debug('Could not update .git/info/exclude (non-fatal)', {
+      projectDir, error: err.message,
+    });
+  }
+}
+
 export function ensureRepoInitialized(projectDir, { branch = 'main' } = {}) {
   if (!projectDir) return false;
   if (!isSafeBranchRef(branch)) {
@@ -244,6 +329,9 @@ export function ensureRepoInitialized(projectDir, { branch = 'main' } = {}) {
       runGit(projectDir, ['config', 'user.email', 'synapse@localhost']);
       runGit(projectDir, ['config', 'user.name', 'Synapse']);
     } catch { /* not fatal — global may already cover it */ }
+    // Keep .synapse-worktrees/ and __pycache__/ out of git status without
+    // mutating any tracked .gitignore file.
+    ensureLocalInfoExcludes(projectDir);
 
     // Write a sensible .gitignore BEFORE the initial commit. Without this,
     // the later `git add -A` (e.g. "auto-commit before campaign branch")
@@ -810,7 +898,7 @@ export function promoteToOrigin(projectDir, repoConfig) {
   return { ok: true, reason: 'pushed', branch, from: remote.slice(0, 8), to: local.slice(0, 8) };
 }
 
-export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoConfig) {
+export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoConfig) {
   const cfg = resolveRepoConfig(repoConfig);
   const branchName = campaignBranchName(campaignId);
 
@@ -818,86 +906,97 @@ export function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoC
     return { success: true, skipped: true, reason: 'repoConfig.mode is "none"' };
   }
 
+  let resolvedDir;
   try {
-    projectDir = resolveGitWorkDir(projectDir, cfg, 'merge a campaign branch');
-    // Report tracked modifications before checkout so callers know which
-    // paths to clean up. Leave untracked file conflicts to Git's checkout.
-    const dirty = String(runGit(projectDir, ['status', '--porcelain', '--untracked-files=no']) || '').trim();
-    if (dirty) {
-      const lines = dirty.split('\n').filter(Boolean);
-      const shown = lines.slice(0, 10).map(l => l.trim()).join(', ');
-      log.error('Refusing campaign merge: working tree is dirty', {
-        branchName, campaignId, dirtyCount: lines.length,
-      });
-      return {
-        success: false,
-        error: `Working tree is dirty (${lines.length} path(s)) - commit, stash, or ignore them before merging: ${shown}${lines.length > 10 ? ', ...' : ''}`,
-      };
-    }
-    const current = getCurrentBranch(projectDir);
-    if (!PROTECTED_BRANCHES.has(current)) {
-      runGit(projectDir, ['checkout', cfg.branch || 'main']);
-    }
-    if (!branchExists(projectDir, branchName)) {
-      log.error('Campaign branch not found for merge', { branchName });
-      return { success: false, error: 'Branch not found' };
-    }
-    let currentSourceSha = null;
-    try {
-      currentSourceSha = String(runGit(projectDir, ['rev-parse', branchName]) || '').trim() || null;
-    } catch { currentSourceSha = null; }
-    const mergeMsg = `Merge campaign: ${campaignTitle}\n\nCampaign-ID: ${campaignId}\nBranch: ${branchName}\nMerged-by: synapse`;
-    runGit(projectDir, ['merge', '--no-ff', branchName, '-m', mergeMsg]);
-    let mergeCommit = null;
-    try {
-      mergeCommit = String(runGit(projectDir, ['rev-parse', 'HEAD']) || '').trim() || null;
-    } catch { mergeCommit = null; }
-    log.info('Merged campaign branch', { branchName, campaignId, mergeCommit });
-
-    // GitHub push (gated). The flag is OFF by default for beta — the schema
-    // and configuration are present, but the actual push is held back until
-    // an explicit operator opt-in. When the flag flips, this branch + the
-    // merge commit get pushed to repoConfig.remote via the gh CLI.
-    if (cfg.mode === 'github' && process.env.SYNAPSE_ENABLE_GITHUB_PUSH === 'true' && cfg.remote) {
-      try {
-        runGit(projectDir, ['push', 'origin', cfg.branch || 'main']);
-        runGit(projectDir, ['push', 'origin', branchName]);
-        log.info('Pushed campaign branch + merge to GitHub', { branchName, remote: cfg.remote });
-      } catch (pushErr) {
-        log.error('GitHub push failed (merge already committed locally)', {
-          branchName, remote: cfg.remote, error: pushErr.message,
-        });
-        return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushErr.message };
-      }
-    }
-    if (cfg.mode === 'git') {
-      const pushResult = pushGitRemote(projectDir, repoConfig, {
-        refs: [cfg.branch || 'main', branchName],
-        tags: true,
-      });
-      if (pushResult.skipped) {
-        log.info('Git push skipped', { branchName, reason: pushResult.reason });
-        return {
-          success: true,
-          mergeCommit,
-          currentSourceSha,
-          pushSkipped: true,
-          pushSkipReason: pushResult.reason,
-          push: pushResult,
-        };
-      }
-      if (!pushResult.pushed) {
-        log.error('Git push failed (merge already committed locally)', {
-          branchName, error: pushResult.error,
-        });
-        return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushResult.error };
-      }
-    }
-    return { success: true, mergeCommit, currentSourceSha };
+    resolvedDir = resolveGitWorkDir(projectDir, cfg, 'merge a campaign branch');
   } catch (err) {
     log.error('Failed to merge campaign branch', { branchName, error: err.message });
     return { success: false, error: err.message };
   }
+
+  return withRepoIntegrationLock(resolvedDir, () => {
+    try {
+      // Report tracked modifications before checkout so callers know which
+      // paths to clean up. Leave untracked file conflicts to Git's checkout.
+      const dirty = String(runGit(resolvedDir, ['status', '--porcelain', '--untracked-files=no']) || '').trim();
+      if (dirty) {
+        const lines = dirty.split('\n').filter(Boolean);
+        const shown = lines.slice(0, 10).map(l => l.trim()).join(', ');
+        log.error('Refusing campaign merge: working tree is dirty', {
+          branchName, campaignId, dirtyCount: lines.length,
+        });
+        return {
+          success: false,
+          error: `Working tree is dirty (${lines.length} path(s)) - commit, stash, or ignore them before merging: ${shown}${lines.length > 10 ? ', ...' : ''}`,
+        };
+      }
+      const targetBranch = cfg.branch || 'main';
+      const current = getCurrentBranch(resolvedDir);
+      if (current !== targetBranch) {
+        runGit(resolvedDir, ['checkout', targetBranch]);
+      }
+      if (!branchExists(resolvedDir, branchName)) {
+        log.error('Campaign branch not found for merge', { branchName });
+        return { success: false, error: 'Branch not found' };
+      }
+      let currentSourceSha = null;
+      try {
+        currentSourceSha = String(runGit(resolvedDir, ['rev-parse', branchName]) || '').trim() || null;
+      } catch { currentSourceSha = null; }
+      const mergeMsg = `Merge campaign: ${campaignTitle}\n\nCampaign-ID: ${campaignId}\nBranch: ${branchName}\nMerged-by: synapse`;
+      runGit(resolvedDir, ['merge', '--no-ff', branchName, '-m', mergeMsg]);
+      let mergeCommit = null;
+      try {
+        mergeCommit = String(runGit(resolvedDir, ['rev-parse', 'HEAD']) || '').trim() || null;
+      } catch { mergeCommit = null; }
+      log.info('Merged campaign branch', { branchName, campaignId, mergeCommit });
+
+      // GitHub push (gated). The flag is OFF by default for beta — the schema
+      // and configuration are present, but the actual push is held back until
+      // an explicit operator opt-in. When the flag flips, this branch + the
+      // merge commit get pushed to repoConfig.remote via the gh CLI.
+      if (cfg.mode === 'github' && process.env.SYNAPSE_ENABLE_GITHUB_PUSH === 'true' && cfg.remote) {
+        try {
+          runGit(resolvedDir, ['push', 'origin', targetBranch]);
+          runGit(resolvedDir, ['push', 'origin', branchName]);
+          log.info('Pushed campaign branch + merge to GitHub', { branchName, remote: cfg.remote });
+        } catch (pushErr) {
+          log.error('GitHub push failed (merge already committed locally)', {
+            branchName, remote: cfg.remote, error: pushErr.message,
+          });
+          return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushErr.message };
+        }
+      }
+      if (cfg.mode === 'git') {
+        const pushResult = pushGitRemote(resolvedDir, repoConfig, {
+          refs: [targetBranch, branchName],
+          tags: true,
+        });
+        if (pushResult.skipped) {
+          log.info('Git push skipped', { branchName, reason: pushResult.reason });
+          return {
+            success: true,
+            mergeCommit,
+            currentSourceSha,
+            pushSkipped: true,
+            pushSkipReason: pushResult.reason,
+            push: pushResult,
+          };
+        }
+        if (!pushResult.pushed) {
+          log.error('Git push failed (merge already committed locally)', {
+            branchName, error: pushResult.error,
+          });
+          return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushResult.error };
+        }
+      }
+      return { success: true, mergeCommit, currentSourceSha };
+    } catch (err) {
+      try { runGit(resolvedDir, ['merge', '--abort']); } catch {}
+      log.error('Failed to merge campaign branch', { branchName, error: err.message });
+      return { success: false, error: err.message };
+    }
+  });
 }
 
 export function rollbackLastMerge(projectDir) {

@@ -214,8 +214,11 @@ export function projectWork(node, ctx) {
     out.push(groupSpec(`exceptions:${p}`, 'Open work in finished campaigns', node.exceptions.length, () => node.exceptions.map(t => taskSpec(t, ctx)), { open: false }));
   }
   if (load.status !== 'empty') {
+    // A list that failed or is stale may still contain the campaign: do not call it unavailable.
+    const pending = load.status === 'stale' || load.status === 'failed' || load.status === 'rate_limited';
+    const title = pending ? 'Campaigns not loaded' : 'Campaign unavailable';
     for (const orphan of node.unresolved) {
-      out.push(groupSpec(`unresolved:${p}/${enc(orphan.campaignId)}`, 'Campaign unavailable', orphan.tasks.length, () => orphan.tasks.map(t => taskSpec(t, ctx))));
+      out.push(groupSpec(`unresolved:${p}/${enc(orphan.campaignId)}`, title, orphan.tasks.length, () => orphan.tasks.map(t => taskSpec(t, ctx))));
     }
   }
   if (node.standalone.length) out.push(groupSpec(`standalone:${p}`, 'Standalone', node.standalone.length, () => node.standalone.map(t => taskSpec(t, ctx))));

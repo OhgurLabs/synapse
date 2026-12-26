@@ -116,6 +116,7 @@ export function createDrainController(deps = {}) {
       activeLoopRuns: counts.activeLoopRuns,
       degraded: counts.degraded,
       readyToRestart: counts.readyToRestart,
+      startedAt: drainStartedAt,
     };
   }
 

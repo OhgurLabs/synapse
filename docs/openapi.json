@@ -90,6 +90,10 @@
       "description": "Operator steering controls including in-flight project directives, SSE event streams, guard action replay, and real-time dispatch intervention"
     },
     {
+      "name": "Pools",
+      "description": "Shared provider pool concurrency visibility, live limit updates, and eviction cooldown controls (A07, A12, U11)."
+    },
+    {
       "name": "Preferences",
       "description": "User and system preference configuration"
     },
@@ -104,6 +108,10 @@
     {
       "name": "Schedules",
       "description": "Scheduled task management and execution"
+    },
+    {
+      "name": "Self-Heal",
+      "description": "Bounded self-heal configuration, findings, remediation actions, and RBAC-gated operator controls (D06, A05, A07, A08, A10, A12, A13, U11)."
     },
     {
       "name": "Snapshots",
@@ -1633,6 +1641,7 @@
     "/api/projects/{projectId}": {
       "patch": {
         "summary": "Update project",
+        "description": "PATCH /api/projects/{id}. escalationPolicy is a partial object or null (null inherits the global EscalationPolicy). Validated with partial:true and allowNull:true before any write. verifiedOperations sets the explicitly allowlisted read-only operation IDs for this project (D06; defaults to [], null clears to [], max 64 unique entries matching ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$). Success returns 200 { project } (or updated field map when escalationPolicy is omitted) and broadcasts project_updated with the stored override (null when inherited). Unknown project is 404. A principal who holds neither the project_patch chain nor settings_escalation is denied before the body is read. settings_escalation is resolved before validation for callers who reach that check.",
         "operationId": "updateProject",
         "tags": [
           "Projects"
@@ -1651,6 +1660,30 @@
                 "properties": {
                   "allocation": {
                     "type": "number"
+                  },
+                  "verifiedOperations": {
+                    "description": "Explicitly allowlisted read-only operation IDs for this project (D06). Defaults to [] (fail closed). null clears to []. Rejects non-arrays, invalid IDs, duplicates, and lists over 64 entries with 400 INVALID_VERIFIED_OPERATIONS.",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "maxItems": 64,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+                    }
+                  },
+                  "escalationPolicy": {
+                    "description": "Partial override, a full EscalationPolicy, or null to inherit the global policy.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/EscalationPolicyPatch"
+                      },
+                      {
+                        "$ref": "#/components/schemas/EscalationPolicy"
+                      }
+                    ]
                   }
                 }
               }
@@ -1659,17 +1692,215 @@
         },
         "responses": {
           "200": {
-            "description": "Project updated",
+            "description": "200 { project } for escalationPolicy writes, or an object containing the updated project fields (such as allocation or verifiedOperations). Also broadcasts project_updated.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Project"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProjectEscalationUpdate"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  ]
                 }
               }
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest400"
+            "description": "400 { error: \"invalid_policy\", errors } when escalationPolicy fails validation, 400 { error, code: \"INVALID_VERIFIED_OPERATIONS\" } when verifiedOperations fails validation, or generic error for other invalid fields. No write.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/InvalidEscalationPolicy"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "403 Forbidden: operator role required, before the body is read, when a known role holds neither the project_patch chain nor settings_escalation. 403 { error: \"forbidden\", required: \"settings_escalation\" } when the role is missing, unknown, or the role config cannot be read, and when a caller who reached the handler sends escalationPolicy without settings_escalation. Fail-closed before validation and audit-logged. Other fields return Forbidden: operator role required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/EscalationSettingsForbidden"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project. code is NOT_FOUND. No write.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnknownProject"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/mode": {
+      "patch": {
+        "summary": "Update project operating mode",
+        "description": "Sets the project operating mode (continuous, static, or oneshot). Requires operator role with settings_project_mode permission (A07, U11) and wakes the strategist loop after persisting.",
+        "operationId": "updateProjectMode",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectModePatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Project mode updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectModeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid mode or malformed JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/preview-token": {
+      "get": {
+        "summary": "Mint a short-lived project-scoped preview token",
+        "description": "Returns a short-lived HMAC token scoped to projectId for the separate-origin workspace preview server without exposing the master credential (A07, A08, U12). Responses include Cache-Control: private, no-store and Referrer-Policy: no-referrer.",
+        "operationId": "getProjectPreviewToken",
+        "tags": [
+          "Projects"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Preview token metadata (token is null when auth is disabled)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: requested project does not match the authorized project scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found or sealed chat surface has no workspace preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Preview token signing unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -3331,6 +3562,103 @@
                       "type": "boolean"
                     }
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}/tasks/{taskId}/subtasks/{subtaskId}/retry": {
+      "post": {
+        "summary": "Retry a failed or blocked subtask",
+        "description": "Operator-initiated subtask retry that resets the target subtask (and optionally downstream dependents when cascadeDependents is true) and transitions the parent task cleanly back to executing/reviewing. Requires operator role (task_update) and writable project scope (A07, D06). Writes an audit record and broadcasts task_updated.",
+        "operationId": "retryTaskSubtask",
+        "tags": [
+          "Tasks"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectIdParam"
+          },
+          {
+            "$ref": "#/components/parameters/TaskIdParam"
+          },
+          {
+            "name": "subtaskId",
+            "in": "path",
+            "required": true,
+            "description": "Subtask identifier to retry",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtaskRetryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Subtask requeued for retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtaskRetryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON body or invalid retry request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: operator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task or subtask not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is not workable or writable, task/subtask status conflict, downstream subtask executing, or version conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -10624,6 +10952,81 @@
         }
       }
     },
+    "/api/projects/{projectId}/preview": {
+      "get": {
+        "summary": "Read the project workspace preview index",
+        "description": "Authenticated read-only index for the project workspace. Resolves preview.entryFile when set, otherwise index.html, and redirects to that same-origin /api/projects/{projectId}/preview/<file> path. When neither file exists, returns an HTML status page and a docs/visual-review screenshot gallery. No credentials are placed in URLs. file:, javascript:, and data: are not used. A sealed chat has no workspace preview. GET and HEAD only; any other method is 405 METHOD_NOT_ALLOWED and writes nothing.",
+        "operationId": "getProjectWorkspacePreview",
+        "tags": ["Projects"],
+        "security": [{ "BearerAuth": [] }, { "CookieAuth": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "HTML status page when no entry file is available. No filesystem path is included." },
+          "302": { "description": "Redirect to the canonical preview file path. Location is a same-origin path with no credentials." },
+          "400": { "description": "Invalid project id or rejected preview path.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Authentication required. Same gate as other project reads." },
+          "403": { "description": "Credential is not allowed to read this project, or the path is confined/denied.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Unknown project, sealed chat, or missing entry file.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Method not allowed. code is METHOD_NOT_ALLOWED. Nothing is written.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      },
+      "head": {
+        "summary": "Headers for the project workspace preview index",
+        "operationId": "headProjectWorkspacePreview",
+        "tags": ["Projects"],
+        "security": [{ "BearerAuth": [] }, { "CookieAuth": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Same headers as GET, with an empty body." },
+          "302": { "description": "Same redirect as GET, with an empty body." },
+          "401": { "description": "Authentication required." },
+          "403": { "description": "Project scope or path denied." },
+          "404": { "description": "Unknown project, sealed chat, or missing entry file." }
+        }
+      }
+    },
+    "/api/projects/{projectId}/preview/{assetPath}": {
+      "get": {
+        "summary": "Read a project workspace preview file",
+        "description": "Authenticated read-only file under the project workspace. Nested preview/* segments are served by the same handler. Strict realpath containment: .., absolute paths, file:/javascript:/data:, symlink escapes, .git, .synapse, .env, and *.sqlite are rejected. Never writes. URLs carry no credentials and never use a local-file scheme. A sealed chat has no workspace preview.",
+        "operationId": "getProjectWorkspacePreviewAsset",
+        "tags": ["Projects"],
+        "security": [{ "BearerAuth": [] }, { "CookieAuth": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "assetPath", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Relative file path under the project workspace. Additional nested segments are accepted by the same read-only handler." }
+        ],
+        "responses": {
+          "200": { "description": "File bytes. Content-Type matches the extension. Framed only by the same origin." },
+          "400": { "description": "Rejected path (.., absolute, or file:/javascript:/data:). code is PREVIEW_PATH_REJECTED.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Authentication required. Same gate as other project reads." },
+          "403": { "description": "Project scope denied, symlink escape, or a denied name (.git, .synapse, .env, *.sqlite). code is FORBIDDEN or PREVIEW_FORBIDDEN.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "Missing file, unknown project, or sealed chat with no workspace preview.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Method not allowed. code is METHOD_NOT_ALLOWED. Nothing is written.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      },
+      "head": {
+        "summary": "Headers for a project workspace preview file",
+        "operationId": "headProjectWorkspacePreviewAsset",
+        "tags": ["Projects"],
+        "security": [{ "BearerAuth": [] }, { "CookieAuth": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "assetPath", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Same headers as GET, with an empty body." },
+          "400": { "description": "Rejected path." },
+          "401": { "description": "Authentication required." },
+          "403": { "description": "Project scope or path denied." },
+          "404": { "description": "Missing file, unknown project, or sealed chat." }
+        }
+      }
+    },
     "/api/projects/{projectId}/lifecycle": {
       "get": {
         "summary": "Read project lifecycle and operation status",
@@ -13524,8 +13927,8 @@
     },
     "/api/escalation-policy": {
       "get": {
-        "summary": "Read the global escalation policy and active escalations",
-        "description": "Returns the resolved global L1 \u2192 L2 \u2192 L3 policy and the active consult and escalation records.",
+        "summary": "Read the global escalation policy",
+        "description": "Returns 200 { policy }. policy is EscalationPolicy and includes every required key. An unset RFC section 3.1 growth key is returned as its default (subtaskGrowthMultiplier 2.0, absoluteSubtaskCeiling 12, maxReviewAndMissingVerdictCycles 2, maxReplanCount 2, hardStopOnNoEligibleTier true), not omitted. An unscoped caller also receives active, the cross-project list of active consult and escalation records, so the existing Settings queue can resolve a human escalation. A project-scoped credential omits active. Project lists remain GET /api/projects/{projectId}/escalations. Per-project overrides are nullable EscalationPolicyPatch on PATCH /api/projects/{projectId}.",
         "operationId": "getEscalationPolicy",
         "tags": [
           "Escalation"
@@ -13540,26 +13943,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Global policy plus active records",
+            "description": "200 { policy }. An unscoped caller also receives active. A project-scoped credential omits active.",
             "content": {
               "application/json": {
                 "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/EscalationPolicy"
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "active": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/EscalationRecord"
-                          }
-                        }
-                      }
-                    }
-                  ]
+                  "$ref": "#/components/schemas/EscalationPolicyEnvelope"
                 }
               }
             }
@@ -13577,8 +13965,8 @@
         }
       },
       "put": {
-        "summary": "Update the global escalation policy",
-        "description": "Operator write. Partial body merges onto the stored policy, then the full result is schema-validated. Unknown keys and out-of-range values are rejected.",
+        "summary": "Replace the global escalation policy",
+        "description": "Body is { policy } (EscalationPolicy). Validated with partial:false and allowNull:false before any write. The five RFC section 3.1 growth keys are required, the same as the consult keys. Unknown keys, missing keys, and out-of-range values return 400 { error: \"invalid_policy\", errors } and do not write. A missing or unknown role, missing settings_escalation, or a role-config load failure returns 403 { error: \"forbidden\", required: \"settings_escalation\" } before validation and is audit-logged. Partial project overrides use nullable EscalationPolicyPatch.",
         "operationId": "putEscalationPolicy",
         "tags": [
           "Escalation"
@@ -13596,28 +13984,28 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/EscalationPolicyPatch"
+                "$ref": "#/components/schemas/EscalationPolicyEnvelope"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Saved policy",
+            "description": "200 { policy }",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EscalationPolicy"
+                  "$ref": "#/components/schemas/EscalationPolicyEnvelope"
                 }
               }
             }
           },
           "400": {
-            "description": "Invalid policy",
+            "description": "400 { error: \"invalid_policy\", errors }. No write.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SprintError"
+                  "$ref": "#/components/schemas/InvalidEscalationPolicy"
                 }
               }
             }
@@ -13633,11 +14021,11 @@
             }
           },
           "403": {
-            "description": "Operator role required",
+            "description": "403 { error: \"forbidden\", required: \"settings_escalation\" }. Fail-closed before validation and audit-logged.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SprintError"
+                  "$ref": "#/components/schemas/EscalationSettingsForbidden"
                 }
               }
             }
@@ -14405,6 +14793,1090 @@
           }
         }
       }
+    },
+    "/api/pools": {
+      "get": {
+        "summary": "Get shared provider pool concurrency snapshot",
+        "description": "Returns the live SharedPoolArbiter snapshot including defaultLimit, per-pool poolLimits, active slot usage, eviction cooldowns, and drainingToLimit flags (U11, A12).",
+        "operationId": "getPoolsSnapshot",
+        "tags": [
+          "Pools"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Shared pool snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolsSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "503": {
+            "description": "Shared pool arbiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pools/config": {
+      "patch": {
+        "summary": "Update shared provider pool concurrency limits",
+        "description": "Updates live default and/or per-pool concurrency limits without aborting in-flight attempts (pools above the new limit report drainingToLimit: true). Persists settings override when state directory is configured. Requires unscoped administrator credential (control_plane_mutation) (A07, A12, U11). Rejects prototype pollution keys.",
+        "operationId": "updatePoolsConfig",
+        "tags": [
+          "Pools"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PoolsConfigPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated pool limits snapshot with persistence status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolsConfigResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON, forbidden key, missing fields, or invalid pool key/limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: unscoped administrator credential required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Shared pool arbiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pools/{id}/clear-eviction": {
+      "post": {
+        "summary": "Clear an active eviction cooldown for a shared pool",
+        "description": "Manually clears the active eviction cooldown for the specified pool key and writes an operator audit record. Requires unscoped administrator credential (control_plane_mutation) (A07, U11).",
+        "operationId": "clearPoolEviction",
+        "tags": [
+          "Pools"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "URL-encoded pool key",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PoolClearEvictionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Eviction cooldown clear result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolClearEvictionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or forbidden pool key or malformed JSON body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: unscoped administrator credential required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Shared pool arbiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/config": {
+      "get": {
+        "summary": "Get persisted self-heal configuration and live pause state",
+        "description": "Authenticated read returning the persisted self-heal configuration, numeric limits matching SELF_HEAL_CONFIG_LIMITS, live pauseAllActive/paused state, and project-scoped canary pausedTargets redacted per A08. Responses include Cache-Control: no-store and Vary: Authorization.",
+        "operationId": "getSelfHealConfig",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current self-heal configuration, bounds, live pause-all state, and redacted paused targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealConfigResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Update persisted self-heal configuration overrides",
+        "description": "Requires an authenticated unscoped operator or administrator (RBAC action settings_self_heal; viewers and scoped credentials receive 403 per A07). Strictly validates keys, types, integer constraints, and bounds matching SELF_HEAL_CONFIG_LIMITS; unknown keys and reserved prototype keys (__proto__, constructor, prototype) return 400. Caller-supplied actor/role/userId/operatorId/provider/repairProvider/reviewProvider/reviewerProvider fields are ignored server-side in favor of credential-derived identity (A05). Persists overrides via settings-overrides-store.js so changes survive restarts (U11). All responses and errors are redacted per A08.",
+        "operationId": "updateSelfHealConfig",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealConfigPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated and persisted self-heal configuration with live pause state and redacted paused targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealConfigResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON, non-object payload, empty patch, unknown key, reserved prototype key, wrong type, non-integer maxHealsPerDay/maxRetries, or out-of-range numeric value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: viewer, insufficient role, or scoped credential denied (A07)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error while persisting self-heal configuration (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Settings state directory is unavailable (SETTINGS_DIR_UNAVAILABLE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/findings": {
+      "get": {
+        "summary": "List self-heal findings with remediation state and daily budget status",
+        "description": "Authenticated read scoped to authorized projects. When projectId is supplied, verifies principalAllowsProject (403 on cross-project access). When omitted, aggregates only authorized projects and applies pagination after deterministic sorting. All returned records are redacted per A08.",
+        "operationId": "listSelfHealFindings",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "description": "Optional project ID to filter findings and return single-project budget status. Cross-project access is denied with 403.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter by finding lifecycle status",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open",
+                "verified",
+                "unverified",
+                "repro_timeout",
+                "repro_unsafe",
+                "awaiting_independent_triage",
+                "triaged",
+                "resolved"
+              ]
+            }
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "required": false,
+            "description": "Filter by finding severity",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "P0",
+                "P1",
+                "P2"
+              ]
+            }
+          },
+          {
+            "name": "remediationState",
+            "in": "query",
+            "required": false,
+            "description": "Filter by remediation state",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "healing",
+                "dismissed",
+                "needs_operator_attention",
+                "awaiting_operator_approval",
+                "resolved",
+                "halted"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of findings to return (non-negative integer)",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Number of findings to skip (non-negative integer)",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "includeBudget",
+            "in": "query",
+            "required": false,
+            "description": "Set to false to omit daily budget status from the response",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project-scoped findings enriched with remediation state and optional daily budget status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealFindingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid projectId, limit, offset, status, severity, or remediationState filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: cross-project access denied (A07)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error reading self-heal findings (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/run-now": {
+      "post": {
+        "summary": "Trigger a bounded self-heal dispatch cycle for a project",
+        "description": "Requires operator role (control_plane_mutation) and project scope authorization (A07). Derives actor identity strictly from credentials, ignoring spoofed actor/role/provider fields (A05). Rejects Tier-2 self-promotion, approval, verdict, or review-bypass override flags (e.g. autoPromote, tier1AutoMergeEnabled, blastRadiusTier, verdict, approved, selfApprove, bypassReview, skipReview, forceApprove) with 403 SELF_CERTIFICATION_REJECTED (D06/A13). Fails closed with 409 when Pause all is active, target auto-merge is paused after a canary rollback conflict (TARGET_AUTO_MERGE_PAUSED), or selfHealEnabled is false, and with 429 when maxHealsPerDay is exhausted. Secrets are redacted from all responses and errors (A08).",
+        "operationId": "runSelfHealNow",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealRunNowRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Self-heal cycle completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealRunNowResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON/body, reserved key, missing/invalid projectId, invalid campaign/milestone linkage, or invalid maxDispatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: viewer/insufficient role (A07), cross-project access denied, or Tier-2 self-promotion/override flag rejected (SELF_CERTIFICATION_REJECTED, D06/A13)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project state database, campaign, or milestone not found (SELF_HEAL_DB_NOT_FOUND, CAMPAIGN_NOT_FOUND, MILESTONE_NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is read-only, draining, or retired (PROJECT_READ_ONLY), Pause all kill switch is active (PAUSE_ALL_ACTIVE), target auto-merge is paused pending operator review (TARGET_AUTO_MERGE_PAUSED), or self-heal is disabled (SELF_HEAL_DISABLED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily self-heal budget exhausted (DAILY_BUDGET_EXHAUSTED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error executing self-heal cycle (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/findings/{id}/dismiss": {
+      "post": {
+        "summary": "Dismiss a self-heal finding with optional cooldown",
+        "description": "Requires operator role (control_plane_mutation) and project scope authorization (A07). Derives actor identity strictly from credentials (A05). Rejects reserved prototype keys (400) and Tier-2/review override flags with 403 SELF_CERTIFICATION_REJECTED (D06/A13). Scrubs secrets from the dismiss reason, incident record, and response payload (A08).",
+        "operationId": "dismissSelfHealFinding",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Finding identifier (findingId)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "description": "Project ID owning the finding. Required in either query or request body; if provided in both, they must match.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealDismissRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Finding dismissed and redacted incident recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealDismissResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid finding ID encoding, invalid JSON/body, reserved key, missing/mismatched/invalid projectId, or invalid cooldownHours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: viewer/insufficient role (A07), cross-project access denied, or override flag rejected (SELF_CERTIFICATION_REJECTED, D06/A13)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Finding or initialized project state database not found (FINDING_NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is read-only, draining, or retired (PROJECT_READ_ONLY), or conflict with current remediation state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error dismissing self-heal finding (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/findings/{id}/approve": {
+      "post": {
+        "summary": "Approve and close a self-heal finding awaiting operator approval",
+        "description": "Operator Approve & Close gate for self-heal findings in state awaiting_operator_approval. Requires non-agent operator/admin role (control_plane_mutation) and project scope authorization (A07, A13, D06). Verifies approvedSha/pinnedSha/reviewedSha against the server-resolved 40-hex git HEAD commit SHA (never trusts caller-supplied headSha; A10). Rejects reserved prototype keys (400) and override/self-certification flags with 403 SELF_CERTIFICATION_REJECTED. Preserves linked daemon tasks (A18) and redacts secrets from responses, audit records, and errors (A08). Responses include Cache-Control: no-store and Vary: Authorization.",
+        "operationId": "approveSelfHealFinding",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Finding identifier (findingId)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "description": "Project ID owning the finding. Required in either query or request body; if provided in both, they must match.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealApproveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Finding approved and closed with SHA-pinned approval record, merge check status, and linked task reconciliation outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealApproveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid finding ID encoding, invalid JSON/body, reserved key, missing/mismatched/invalid projectId, or missing/invalid 40-hex approvedSha",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: agent credentials rejected (OPERATOR_ROLE_REQUIRED), insufficient role (A07), cross-project access denied, explicitApproval false (OPERATOR_APPROVAL_REQUIRED), or override flag rejected (SELF_CERTIFICATION_REJECTED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Finding, remediation, or initialized project state database not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is read-only/draining/retired, finding is not in awaiting_operator_approval state (NOT_AWAITING_OPERATOR_APPROVAL), server HEAD SHA cannot be resolved (MISSING_HEAD_SHA), approval SHA drift (OPERATOR_APPROVAL_SHA_DRIFT), or expired pin (OPERATOR_APPROVAL_EXPIRED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error approving self-heal finding (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/findings/{id}/heal": {
+      "post": {
+        "summary": "Dispatch a campaign-linked self-heal repair task for a finding",
+        "description": "Requires operator role (control_plane_mutation) and project scope authorization (A07). Derives actor identity strictly from credentials, ignoring spoofed actor/role/provider fields (A05). Rejects Tier-2 self-promotion, blast-radius override, approval, verdict, or review-bypass flags with 403 SELF_CERTIFICATION_REJECTED (D06/A13). Fails closed when Pause all is active (PAUSE_ALL_ACTIVE), target auto-merge is paused (TARGET_AUTO_MERGE_PAUSED), selfHealEnabled is false (SELF_HEAL_DISABLED), cooldown is active (COOLDOWN_ACTIVE), or daily budget is exhausted (DAILY_BUDGET_EXHAUSTED). Dispatches a campaignId/milestoneId-linked repro-first repair task in an isolated git worktree when available, with cross-provider review gating. All responses and errors are redacted per A08.",
+        "operationId": "healSelfHealFinding",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Finding identifier (findingId)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "description": "Project ID owning the finding. Required in either query or request body; if provided in both, they must match.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealHealRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Repair task dispatched with remediation, blast-radius classification, budget entry, and redacted incident",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealHealResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid finding ID encoding, invalid JSON/body, reserved key, missing/mismatched/invalid projectId, or missing/invalid campaignId/milestoneId linkage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: viewer/insufficient role (A07), cross-project access denied, Tier-2 self-promotion/override flag rejected (SELF_CERTIFICATION_REJECTED), or Tier-2 operator approval required (D06/A13)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Finding, campaign, milestone, or initialized project state database not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is read-only, draining, or retired (PROJECT_READ_ONLY), Pause all active, target auto-merge paused, self-heal disabled, cooldown active, already healing/resolved/dismissed, awaiting operator approval, or campaign not active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Daily self-heal budget exhausted (DAILY_BUDGET_EXHAUSTED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error dispatching self-heal repair task (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/self-heal/targets/{target}/resume": {
+      "post": {
+        "summary": "Clear a fail-closed auto-merge pause for a target branch",
+        "description": "Requires operator role (control_plane_mutation) and project scope authorization (A07). Rejects agent callers (D06/A13). Derives clearedBy strictly from credentials, ignoring spoofed actor/role/clearedBy fields (A05). Rejects self-certification, override, and reEnableSelfHeal flags with 403 SELF_CERTIFICATION_REJECTED (D06/A13). Does not silently re-enable selfHealEnabled. Clears the fail-closed target auto-merge pause, appends an operator audit entry and redacted self_heal_incidents row when project DB is available, and returns refreshed pausedTargets (redacted per A08).",
+        "operationId": "resumeSelfHealTargetAutoMerge",
+        "tags": [
+          "Self-Heal"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "CookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "description": "URL-encoded git branch ref to resume (e.g., main or release%2Fv1).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "required": false,
+            "description": "Project ID owning the paused target branch. Required in either query or request body; if provided in both, they must match.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelfHealTargetResumeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Target auto-merge pause cleared with refreshed pausedTargets list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealTargetResumeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid/unsafe target branch encoding or ref, invalid JSON/body, reserved key, or missing/mismatched/invalid projectId",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden: viewer/insufficient/agent role (A07/A13), cross-project access denied, or override/reEnableSelfHeal flag rejected (SELF_CERTIFICATION_REJECTED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: project is read-only, draining, or retired (PROJECT_READ_ONLY)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error resuming target auto-merge (redacted per A08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfHealError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -14716,6 +16188,17 @@
           "model": {
             "type": "string"
           },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Harness identifier executing the agent, or null when unset."
+          },
+          "isLocal": {
+            "type": "boolean",
+            "description": "Whether the agent resolves to local inference via isLocalInference()."
+          },
           "role": {
             "type": "string"
           },
@@ -14916,6 +16399,7 @@
         }
       },
       "EscalationPolicy": {
+        "description": "Full escalation policy for GET/PUT { policy }. partial:false, allowNull:false. Every consult key and every RFC section 3.1 growth key is required. GET fills an unset growth key with the default on that property so the response always satisfies required. PUT rejects a body that omits any required key and does not write. Cross-field on the merged policy: absoluteSubtaskCeiling >= ceil(subtaskGrowthMultiplier); hardStopOnNoEligibleTier false requires escalateToHumanOnL3Block true.",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -14926,7 +16410,12 @@
           "preferCrossProvider",
           "escalateToHumanOnL3Block",
           "consultTimeoutSec",
-          "defaultTierByRole"
+          "defaultTierByRole",
+          "subtaskGrowthMultiplier",
+          "absoluteSubtaskCeiling",
+          "maxReviewAndMissingVerdictCycles",
+          "maxReplanCount",
+          "hardStopOnNoEligibleTier"
         ],
         "properties": {
           "enabled": {
@@ -14968,53 +16457,263 @@
                 "L3"
               ]
             }
+          },
+          "subtaskGrowthMultiplier": {
+            "type": "number",
+            "minimum": 1.0,
+            "maximum": 4.0,
+            "default": 2.0,
+            "description": "S1 growth trigger. Inclusive range 1.0-4.0. Default 2.0."
+          },
+          "absoluteSubtaskCeiling": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 12,
+            "description": "S2 absolute subtask ceiling. Inclusive range 1-200. Default 12."
+          },
+          "maxReviewAndMissingVerdictCycles": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 2,
+            "description": "S3 review plus missing-verdict cycles. Inclusive range 0-10. Default 2."
+          },
+          "maxReplanCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 2,
+            "description": "S4 re-plan count. Inclusive range 0-10. Default 2."
+          },
+          "hardStopOnNoEligibleTier": {
+            "type": "boolean",
+            "default": true,
+            "description": "P0 hard stop when no eligible tier remains. Boolean, never coerced. Default true."
           }
         }
       },
       "EscalationPolicyPatch": {
-        "type": "object",
+        "description": "Nullable partial project override (partial:true, allowNull:true). Null inherits the global policy. A null field clears that override. Unknown keys are rejected. additionalProperties is false. Cross-field checks run on the merged project-over-global policy: absoluteSubtaskCeiling must be >= ceil(subtaskGrowthMultiplier), and hardStopOnNoEligibleTier false requires escalateToHumanOnL3Block true.",
+        "type": [
+          "object",
+          "null"
+        ],
         "additionalProperties": false,
-        "description": "Partial update. Unknown keys are rejected. The merged policy must still satisfy EscalationPolicy.",
         "properties": {
           "enabled": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "maxRetriesBeforeConsult": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "maximum": 20
           },
           "maxConsultsPerTask": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "maximum": 20
           },
           "maxEscalationHops": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "maximum": 10
           },
           "preferCrossProvider": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "escalateToHumanOnL3Block": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "consultTimeoutSec": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 5,
             "maximum": 600
           },
           "defaultTierByRole": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "enum": [
+                    "L1",
+                    "L2",
+                    "L3",
+                    null
+                  ]
+                }
+              }
+            ]
+          },
+          "subtaskGrowthMultiplier": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 1.0,
+            "maximum": 4.0,
+            "description": "S1 growth trigger. Inclusive range 1.0-4.0."
+          },
+          "absoluteSubtaskCeiling": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 200,
+            "description": "S2 absolute subtask ceiling. Inclusive range 1-200."
+          },
+          "maxReviewAndMissingVerdictCycles": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10,
+            "description": "S3 review plus missing-verdict cycles. Inclusive range 0-10."
+          },
+          "maxReplanCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10,
+            "description": "S4 re-plan count. Inclusive range 0-10."
+          },
+          "hardStopOnNoEligibleTier": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "P0 hard stop when no eligible tier remains. Boolean, never coerced."
+          }
+        }
+      },
+      "EscalationPolicyEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "policy"
+        ],
+        "description": "GET and PUT /api/escalation-policy. policy is required. active is present only on an unscoped GET, so the existing Settings queue can resolve a human escalation. Omitted for a project-scoped credential and on PUT.",
+        "properties": {
+          "policy": {
+            "$ref": "#/components/schemas/EscalationPolicy"
+          },
+          "active": {
+            "type": "array",
+            "description": "Active consult and escalation records. Unscoped GET only.",
+            "items": {
+              "$ref": "#/components/schemas/EscalationRecord"
+            }
+          }
+        }
+      },
+      "InvalidEscalationPolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "errors"
+        ],
+        "description": "400 { error: \"invalid_policy\", errors }. No write.",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "invalid_policy"
+            ]
+          },
+          "errors": {
             "type": "object",
             "additionalProperties": {
-              "type": "string",
-              "enum": [
-                "L1",
-                "L2",
-                "L3"
-              ]
-            }
+              "type": "string"
+            },
+            "description": "Per-key codes: missing, unknown_field, invalid_type, invalid_range, invalid_value, cross_field, invalid_json, invalid."
+          }
+        }
+      },
+      "EscalationSettingsForbidden": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "required"
+        ],
+        "description": "403 { error: \"forbidden\", required: \"settings_escalation\" }. Resolved before validation and audit-logged.",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "forbidden"
+            ]
+          },
+          "required": {
+            "type": "string",
+            "enum": [
+              "settings_escalation"
+            ]
+          }
+        }
+      },
+      "UnknownProject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "code"
+        ],
+        "description": "404 unknown project. code is NOT_FOUND.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "NOT_FOUND"
+            ]
+          }
+        }
+      },
+      "ProjectEscalationUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project"
+        ],
+        "description": "200 { project } after an escalationPolicy write. project_updated carries the same stored override.",
+        "properties": {
+          "project": {
+            "$ref": "#/components/schemas/Project"
+          },
+          "agentPriorityWarning": {
+            "type": "string"
           }
         }
       },
@@ -15465,6 +17164,14 @@
           },
           "defaultColor": {
             "type": "string"
+          },
+          "locality": {
+            "type": "string",
+            "enum": [
+              "local",
+              "cloud"
+            ],
+            "description": "Execution locality resolved via capabilitiesFor(provider).locality."
           }
         }
       },
@@ -15488,6 +17195,19 @@
           },
           "allocation": {
             "type": "number"
+          },
+          "verifiedOperations": {
+            "type": "array",
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"
+            },
+            "description": "Explicitly allowlisted read-only operation IDs for this project (D06)."
+          },
+          "escalationPolicy": {
+            "$ref": "#/components/schemas/EscalationPolicyPatch"
           }
         }
       },
@@ -20719,6 +22439,1512 @@
         },
         "required": [
           "templates"
+        ]
+      },
+      "SelfHealConfigLimits": {
+        "type": "object",
+        "description": "Numeric validation bounds matching SELF_HEAL_CONFIG_LIMITS in src/orchestrator/self-heal-engine.js.",
+        "additionalProperties": false,
+        "properties": {
+          "maxHealsPerDay": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "min": {
+                "type": "integer",
+                "const": 0
+              },
+              "max": {
+                "type": "integer",
+                "const": 100
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ]
+          },
+          "cooldownHours": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "min": {
+                "type": "number",
+                "const": 0
+              },
+              "max": {
+                "type": "number",
+                "const": 8760
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ]
+          },
+          "maxRetries": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "min": {
+                "type": "integer",
+                "const": 0
+              },
+              "max": {
+                "type": "integer",
+                "const": 10
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ]
+          }
+        },
+        "required": [
+          "maxHealsPerDay",
+          "cooldownHours",
+          "maxRetries"
+        ]
+      },
+      "SelfHealConfig": {
+        "type": "object",
+        "description": "Persisted bounded self-heal engine configuration. Defaults fail closed (selfHealEnabled: false, allowP2: false, tier1AutoMergeEnabled: false).",
+        "additionalProperties": false,
+        "properties": {
+          "selfHealEnabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "allowP2": {
+            "type": "boolean",
+            "default": false
+          },
+          "tier1AutoMergeEnabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "maxHealsPerDay": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "default": 3
+          },
+          "cooldownHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 8760,
+            "default": 24
+          },
+          "maxRetries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 2
+          }
+        },
+        "required": [
+          "selfHealEnabled",
+          "allowP2",
+          "tier1AutoMergeEnabled",
+          "maxHealsPerDay",
+          "cooldownHours",
+          "maxRetries"
+        ]
+      },
+      "SelfHealConfigPatch": {
+        "type": "object",
+        "description": "Partial update payload for PATCH /api/self-heal/config. Rejects unknown keys, reserved prototype keys (__proto__, constructor, prototype), wrong types, non-integer maxHealsPerDay/maxRetries, and out-of-range values with 400. Caller-supplied identity/attribution fields (actor, role, userId, operatorId, provider, repairProvider, reviewProvider, reviewerProvider) are ignored server-side per A05.",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "selfHealEnabled": {
+            "type": "boolean"
+          },
+          "allowP2": {
+            "type": "boolean"
+          },
+          "tier1AutoMergeEnabled": {
+            "type": "boolean"
+          },
+          "maxHealsPerDay": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "cooldownHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 8760
+          },
+          "maxRetries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10
+          }
+        }
+      },
+      "SelfHealPausedTarget": {
+        "type": "object",
+        "description": "Project target branch where canary auto-merge is paused pending operator review (redacted per A08).",
+        "properties": {
+          "projectId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetBranch": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string",
+            "description": "Optional redacted status token such as pause_state_unavailable."
+          }
+        }
+      },
+      "SelfHealConfigResponse": {
+        "type": "object",
+        "description": "Response returned by GET and PATCH /api/self-heal/config.",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "Present and true on PATCH responses."
+          },
+          "persisted": {
+            "type": "boolean",
+            "description": "Present and true on PATCH responses when saved to settings-overrides-store.js (U11)."
+          },
+          "selfHealEnabled": {
+            "type": "boolean"
+          },
+          "allowP2": {
+            "type": "boolean"
+          },
+          "tier1AutoMergeEnabled": {
+            "type": "boolean"
+          },
+          "maxHealsPerDay": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "cooldownHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 8760
+          },
+          "maxRetries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10
+          },
+          "config": {
+            "$ref": "#/components/schemas/SelfHealConfig"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/SelfHealConfigLimits"
+          },
+          "pauseAllActive": {
+            "type": "boolean"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "pausedTargets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelfHealPausedTarget"
+            }
+          }
+        },
+        "required": [
+          "selfHealEnabled",
+          "allowP2",
+          "tier1AutoMergeEnabled",
+          "maxHealsPerDay",
+          "cooldownHours",
+          "maxRetries",
+          "config",
+          "limits",
+          "pauseAllActive",
+          "paused",
+          "pausedTargets"
+        ]
+      },
+      "SelfHealRemediation": {
+        "type": "object",
+        "description": "Remediation state tracked in self_heal_remediations for a finding.",
+        "properties": {
+          "findingId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "healing",
+              "dismissed",
+              "needs_operator_attention",
+              "awaiting_operator_approval",
+              "resolved",
+              "halted"
+            ]
+          },
+          "cooldownUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retryCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "milestoneId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "taskId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blastRadiusTier": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ],
+            "default": 2,
+            "description": "Blast-radius classification tier. Defaults fail-closed to 2 (operator Approve & Close required per D06/A13)."
+          },
+          "blastRadiusReasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blastRadiusReasonsJson": {
+            "type": "string"
+          },
+          "worktreePath": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subtaskBranch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "repairProvider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewProvider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dismissReason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastAttemptAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dismissedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "haltedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "findingId",
+          "projectId",
+          "state",
+          "retryCount",
+          "blastRadiusTier",
+          "blastRadiusReasons",
+          "blastRadiusReasonsJson",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "SelfHealFinding": {
+        "type": "object",
+        "description": "Deduplicated self-audit finding from self_heal_findings, optionally enriched with its remediation row.",
+        "properties": {
+          "findingId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "filePath": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "category": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "P0",
+              "P1",
+              "P2"
+            ]
+          },
+          "rootCause": {
+            "type": "string"
+          },
+          "reproCmd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "verified",
+              "unverified",
+              "repro_timeout",
+              "repro_unsafe",
+              "awaiting_independent_triage",
+              "triaged",
+              "resolved"
+            ]
+          },
+          "occurrenceCount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "huntProvider": {
+            "type": "string"
+          },
+          "triageProvider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence": {
+            "description": "Parsed evidence payload (redacted per A08)."
+          },
+          "evidenceJson": {
+            "type": "string"
+          },
+          "firstSeenAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastSeenAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "remediation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SelfHealRemediation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "findingId",
+          "projectId",
+          "filePath",
+          "line",
+          "category",
+          "severity",
+          "rootCause",
+          "status",
+          "occurrenceCount",
+          "huntProvider",
+          "evidenceJson",
+          "firstSeenAt",
+          "lastSeenAt",
+          "updatedAt"
+        ]
+      },
+      "SelfHealBudgetStatus": {
+        "type": "object",
+        "description": "UTC daily self-heal dispatch budget status derived from self_heal_budget_ledger.",
+        "additionalProperties": false,
+        "properties": {
+          "utcDay": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "used": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "remaining": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exhausted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "utcDay",
+          "used",
+          "limit",
+          "remaining",
+          "exhausted"
+        ]
+      },
+      "SelfHealFindingsResponse": {
+        "type": "object",
+        "description": "Response payload for GET /api/self-heal/findings.",
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelfHealFinding"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SelfHealBudgetStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budgets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SelfHealBudgetStatus"
+            }
+          }
+        },
+        "required": [
+          "findings",
+          "total"
+        ]
+      },
+      "SelfHealIncident": {
+        "type": "object",
+        "description": "Redacted self-heal audit incident persisted in self_heal_incidents (A08).",
+        "properties": {
+          "incidentId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "findingId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "taskId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "eventType": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warn",
+              "error",
+              "critical"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object"
+          },
+          "detailsJson": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "incidentId",
+          "projectId",
+          "eventType",
+          "severity",
+          "message",
+          "createdAt"
+        ]
+      },
+      "SelfHealRunNowRequest": {
+        "type": "object",
+        "description": "Request body for POST /api/self-heal/run-now. Caller-supplied actor/role/provider fields are ignored (A05). Override flags such as autoPromote, tier1AutoMergeEnabled, blastRadiusTier, verdict, approved, selfApprove, bypassReview, skipReview, or forceApprove are rejected with 403 SELF_CERTIFICATION_REJECTED (D06/A13).",
+        "properties": {
+          "projectId": {
+            "type": "string"
+          },
+          "campaignId": {
+            "type": "string"
+          },
+          "milestoneId": {
+            "type": "string"
+          },
+          "maxDispatch": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "projectId",
+          "campaignId",
+          "milestoneId"
+        ]
+      },
+      "SelfHealRunNowResponse": {
+        "type": "object",
+        "description": "Response payload for POST /api/self-heal/run-now.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "halted": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "dispatched": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "findingId": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "findingId": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "budget": {
+            "$ref": "#/components/schemas/SelfHealBudgetStatus"
+          }
+        },
+        "required": [
+          "ok",
+          "halted",
+          "code",
+          "dispatched",
+          "skipped",
+          "errors",
+          "budget"
+        ]
+      },
+      "SelfHealDismissRequest": {
+        "type": "object",
+        "description": "Request body for POST /api/self-heal/findings/{id}/dismiss. Caller-supplied actor/role/provider fields are ignored (A05). Override flags are rejected with 403 SELF_CERTIFICATION_REJECTED (D06/A13).",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project ID owning the finding (required in body or query parameter; must match if supplied in both)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Human-readable dismissal reason (scrubbed for secrets per A08)."
+          },
+          "cooldownHours": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 8760
+          }
+        }
+      },
+      "SelfHealDismissResponse": {
+        "type": "object",
+        "description": "Response payload for POST /api/self-heal/findings/{id}/dismiss.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "finding": {
+            "$ref": "#/components/schemas/SelfHealFinding"
+          },
+          "remediation": {
+            "$ref": "#/components/schemas/SelfHealRemediation"
+          },
+          "incident": {
+            "$ref": "#/components/schemas/SelfHealIncident"
+          }
+        },
+        "required": [
+          "ok",
+          "finding",
+          "remediation",
+          "incident"
+        ]
+      },
+      "SelfHealApproveRequest": {
+        "type": "object",
+        "description": "Request body for POST /api/self-heal/findings/{id}/approve. Actor and role are derived strictly from credentials (A05), and headSha is always resolved server-side (A10). Override flags are rejected with 403 SELF_CERTIFICATION_REJECTED (D06/A13).",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project ID owning the finding (required in body or query parameter; must match if supplied in both)."
+          },
+          "approvedSha": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "Exact 40-hex commit SHA being approved (aliases: pinnedSha, reviewedSha)."
+          },
+          "pinnedSha": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "Alias for approvedSha."
+          },
+          "reviewedSha": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "Alias for approvedSha."
+          },
+          "explicitApproval": {
+            "type": "boolean",
+            "description": "Explicit confirmation flag; passing false is rejected with 403 OPERATOR_APPROVAL_REQUIRED."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional operator approval reason (scrubbed for secrets per A08)."
+          }
+        }
+      },
+      "SelfHealApprovalPin": {
+        "type": "object",
+        "description": "Verified operator approval SHA pin record.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "approvedBy": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "approvedSha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "pinnedSha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "headSha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "approvedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SelfHealMergeCheck": {
+        "type": "object",
+        "description": "Result of verifying whether approvedSha is merged into the target branch.",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "merged",
+              "unmerged",
+              "unknown"
+            ]
+          },
+          "merged": {
+            "type": "boolean"
+          },
+          "targetBranch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "approvedSha": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SelfHealApproveResponse": {
+        "type": "object",
+        "description": "Response payload for POST /api/self-heal/findings/{id}/approve.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "finding": {
+            "$ref": "#/components/schemas/SelfHealFinding"
+          },
+          "remediation": {
+            "$ref": "#/components/schemas/SelfHealRemediation"
+          },
+          "incident": {
+            "$ref": "#/components/schemas/SelfHealIncident"
+          },
+          "approval": {
+            "$ref": "#/components/schemas/SelfHealApprovalPin"
+          },
+          "mergeCheck": {
+            "$ref": "#/components/schemas/SelfHealMergeCheck"
+          },
+          "merged": {
+            "type": "boolean"
+          },
+          "mergeStatus": {
+            "type": "string",
+            "enum": [
+              "merged",
+              "unmerged",
+              "unknown"
+            ]
+          },
+          "taskAction": {
+            "type": "string"
+          },
+          "reconciledTaskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preservedDaemonTaskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taskError": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "finding",
+          "remediation",
+          "incident",
+          "approval",
+          "mergeCheck",
+          "merged",
+          "mergeStatus",
+          "taskAction"
+        ]
+      },
+      "PoolState": {
+        "type": "object",
+        "properties": {
+          "poolKey": {
+            "type": "string"
+          },
+          "used": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "evicted": {
+            "type": "boolean"
+          },
+          "cooldownUntil": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "activeAttempts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "drainingToLimit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "poolKey",
+          "used",
+          "limit",
+          "evicted",
+          "drainingToLimit"
+        ]
+      },
+      "PoolsSnapshot": {
+        "type": "object",
+        "properties": {
+          "defaultLimit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "poolLimits": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "pools": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PoolState"
+            }
+          }
+        },
+        "required": [
+          "defaultLimit",
+          "poolLimits",
+          "pools"
+        ]
+      },
+      "PoolsConfigPatch": {
+        "type": "object",
+        "description": "At least one of maxConcurrentPoolSessions or poolLimits must be supplied.",
+        "properties": {
+          "maxConcurrentPoolSessions": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "poolLimits": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "PoolsConfigResponse": {
+        "type": "object",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PoolsSnapshot"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "type": "boolean"
+              },
+              "persisted": {
+                "type": "boolean"
+              },
+              "warning": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "persisted"
+            ]
+          }
+        ]
+      },
+      "PoolClearEvictionRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "PoolClearEvictionResponse": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "cleared": {
+            "type": "boolean"
+          },
+          "poolKey": {
+            "type": "string"
+          },
+          "previousCooldownUntil": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pool": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PoolState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "cleared",
+          "poolKey"
+        ]
+      },
+      "PreviewTokenResponse": {
+        "type": "object",
+        "properties": {
+          "authRequired": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "previewPort": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "previewOrigin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "authRequired",
+          "projectId"
+        ]
+      },
+      "ProjectModePatch": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "continuous",
+              "static",
+              "oneshot"
+            ]
+          }
+        }
+      },
+      "ProjectModeResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "projectId",
+          "mode"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "continuous",
+              "static",
+              "oneshot"
+            ]
+          }
+        }
+      },
+      "SubtaskRetryRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "cascadeDependents": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SubtaskRetryResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "projectId",
+          "taskId",
+          "subtaskId",
+          "retriedSubtaskIds",
+          "priorTaskStatus",
+          "taskStatus",
+          "hardStopCleared",
+          "task"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "subtaskId": {
+            "type": "string"
+          },
+          "retriedSubtaskIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "priorTaskStatus": {
+            "type": "string"
+          },
+          "taskStatus": {
+            "type": "string"
+          },
+          "hardStopCleared": {
+            "type": "boolean"
+          },
+          "task": {
+            "type": "object"
+          }
+        }
+      },
+      "SelfHealHealRequest": {
+        "type": "object",
+        "description": "Request body for POST /api/self-heal/findings/{id}/heal. Caller-supplied actor/role/provider fields are ignored (A05). Override flags such as autoPromote, tier1AutoMergeEnabled, blastRadiusTier, verdict, approved, selfApprove, bypassReview, skipReview, or forceApprove are rejected with 403 SELF_CERTIFICATION_REJECTED (D06/A13).",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project ID owning the finding (required in body or query parameter; must match if supplied in both)."
+          },
+          "campaignId": {
+            "type": "string",
+            "description": "Campaign ID to link the created repair task to (zero unlinked standalone tasks)."
+          },
+          "milestoneId": {
+            "type": "string",
+            "description": "Milestone ID within campaignId to link the created repair task to."
+          }
+        },
+        "required": [
+          "campaignId",
+          "milestoneId"
+        ]
+      },
+      "SelfHealHealResponse": {
+        "type": "object",
+        "description": "Response payload for POST /api/self-heal/findings/{id}/heal.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "finding": {
+            "$ref": "#/components/schemas/SelfHealFinding"
+          },
+          "remediation": {
+            "$ref": "#/components/schemas/SelfHealRemediation"
+          },
+          "task": {
+            "type": "object"
+          },
+          "worktree": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budgetEntry": {
+            "type": "object"
+          },
+          "incident": {
+            "$ref": "#/components/schemas/SelfHealIncident"
+          },
+          "blastRadius": {
+            "type": "object",
+            "properties": {
+              "tier": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2
+                ]
+              },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "reviewSubtask": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "finding",
+          "remediation",
+          "task",
+          "incident",
+          "blastRadius"
+        ]
+      },
+      "SelfHealTargetResumeRequest": {
+        "type": "object",
+        "description": "Request body for POST /api/self-heal/targets/{target}/resume. Caller-supplied actor/role/clearedBy/provider fields are ignored (A05). Override flags and reEnableSelfHeal are rejected with 403 SELF_CERTIFICATION_REJECTED (D06/A13).",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "Project ID owning the paused target branch (required in body or query parameter; must match if supplied in both)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional operator audit reason (secrets scrubbed per A08)."
+          }
+        }
+      },
+      "SelfHealTargetResumeResponse": {
+        "type": "object",
+        "description": "Response payload for POST /api/self-heal/targets/{target}/resume.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "wasPaused": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "targetBranch": {
+            "type": "string"
+          },
+          "clearedBy": {
+            "type": "string"
+          },
+          "selfHealReEnabled": {
+            "type": "boolean",
+            "description": "Always false; resuming a target never silently re-enables selfHealEnabled."
+          },
+          "incident": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SelfHealIncident"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pausedTargets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelfHealPausedTarget"
+            }
+          },
+          "pauseAllActive": {
+            "type": "boolean"
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "resumed",
+          "wasPaused",
+          "projectId",
+          "targetBranch",
+          "clearedBy",
+          "selfHealReEnabled",
+          "pausedTargets",
+          "pauseAllActive",
+          "paused"
+        ]
+      },
+      "SelfHealError": {
+        "type": "object",
+        "description": "Redacted error envelope returned by /api/self-heal/* endpoints (secrets scrubbed per A08; no raw stack traces).",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Redacted human-readable error message."
+          },
+          "code": {
+            "type": "string",
+            "description": "Stable machine-readable error code (for example INVALID_CONFIG, RESERVED_CONFIG_KEY, UNKNOWN_CONFIG_KEY, INVALID_TARGET_BRANCH, PROJECT_NOT_FOUND, PROJECT_READ_ONLY, FORBIDDEN, OPERATOR_ROLE_REQUIRED, SELF_CERTIFICATION_REJECTED, FINDING_NOT_FOUND, PAUSE_ALL_ACTIVE, SELF_HEAL_DISABLED, TARGET_AUTO_MERGE_PAUSED, COOLDOWN_ACTIVE, DAILY_BUDGET_EXHAUSTED)."
+          }
+        },
+        "required": [
+          "error",
+          "code"
         ]
       }
     }

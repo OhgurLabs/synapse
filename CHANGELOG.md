@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.29] — 2026-12-26
+
+### Added
+
+- **Self-Heal findings pipeline, operator Approve & Close, and `self-audit-bug-hunt` loop template** (`src/orchestrator/api.js`, `src/orchestrator/self-heal-*.js`, `src/ui/public/`) —
+  SQLite WAL `self_heal_findings` store with SHA-256 deduplication, bounded blast-radius classifier, fail-closed two-tier promotion gate with review receipt/SHA pinning, 5-minute health canary with rollback, independent triage writeback, RBAC-gated findings/config/run-now/dismiss/heal/resume-target API routes, operator `Approve & Close` endpoint with SHA-pinned UI and copyable server HEAD SHA, Settings Self-Heal tab and Loops remediation view, and the `self-audit-bug-hunt` loop template with `self-audit-snapshot@1` and `verify-bug-findings@1` anchors.
+- **Parallel / multi-active milestones** (`src/campaigns.js`, `src/orchestrator/strategist.js`, `src/ui/public/`) —
+  bounded parallel milestone activation, decomposition, config, and pause/resume with multi-active milestone rendering across context, CLI, and All Projects UI views.
+- **Validated `verifiedOperations` project field and OpenAPI 3.1.0 coverage** (`src/orchestrator/api.js`, `docs/openapi.json`) —
+  added validated `verifiedOperations` support on `PATCH /api/projects/:id`, and documented new beta.29 endpoints in `docs/openapi.json` (self-heal config/approve/heal/resume, pools, project mode, preview-token, and subtask retry).
+- **Agent locality/harness and provider locality API fields** (`src/orchestrator/api.js`) —
+  agent payloads on `GET /api/agents`, WebSocket `init`, and `agents_updated` broadcasts now expose `isLocal` and `harness`, and `GET /api/providers` exposes `locality` on each provider entry.
+- **Stale-UI reload detection** (`src/orchestrator/api.js`, `src/ui/public/`) —
+  content-hashed `uiBundleHash` tracking with no-cache headers and a non-destructive stale-UI update banner prompting reload when assets change on disk.
+- **3-tier process containment and graceful shutdown/drain** (`src/containment/`, `src/sandbox.js`, `src/orchestrator/drain.js`, `src/orchestrator/api.js`) —
+  3-tier containment module with Python 3 subreaper shim, escaped-process reaper, graceful `<=22s` drain with eviction exemption, restart-handoff persistence, admin drain-to-restart endpoint, and drain in-flight count badges.
+- **Separate-origin live preview server** (`src/orchestrator/project-preview.js`, `src/orchestrator/api.js`, `src/ui/public/`) —
+  configurable `SYNAPSE_PREVIEW_PORT` separate-origin preview server with HMAC token authentication, hardened CSP, Work-docked split view, card/group Preview buttons, and Pop Out gesture handling.
+- **Shared pools, escalation policy controls, and operator retry** (`src/orchestrator/api.js`, `src/tasks.js`, `src/ui/public/`) —
+  `SharedPoolArbiter` controls with persisted overrides and RBAC routes, escalation policy Settings card with subtask-growth signals, bounded same-provider retry rotation, and operator single-subtask retry API/UI.
+
+### Fixed
+
+- **P0-1 through P0-14 durability, recovery, worktree, campaign, PR review, Self-Heal, ReDoS, and scheduler hardening** —
+  - *P0-1*: reapply recovery mutations on fresh CAS state and reject stale snapshots.
+  - *P0-2*: namespace salvage refs by `taskId` and scope cleanup to the owning task.
+  - *P0-3A / P0-3B*: require positive disposability before pruning orphan worktrees, and salvage or retain interrupted worktrees before crash requeue.
+  - *P0-4*: guard Case A reset with an ancestry check and persist immutable `resumeOrigBaseSha`.
+  - *P0-5*: discard leaked worktrees, bound backoff/park, and clear unresolvable salvage markers on resume throw.
+  - *P0-6*: preserve commits or retain worktrees on failed commit or integration.
+  - *P0-7*: serialize lifecycle worktree create/discard and git checkouts under the repo lock, verify branch containment before delete, and validate campaign transitions inside CAS.
+  - *P0-8*: unwrap cooldown objects and guard timestamps in `deferTaskForCooldown`.
+  - *P0-9 / P0-10*: pin PR review source SHA fail-closed, anchor `parseVerdict` to the final line, and reject conflicts.
+  - *P0-11 / P0-12*: pin Self-Heal Tier-1 merge to exact `sourceHeadSha`, wrap checkout errors, fail closed on rollback checkout, bound pause lookups, and fix retry accounting.
+  - *P0-13*: remove ReDoS backtracking in self-audit checks and strip stray `TREE_LEAKS` comments.
+  - *P0-14*: fail closed on schedule read/parse errors, serialize scheduler CAS with a lockfile, and extend `nextCronFire` lookahead to 5 years.
+- **Self-Heal E2E hardening** —
+  reuse heal-provisioned worktrees during implementer dispatch, fail closed on orphan prune when target collection fails, verify merge ancestry and reconcile linked tasks on `Approve & Close`, require re-verification evidence for resolved regressions, exit healing cleanly on done/archived tasks, release promoting CAS on pre-merge rejections, SSRF-guard canary `healthUrl`, and replace `/bin/sh -c` repro execution with a strict argv-only allowlist plus tmpdir module-hijack protection in `loadTrustedOrchestratorModule`.
+- **UI, WebSocket, and mobile drain fixes** —
+  prevent multi-tab `localStorage` channel hijacking by preserving each tab's active channel on WS reconnect, tag server `channel_history` frames with `project`/`channel`/`projectId`/`channelId`, resume suspended WS reconnects on brief (`<10s`) visibility returns after hitting max background retries, sort agent header badges locality-first grouped contiguously by `(provider, harness)`, watermark Activity Clear and isolate historical replay badges, escape HTML message sinks and settings selectors/URLs, fix conversation polling leaks, lower `.ui-update-banner` z-index, fix mobile drain offsets, bypass stale health/drain-banner cache while draining, settle aborted `workspace-model` / `ensureCampaigns` loads, surface `awaiting_operator` tasks, guard campaign async races, and derive off-screen nav counts from memoized workspace rollups.
+- **Preview proxy, token, and IPv6 fixes** —
+  auto-refresh preview tokens and retry proactive refreshes with bounded backoff (`5s`/`30s`), guard `requestAnimationFrame` races, debounce reloads, skip unreachable loopback and unspecified (`0.0.0.0`, `::`) `previewOrigin` values for remote clients, pipeline preview streams and cancel redirect bodies, handle HTTPS proxy origins, derive LAN/DNS and IPv6 `frame-ancestors` safely, keep Work-docked preview scoped to Work, wrap mobile preview toolbars, and default `previewPort` dynamically with `EXPOSE 8081`.
+- **Electron desktop quit, drain, preview, and notification fixes** (`desktop/`) —
+  allow subframe preview origins and fix `controlPlaneOrigin`, refresh the preview-origin allowlist via the `synapse-desktop:refresh-preview-origins` IPC bridge without requiring a page reload, extract `msg.content` in `ws-notify` notifications, raise `stopTimeoutMs` to 25s and reset `drainRequested` on stop-failed, and reset quit state on blocked drain with recovery on daemon failure.
+- **Containment, sandbox, shutdown, loops, scheduler, and storage P1 fixes** —
+  drain subreaper shim before `cgroup.kill`, preserve UTF-8 boundaries in `CappedBuffer`, replace argv heredocs with mode-`0600` stdin temp files, catch synchronous `sandbox.spawn` throws, require positive teardown settlement before salvage, add MCP/shutdown `beginShutdown` latch and generation guards, protect finalizing/promotion loop runs with `BEGIN IMMEDIATE` and bounded outputs, isolate corrupt `schedules.json` per project, avoid duplicate `addMessage` on prompt schedule dispatch, close SQLite handles on init/migration errors and stop idle DB pinning, unify `resolveProjectStateDbPath`, and bound snapshot capture size and retention.
+- **Campaigns, strategist, PR review, alerts, and portability** —
+  enforce single-owner multi-project authority and replica reconciliation, serialize strategist evaluations, bound PR review retries and guard in-flight dispatch against terminal events, fix alert scanner `awaiting_approval`/retention behavior, and harden curated-tree packaging (`release-tooling/build-curated-tree.sh`, `scripts/release-gate.mjs`) with exact loopback/cgroup allowlists, stray-test stripping, script pruning, and `__pycache__` ignoring.
+
+### Security
+
+- **RBAC, CSRF, SSRF, MCP, and sandbox env hardening** —
+  global CSRF `Origin`/`Sec-Fetch-Site` guards on cookie mutations and logout, strict MCP CSRF/Origin/`Content-Type`/scope/`denyActions` checks, `guardedFetch` with 4MB cap and timeouts for workflow HTTP nodes, hardened inbound webhook and telemetry stream RBAC, webhook approval HMAC skew/replay validation, trigger credential-interpolation and recursion blocking, secret env-var stripping in sandboxes, refcounted governance file locks, and query-param project RBAC enforcement with fail-closed `413` body limits.
+
 ## [0.1.0-beta.28] — 2026-12-23
 
 ### Added

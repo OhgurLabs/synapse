@@ -23,6 +23,7 @@ export const ADMIN_ONLY_ACTIONS = Object.freeze([
   'users_reset_password',
   'api_keys_admin',
   'access_admin',
+  'system_restart',
 ]);
 
 const ADMIN_ONLY = new Set(ADMIN_ONLY_ACTIONS);
@@ -107,6 +108,7 @@ export const LIST_GRANULAR_ACTIONS = Object.freeze([
       { id: 'settings_tasks', label: 'Edit task settings' },
       { id: 'settings_timezone', label: 'Edit timezone' },
       { id: 'settings_escalation', label: 'Edit escalation' },
+      { id: 'settings_self_heal', label: 'Edit self-heal settings' },
       { id: 'chat_config', label: 'Edit chat settings' },
       { id: 'swarm_config', label: 'Edit swarm config' },
       { id: 'api_keys_read', label: 'List API keys' },
@@ -121,6 +123,7 @@ export const LIST_GRANULAR_ACTIONS = Object.freeze([
       { id: 'users_reset_password', label: 'Reset passwords', adminOnly: true },
       { id: 'api_keys_admin', label: 'Administer API keys', adminOnly: true },
       { id: 'access_admin', label: 'Administer access control', adminOnly: true },
+      { id: 'system_restart', label: 'Drain and restart server', adminOnly: true },
     ],
   },
 ]);
@@ -134,7 +137,7 @@ const INTERNAL_OPERATOR_ACTIONS = Object.freeze([
   'campaign_retire', 'campaign_revive', 'cb_hold', 'cb_reset', 'circuit_breaker_hold', 'circuit_breaker_reset',
   'council_cancel', 'council_verdict', 'cross_project_scan', 'dispatch_replay', 'execution_windows',
   'global_agent_priority_update', 'harness_qualify_resume', 'loop_effect_resolve', 'loop_evidence_download',
-  'loop_schedule_delete', 'mcp_reconnect', 'pattern_scan', 'pr_evidence_download', 'pr_github_evidence',
+  'loop_schedule_delete', 'mcp_reconnect', 'operator_stream', 'pattern_scan', 'pr_evidence_download', 'pr_github_evidence',
   'project_promote', 'project_restore_preview', 'project_retire', 'project_revive', 'project_snapshot_export',
   'provider_failover', 'provider_quota', 'rollback_routing_weights', 'routing:rollback',
   'routing_proposal_approve', 'routing_weight_override', 'schedule_pause', 'schedule_resume',
@@ -154,7 +157,7 @@ const SCOPED_GLOBAL_DENY = new Set([
   ...ADMIN_ONLY_ACTIONS,
   'api_keys_read', 'api_key_create', 'api_key_revoke',
   'settings_pace', 'settings_routing', 'settings_cb', 'settings_tasks', 'settings_timezone',
-  'settings_escalation', 'settings_project_mode', 'chat_config', 'swarm_config', 'swarm_admin',
+  'settings_escalation', 'settings_self_heal', 'settings_project_mode', 'chat_config', 'swarm_config', 'swarm_admin',
   'ssrf_policy_update', 'global_agent_priority_update', 'project_layout', 'audit_export',
   'provider_pause', 'provider_resume', 'agents_all_pause', 'agents_all_resume',
   'agent_create', 'agent_delete', 'credential_create', 'credential_delete',
@@ -348,19 +351,19 @@ export class PolicyEngine {
 
   allowsAction(userRole, action) {
     const isAdmin = userRole === (this.roles.ADMIN || 'admin');
-    if (action === 'auth_token_rotate') return isAdmin;
-    if (action === 'view_telemetry') {
-      return isAdmin
-        || userRole === (this.roles.OPERATOR || 'operator')
-        || userRole === (this.roles.REVIEWER || 'reviewer')
-        || userRole === (this.roles.VIEWER || 'viewer')
-        || userRole === (this.roles.SUPPORT || 'support')
-        || userRole === 'viewer'
-        || userRole === 'support'
-        || userRole === 'reviewer';
+    if (action === 'auth_token_rotate' || action === 'system_restart') return isAdmin;
+    const isReadRole = isAdmin
+      || userRole === (this.roles.OPERATOR || 'operator')
+      || userRole === (this.roles.REVIEWER || 'reviewer')
+      || userRole === (this.roles.VIEWER || 'viewer')
+      || userRole === (this.roles.SUPPORT || 'support')
+      || userRole === 'viewer'
+      || userRole === 'support'
+      || userRole === 'reviewer';
+    if (action === 'view_telemetry' || action === 'routing_recommendation') {
+      return isReadRole;
     }
     return isAdmin || userRole === this.roles.OPERATOR
-      || action === 'routing_recommendation'
       || (userRole === this.roles.REVIEWER && (action === 'campaign_pause' || action === 'swarm_peer_action'))
       || (userRole === 'agent_operator' && action === 'swarm_peer_action');
   }
@@ -445,7 +448,7 @@ export class PolicyEngine {
       } else {
         reason = `Role '${userRole}' is not authorized for action '${action}'`;
       }
-    } else if (action === 'routing_recommendation') {
+    } else if ((userRole === this.roles.SUPPORT || userRole === this.roles.VIEWER || userRole === 'support' || userRole === 'viewer') && action === 'routing_recommendation') {
       isAuthorized = true;
     } else {
       reason = `Role '${userRole}' is not authorized for action '${action}'`;

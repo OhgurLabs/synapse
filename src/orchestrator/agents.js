@@ -1,15 +1,57 @@
 // orchestrator/agents.js — Agent registry & lifecycle management
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync, renameSync, unlinkSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync, renameSync, unlinkSync, statSync } from 'fs';
 import { join } from 'path';
 import { registerPersonaHash } from './permissions.js';
 export { registerPersonaHash };
-import { commitPaths } from './git-branches.js';
+import { commitPaths, withRepoIntegrationLock } from './git-branches.js';
+import { withGovernanceWrite } from '../governance.js';
 import { createLogger } from '../logger.js';
 import { wrapAgentWithPoolArbiter } from './execution-contract.js';
 const log = createLogger('agents');
 // First boot calls loadAgentsConfig from many request paths before agents.json
 // exists. Warn once per missing path, not once per call.
 const fallbackRosterWarned = new Set();
+
+// mtime+size stat cache for loadAgentsConfig(), keyed by configPath.
+// Each entry stores { configStat, personaStats, value }.
+const _agentsConfigCache = new Map();
+
+function statFileMeta(filePath) {
+  try {
+    const st = statSync(filePath);
+    return { path: filePath, exists: true, mtimeMs: st.mtimeMs, size: st.size };
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return { path: filePath, exists: false, mtimeMs: -1, size: -1 };
+    }
+    return null;
+  }
+}
+
+function statsMatch(a, b) {
+  if (!a || !b) return false;
+  return a.path === b.path && a.exists === b.exists && a.mtimeMs === b.mtimeMs && a.size === b.size;
+}
+
+function syncConfigGlobals(agentsCfg) {
+  if (agentsCfg.roles) rolesConfig = { ...rolesConfig, ...structuredClone(agentsCfg.roles) };
+  if (agentsCfg.onboarding) onboardingConfig = { ...onboardingConfig, ...structuredClone(agentsCfg.onboarding) };
+  if (agentsCfg.onboarding) _onboardingSection = structuredClone(agentsCfg.onboarding);
+}
+
+/**
+ * Drop the cached loadAgentsConfig() entry for the given config's projectDir
+ * (or clear all cached entries if no projectDir can be resolved).
+ */
+export function invalidateAgentsConfigCache(config) {
+  config = config || _cachedConfig;
+  if (!config?.server?.projectDir) {
+    _agentsConfigCache.clear();
+    return;
+  }
+  const configPath = join(config.server.projectDir, '.synapse', 'agents.json');
+  _agentsConfigCache.delete(configPath);
+}
 
 // Phase 4 — bespoke per-CLI classes (claude.js, codex.js, gemini.js, opencode.js)
 // were deleted after Phase 2 migrated their behavior into descriptors in
@@ -390,9 +432,25 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
   config = config || _cachedConfig;
   const synapseDir = join(config.server.projectDir, '.synapse');
   const configPath = join(synapseDir, 'agents.json');
-  let agentsCfg;
+  const configStat = statFileMeta(configPath);
 
-  if (existsSync(configPath)) {
+  const cached = _agentsConfigCache.get(configPath);
+  if (cached && configStat && configStat.exists && statsMatch(cached.configStat, configStat)) {
+    const personasMatch = cached.personaStats.every((entry) => statsMatch(entry, statFileMeta(entry.path)));
+    if (personasMatch) {
+      syncConfigGlobals(cached.value);
+      return structuredClone(cached.value);
+    }
+  }
+  if (cached) {
+    _agentsConfigCache.delete(configPath);
+  }
+
+  let agentsCfg;
+  let cacheable = Boolean(configStat && configStat.exists);
+  const configExists = configStat ? configStat.exists : existsSync(configPath);
+
+  if (configExists) {
     try {
       agentsCfg = JSON.parse(readFileSync(configPath, 'utf-8'));
       fallbackRosterWarned.delete(configPath);
@@ -421,6 +479,7 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
   }
 
   if (!agentsCfg) {
+    cacheable = false;
     // A missing agents.json is only a first boot if no quarantined roster
     // sits next to it. After a corrupt-file quarantine + crash, a restart
     // lands here — seeding defaults silently would REPLACE the operator's
@@ -464,15 +523,26 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
   }
 
   // Resolve persona files into persona strings
+  const personaStats = [];
+  const seenPersonaPaths = new Set();
   for (const agent of agentsCfg.agents) {
     if (agent.personaFile) {
       const personaPath = join(synapseDir, agent.personaFile);
-      if (existsSync(personaPath)) {
+      const pStat = statFileMeta(personaPath);
+      if (pStat && !seenPersonaPaths.has(personaPath)) {
+        seenPersonaPaths.add(personaPath);
+        personaStats.push(pStat);
+      } else if (!pStat) {
+        cacheable = false;
+      }
+      const personaExists = pStat ? pStat.exists : existsSync(personaPath);
+      if (personaExists) {
         try {
           agent.persona = readFileSync(personaPath, 'utf-8').trim();
           registerPersonaHash(agent.id, agent.persona);
           log.info('Loaded persona', { agent: agent.name, path: personaPath });
         } catch (e) {
+          cacheable = false;
           log.error('Failed to read persona', { agent: agent.name, error: e.message });
         }
       } else {
@@ -482,9 +552,15 @@ export function loadAgentsConfig(config, { quarantineCorrupt = false } = {}) {
   }
 
   // Load roles and onboarding config
-  if (agentsCfg.roles) rolesConfig = { ...rolesConfig, ...agentsCfg.roles };
-  if (agentsCfg.onboarding) onboardingConfig = { ...onboardingConfig, ...agentsCfg.onboarding };
-  if (agentsCfg.onboarding) _onboardingSection = { ...agentsCfg.onboarding };
+  syncConfigGlobals(agentsCfg);
+
+  if (cacheable) {
+    _agentsConfigCache.set(configPath, {
+      configStat,
+      personaStats,
+      value: structuredClone(agentsCfg),
+    });
+  }
 
   return agentsCfg;
 }
@@ -646,13 +722,15 @@ export function serializeAgentsConfig(config) {
   return JSON.stringify(buildAgentsConfigObject(config), null, 2) + '\n';
 }
 
-export function saveAgentsConfig(config) {
+export function saveAgentsConfig(config, opts = {}) {
   config = config || _cachedConfig;
-  const synapseDir = join(config.server.projectDir, '.synapse');
+  const projectDir = config.server.projectDir;
+  const synapseDir = join(projectDir, '.synapse');
   const cfgPath = join(synapseDir, 'agents.json');
-  const tmpPath = join(synapseDir, 'agents.json.tmp');
   const serialized = serializeAgentsConfig(config);
+  let commitPromise = null;
   try {
+    mkdirSync(synapseDir, { recursive: true });
     // Create versioned backup before overwriting
     if (existsSync(cfgPath)) {
       const ts = new Date().toISOString().replace(/[-:.]/g, '').slice(0, 18) + 'Z';
@@ -667,27 +745,40 @@ export function saveAgentsConfig(config) {
         try { unlinkSync(join(synapseDir, old)); } catch {}
       }
     }
-    // Atomic write: write to temp then rename
-    writeFileSync(tmpPath, serialized);
-    renameSync(tmpPath, cfgPath);
-    // Commit the change so it lands in HEAD. NOTE (design updated
-    // post-2026-08-01): agents.json is MEMORY-AUTHORITATIVE — the integrity
-    // check recognises orchestrator writes by disk === serializeAgentsConfig()
-    // and restores from memory, never via git (see lifecycle.js integrity
-    // classification). This commit is for history/audit and for the
-    // committed-operator-edit carve-out that the OTHER governance files still
-    // rely on (isPathCommittedClean; uncommitted UI edits were the 2026-06-15
-    // ship-blocker). Best-effort: a non-git projectDir just skips this
-    // (commitPaths returns false) and the edit still persists on disk.
-    try {
-      const rel = join('.synapse', 'agents.json');
-      commitPaths(config.server.projectDir, [rel], 'synapse: operator agent-config update via UI');
-    } catch (commitErr) {
-      log.warn('saveAgentsConfig: wrote agents.json but commit failed (edit persists on disk)', { error: commitErr.message });
-    }
+    // Atomic governance-aware write: unlock -> tmp+rename -> re-lock if refcount > 0.
+    withGovernanceWrite(cfgPath, (tmpPath) => {
+      writeFileSync(tmpPath, serialized, 'utf-8');
+    });
+    invalidateAgentsConfigCache(config);
+    // Commit the change so it lands in HEAD under the per-repo integration lock.
+    // NOTE (design updated post-2026-08-01): agents.json is MEMORY-AUTHORITATIVE —
+    // the integrity check recognises orchestrator writes by disk === serializeAgentsConfig()
+    // and restores from memory, never via git (see lifecycle.js integrity classification).
+    // This commit is for history/audit and for the committed-operator-edit carve-out
+    // that the OTHER governance files rely on (isPathCommittedClean; uncommitted UI edits
+    // were the 2026-06-15 ship-blocker). Best-effort: a non-git projectDir just skips
+    // this (commitPaths returns false) and the edit still persists on disk.
+    const extraCommitPaths = Array.isArray(opts?.extraCommitPaths)
+      ? opts.extraCommitPaths.filter(Boolean)
+      : [];
+    const rel = join('.synapse', 'agents.json');
+    const pathsToCommit = [...new Set([rel, ...extraCommitPaths])];
+    const commitMessage = opts?.commitMessage || 'synapse: operator agent-config update via UI';
+    commitPromise = withRepoIntegrationLock(projectDir, () => {
+      try {
+        return commitPaths(projectDir, pathsToCommit, commitMessage);
+      } catch (commitErr) {
+        log.warn('saveAgentsConfig: wrote agents.json but commit failed (edit persists on disk)', { error: commitErr.message });
+        return false;
+      }
+    }).catch(lockErr => {
+      log.warn('saveAgentsConfig: repo integration lock failed (edit persists on disk)', { error: lockErr.message });
+      return false;
+    });
   } catch (e) {
     log.warn('saveAgentsConfig: could not write agents.json', { error: e.message });
   }
+  return commitPromise;
 }
 
 export function addAgent(config, def) {
@@ -777,12 +868,25 @@ export function addAgent(config, def) {
   const synapseDir = join(config.server.projectDir, '.synapse');
   const personaDir = join(synapseDir, 'agents', id);
   mkdirSync(personaDir, { recursive: true });
+  let personaRelPath = null;
   if (persona) {
-    writeFileSync(join(personaDir, 'persona.md'), persona);
-    log.debug('Agent persona written', { agentId: id, personaPath: join(personaDir, 'persona.md') });
+    const personaPath = join(personaDir, 'persona.md');
+    withGovernanceWrite(personaPath, (tmpPath) => {
+      writeFileSync(tmpPath, persona, 'utf-8');
+    });
+    const trimmedPersona = typeof persona === 'string' ? persona.trim() : '';
+    if (trimmedPersona) {
+      registerPersonaHash(id, trimmedPersona);
+    }
+    invalidateAgentsConfigCache(config);
+    personaRelPath = join('.synapse', 'agents', id, 'persona.md');
+    log.debug('Agent persona written', { agentId: id, personaPath });
   }
 
-  saveAgentsConfig(config);
+  saveAgentsConfig(config, {
+    extraCommitPaths: personaRelPath ? [personaRelPath] : [],
+    commitMessage: `synapse: register agent ${id}`,
+  });
   log.info('Agent registered', { agentId: id, provider, model: model || 'default', role: agentRole });
 
   // Fire-and-forget introduction — asks the agent to introduce itself in
@@ -896,6 +1000,7 @@ export function removeAgent(config, id) {
   }
   
   saveAgentsConfig(config);
+  invalidateAgentsConfigCache(config);
   log.info('Agent stopped', { agentId: id, provider: agent.provider });
 }
 

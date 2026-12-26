@@ -32,7 +32,7 @@ import { AgentMemoryStore } from './agent-memory-store.js';
 import { MemoryRetrievalService } from './memory-retrieval-service.js';
 import { createChatProtocolDispatch } from './chat-protocol-dispatch.js';
 import { rosterAllowsAgentAnyRole } from '../roster.js';
-import { principalAllowsProject } from './policy.js';
+import { principalAllowsProject, principalIsUnscoped } from './policy.js';
 
 function getTraceId(span) {
   const traceId = span?.spanContext?.().traceId;
@@ -41,20 +41,58 @@ function getTraceId(span) {
 }
 
 // ─── Model Switching ─────────────────────────────────────────────
-const MODEL_CMD_RE = /(?:@(\w+)\s+(?:use|switch\s+to|model)\s+(.+?)(?:\s*$|,))|(?:\/model\s+(\w+)\s+(.+?)(?:\s*$|,))/gi;
+const MODEL_CMD_RE = /(?:^|(?<=[\s,]))\/model\s+([\w-]+)\s+([^,]+?)(?=\s*$|,)/gi;
+const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/()\- ]{0,127}$/;
 
 function parseModelCommands(text, agents) {
   const commands = [];
   let match;
   const re = new RegExp(MODEL_CMD_RE.source, 'gi');
   while ((match = re.exec(text)) !== null) {
-    const agentName = (match[1] || match[3])?.toLowerCase();
-    const modelName = (match[2] || match[4])?.trim();
+    const agentName = match[1]?.toLowerCase();
+    const modelName = match[2]?.trim();
     if (agentName && modelName && agents[agentName]) {
       commands.push({ agent: agentName, model: modelName });
     }
   }
   return commands;
+}
+
+function getAgentModelAllowlist(agent) {
+  const candidates = [
+    agent?.allowedModels,
+    agent?.modelAllowlist,
+    agent?.descriptor?.allowedModels,
+    agent?.descriptor?.modelAllowlist,
+    agent?.harness?.allowedModels,
+    agent?.harness?.modelAllowlist,
+  ];
+  for (const list of candidates) {
+    if (Array.isArray(list) && list.length > 0) return list;
+    if (list instanceof Set && list.size > 0) return [...list];
+  }
+  return null;
+}
+
+function validateTargetModel(agent, modelName) {
+  if (typeof modelName !== 'string') {
+    return { valid: false, reason: 'model name must be a non-empty string' };
+  }
+  const model = modelName.trim();
+  if (!model) {
+    return { valid: false, reason: 'model name must be non-empty' };
+  }
+  if (model.length > 128) {
+    return { valid: false, reason: 'model name exceeds maximum length of 128 characters' };
+  }
+  if (model.includes('..') || !SAFE_MODEL_NAME_RE.test(model)) {
+    return { valid: false, reason: `invalid model name "${model}"` };
+  }
+  const allowlist = getAgentModelAllowlist(agent);
+  if (allowlist && !allowlist.includes(model)) {
+    return { valid: false, reason: `model "${model}" is not allowed for ${agent?.name || 'agent'}` };
+  }
+  return { valid: true, model };
 }
 
 // ─── Cross-reference & Channel Routing ───────────────────────────
@@ -402,15 +440,43 @@ export function createDispatchSystem(deps) {
     // Model switch commands
     const modelCmds = parseModelCommands(text, agents);
     if (modelCmds.length > 0) {
+      const identity = wsThreadMeta?.authIdentity;
+      const canSwitchModel = !!identity
+        && (identity.role === 'operator' || identity.role === 'admin')
+        && principalIsUnscoped(identity);
+      if (!canSwitchModel) {
+        log.warn('Model change refused: unauthorized caller', {
+          projectId,
+          channelId,
+          role: identity?.role || null,
+          unscoped: principalIsUnscoped(identity),
+        });
+        addMessage(projectId, channelId, 'System',
+          'Model change refused: requires an unscoped operator or admin token.',
+          'system', { threadId });
+        return;
+      }
       for (const cmd of modelCmds) {
         const agent = agents[cmd.agent];
+        const validation = validateTargetModel(agent, cmd.model);
+        if (!validation.valid) {
+          log.warn('Model change refused: invalid model', {
+            agent: agent.name,
+            attempted: cmd.model,
+            reason: validation.reason,
+          });
+          addMessage(projectId, channelId, 'System',
+            `Model change refused for ${agent.name}: ${validation.reason}.`,
+            'system', { threadId });
+          continue;
+        }
         const oldModel = agent.model;
-        agent.model = cmd.model;
-        log.info('Model changed', { agent: agent.name, from: oldModel, to: cmd.model });
-        addMessage(projectId, channelId, 'System', `${agent.name} model changed: ${oldModel} → ${cmd.model}`, 'system');
+        agent.model = validation.model;
+        log.info('Model changed', { agent: agent.name, from: oldModel, to: validation.model });
+        addMessage(projectId, channelId, 'System', `${agent.name} model changed: ${oldModel} → ${validation.model}`, 'system', { threadId });
       }
     }
-    const strippedText = text.replace(new RegExp(MODEL_CMD_RE.source, 'gi'), '').trim();
+    const strippedText = text.replace(new RegExp(MODEL_CMD_RE.source, 'gi'), '').replace(/^[,\s]+|[,\s]+$/g, '');
     if (modelCmds.length > 0 && strippedText.length === 0) return;
 
     // Cross-reference detection
@@ -585,6 +651,7 @@ export function createDispatchSystem(deps) {
             });
             
             events.emit('cost_updated', {
+              projectId,
               agentId: s.agentId,
               campaignId,
               provider: s.provider || null,
@@ -947,6 +1014,7 @@ export function createDispatchSystem(deps) {
             });
             
             events.emit('cost_updated', {
+              projectId,
               agentId: s.agentId,
               campaignId,
               provider: s.provider || null,

@@ -264,6 +264,10 @@ export class McpConnectionManager {
      // Tool distribution service for disconnect handling
      this._toolDistributionService = null;
 
+     // Shutdown latch — set synchronously by beginShutdown() before child SIGTERM
+     this._shuttingDown = false;
+     this._shutdownReason = null;
+
      // Validate and initialize connection state
      this._initializeConnectionStates();
    }
@@ -331,6 +335,7 @@ export class McpConnectionManager {
         lastError: null,
         reconnectTimer: null,
         reconnectAttempt: 0,
+        generation: 0,
         circuitBreaker,
         healthCheckInterval: null // Added for health monitoring
       });
@@ -517,6 +522,11 @@ export class McpConnectionManager {
       throw new Error(`Server not found: ${serverId}`);
     }
 
+    if (this._shuttingDown) {
+      log.debug('Skipping connect during shutdown', { serverId });
+      return;
+    }
+
     // Check circuit breaker
     if (!this.canRequest(serverId)) {
       throw new ConnectionError(`Circuit breaker open for server ${serverId}`, {
@@ -543,9 +553,12 @@ export class McpConnectionManager {
       state.reconnectTimer = null;
     }
 
+    const gen = (state.generation || 0) + 1;
+    state.generation = gen;
     state.status = 'connecting';
     log.info('Connecting to MCP server', { serverId, transport: state.config.transport });
 
+    let client = null;
     try {
       // Instantiate MCPClient
       const clientOptions = {
@@ -571,47 +584,83 @@ export class McpConnectionManager {
 
       // createClient is injectable for unit tests (mock clients); production uses MCPClient.
       const createClient = this.createClient || ((opts) => new MCPClient(opts));
-      const client = createClient(clientOptions);
+      client = createClient(clientOptions);
       state.client = client;
 
-// Connect and initialize
-       await client.connect();
+      // Connect and initialize
+      await client.connect();
 
-       // Set up event listeners for disconnect handling
-       this._setupClientEventListeners(serverId, client);
+      // Guard after await: bail out if shutdown began, connection was disconnected,
+      // or a newer connection attempt superseded this client.
+      if (this._shuttingDown || state.generation !== gen || state.client !== client) {
+        log.debug('MCP connection superseded or shutting down after connect', {
+          serverId,
+          gen,
+          currentGen: state.generation,
+          shuttingDown: this._shuttingDown,
+        });
+        return;
+      }
 
-       // Transition to connected state
-        state.status = 'connected';
-        state.lastConnectedAt = new Date().toISOString();
-        state.reconnectAttempt = 0;  // Reset backoff counter
-        state.lastError = null;
+      // Set up event listeners for disconnect handling
+      this._setupClientEventListeners(serverId, client);
 
-        // Record success in circuit breaker
-        state.circuitBreaker.recordSuccess(serverId);
+      // Transition to connected state
+      state.status = 'connected';
+      state.lastConnectedAt = new Date().toISOString();
+      state.reconnectAttempt = 0;  // Reset backoff counter
+      state.lastError = null;
 
-        log.info('MCP server connected', { serverId, transport: state.config.transport });
+      // Record success in circuit breaker
+      state.circuitBreaker.recordSuccess(serverId);
 
-        // Auto-discover tools
-        await this._discoverTools(serverId);
+      log.info('MCP server connected', { serverId, transport: state.config.transport });
 
-        // Start health checks
-        this._startHealthCheck(serverId);
+      // Auto-discover tools
+      await this._discoverTools(serverId);
 
-     } catch (err) {
-       log.error('Connection failed', { serverId, err });
+      // Guard after await: never install health intervals if shutdown began,
+      // connection disconnected, or client identity changed during discovery.
+      if (this._shuttingDown || state.generation !== gen || state.client !== client || state.status !== 'connected') {
+        log.debug('Skipping health check start after discovery', {
+          serverId,
+          gen,
+          currentGen: state.generation,
+          status: state.status,
+          shuttingDown: this._shuttingDown,
+        });
+        return;
+      }
 
-       state.status = 'error';
-       state.failureCount++;
-       state.lastError = err.message;
+      // Start health checks
+      this._startHealthCheck(serverId);
 
-       // Record failure in circuit breaker
-       state.circuitBreaker.recordFailure(serverId);
+    } catch (err) {
+      if (this._shuttingDown || state.generation !== gen || (client !== null && state.client !== client)) {
+        log.debug('Ignoring connect error for superseded or shutting-down connection', {
+          serverId,
+          gen,
+          currentGen: state.generation,
+          shuttingDown: this._shuttingDown,
+          err: err?.message,
+        });
+        return;
+      }
 
-       // Schedule reconnect if attempts remain
-       this._scheduleReconnect(serverId);
+      log.error('Connection failed', { serverId, err });
 
-       throw err;
-     }
+      state.status = 'error';
+      state.failureCount++;
+      state.lastError = err.message;
+
+      // Record failure in circuit breaker
+      state.circuitBreaker.recordFailure(serverId);
+
+      // Schedule reconnect if attempts remain
+      this._scheduleReconnect(serverId);
+
+      throw err;
+    }
   }
 
 /**
@@ -660,6 +709,15 @@ export class McpConnectionManager {
 
         // Handle disconnect events from the client
         const disconnectHandler = (data) => {
+          if (this._shuttingDown) {
+            log.debug('Suppressing client disconnect event during shutdown', { serverId, reason: data?.reason });
+            return;
+          }
+          const currentState = this._connections.get(serverId);
+          if (!currentState || currentState.client !== client) {
+            log.debug('Ignoring disconnect event from stale MCP client', { serverId, reason: data?.reason });
+            return;
+          }
           log.info('Client disconnect event received', { serverId, reason: data?.reason });
           this._handleUnexpectedDisconnect(serverId, data).catch(err => {
             log.error('Error handling server disconnect', { serverId, err });
@@ -667,10 +725,16 @@ export class McpConnectionManager {
         };
 
        const heartbeatFailureHandler = (data) => {
+         if (this._shuttingDown) {
+           return;
+         }
+         const currentState = this._connections.get(serverId);
+         if (!currentState || currentState.client !== client) {
+           return;
+         }
          log.warn('Client heartbeat failure', { serverId, error: data?.error?.message });
          // Record failure in circuit breaker
-         const currentState = this._connections.get(serverId);
-         if (currentState?.circuitBreaker) {
+         if (currentState.circuitBreaker) {
            currentState.circuitBreaker.recordFailure(serverId);
          }
        };
@@ -711,7 +775,7 @@ export class McpConnectionManager {
     */
    _scheduleReconnect(serverId) {
      const state = this._connections.get(serverId);
-     if (!state) {
+     if (!state || this._shuttingDown) {
        return;
      }
 
@@ -755,9 +819,15 @@ export class McpConnectionManager {
 
     state.reconnectTimer = setTimeout(async () => {
       state.reconnectTimer = null;
+      if (this._shuttingDown) {
+        return;
+      }
       try {
         await this.connect(serverId);
       } catch (err) {
+        if (this._shuttingDown) {
+          return;
+        }
         log.error('Reconnect attempt failed', { serverId, attempt: state.reconnectAttempt, err });
         // connect() schedules the next attempt only on its internal failure path.
         // Circuit-open / non-retryable ConnectionError throws before that path,
@@ -777,7 +847,7 @@ export class McpConnectionManager {
    */
   _startHealthCheck(serverId) {
     const state = this._connections.get(serverId);
-    if (!state || state.healthCheckInterval) {
+    if (!state || this._shuttingDown || state.status !== 'connected' || !state.client || state.healthCheckInterval) {
       return;
     }
 
@@ -795,19 +865,31 @@ export class McpConnectionManager {
     */
    async _performHealthCheck(serverId) {
      const state = this._connections.get(serverId);
+     if (this._shuttingDown) {
+       return;
+     }
      if (!state || !state.client || state.status !== 'connected') {
        // If not connected or client missing, consider it a failure for circuit breaker
        state?.circuitBreaker?.recordFailure(serverId);
        return;
      }
 
+     const gen = state.generation;
+     const client = state.client;
+
       try {
         // Perform a lightweight check, e.g., listTools. If that fails, it's unhealthy.
         // A more robust solution might involve a dedicated ping method on MCPClient.
-        await state.client.listTools();
+        await client.listTools();
+        if (this._shuttingDown || state.generation !== gen || state.client !== client) {
+          return;
+        }
         state.circuitBreaker.recordSuccess(serverId);
         log.debug('Health check successful', { serverId });
       } catch (err) {
+        if (this._shuttingDown || state.generation !== gen || state.client !== client) {
+          return;
+        }
         state.circuitBreaker.recordFailure(serverId);
         log.warn('Health check failed', { serverId, err: err.message });
 
@@ -858,6 +940,10 @@ export class McpConnectionManager {
 
     log.info('Disconnecting from MCP server', { serverId });
 
+    // Bump generation synchronously so any in-flight connect/discovery invalidates.
+    const disconnectGen = (state.generation || 0) + 1;
+    state.generation = disconnectGen;
+
     // 1. Clear reconnect timer to prevent reconnection attempts
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
@@ -870,26 +956,31 @@ export class McpConnectionManager {
       state.healthCheckInterval = null;
     }
 
-// 3. Clean up event listeners before disconnecting client
-    if (state.client) {
-      this._cleanupClientEventListeners(serverId, state.client);
+    // 3. Clean up event listeners before disconnecting client
+    const client = state.client;
+    if (client) {
+      this._cleanupClientEventListeners(serverId, client);
     }
 
     // 4. Disconnect client — handles SSE destroy, child process SIGTERM, and pending request rejection
-    if (state.client) {
-       try {
-         await this._disconnectClient(state.client, serverId);
-       } catch (err) {
-         log.warn('Error during client disconnect', { serverId, err });
-       }
-       state.client = null;
-     }
+    if (client) {
+      try {
+        await this._disconnectClient(client, serverId);
+      } catch (err) {
+        log.warn('Error during client disconnect', { serverId, err });
+      }
+      if (state.client === client) {
+        state.client = null;
+      }
+    }
 
-     state.status = 'disconnected';
-     state.reconnectAttempt = 0;
+    if (state.generation === disconnectGen) {
+      state.status = 'disconnected';
+      state.reconnectAttempt = 0;
+    }
 
-     // 5. Handle server disconnect - unregister tools
-     await this._handleServerDisconnect(serverId);
+    // 5. Handle server disconnect - unregister tools
+    await this._handleServerDisconnect(serverId);
 
     log.info('Disconnected', { serverId });
   }
@@ -907,6 +998,10 @@ export class McpConnectionManager {
     const state = this._connections.get(serverId);
     if (!state) {
       throw new Error(`Server not found: ${serverId}`);
+    }
+    if (this._shuttingDown) {
+      log.debug('Skipping operator reconnect during shutdown', { serverId });
+      return;
     }
     log.info('Operator reconnect requested', { serverId, previousStatus: state.status });
     try {
@@ -967,17 +1062,31 @@ export class McpConnectionManager {
   }
 
   /**
-   * Disconnect all servers and clean up all resources.
-   * Clears all reconnect timers and health intervals first (synchronous),
-   * then disconnects all clients in parallel.
-   * @returns {Promise<void>}
+   * Synchronously latch shutdown mode, invalidate in-flight connection
+   * generations, and clear all reconnect timers and health intervals.
+   * Safe to call repeatedly before child teardown begins.
+   * @param {string} [reason='shutdown'] - Shutdown signal or reason
    */
-  async disconnectAll() {
-    log.info('Disconnecting all MCP servers', { count: this._connections.size });
+  beginShutdown(reason = 'shutdown') {
+    const alreadyShuttingDown = this._shuttingDown;
+    this._shuttingDown = true;
+    if (!alreadyShuttingDown) {
+      this._shutdownReason = reason;
+      log.info('MCP connection manager entering shutdown', { reason, count: this._connections.size });
+    }
+    this._clearAllTimers(!alreadyShuttingDown);
+  }
 
-    // Phase 1: Synchronously clear all timers/intervals to prevent
-    // any new reconnect or health check from firing during teardown
+  /**
+   * Synchronously clear all reconnect timers and health check intervals.
+   * @private
+   * @param {boolean} [advanceGeneration=false] - Whether to bump connection generations
+   */
+  _clearAllTimers(advanceGeneration = false) {
     for (const state of this._connections.values()) {
+      if (advanceGeneration) {
+        state.generation = (state.generation || 0) + 1;
+      }
       if (state.reconnectTimer) {
         clearTimeout(state.reconnectTimer);
         state.reconnectTimer = null;
@@ -987,6 +1096,20 @@ export class McpConnectionManager {
         state.healthCheckInterval = null;
       }
     }
+  }
+
+  /**
+   * Disconnect all servers and clean up all resources.
+   * Latches shutdown and clears all reconnect timers and health intervals first
+   * (synchronous), then disconnects all clients in parallel.
+   * @returns {Promise<void>}
+   */
+  async disconnectAll() {
+    log.info('Disconnecting all MCP servers', { count: this._connections.size });
+
+    // Phase 1: Synchronously latch shutdown and clear all timers/intervals to
+    // suppress SIGTERM/EPIPE reconnect storms and prevent new intervals during teardown.
+    this.beginShutdown('disconnectAll');
 
     // Phase 2: Disconnect all clients in parallel
     const disconnectPromises = [];
@@ -1410,8 +1533,10 @@ export class McpConnectionManager {
       */
      async _handleUnexpectedDisconnect(serverId, data = {}) {
        const state = this._connections.get(serverId);
-       if (!state || state.status === 'disconnected') return;
+       if (!state || this._shuttingDown || state.status === 'disconnected') return;
 
+       const gen = (state.generation || 0) + 1;
+       state.generation = gen;
        const client = state.client;
        if (state.healthCheckInterval) {
          clearInterval(state.healthCheckInterval);
@@ -1427,6 +1552,10 @@ export class McpConnectionManager {
          }
        }
 
+       if (this._shuttingDown || state.generation !== gen || state.client !== client) {
+         return;
+       }
+
        state.client = null;
        state.status = 'error';
        state.failureCount++;
@@ -1437,6 +1566,9 @@ export class McpConnectionManager {
        state.circuitBreaker.reset(serverId);
 
        await this._handleServerDisconnect(serverId);
+       if (this._shuttingDown || state.generation !== gen) {
+         return;
+       }
        this._scheduleReconnect(serverId);
      }
 

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'crypto';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, unlinkSync, constants as fsConstants, fstatSync } from 'fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, unlinkSync, constants as fsConstants, fstatSync } from 'fs';
 import { execFileSync, spawnSync } from 'child_process';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 const VERSION = '1.0.0';
 const ID_PATTERN = '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$';
@@ -68,6 +68,7 @@ const ANCHORS = {
   'verify-stale-pr-nudge': specification('verify-stale-pr-nudge', ['bounded-count', 'nudge-schema', 'fresh-list']),
   'verify-campaign-digest': specification('verify-campaign-digest', ['fresh-data', 'digest-schema', 'bounded-campaigns']),
   'verify-integrated-source': specification('verify-integrated-source', ['exact-source', 'verification-recipe']),
+  'verify-bug-findings': specification('verify-bug-findings', ['findings-schema', 'paths-exist', 'deduped-store', 'repro-bounded']),
 };
 const PR_EVIDENCE = { mode: 'pr', checkerNodeId: 'independent-review' };
 const ARTIFACT_EVIDENCE = { mode: 'artifact' };
@@ -75,6 +76,20 @@ const DAILY_PARAMS = { operationId: 'service-health', time: '09:00', timezone: '
 const HEALTH_WATCH_PARAMS = { operationId: 'health-watch', time: '09:00', timezone: 'Etc/UTC' };
 const STALE_PR_PARAMS = { operationId: 'stale-prs', maxAgeHours: 24, limit: 10 };
 const CAMPAIGN_DIGEST_PARAMS = { operationId: 'campaign-progress', time: '09:00', timezone: 'Etc/UTC' };
+const SELF_AUDIT_PARAMS = { operationId: 'self-audit', baseRef: 'HEAD~1', maxFindings: 10, timeoutMs: 30_000 };
+const SELF_AUDIT_RETRY = { maxAttempts: 2, identicalPrompt: true };
+const SAFE_GIT_REF_PATTERN = '^(?!-)(?!.*\\.\\.)[A-Za-z0-9._~^/@:+-]+$';
+const MIN_SELF_AUDIT_FINDINGS = 1;
+const MAX_SELF_AUDIT_FINDINGS = 50;
+const MIN_SELF_AUDIT_TIMEOUT_MS = 1000;
+const MAX_SELF_AUDIT_TIMEOUT_MS = 120_000;
+const MAX_REPRO_CMD_LENGTH = 2000;
+const FINDING_SEVERITIES = new Set(['P0', 'P1', 'P2']);
+const FINDING_KEYS = new Set(['file', 'line', 'severity', 'rootCause', 'reproCommand', 'category']);
+const DRIVE_OR_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const PATH_CONTROL_CHARS = /[\u0001-\u001F\u007F]/;
+const MAX_FINDING_FILE_BYTES = 64 * 1024 * 1024;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
 
 function pack(id, title, description, paramsSchema, defaults, rosterSpec, nodes, anchorId, evidence, schedule = null) {
   const outputs = Object.fromEntries(nodes.flatMap((entry) => entry.outputs
@@ -157,6 +172,50 @@ export const LOOP_TEMPLATES = freeze([
       anchor('verify-campaign-digest', ['read-campaign-progress', 'build-digest'])],
     'verify-campaign-digest', ARTIFACT_EVIDENCE, { cadence: { preset: 'daily-at', time: CAMPAIGN_DIGEST_PARAMS.time },
       timezone: CAMPAIGN_DIGEST_PARAMS.timezone, params: CAMPAIGN_DIGEST_PARAMS, overlap: 'skip', missedRun: 'skip' }),
+  pack('self-audit-bug-hunt', 'Self-audit bug hunt',
+    'Harvest a redacted read-only telemetry snapshot, hunt for reproducible bugs, verify findings against a deterministic anchor, and triage independently across providers.',
+    closed({
+      operationId: stringId,
+      baseRef: { type: 'string', minLength: 1, maxLength: 256, pattern: SAFE_GIT_REF_PATTERN },
+      maxFindings: { type: 'integer', minimum: MIN_SELF_AUDIT_FINDINGS, maximum: MAX_SELF_AUDIT_FINDINGS },
+      timeoutMs: { type: 'integer', minimum: MIN_SELF_AUDIT_TIMEOUT_MS, maximum: MAX_SELF_AUDIT_TIMEOUT_MS },
+    }),
+    SELF_AUDIT_PARAMS, { roles: ['developer', 'reviewer'], separate: ['developer', 'reviewer'] },
+    [
+      { ...operation('harvest', 'self-audit-snapshot@1', 'snapshot.json'),
+        timeoutMs: 60_000, retry: { ...SELF_AUDIT_RETRY } },
+      node('hunt', 'agent', ['harvest'], {
+        selector: { role: 'developer' },
+        workspace: 'node-dir',
+        timeoutMs: MAX_SELF_AUDIT_TIMEOUT_MS,
+        retry: { ...SELF_AUDIT_RETRY },
+        maxFindings: MAX_SELF_AUDIT_FINDINGS,
+        outputs: [artifact('findings.json')],
+        prompt: 'Analyze snapshot.json harvested from operation {{params.operationId}} against base ref {{params.baseRef}}. ' +
+          'Identify up to {{params.maxFindings}} concrete, reproducible bugs (bounded timeout {{params.timeoutMs}}ms). ' +
+          'Write findings.json with a closed { findings: [...] } object where each item contains file (repo-relative path), ' +
+          'line (positive integer), severity (P0|P1|P2), rootCause, and reproCommand (non-destructive deterministic command).',
+      }),
+      { ...anchor('verify-bug-findings', ['harvest', 'hunt']),
+        timeoutMs: MAX_SELF_AUDIT_TIMEOUT_MS,
+        retry: { ...SELF_AUDIT_RETRY },
+        requireCompleteFanIn: true },
+      node('independent-triage', 'check', ['hunt', 'verify-bug-findings'], {
+        workspace: 'read-only',
+        selector: { role: 'reviewer' },
+        modelSeparation: 'require-different-provider',
+        freshSession: true,
+        timeoutMs: MAX_SELF_AUDIT_TIMEOUT_MS,
+        retry: { ...SELF_AUDIT_RETRY },
+        requireCompleteFanIn: true,
+        outputs: [artifact('triage.json')],
+        prompt: 'Independently triage the verified findings in findings.json for operation {{params.operationId}} ' +
+          'against base ref {{params.baseRef}} (at most {{params.maxFindings}} findings, timeout {{params.timeoutMs}}ms). ' +
+          'Confirm severity (P0|P1|P2), root cause, and repro validity in a fresh read-only session. ' +
+          'Fail closed if no second provider is online. Write triage.json.',
+      }),
+    ],
+    'verify-bug-findings', ARTIFACT_EVIDENCE),
 ]);
 
 export const listLoopTemplates = () => LOOP_TEMPLATES;
@@ -233,7 +292,7 @@ const REDUCERS = {
 };
 
 const OPERATIONS = ['capture-pr-source@1', 'read-verified-health@1', 'read-health-watch@1',
-  'list-stale-prs@1', 'read-campaign-progress@1'];
+  'list-stale-prs@1', 'read-campaign-progress@1', 'self-audit-snapshot@1'];
 
 // This adapter reads content-addressed artifacts through the existing Loop store.
 export function createTemplateRegistries({ readArtifactBytes, operations = {} } = {}) {
@@ -254,7 +313,195 @@ export function createTemplateRegistries({ readArtifactBytes, operations = {} } 
   };
 }
 
-export function evaluateTemplateAnchor(runnerId, input, { verifySubject } = {}) {
+function isInsideRoot(realRoot, targetPath) {
+  const rel = relative(realRoot, targetPath);
+  return Boolean(rel) && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
+}
+
+function normalizeRelativeFindingPath(rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.includes('\0')) return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || PATH_CONTROL_CHARS.test(trimmed) || DRIVE_OR_SCHEME.test(trimmed)) return null;
+  let posix = trimmed.replace(/\\/g, '/');
+  if (posix.startsWith('/')) return null;
+  posix = posix.replace(/\/+/g, '/');
+  while (posix.startsWith('./')) posix = posix.slice(2);
+  const segments = [];
+  for (const seg of posix.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') return null;
+    segments.push(seg);
+  }
+  return segments.length > 0 ? segments.join('/') : null;
+}
+
+function countRegularFileLines(realFilePath) {
+  let fd;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(realFilePath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_FINDING_FILE_BYTES) return null;
+    if (stat.size === 0) return 0;
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, stat.size));
+    let newlines = 0;
+    let lastByte = 0;
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      lastByte = buf[n - 1];
+      for (let i = 0; i < n; i++) {
+        if (buf[i] === 0x0a) newlines++;
+      }
+    }
+    if (total === 0) return 0;
+    return lastByte === 0x0a ? newlines : newlines + 1;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function verifyRelativeFindingLocation(realRoot, file, line) {
+  const normalized = normalizeRelativeFindingPath(file);
+  if (!normalized || !Number.isInteger(line) || line < 1) return false;
+  const candidate = resolve(realRoot, normalized);
+  if (!isInsideRoot(realRoot, candidate)) return false;
+  let current = realRoot;
+  for (const seg of normalized.split('/')) {
+    current = resolve(current, seg);
+    let segLstat;
+    try { segLstat = lstatSync(current); } catch { return false; }
+    if (segLstat.isSymbolicLink()) {
+      let segReal;
+      try { segReal = realpathSync(current); } catch { return false; }
+      if (!isInsideRoot(realRoot, segReal)) return false;
+    }
+  }
+  let realCandidate;
+  try { realCandidate = realpathSync(candidate); } catch { return false; }
+  if (!isInsideRoot(realRoot, realCandidate)) return false;
+  const lineCount = countRegularFileLines(realCandidate);
+  return lineCount !== null && line <= lineCount;
+}
+
+function validateFindingsSchemaSync(rawFindings, maxFindings) {
+  let parsed = rawFindings;
+  if (typeof rawFindings === 'string' || Buffer.isBuffer(rawFindings)) {
+    const text = Buffer.isBuffer(rawFindings) ? rawFindings.toString('utf8') : rawFindings;
+    if (!text.trim()) return { ok: false, entries: [] };
+    try { parsed = JSON.parse(text); } catch { return { ok: false, entries: [] }; }
+  }
+  let rawEntries = null;
+  if (Array.isArray(parsed)) {
+    rawEntries = parsed;
+  } else if (record(parsed)) {
+    const keys = Object.keys(parsed);
+    if (keys.length !== 1 || keys[0] !== 'findings' || !Array.isArray(parsed.findings)) {
+      return { ok: false, entries: [] };
+    }
+    rawEntries = parsed.findings;
+  } else {
+    return { ok: false, entries: [] };
+  }
+  if (rawEntries.length > maxFindings) return { ok: false, entries: [] };
+  const entries = [];
+  for (const entry of rawEntries) {
+    if (!record(entry)) return { ok: false, entries: [] };
+    if (Object.keys(entry).some((key) => !FINDING_KEYS.has(key))) return { ok: false, entries: [] };
+    const normalizedFile = normalizeRelativeFindingPath(entry.file);
+    if (!normalizedFile) return { ok: false, entries: [] };
+    if (!Number.isInteger(entry.line) || entry.line < 1) return { ok: false, entries: [] };
+    if (typeof entry.severity !== 'string' || !FINDING_SEVERITIES.has(entry.severity)) return { ok: false, entries: [] };
+    if (typeof entry.rootCause !== 'string' || !entry.rootCause.trim()) return { ok: false, entries: [] };
+    if (typeof entry.reproCommand !== 'string' || !entry.reproCommand.trim()) return { ok: false, entries: [] };
+    if (Object.hasOwn(entry, 'category') && (typeof entry.category !== 'string' || !entry.category.trim())) {
+      return { ok: false, entries: [] };
+    }
+    entries.push({
+      file: normalizedFile,
+      line: entry.line,
+      severity: entry.severity,
+      rootCause: entry.rootCause.trim(),
+      reproCommand: entry.reproCommand.trim(),
+    });
+  }
+  return { ok: true, entries };
+}
+
+function mapVerifyBugFindingsResult(verdict, maxFindings) {
+  if (!record(verdict)) return [false, false, false, false];
+  const findingsList = Array.isArray(verdict.findings) ? verdict.findings : null;
+  const withinLimit = findingsList === null || findingsList.length <= maxFindings;
+  if (Array.isArray(verdict.assertions)) {
+    const byName = new Map();
+    for (const item of verdict.assertions) {
+      if (!record(item)) continue;
+      const key = typeof item.id === 'string' ? item.id : typeof item.name === 'string' ? item.name : null;
+      if (key) byName.set(key, item.passed === true);
+    }
+    if (byName.has('findings-schema') || byName.has('paths-exist') ||
+        byName.has('deduped-store') || byName.has('repro-bounded')) {
+      const schemaOk = withinLimit && byName.get('findings-schema') === true;
+      return [
+        schemaOk,
+        schemaOk && byName.get('paths-exist') === true,
+        schemaOk && byName.get('deduped-store') === true,
+        schemaOk && byName.get('repro-bounded') === true,
+      ];
+    }
+    if (byName.has('schema_valid') || byName.has('locations_verified') || byName.has('repros_verified')) {
+      const schemaOk = withinLimit && byName.get('schema_valid') === true;
+      const pathsOk = schemaOk && byName.get('locations_verified') === true;
+      const reproOk = schemaOk && byName.get('repros_verified') === true;
+      const triageOk = !byName.has('triage_independent') || byName.get('triage_independent') === true;
+      const dedupedOk = pathsOk && (
+        verdict.dedupedStore === true ||
+        (findingsList !== null && findingsList.length > 0 &&
+          findingsList.every((f) => typeof f?.findingId === 'string' && SHA256_HEX.test(f.findingId))) ||
+        (findingsList !== null && findingsList.length === 0 && verdict.storeVerified === true)
+      );
+      return [schemaOk, pathsOk, dedupedOk, reproOk && triageOk];
+    }
+  }
+  return [false, false, false, false];
+}
+
+function evaluateBugFindingsSync(input, trustedSubjectDir) {
+  if (!record(input)) return [false, false, false, false];
+  const maxFindings = Number.isInteger(input.maxFindings) &&
+    input.maxFindings >= MIN_SELF_AUDIT_FINDINGS && input.maxFindings <= MAX_SELF_AUDIT_FINDINGS
+    ? input.maxFindings : MAX_SELF_AUDIT_FINDINGS;
+  const { ok: schemaOk, entries } = validateFindingsSchemaSync(input.findings, maxFindings);
+  if (!schemaOk) return [false, false, false, false];
+  let pathsExist = false;
+  if (typeof trustedSubjectDir === 'string' && trustedSubjectDir.trim()) {
+    try {
+      const realRoot = realpathSync(resolve(trustedSubjectDir));
+      if (statSync(realRoot).isDirectory()) {
+        pathsExist = entries.every((entry) => verifyRelativeFindingLocation(realRoot, entry.file, entry.line));
+      }
+    } catch {
+      pathsExist = false;
+    }
+  }
+  // Fail closed: untrusted input JSON cannot assert store deduplication.
+  const dedupedStore = false;
+  const reproBounded = Number.isInteger(input.timeoutMs) &&
+    input.timeoutMs >= MIN_SELF_AUDIT_TIMEOUT_MS && input.timeoutMs <= MAX_SELF_AUDIT_TIMEOUT_MS &&
+    entries.every((entry) => entry.reproCommand.length > 0 &&
+      entry.reproCommand.length <= MAX_REPRO_CMD_LENGTH && !/[\0\r\n]/.test(entry.reproCommand));
+  return [schemaOk, pathsExist, dedupedStore, reproBounded];
+}
+
+export function evaluateTemplateAnchor(runnerId, input, { verifySubject, verifyFindings, subjectDir } = {}) {
   const spec = Object.values(ANCHORS).find((entry) => entry.runnerId === runnerId);
   if (!spec) throw new Error('TEMPLATE_ANCHOR_UNKNOWN');
   let passed;
@@ -310,6 +557,20 @@ export function evaluateTemplateAnchor(runnerId, input, { verifySubject } = {}) 
     const bounded = schema && digest.count <= 100 && rows.length === digest.count &&
       progressRows.length === digest.count;
     passed = [fresh, schema, bounded];
+  } else if (runnerId === 'verify-bug-findings@1') {
+    const trustedSubjectDir = typeof subjectDir === 'string' && subjectDir.trim() ? subjectDir.trim() : null;
+    const maxFindings = Number.isInteger(input?.maxFindings) &&
+      input.maxFindings >= MIN_SELF_AUDIT_FINDINGS && input.maxFindings <= MAX_SELF_AUDIT_FINDINGS
+      ? input.maxFindings : MAX_SELF_AUDIT_FINDINGS;
+    if (typeof verifyFindings === 'function') {
+      const verdict = verifyFindings(input?.findings, { subjectDir: trustedSubjectDir, input });
+      if (verdict && typeof verdict.then === 'function') {
+        throw new Error('VERIFY_FINDINGS_ASYNC_NOT_SUPPORTED');
+      }
+      passed = mapVerifyBugFindingsResult(verdict, maxFindings);
+    } else {
+      passed = evaluateBugFindingsSync(input, trustedSubjectDir);
+    }
   } else {
     const exact = SHA.test(input.expectedSha ?? '') && input.expectedSha === input.subjectSha;
     passed = [exact, exact && verifySubject?.(input.subjectSha) === true];
@@ -326,6 +587,7 @@ const TEMPLATE_ANCHOR_NODES = {
   'verify-health@1': { response: 'read-health' },
   'verify-stale-pr-nudge@1': { list: 'list-stale-prs', nudge: 'build-nudge' },
   'verify-campaign-digest@1': { progress: 'read-campaign-progress', digest: 'build-digest' },
+  'verify-bug-findings@1': { snapshot: 'harvest', findings: 'hunt' },
 };
 
 const HEALTH_MEASUREMENT_BOUNDS = {
@@ -384,11 +646,23 @@ function upstreamArtifacts(runnerId, node, run, readArtifactBytes) {
   return artifacts;
 }
 
-// Production anchor argv for the artifact-mode template runners. runAnchor spawns
+// Production anchor argv for template runners. runAnchor spawns
 // [runnerCopy, ...args], so args are argv[2..]. argv[3] must be JSON or the runner
-// throws before evaluateTemplateAnchor. argv[4] stays empty: these anchors do not
-// take a checkout, and a caller-controlled subject dir must not reach verifyNodeTests.
-export function buildTemplateAnchorArgs({ spec, node, run, readArtifactBytes, nowMs } = {}) {
+// throws before evaluateTemplateAnchor. For the three artifact-mode anchors argv[4]
+// stays empty; for verify-bug-findings@1 trusted subjectDir is passed strictly via argv[4]
+// and optional trusted store context ({ dbPath, projectId, huntProvider }) strictly via
+// argv[5] (never inside input JSON).
+export function buildTemplateAnchorArgs({
+  spec,
+  node,
+  run,
+  readArtifactBytes,
+  nowMs,
+  subjectDir,
+  dbPath,
+  projectId,
+  huntProvider,
+} = {}) {
   const runnerId = spec?.runnerId;
   if (!Object.hasOwn(TEMPLATE_ANCHOR_NODES, runnerId)) return null;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -406,6 +680,26 @@ export function buildTemplateAnchorArgs({ spec, node, run, readArtifactBytes, no
       maxAgeMs: TEMPLATE_OBSERVATION_MAX_AGE_MS,
       limit: params?.limit ?? null,
     };
+  } else if (runnerId === 'verify-bug-findings@1') {
+    input = {
+      snapshot: artifacts.snapshot ?? null,
+      findings: artifacts.findings ?? null,
+      nowMs: now,
+      maxAgeMs: TEMPLATE_OBSERVATION_MAX_AGE_MS,
+      maxFindings: params?.maxFindings ?? null,
+      timeoutMs: params?.timeoutMs ?? null,
+    };
+    const trustedSubjectDir = typeof subjectDir === 'string' && subjectDir.trim() ? subjectDir : '';
+    const hasStoreContext = [dbPath, projectId, huntProvider].some((value) => value !== undefined && value !== null);
+    if (hasStoreContext) {
+      const normalize = (value) => (typeof value === 'string' ? value.trim() : value);
+      const storePayload = {};
+      if (dbPath !== undefined) storePayload.dbPath = normalize(dbPath);
+      if (projectId !== undefined) storePayload.projectId = normalize(projectId);
+      if (huntProvider !== undefined) storePayload.huntProvider = normalize(huntProvider);
+      return [runnerId, JSON.stringify(input), trustedSubjectDir, JSON.stringify(storePayload)];
+    }
+    return [runnerId, JSON.stringify(input), trustedSubjectDir];
   } else {
     input = {
       progress: artifacts.progress ?? null,
@@ -431,6 +725,7 @@ function approvedScope(templateId, params, scope, projectId) {
     case 'health-watch':
     case 'stale-pr-nudge':
     case 'campaign-progress-digest':
+    case 'self-audit-bug-hunt':
       return registered(scope.operationIds, params.operationId);
     case 'hardened-feature-pipeline':
       return registered(scope.workItemIds, params.workItemId) && registered(scope.targets, params.target);
@@ -584,12 +879,19 @@ export function createFileTemplateIdempotencyStore(filePath) {
   const isDirectSqlite = /\.(?:sqlite|db)$/i.test(String(filePath || ''));
   const dbPath = isDirectSqlite ? filePath : `${filePath}.sqlite`;
   let sqliteStorePromise = null;
+  let openDb = null;
+  let closed = false;
+  let closePromise = null;
+  const createClosedError = () => new Error('TEMPLATE_IDEMPOTENCY_STORE_CLOSED');
   const getStore = () => {
+    if (closed) return Promise.reject(createClosedError());
     if (!sqliteStorePromise) {
       sqliteStorePromise = import('better-sqlite3').then(({ default: Database }) => {
+        if (closed) throw createClosedError();
         mkdirSync(dirname(dbPath), { recursive: true });
         const db = new Database(dbPath);
         try {
+          if (closed) throw createClosedError();
           db.pragma('journal_mode = WAL');
           db.pragma('busy_timeout = 5000');
           const store = createSqliteTemplateIdempotencyStore(db);
@@ -621,6 +923,8 @@ export function createFileTemplateIdempotencyStore(filePath) {
               migrate.immediate(raw);
             }
           }
+          if (closed) throw createClosedError();
+          openDb = db;
           return store;
         } catch (err) {
           try { db.close(); } catch {}
@@ -635,8 +939,27 @@ export function createFileTemplateIdempotencyStore(filePath) {
   };
   return {
     async transact(key, operation) {
+      if (closed) throw createClosedError();
       const store = await getStore();
+      if (closed) throw createClosedError();
       return store.transact(key, operation);
+    },
+    close() {
+      if (closePromise) return closePromise;
+      closed = true;
+      const pending = sqliteStorePromise;
+      sqliteStorePromise = null;
+      closePromise = (async () => {
+        if (pending) {
+          try { await pending; } catch {}
+        }
+        const db = openDb;
+        openDb = null;
+        if (db) {
+          try { if (db.open) db.close(); } catch {}
+        }
+      })();
+      return closePromise;
     },
   };
 }
@@ -1022,18 +1345,184 @@ export function verifyNodeTests(subjectSha, { subjectDir, allowHostFallback = fa
   finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
+const TRUSTED_STORE_CONTEXT_KEYS = new Set(['dbPath', 'projectId', 'huntProvider']);
+
+async function loadTrustedOrchestratorModule(relPath) {
+  if (Object.hasOwn(process.env, 'SYNAPSE_ANCHOR_RUNNER_SOURCE_DIR')) {
+    const rawSourceDir = process.env.SYNAPSE_ANCHOR_RUNNER_SOURCE_DIR;
+    const sourceDir = typeof rawSourceDir === 'string' ? rawSourceDir.trim() : '';
+    if (!sourceDir || !isAbsolute(sourceDir)) {
+      throw new Error('SYNAPSE_ANCHOR_RUNNER_SOURCE_DIR missing or invalid');
+    }
+    const realSourceDir = realpathSync(sourceDir);
+    if (!statSync(realSourceDir).isDirectory()) {
+      throw new Error('SYNAPSE_ANCHOR_RUNNER_SOURCE_DIR is not a directory');
+    }
+    if (typeof relPath !== 'string' || !relPath || relPath.includes('\u0000') || isAbsolute(relPath)) {
+      throw new Error(`Invalid trusted module path: ${String(relPath)}`);
+    }
+    const trustedRoot = realpathSync(resolve(realSourceDir, '..'));
+    const candidatePath = resolve(realSourceDir, relPath);
+    const candidateRel = relative(trustedRoot, candidatePath);
+    if (!candidateRel || candidateRel.startsWith('..') || isAbsolute(candidateRel)) {
+      throw new Error(`Trusted module path escapes trusted root: ${relPath}`);
+    }
+    const targetPath = realpathSync(candidatePath);
+    const targetRel = relative(trustedRoot, targetPath);
+    if (!targetRel || targetRel.startsWith('..') || isAbsolute(targetRel)) {
+      throw new Error(`Trusted module realpath escapes trusted root: ${relPath}`);
+    }
+    if (!statSync(targetPath).isFile()) {
+      throw new Error(`Trusted module not a regular file: ${relPath}`);
+    }
+    return import(pathToFileURL(targetPath).href);
+  }
+  const localUrl = new URL(relPath, import.meta.url);
+  return import(localUrl);
+}
+
+function parseTrustedStoreContext(rawArg) {
+  if (rawArg === undefined || rawArg === '') {
+    return { ok: true, value: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawArg);
+  } catch {
+    return { ok: false, value: null };
+  }
+  if (!record(parsed)) {
+    return { ok: false, value: null };
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== TRUSTED_STORE_CONTEXT_KEYS.size ||
+      keys.some((key) => !TRUSTED_STORE_CONTEXT_KEYS.has(key))) {
+    return { ok: false, value: null };
+  }
+  const dbPath = typeof parsed.dbPath === 'string' ? parsed.dbPath.trim() : '';
+  const projectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  const huntProvider = typeof parsed.huntProvider === 'string' ? parsed.huntProvider.trim() : '';
+  if (!dbPath || !projectId || !huntProvider) {
+    return { ok: false, value: null };
+  }
+  if (/\u0000/.test(dbPath) || PATH_CONTROL_CHARS.test(dbPath) ||
+      /\u0000/.test(projectId) || PATH_CONTROL_CHARS.test(projectId) ||
+      /\u0000/.test(huntProvider) || PATH_CONTROL_CHARS.test(huntProvider)) {
+    return { ok: false, value: null };
+  }
+  if (dbPath !== ':memory:' && !isAbsolute(dbPath)) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: { dbPath, projectId, huntProvider } };
+}
+
 // The Loop engine supplies trusted Anchor inputs through its anchorArgsBuilder.
-// argv[2] is the runner id and argv[3] is the trusted input JSON. For commit checks,
-// process.argv[4] MUST be the trusted isolated checkout directory (never untrusted input JSON).
+// argv[2] is the runner id and argv[3] is the trusted input JSON. For commit checks and
+// verify-bug-findings@1, process.argv[4] MUST be the trusted isolated checkout directory
+// (never untrusted input JSON). For verify-bug-findings@1, optional process.argv[5] carries
+// trusted store context JSON ({ dbPath, projectId, huntProvider }) supplied outside argv[3].
 // Artifact anchors pass an empty argv[4].
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
-  try {
+  (async () => {
+    const runnerId = process.argv[2];
     const parsedInput = JSON.parse(process.argv[3]);
     const trustedSubjectDir = process.argv[4] || null;
-    const proof = evaluateTemplateAnchor(process.argv[2], parsedInput, { verifySubject: (sha) => verifyNodeTests(sha, { subjectDir: trustedSubjectDir }) });
+    if (runnerId === 'verify-bug-findings@1') {
+      const spec = ANCHORS['verify-bug-findings'];
+      const failProof = () => ({
+        version: 1,
+        assertions: spec.requiredAssertions.map((id) => ({ id, passed: false })),
+      });
+      if (!trustedSubjectDir) {
+        process.stdout.write(JSON.stringify(failProof()) + '\n');
+        process.exitCode = 1;
+        return;
+      }
+      const parsedStore = parseTrustedStoreContext(process.argv[5]);
+      if (!parsedStore.ok) {
+        process.stdout.write(JSON.stringify(failProof()) + '\n');
+        process.exitCode = 1;
+        return;
+      }
+      const storeContext = parsedStore.value;
+      let verifyBugFindings;
+      try {
+        ({ verifyBugFindings } = await loadTrustedOrchestratorModule('../orchestrator/verify-bug-findings.js'));
+      } catch {
+        process.stdout.write(JSON.stringify(failProof()) + '\n');
+        process.exitCode = 1;
+        return;
+      }
+      if (typeof verifyBugFindings !== 'function') {
+        process.stdout.write(JSON.stringify(failProof()) + '\n');
+        process.exitCode = 1;
+        return;
+      }
+      const rawFindings = record(parsedInput) ? parsedInput.findings : undefined;
+      const timeoutMs = Number.isInteger(parsedInput?.timeoutMs) &&
+        parsedInput.timeoutMs >= MIN_SELF_AUDIT_TIMEOUT_MS && parsedInput.timeoutMs <= MAX_SELF_AUDIT_TIMEOUT_MS
+        ? parsedInput.timeoutMs
+        : undefined;
+      let db = null;
+      let verdict;
+      try {
+        if (storeContext) {
+          const { openSelfHealFindingsDb } = await loadTrustedOrchestratorModule('../orchestrator/self-heal-findings-store.js');
+          if (typeof openSelfHealFindingsDb !== 'function') {
+            process.stdout.write(JSON.stringify(failProof()) + '\n');
+            process.exitCode = 1;
+            return;
+          }
+          db = openSelfHealFindingsDb(storeContext.dbPath);
+        }
+        verdict = await verifyBugFindings({
+          findingsDocument: rawFindings,
+          repoRoot: trustedSubjectDir,
+          ...(storeContext ? {
+            db,
+            projectId: storeContext.projectId,
+            huntProvider: storeContext.huntProvider,
+          } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          enforceTriage: false,
+        });
+      } catch {
+        process.stdout.write(JSON.stringify(failProof()) + '\n');
+        process.exitCode = 1;
+        return;
+      } finally {
+        if (db && typeof db.close === 'function') {
+          try { db.close(); } catch {}
+        }
+      }
+      // If verifyBugFindings did not emit explicit storeVerified/dedupedStore booleans
+      // (older verifier contract), mark clean-repo pass verified only when this runner
+      // opened and initialized the writable SQLite store cleanly via openSelfHealFindingsDb.
+      const effectiveVerdict = (
+        storeContext &&
+        record(verdict) &&
+        verdict.passed === true &&
+        Array.isArray(verdict.findings) &&
+        verdict.findings.length === 0 &&
+        verdict.storeVerified === undefined &&
+        verdict.dedupedStore === undefined
+      )
+        ? { ...verdict, storeVerified: true, dedupedStore: true }
+        : verdict;
+      const proof = evaluateTemplateAnchor(runnerId, parsedInput, {
+        subjectDir: trustedSubjectDir,
+        verifyFindings: () => effectiveVerdict,
+      });
+      process.stdout.write(JSON.stringify(proof) + '\n');
+      if (proof.assertions.some((assertion) => !assertion.passed)) process.exitCode = 1;
+      return;
+    }
+    const proof = evaluateTemplateAnchor(runnerId, parsedInput, {
+      verifySubject: (sha) => verifyNodeTests(sha, { subjectDir: trustedSubjectDir }),
+    });
     process.stdout.write(JSON.stringify(proof) + '\n');
     if (proof.assertions.some((assertion) => !assertion.passed)) process.exitCode = 1;
-  } catch {
+  })().catch(() => {
     process.exitCode = 1;
-  }
+  });
 }

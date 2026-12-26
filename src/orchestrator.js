@@ -27,7 +27,14 @@ import { generateThreadId, updateThreadKeywords, resolveThread, parseThreadComma
 import { EventBus } from './events.js';
 import { loadPlugins } from './plugins.js';
 import config from './config.js';
-import { loadSettingsOverrides, applyConfigOverrides, applyPaceOverrides, resolveSettingsStateDir } from './orchestrator/settings-overrides-store.js';
+import { loadSettingsOverrides, applyConfigOverrides, applyPaceOverrides, applyPoolOverrides, resolveSettingsStateDir } from './orchestrator/settings-overrides-store.js';
+import {
+  loadSelfHealConfig,
+  openSelfHealEngineDb,
+  recordRepairReviewOutcome,
+  handleRepairTaskTerminal,
+  reconcileSelfHealRemediations,
+} from './orchestrator/self-heal-engine.js';
 import { initTracing, shutdownTracing } from './tracing.js';
 import { createAuth } from './auth.js';
 import { createRateLimiter } from './rate-limiter.js';
@@ -64,7 +71,7 @@ import { createDispatchSystem, createTurnQueue } from './orchestrator/dispatch.j
 import { createShutdownHandler } from './orchestrator/shutdown.js';
 import { createDrainController } from './orchestrator/drain.js';
 import { createExportJobQueue } from './orchestrator/export-job-queue.js';
-import { closeStateDbs } from './orchestrator/state-db.js';
+import { closeStateDbs, resolveProjectStateDbPath } from './orchestrator/state-db.js';
 import { createGovernanceWorkflow } from './orchestrator/governance-workflow.js';
 import { CircuitBreaker } from './orchestrator/circuit-breaker.js';
 import { createGracefulDegradationHandler } from './orchestrator/graceful-degradation.js';
@@ -81,7 +88,12 @@ import { createCouncilService } from './orchestrator/council.js';
 import { createGitHubBridge, createFileGitHubBridgeStore, buildActiveProofForPr, resolveConfiguredGitHubHook } from './orchestrator/github-bridge.js';
 import { createTemplateRegistries, createSqliteTemplateIdempotencyStore, readLoopArtifact } from './templates/loop-templates.js';
 import { createProductionAnchorArgsBuilder } from './orchestrator/anchor-args.js';
-import { createMetaAutonomyOperations } from './templates/meta-autonomy-operations.js';
+import { createMetaAutonomyOperations, createLiveSelfAuditSources } from './templates/meta-autonomy-operations.js';
+import {
+  SelfHealFindingsStoreError,
+  applyIndependentTriageArtifact,
+  openSelfHealFindingsDb,
+} from './orchestrator/self-heal-findings-store.js';
 import { TemplateStore } from './project-templates.js';
 import { resolveEvidencePrivatePaths } from './loop-evidence.js';
 import { createDefaultNativeProcessRunner, createDefaultVerifiedRuntimeResolver } from './orchestrator/native-delegation.js';
@@ -94,6 +106,8 @@ import { OperatorAuditStore } from './operator-audit-store.js';
 import { WeightOverrides } from './orchestrator/weight-overrides.js';
 import { ProviderCostStore } from './orchestrator/provider-cost-store.js';
 import { CategoryCostConfigStore } from './orchestrator/category-cost-config-store.js';
+import * as governance from './governance.js';
+import * as containment from './containment.js';
 import { GovernanceManager, resolveGovernors, lockGovernanceFiles, unlockGovernanceFiles, hashGovernanceFiles, verifyGovernanceIntegrity, lockSourceFiles, unlockSourceFiles } from './governance.js';
 import { collectSnapshot } from './snapshots.js';
 import { createSnapshotManager, listProjectRecoveryAttempts } from './snapshot-manager.js';
@@ -115,6 +129,7 @@ import { ErrorRegistry, CATEGORIES } from './utils/error-registry.js';
 import { bootstrapDefaultRules } from './guardrail-chain.js';
 import { createTimelineStore, bindTimelineIngest } from './orchestrator/timeline-ingest.js';
 import { TimelineStore as SQLiteTimelineStore } from './orchestrator/timeline-store.js';
+import { AnalyticsSignalsStore } from './orchestrator/analytics-signals-store.js';
 import { createDispatchReplayService } from './orchestrator/dispatch-replay-service.js';
 import { runMigrations } from './orchestrator/migrations/migration-runner.js';
 import { init as initGuardedFetch } from './guarded-fetch.js';
@@ -168,10 +183,11 @@ const SERVER_START_TIME = Date.now();
 // .synapse/settings-overrides.json; re-apply them over config defaults
 // before any factory captures config values. Pace overrides need
 // lifecycle.setPaceOverride and are applied after lifecycle creation.
-const settingsOverrides = loadSettingsOverrides(
-  resolveSettingsStateDir({ rootDir: PROJECT_DIR }) || join(PROJECT_DIR, '.synapse'),
-);
+const settingsStateDir = resolveSettingsStateDir({ rootDir: PROJECT_DIR }) || join(PROJECT_DIR, '.synapse');
+const settingsOverrides = loadSettingsOverrides(settingsStateDir);
 applyConfigOverrides(config, settingsOverrides);
+const selfHealConfig = loadSelfHealConfig(settingsStateDir);
+let selfHealPauseAllActive = false;
 
 // ─── Tracing ─────────────────────────────────────────────────────
 initTracing(config.tracing);
@@ -285,6 +301,11 @@ const vaultWriter = config.vault.enabled ? new VaultWriter(stateManager, config.
 // emit pr:opened events (Phase 2 review dispatcher subscribes there). See
 // the createPrStore() call further down.
 const vaultQuery = config.vault.enabled ? new VaultQuery(stateManager.projectsDir, config.vault) : null;
+if (vaultWriter && vaultQuery) {
+  vaultWriter.onWrite((projectId, filePath) => {
+    vaultQuery.invalidate(projectId, filePath);
+  });
+}
 if (vaultWriter) {
   learningsManager.onLearningAdded((projectId, learning) => {
     vaultWriter.onLearningCreated({ projectId, learning });
@@ -844,8 +865,10 @@ const { agentSystemPrompt, formatContext, formatFollowUp } = createContextSystem
 // ─── Shared Execution Contract & Pool Arbiter (Phase 1A) ─────────
 const sharedPoolArbiter = new SharedPoolArbiter({
   maxConcurrentPoolSessions: config.executionContract?.maxConcurrentPoolSessions ?? 4,
+  poolLimits: config.executionContract?.poolLimits,
   evictionCooldownMs: config.executionContract?.evictionCooldownMs ?? 600_000,
 });
+applyPoolOverrides(settingsOverrides, sharedPoolArbiter);
 const sharedExecutionContract = new ExecutionContract({
   poolArbiter: sharedPoolArbiter,
   leaseMs: config.executionContract?.leaseMs ?? 720_000,
@@ -1030,13 +1053,32 @@ const governanceWorkflow = createGovernanceWorkflow({
 });
 governanceWorkflow.start();
 
+let restartHandoffModule = null;
+async function loadRestartHandoffModule() {
+  try {
+    return await import('./orchestrator/restart-handoff.js');
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND' || String(err?.message || '').includes('restart-handoff.js')) {
+      return null;
+    }
+    throw err;
+  }
+}
+const readRestartHandoffSafe = (dir = PROJECT_DIR) => restartHandoffModule?.readRestartHandoff?.(dir);
+const clearRestartHandoffSafe = (dir = PROJECT_DIR) => restartHandoffModule?.clearRestartHandoff?.(dir);
+const salvageWorktreesSafe = async (...args) => {
+  const mod = restartHandoffModule || await loadRestartHandoffModule();
+  if (typeof mod?.salvageWorktrees !== 'function') return [];
+  return mod.salvageWorktrees(...args);
+};
+
 // ─── Lifecycle System ────────────────────────────────────────────
 const lifecycle = createLifecycleSystem({
   taskManager, stateManager, campaignManager, agents,
   addMessage, broadcastToChannel, withTimeout, config,
   routeSubtask, getAgentResponse, isAgentCoolingDown, setAgentCooldown,
   agentCooldowns, RATE_LIMIT_RE, MODEL_NOT_FOUND_RE, thinkingAgents, PROJECT_DIR,
-  canBypassPermissions, filterByPermission, hasPermission, auditDispatch, registerPersonaHash,
+  canBypassPermissions, filterByPermission, hasPermission, auditDispatch, registerPersonaHash, verifyPersonaIntegrity,
   lockGovernanceFiles, unlockGovernanceFiles, hashGovernanceFiles, verifyGovernanceIntegrity, lockSourceFiles, unlockSourceFiles,
   isRolePaused, getPausedRoles, markRolePaused, markRoleResumed,
   eventBus: events, scoreboard, circuitBreaker, learningsManager, checkpointManager, dispatchLog: sharedDispatchLog, providerMetricsStore, operatorAuditStore,
@@ -1049,13 +1091,30 @@ const lifecycle = createLifecycleSystem({
   spawnNativeProcess: defaultNativeProcessRunner,
   resolveVerifiedRuntime: defaultVerifiedRuntimeResolver,
   drainController,
+  baseDir: PROJECT_DIR,
+  readRestartHandoff: readRestartHandoffSafe,
+  clearRestartHandoff: clearRestartHandoffSafe,
+  openSelfHealEngineDb,
+  loadSelfHealConfig,
+  recordRepairReviewOutcome,
+  handleRepairTaskTerminal,
+  reconcileSelfHealRemediations,
+  isPauseAllActive: () => selfHealPauseAllActive,
 });
 lifecycle.setStrategistEvaluate(strategistEvaluate);
 strategist.setPaceGate?.({ isPaceAllowed: lifecycle.isPaceAllowed, recordPaceDispatch: lifecycle.recordPaceDispatch });
+strategist.setWakeHooks?.({ wakeIdleAgents: lifecycle.wakeIdleAgents, triggerPlanningPass: lifecycle.triggerPlanningPass });
 applyPaceOverrides(settingsOverrides, lifecycle.setPaceOverride);
 const { recoverTasks, startHeartbeat, stopHeartbeat, startWatchdog, stopWatchdog } = lifecycle;
 
 // ─── Alert Monitor ──────────────────────────────────────────────
+let analyticsSignalsStore = null;
+try {
+  analyticsSignalsStore = new AnalyticsSignalsStore({ dbPath: timelineDbPath });
+  log.info('Analytics signals store initialized for alert monitor', { dbPath: timelineDbPath });
+} catch (err) {
+  log.warn('Failed to initialize analytics signals store for alert monitor', { error: err.message });
+}
 const alertMonitor = createAlertMonitor({
   events,
   stateManager,
@@ -1068,6 +1127,7 @@ const alertMonitor = createAlertMonitor({
   },
   config,
   performanceStore,
+  analyticsSignalsStore,
   filePath: join(PROJECT_DIR, '.synapse/alert-monitor.jsonl'),
 });
 alertMonitor.start();
@@ -1274,7 +1334,20 @@ const defaultTemplateRegistries = createTemplateRegistries({
       };
     },
     // Disarmed meta-autonomy packs. Fail closed unless params.operationId is on the project.
-    ...createMetaAutonomyOperations({ stateManager, prStore, campaignManager, taskManager, loopStore }),
+    ...createMetaAutonomyOperations({
+      stateManager,
+      prStore,
+      campaignManager,
+      taskManager,
+      loopStore,
+      anomalyDetector,
+      executionContract: sharedExecutionContract,
+      ...createLiveSelfAuditSources({
+        agentCooldowns,
+        timelineStore: sqliteTimelineStore,
+        telemetryStore,
+      }),
+    }),
   },
 });
 Object.assign(loopAnchorRunners, defaultTemplateRegistries.anchors);
@@ -1303,6 +1376,38 @@ const loopEngine = createLoopEngine({
   // Internal policy trigger (Phase 2B.1): fires when a run parks in awaiting_approval. It does nothing unless
   // SYNAPSE_LOOP_POLICY_AUTO_APPROVE opts in (`true`, or a comma-separated project allowlist); default OFF.
   onRunAwaitingApproval: (run) => loopService.maybeAutoApproveRun(run.runId),
+  // Write back independent-triage artifacts using the engine's credential-derived assignment.provider (D10, A05).
+  onTriageComplete: async ({ run, projectId: cbProjectId, nodeId, triageProvider, triage, triageBytes }) => {
+    if (nodeId !== 'independent-triage') return { ok: true, skipped: true, reason: 'not_triage_node' };
+    const projectId = (typeof cbProjectId === 'string' && cbProjectId.trim())
+      || (typeof run?.provenance?.scope?.projectId === 'string' && run.provenance.scope.projectId.trim())
+      || (typeof run?.projectId === 'string' && run.projectId.trim())
+      || '';
+    if (!projectId) return { ok: true, skipped: true, reason: 'missing_project_id' };
+    if (typeof triageProvider !== 'string' || !triageProvider.trim()) {
+      throw new SelfHealFindingsStoreError(
+        'D10 violation: independent-triage requires a credential-derived triageProvider',
+        'SAME_PROVIDER_TRIAGE',
+      );
+    }
+    const project = typeof stateManager?.getProject === 'function'
+      ? stateManager.getProject(projectId)
+      : null;
+    const dbPath = resolveProjectStateDbPath(stateManager, projectId, { project });
+    if (!dbPath) return { ok: true, skipped: true, reason: 'db_not_found' };
+    const db = openSelfHealFindingsDb(dbPath);
+    try {
+      const result = applyIndependentTriageArtifact(db, {
+        projectId,
+        triageProvider,
+        triage,
+        triageBytes,
+      });
+      return { ok: true, ...result };
+    } finally {
+      try { db.close(); } catch { /* ignore close error */ }
+    }
+  },
   resolveRunContext: (run) => {
     const scopeProjId = run?.provenance?.scope?.projectId || null;
     const projDir = (scopeProjId && stateManager.resolveGitRepoRoot(scopeProjId)) || PROJECT_DIR;
@@ -1314,6 +1419,28 @@ const loopEngine = createLoopEngine({
           runnerId: HYGIENE_AUDIT_ANCHOR.runnerId,
           executablePath: HYGIENE_AUDIT_EFFECT.executablePath,
           digest: HYGIENE_AUDIT_EFFECT.digest,
+        },
+        resolveVerifyBugFindingsContext: ({ run: anchorRun }) => {
+          const projectId = (typeof anchorRun?.provenance?.scope?.projectId === 'string' && anchorRun.provenance.scope.projectId.trim())
+            || (typeof anchorRun?.projectId === 'string' && anchorRun.projectId.trim())
+            || '';
+          if (!projectId || projectId === '.' || projectId === '..' || /[\\/]/.test(projectId)) return null;
+          const huntAttemptId = typeof anchorRun?.selectedAttempts?.hunt === 'string'
+            ? anchorRun.selectedAttempts.hunt
+            : '';
+          const huntAttempt = huntAttemptId
+            ? (anchorRun?.nodeAttempts?.hunt || []).find((entry) => entry?.attemptId === huntAttemptId)
+            : null;
+          const huntProvider = typeof huntAttempt?.assignment?.provider === 'string'
+            ? huntAttempt.assignment.provider.trim()
+            : '';
+          if (!huntProvider) return null;
+          const project = typeof stateManager?.getProject === 'function'
+            ? stateManager.getProject(projectId)
+            : null;
+          const dbPath = resolveProjectStateDbPath(stateManager, projectId, { project });
+          if (!dbPath) return null;
+          return { dbPath, projectId, huntProvider };
         },
       }),
     };
@@ -1333,13 +1460,6 @@ const loopService = createLoopService({
 loopService.recoverPolicyAutoApprovals().catch(error => {
   log.error('Loop policy trigger recovery failed', { error: error.message });
 });
-const schedulerLoop = createSchedulerLoop({
-  loopStore,
-  loopEngine,
-  drainController,
-  scheduleManager, addMessage, broadcastToChannel, taskManager, events, config, workflowManager,
-});
-
 // ─── Command Handlers ────────────────────────────────────────────
 const commandHandlers = createCommandHandlers({
   stateManager, agendaManager, prefsManager, taskManager, campaignManager, checkpointManager, scheduleManager, triggerManager, workflowManager, councilService,
@@ -1354,6 +1474,8 @@ const commandHandlers = createCommandHandlers({
   approvalAuditTrail,
   timelineStore: sqliteTimelineStore,
   deliverSteering: (args) => lifecycle.applySteeringDelivery(args),
+  wakeIdleAgents: lifecycle.wakeIdleAgents,
+  triggerPlanningPass: lifecycle.triggerPlanningPass,
 });
 
 // ─── Dispatch System ─────────────────────────────────────────────
@@ -1369,10 +1491,19 @@ const { handleUserMessage, dispatchLog } = createDispatchSystem({
   errorPatternDetector,
 });
 
+// ─── Scheduler Loop ──────────────────────────────────────────────
+const schedulerLoop = createSchedulerLoop({
+  loopStore,
+  loopEngine,
+  drainController,
+  scheduleManager, addMessage, broadcastToChannel, taskManager,
+  queueTurn, handleUserMessage, events, config, workflowManager,
+});
+
 // ─── Trigger Loop ────────────────────────────────────────────────
 const triggerLoop = createTriggerLoop({
   triggerManager, stateManager, addMessage, broadcastToChannel,
-  taskManager, queueTurn, handleUserMessage, events, workflowManager, campaignManager, credentialVault,
+  taskManager, queueTurn, handleUserMessage, events, workflowManager, campaignManager, drainController,
 });
 
 // ─── Workflow Loop ───────────────────────────────────────────────
@@ -1452,9 +1583,10 @@ if (githubWebhookDrainTimer) githubWebhookDrainTimer.unref();
 
 const projectTemplateStore = new TemplateStore(join(PROJECT_DIR, '.synapse'));
 
+let shutdownHandler = null;
 const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = createApiServer({
   dispatchReplayService,
-  stateManager, agents, config, PORT, auth, webhookDispatcher, slaMonitor,
+  stateManager, agents, config, PORT, PROJECT_DIR, auth, webhookDispatcher, slaMonitor,
   projectTemplateStore,
   handleUserMessage, queueTurn,
   parseMentions, classifyMessage, ROUTING_MATRIX,
@@ -1463,7 +1595,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   loadAgentsConfig, saveAgentsConfig, addAgent, removeAgent, probeAgent,
   retryIntroduce,
   resolvePermissions, PROVIDERS,
-  fallbackStates, isAgentCoolingDown, agentCooldowns,
+  fallbackStates, isAgentCoolingDown, agentCooldowns, persistCooldowns,
   turnQueues, taskManager, campaignManager,
   scheduleManager, schedulerLoop,
   triggerManager, triggerLoop,
@@ -1471,12 +1603,24 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   loopStore, loopEngine, loopService,
   councilStore, councilService,
   drainController,
+  getShutdownHandler: () => shutdownHandler,
+  triggerShutdown: (signal, options) => (
+    shutdownHandler && typeof shutdownHandler.shutdown === 'function'
+      ? shutdownHandler.shutdown(signal, options)
+      : Promise.reject(new Error('Shutdown handler unavailable'))
+  ),
   exportJobQueue,
   githubBridge, templateIdempotencyStore, templateRegistries: defaultTemplateRegistries, poolArbiter: sharedPoolArbiter,
+  selfHealConfig,
+  selfHealTaskManager: taskManager,
+  isSelfHealPauseAllActive: () => selfHealPauseAllActive,
+  setSelfHealPauseAllActive: (active) => { selfHealPauseAllActive = Boolean(active); },
   prefsManager, agendaManager, getSessionMessageCount,
   strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
   addMessage, SERVER_START_TIME, getCloudBudgetStatus, getVectorStore,
   getPaceGateStatus: lifecycle.getPaceGateStatus,
+  wakeIdleAgents: lifecycle.wakeIdleAgents,
+  triggerPlanningPass: lifecycle.triggerPlanningPass,
   wakePacedAgents: lifecycle.wakePacedAgents,
   setPaceOverride: lifecycle.setPaceOverride,
   sandbox, rateLimiter, credentialVault, events, telemetryStore, fleetContext, WS_EVENT_MAP,
@@ -1499,6 +1643,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
     traceStore,
    agentCookies: lifecycle.getAgentCookies(),
    deliverSteering: (args) => lifecycle.applySteeringDelivery(args),
+   skipStartupRecovery: true,
 });
 
 // ─── WebSocket Delta Server ─────────────────────────────────────
@@ -1520,8 +1665,30 @@ const pluginApi = {
   broadcast: (projectId, channelId, msg) => broadcastToChannel(projectId, channelId, msg),
 };
 
-// Run campaign recovery before loading plugins and starting server
+// Single pre-listen boot order BEFORE startServer():
+//   1. healStaleGovernancePermissions
+//   2. recoverTasks (including restart-handoff.json, planning, auditTask, and loop run recovery)
+//   3. recoveryCheck (campaign recovery)
 (async () => {
+  restartHandoffModule = await loadRestartHandoffModule();
+
+  try {
+    if (typeof governance.healStaleGovernancePermissions === 'function') {
+      const healed = governance.healStaleGovernancePermissions(PROJECT_DIR);
+      if (healed?.healed?.length > 0 || (typeof healed === 'number' && healed > 0)) {
+        log.info('Healed stale governance file permissions on boot', { healed });
+      }
+    }
+  } catch (err) {
+    log.warn('healStaleGovernancePermissions failed on boot (non-fatal)', { error: err.message });
+  }
+
+  try {
+    recoverTasks();
+  } catch (err) {
+    log.error('Pre-listen task/handoff recovery failed', { error: err.message, stack: err.stack });
+  }
+
   // Scan for campaigns interrupted by previous shutdown and resume or flag for review
   if (!config.recovery.skipCampaignRecovery) {
     try {
@@ -1640,7 +1807,13 @@ const pluginApi = {
 
 // ─── Graceful Shutdown ───────────────────────────────────────────
 const shutdown = createShutdownHandler({
-  config, sandbox, rateLimiter, events, thinkingAgents, getWss,
+  config, sandbox, poolArbiter: sharedPoolArbiter, executionContract: sharedExecutionContract,
+  drainController, lifecycle, loopStore,
+  unlockAllGovernanceLocks: (...args) => governance.unlockAllGovernanceLocks?.(...args),
+  killAllAttemptCgroups: (...args) => containment.killAllAttemptCgroups?.(...args),
+  salvageWorktrees: salvageWorktreesSafe,
+  shutdownDrainTimeoutMs: config.executionContract?.shutdownDrainTimeoutMs,
+  rateLimiter, events, thinkingAgents, getWss,
   stopHeartbeat, stopWatchdog, stopStrategist, schedulerLoop, triggerLoop, workflowLoop,
   scoreboard, telemetryStore, performanceStore, operatorAuditStore, alertMonitor, anomalyDetector, slaMonitor,
   cbTransitionStore, crossProjectScanner, approvalTimeoutWatcher, gracefulDegradation,
@@ -1656,6 +1829,7 @@ const shutdown = createShutdownHandler({
     { label: 'dispatch log', resource: sharedDispatchLog },
     { label: 'trace store', resource: traceStore },
     { label: 'timeline store', resource: sqliteTimelineStore },
+    ...(analyticsSignalsStore ? [{ label: 'analytics signals store', resource: analyticsSignalsStore }] : []),
     { label: 'shared state store', resource: sharedStateStore },
     { label: 'conversation store', resource: conversationStore },
     { label: 'error pattern constraint store', resource: errorPatternConstraintStore },
@@ -1663,6 +1837,7 @@ const shutdown = createShutdownHandler({
     { label: 'project state databases', resource: { close: closeStateDbs } },
   ],
 });
+shutdownHandler = shutdown;
 shutdown.install();
 
 // ─── Module Exports ──────────────────────────────────────────────

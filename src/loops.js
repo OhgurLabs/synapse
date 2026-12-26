@@ -37,6 +37,7 @@ import { tmpdir } from 'os';
 import { dirname, join, relative, resolve as pathResolve, sep } from 'path';
 import { validateGraphDAG } from './workflow-dag.js';
 import {
+  DEFAULT_MAX_ARTIFACT_BYTES,
   LOOP_ID_RE,
   SHA256_RE,
   buildModelQuantEntry,
@@ -50,6 +51,7 @@ import { classifyExitSignal } from './orchestrator/execution-exit.js';
 import { LoopRouteDeferredError, providerRouteAllowed as defaultProviderRouteAllowed } from './orchestrator/provider-route.js';
 import { createLogger, redactSensitive } from './logger.js';
 import { FIXED_CHILD_ENV, readVerifiedBytes, VerifiedExecError } from './verified-exec.js';
+import { extractWorktreeAttemptId, prepareContainedSpawn } from './containment.js';
 import { casUpdateRef, normalizeRepoPrecondition, RepoPreconditionError, resolveRepoIdentity, sameRepoIdentity, validateMutatingRepoPrecondition } from './repo-precondition.js';
 
 const log = createLogger('loops');
@@ -810,6 +812,8 @@ export function resolveChecker(node, roster, workerAssignments = [], { agentsMap
 const CANCEL_POLL_MS = 250;
 /** Grace window between SIGTERM and SIGKILL when tearing down an Anchor runner's process group. */
 const ANCHOR_KILL_GRACE_MS = 2_000;
+/** Default streaming cap per Anchor stdout/stderr stream before artifact persistence. */
+export const DEFAULT_ANCHOR_MAX_OUTPUT_BYTES = DEFAULT_MAX_ARTIFACT_BYTES;
 
 function cancelledError(message) {
   return new LoopError('CANCELLED', message, { statusCode: 409 });
@@ -966,7 +970,16 @@ export async function runAnchor(spec, {
   signal = null,
   loopStore,
   killGraceMs = ANCHOR_KILL_GRACE_MS,
+  maxOutputBytes = null,
+  prepareContainedSpawn: prepareContainedSpawnOpt = prepareContainedSpawn,
 } = {}) {
+  const effectiveMaxOutputBytes = (() => {
+    const explicit = Number(maxOutputBytes);
+    if (Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+    const storeCap = Number(loopStore?.maxArtifactBytes);
+    if (Number.isFinite(storeCap) && storeCap > 0) return Math.floor(storeCap);
+    return DEFAULT_ANCHOR_MAX_OUTPUT_BYTES;
+  })();
   const startedAt = new Date().toISOString();
   if (!runnerPath || !existsSync(runnerPath)) {
     throw new LoopError('ANCHOR_RUNNER_MISSING', `Anchor runner not found: ${runnerPath}`);
@@ -983,6 +996,7 @@ export async function runAnchor(spec, {
     }
     throw new LoopError('ANCHOR_RUNNER_INVALID', `Anchor "${spec.anchorId}" runner is not a verifiable regular file: ${err.message}`);
   }
+  const runnerSourceDir = dirname(realpathSync(runnerPath));
   const runnerDir = mkdtempSync(join(tmpdir(), 'synapse-anchor-runner-'));
   const runnerCopy = join(runnerDir, 'runner.mjs');
   writeFileSync(runnerCopy, runnerBytes, { mode: 0o500 });
@@ -997,29 +1011,92 @@ export async function runAnchor(spec, {
   const execRes = await new Promise((resolve) => {
     // PR2: on POSIX the runner leads its own session/process group so an abort or timeout tears down the
     // WHOLE subtree — runners that spawn build tools or test runners cannot leak them past the engine.
+    // Routed through 3-tier containment (cgroup v2 -> subreaper shim -> proc reaper) while preserving
+    // FIXED_CHILD_ENV and existing abort/timeout settlement semantics.
     const processGroup = process.platform !== 'win32';
-    const child = spawn(process.execPath, [runnerCopy, ...(args || []).map(String)], {
-      cwd: subjectDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...FIXED_CHILD_ENV },
-      detached: processGroup,
-    });
+    const graceMs = Math.max(0, Number(killGraceMs) || 0);
+    const worktreePath = subjectDir && extractWorktreeAttemptId(subjectDir) ? subjectDir : null;
+    const containment = prepareContainedSpawnOpt(
+      process.execPath,
+      [runnerCopy, ...(args || []).map(String)],
+      {
+        env: {
+          ...FIXED_CHILD_ENV,
+          SYNAPSE_ANCHOR_RUNNER_SOURCE_DIR: runnerSourceDir,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        attemptId: attemptId ? `anchor-${spec.anchorId}-${attemptId}` : `anchor-${spec.anchorId}`,
+        worktreePath,
+        graceMs,
+      },
+    );
 
-    const outChunks = [];
-    const errChunks = [];
+    let child;
+    try {
+      child = spawn(containment.cmd, containment.args, {
+        cwd: subjectDir,
+        stdio: containment.stdio,
+        env: containment.env,
+        detached: processGroup,
+      });
+    } catch (err) {
+      Promise.resolve(containment.teardown?.({ reason: 'spawn_throw', waitTimeoutMs: Math.max(graceMs + 500, 1000) }))
+        .catch(() => {})
+        .finally(() => resolve({
+          exitCode: null,
+          signal: 'SPAWN_ERROR',
+          stdoutBuf: Buffer.alloc(0),
+          stderrBuf: Buffer.from(`${err.message}\n`, 'utf8'),
+          timedOut: false,
+          aborted: false,
+        }));
+      return;
+    }
+    containment.attachChild?.(child);
+
+    const makeBoundedCollector = (limit) => {
+      const chunks = [];
+      let bytes = 0;
+      let truncated = false;
+      return {
+        push(chunk) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (bytes >= limit) {
+            truncated = true;
+            return;
+          }
+          const remaining = limit - bytes;
+          if (buf.length > remaining) {
+            // Copy kept bytes so a large incoming chunk's ArrayBuffer is not pinned in memory.
+            chunks.push(Buffer.from(buf.subarray(0, remaining)));
+            bytes += remaining;
+            truncated = true;
+          } else {
+            chunks.push(buf);
+            bytes += buf.length;
+          }
+        },
+        toBuffer() { return Buffer.concat(chunks); },
+        get truncated() { return truncated; },
+      };
+    };
+    const outCollector = makeBoundedCollector(effectiveMaxOutputBytes);
+    const errCollector = makeBoundedCollector(effectiveMaxOutputBytes);
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let settling = false;
+    let terminating = false;
     let timer = null;
     let graceTimer = null;
     let pipeFallbackTimer = null;
 
-    child.stdout.on('data', d => outChunks.push(d));
-    child.stderr.on('data', d => errChunks.push(d));
+    child.stdout?.on('data', d => outCollector.push(d));
+    child.stderr?.on('data', d => errCollector.push(d));
 
     const signalTree = (sig) => {
       if (!child.pid) return;
-      if (processGroup) {
+      if (processGroup && child.pid > 1 && child.pid !== process.pid && child.pid !== process.ppid) {
         try { process.kill(-child.pid, sig); return; } catch (err) { if (err?.code === 'ESRCH') return; }
       }
       try { child.kill(sig); } catch {}
@@ -1027,37 +1104,69 @@ export async function runAnchor(spec, {
     const detach = () => {
       if (signal) { try { signal.removeEventListener('abort', onAbort); } catch {} }
     };
+    let teardownPromise = null;
+    const runTeardownBounded = (reason) => {
+      if (teardownPromise) return teardownPromise;
+      if (!containment || typeof containment.teardown !== 'function') {
+        teardownPromise = Promise.resolve();
+        return teardownPromise;
+      }
+      const waitTimeoutMs = Math.max(graceMs + 500, 1000);
+      teardownPromise = new Promise((done) => {
+        const t = setTimeout(done, waitTimeoutMs);
+        t.unref?.();
+        Promise.resolve(containment.teardown({ reason, waitTimeoutMs }))
+          .catch(() => {})
+          .finally(() => { clearTimeout(t); done(); });
+      });
+      return teardownPromise;
+    };
     let sigkillSent = false;
     let pendingClose = null;
     const isGroupGone = () => {
-      if (!processGroup || !child.pid) return true;
+      if (!processGroup || !child.pid || child.pid <= 1) return true;
       try { process.kill(-child.pid, 0); return false; } catch (err) { return err?.code === 'ESRCH'; }
     };
     const settle = (code, sig) => {
-      if (settled) return;
+      if (settled || settling) return;
       // On abort/timeout, wait until process group is gone or SIGKILL has been sent so grandchildren cannot outlive settlement.
       if ((timedOut || aborted) && !sigkillSent && !isGroupGone()) {
         pendingClose = { code, sig };
         return;
       }
-      settled = true;
+      settling = true;
       clearTimeout(timer);
       clearTimeout(graceTimer);
       clearTimeout(pipeFallbackTimer);
       detach();
-      resolve({
-        exitCode: code,
-        signal: sig || (timedOut ? 'TIMEOUT' : (aborted ? 'ABORTED' : null)),
-        stdoutBuf: Buffer.concat(outChunks),
-        stderrBuf: Buffer.concat(errChunks),
-        timedOut,
-        aborted,
+      const reason = timedOut ? 'timeout' : (aborted ? 'abort' : 'exit');
+      void runTeardownBounded(reason).finally(() => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          exitCode: code,
+          signal: sig || (timedOut ? 'TIMEOUT' : (aborted ? 'ABORTED' : null)),
+          stdoutBuf: outCollector.toBuffer(),
+          stderrBuf: errCollector.toBuffer(),
+          stdoutTruncated: outCollector.truncated,
+          stderrTruncated: errCollector.truncated,
+          timedOut,
+          aborted,
+        });
       });
     };
     // SIGTERM the whole group first so runners can flush proof output, then escalate to SIGKILL after the grace window (kept referenced).
+    // Guarded with `terminating` so concurrent timeout + abort cannot overwrite graceTimer, leak timers, or send duplicate SIGTERMs.
     const terminateTree = () => {
+      if (terminating || settled || settling) return;
+      terminating = true;
+      clearTimeout(timer);
+      timer = null;
+      const reason = timedOut ? 'timeout' : 'abort';
+      void runTeardownBounded(reason);
       signalTree('SIGTERM');
       graceTimer = setTimeout(() => {
+        if (settled || settling) return;
         signalTree('SIGKILL');
         sigkillSent = true;
         if (pendingClose) {
@@ -1066,7 +1175,7 @@ export async function runAnchor(spec, {
         }
         // A descendant that escaped the group could still hold the stdio pipes open: never block the engine on it.
         pipeFallbackTimer = setTimeout(() => settle(null, 'SIGKILL'), 1_000);
-      }, Math.max(0, Number(killGraceMs) || 0));
+      }, graceMs);
     };
 
     timer = setTimeout(() => {
@@ -1087,19 +1196,26 @@ export async function runAnchor(spec, {
     child.on('close', (code, sig) => settle(code, sig));
 
     child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
+      if (settled || settling) return;
+      settling = true;
       clearTimeout(timer);
       clearTimeout(graceTimer);
       clearTimeout(pipeFallbackTimer);
       detach();
-      resolve({
-        exitCode: null,
-        signal: 'SPAWN_ERROR',
-        stdoutBuf: Buffer.concat(outChunks),
-        stderrBuf: Buffer.concat([...errChunks, Buffer.from(err.message + '\n', 'utf8')]),
-        timedOut: false,
-        aborted: false,
+      void runTeardownBounded('spawn_error').finally(() => {
+        if (settled) return;
+        settled = true;
+        errCollector.push(Buffer.from(err.message + '\n', 'utf8'));
+        resolve({
+          exitCode: null,
+          signal: 'SPAWN_ERROR',
+          stdoutBuf: outCollector.toBuffer(),
+          stderrBuf: errCollector.toBuffer(),
+          stdoutTruncated: outCollector.truncated,
+          stderrTruncated: errCollector.truncated,
+          timedOut: false,
+          aborted: false,
+        });
       });
     });
   });
@@ -1107,13 +1223,13 @@ export async function runAnchor(spec, {
   rmSync(runnerDir, { recursive: true, force: true });
 
   const endedAt = new Date().toISOString();
-  const stdoutRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stdout`, execRes.stdoutBuf);
-  const stderrRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stderr`, execRes.stderrBuf);
+  const stdoutRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stdout`, execRes.stdoutBuf, { maxBytes: effectiveMaxOutputBytes });
+  const stderrRef = loopStore.writeArtifactBytes(`anchors/${spec.anchorId}/${attemptId}.stderr`, execRes.stderrBuf, { maxBytes: effectiveMaxOutputBytes });
 
   let proof = null;
   let outcome = 'indeterminate';
 
-  if (execRes.timedOut || execRes.aborted || execRes.signal !== null) {
+  if (execRes.timedOut || execRes.aborted || execRes.signal !== null || execRes.stdoutTruncated) {
     outcome = 'indeterminate';
   } else if (execRes.exitCode !== 0) {
     try { proof = JSON.parse(execRes.stdoutBuf.toString('utf8')); } catch { proof = null; }
@@ -1161,6 +1277,8 @@ export async function runAnchor(spec, {
     stdout: stdoutRef,
     stderr: stderrRef,
     outcome,
+    ...(execRes.stdoutTruncated ? { stdoutTruncated: true } : {}),
+    ...(execRes.stderrTruncated ? { stderrTruncated: true } : {}),
   };
 }
 
@@ -1288,6 +1406,8 @@ export function createLoopEngine({
   resolveRunContext = null,
   // Awaited once when an execution parks a run in awaiting_approval. Errors are contained by the engine.
   onRunAwaitingApproval = null,
+  // Optional callback awaited when an independent-triage check node approves, before selecting the attempt.
+  onTriageComplete = null,
   engineBuild = 'synapse-phase2a',
 } = {}) {
   if (!loopStore) throw new Error('createLoopEngine requires loopStore');
@@ -1520,6 +1640,19 @@ export function createLoopEngine({
       }
       runGit(projectDir, ['branch', '-D', stagingBranch]);
     } catch {}
+  }
+
+  // Checkout of the live destination ref mutates the shared campaign checkout.
+  // Callers already inside withRepoIntegrationLock must use releaseRunStagingRef directly.
+  async function releaseRunStagingRefLocked(runId, projectDir) {
+    if (!projectDir) {
+      releaseRunStagingRef(runId, projectDir);
+      return;
+    }
+    const { withRepoIntegrationLock } = await import('./orchestrator/git-worktrees.js');
+    await withRepoIntegrationLock(projectDir, async () => {
+      releaseRunStagingRef(runId, projectDir);
+    });
   }
 
   /**
@@ -1800,71 +1933,95 @@ export function createLoopEngine({
     }
     const initialRun = claimRes.run;
 
-    let projectDir, runsBaseDir, anchorArgsBuilder, simulateCrashAfterMerge, manifest, compiled, startState;
-    let createSubtaskWorktree, discardSubtaskWorktree;
-    try {
-      const resolvedCtx = typeof resolveRunContext === 'function' ? (resolveRunContext(initialRun) || {}) : {};
-      projectDir = opts.projectDir ?? resolvedCtx.projectDir ?? null;
-      runsBaseDir = opts.runsBaseDir ?? resolvedCtx.runsBaseDir ?? null;
-      anchorArgsBuilder = opts.anchorArgsBuilder ?? resolvedCtx.anchorArgsBuilder ?? null;
-      simulateCrashAfterMerge = Boolean(opts.simulateCrashAfterMerge);
+    let cancelHub = null;
+    let cancelWatch = null;
+    let runPromise = null;
+    let runSettled = false;
+    let ownershipReleased = false;
+    const cleanupExecutionResources = () => {
+      runSettled = true;
+      if (cancelWatch !== null) {
+        clearInterval(cancelWatch);
+        cancelWatch = null;
+      }
+      if (cancelHub !== null && activeCancelHubs.get(runId) === cancelHub) {
+        activeCancelHubs.delete(runId);
+      }
+      if (runPromise !== null && activeRunPromises.get(runId) === runPromise) {
+        activeRunPromises.delete(runId);
+      }
+      if (!ownershipReleased) {
+        ownershipReleased = true;
+        try { loopStore.releaseRunExecution(runId, executionOwnerToken); } catch {}
+      }
+    };
 
-      const published = loopStore.getLoopVersion(initialRun.pin.loopId, initialRun.pin.loopVersion);
-      if (!published || published.manifestHash !== initialRun.pin.manifestHash) {
-        throw new LoopError('MANIFEST_PIN_MISMATCH', 'Pinned LoopManifest no longer matches stored hash');
-      }
-      manifest = published.manifest;
-      compiled = validateLoopDAG(manifest, { anchors: anchorRunners, effects: effectRegistry, reducers });
-      if (manifest.nodes.some(node => node.workspace === 'worktree')) {
-        ({ createSubtaskWorktree, discardSubtaskWorktree } = await import('./orchestrator/git-worktrees.js'));
-      }
-      startState = loopStore.updateRunAtomic(runId, (r) => {
-        // PR2 durable fence: only a live 'running' run may start executing (claimRunExecution already moved queued → running).
-        if (r.phase !== 'running') return r;
-        r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
-        if (r.reasonCode === 'LOOP_ROUTE_DEFERRED') r.reasonCode = null;
-        return r;
-      });
-    } catch (setupErr) {
+    try {
+      let projectDir, runsBaseDir, anchorArgsBuilder, simulateCrashAfterMerge, manifest, compiled, startState;
+      let createSubtaskWorktree, discardSubtaskWorktree;
       try {
-        loopStore.updateRunAtomic(runId, (r) => {
+        const resolvedCtx = typeof resolveRunContext === 'function' ? (resolveRunContext(initialRun) || {}) : {};
+        projectDir = opts.projectDir ?? resolvedCtx.projectDir ?? null;
+        runsBaseDir = opts.runsBaseDir ?? resolvedCtx.runsBaseDir ?? null;
+        anchorArgsBuilder = opts.anchorArgsBuilder ?? resolvedCtx.anchorArgsBuilder ?? null;
+        simulateCrashAfterMerge = Boolean(opts.simulateCrashAfterMerge);
+
+        const published = loopStore.getLoopVersion(initialRun.pin.loopId, initialRun.pin.loopVersion);
+        if (!published || published.manifestHash !== initialRun.pin.manifestHash) {
+          throw new LoopError('MANIFEST_PIN_MISMATCH', 'Pinned LoopManifest no longer matches stored hash');
+        }
+        manifest = published.manifest;
+        compiled = validateLoopDAG(manifest, { anchors: anchorRunners, effects: effectRegistry, reducers });
+        if (manifest.nodes.some(node => node.workspace === 'worktree')) {
+          ({ createSubtaskWorktree, discardSubtaskWorktree } = await import('./orchestrator/git-worktrees.js'));
+        }
+        startState = loopStore.updateRunAtomic(runId, (r) => {
+          // PR2 durable fence: only a live 'running' run may start executing (claimRunExecution already moved queued → running).
           if (r.phase !== 'running') return r;
-          r.phase = 'terminal';
-          r.verdict = 'failed';
-          r.reasonCode = setupErr?.code || 'SETUP_FAILED';
-          r.provenance.endedAt = new Date().toISOString();
+          r.provenance.startedAt = r.provenance.startedAt || new Date().toISOString();
+          if (r.reasonCode === 'LOOP_ROUTE_DEFERRED') r.reasonCode = null;
           return r;
         });
-      } catch {}
-      loopStore.releaseRunExecution(runId, executionOwnerToken);
-      throw setupErr;
-    }
-    if (startState.phase !== 'running') {
-      loopStore.releaseRunExecution(runId, executionOwnerToken);
-      return startState.phase === 'terminal' ? startState : cancelRun(runId);
-    }
+      } catch (setupErr) {
+        try {
+          loopStore.updateRunAtomic(runId, (r) => {
+            if (r.phase !== 'running') return r;
+            r.phase = 'terminal';
+            r.verdict = 'failed';
+            r.reasonCode = setupErr?.code || 'SETUP_FAILED';
+            r.provenance.endedAt = new Date().toISOString();
+            return r;
+          });
+        } catch {}
+        throw setupErr;
+      }
+      if (startState.phase !== 'running') {
+        cleanupExecutionResources();
+        return startState.phase === 'terminal' ? startState : await cancelRun(runId);
+      }
 
-    // PR2: user/remote cancellation and sibling batch failure are DISTINCT abort sources so a cancel can
-    // never be misread as (or masked by) a node failure, and vice versa.
-    const cancelHub = createAbortHub();
-    const batchFailHub = createAbortHub();
-    activeCancelHubs.set(runId, cancelHub);
-    let runSettled = false;
-    // PR2 durable cancel fence: a cancel recorded by ANOTHER process (phase !== 'running') is observed within
-    // CANCEL_POLL_MS even while an adapter is mid-flight — the local signal alone could never carry it.
-    const cancelWatch = setInterval(() => {
-      if (runSettled) return;
-      try {
-        const live = loopStore.getRun(runId);
-        if (live && live.phase !== 'running' && !cancelHub.aborted) {
-          cancelHub.abort(cancelledError(`Run "${runId}" observed phase "${live.phase}" (cross-process cancellation)`));
-        }
-      } catch {}
-    }, CANCEL_POLL_MS);
-    cancelWatch.unref?.();
+      // PR2: user/remote cancellation and sibling batch failure are DISTINCT abort sources so a cancel can
+      // never be misread as (or masked by) a node failure, and vice versa.
+      cancelHub = createAbortHub();
+      const batchFailHub = createAbortHub();
+      activeCancelHubs.set(runId, cancelHub);
+      // PR2 durable cancel fence: a cancel recorded by ANOTHER process (phase !== 'running') is observed within
+      // CANCEL_POLL_MS even while an adapter is mid-flight — the local signal alone could never carry it.
+      cancelWatch = setInterval(() => {
+        if (runSettled) return;
+        try {
+          const live = loopStore.getRun(runId);
+          if (live && live.phase !== 'running' && !cancelHub.aborted) {
+            cancelHub.abort(cancelledError(`Run "${runId}" observed phase "${live.phase}" (cross-process cancellation)`));
+          }
+        } catch {}
+      }, CANCEL_POLL_MS);
+      cancelWatch.unref?.();
 
-    const runPromise = (async () => {
-      const baseRunsDir = runsBaseDir || join(loopStore.synapseDir, 'runs');
+      runPromise = (async () => {
+        let preLoopSucceeded = false;
+        try {
+          const baseRunsDir = runsBaseDir || join(loopStore.synapseDir, 'runs');
       const scopeDirName = manifest.scope?.projectId || 'global';
       const completedNodes = new Set();
       const pendingGitWorktrees = new Map();
@@ -1940,10 +2097,10 @@ export function createLoopEngine({
         }
         pendingGitWorktrees.clear();
       };
-      const cleanupTerminalRun = (finalRun) => {
+      const cleanupTerminalRun = async (finalRun) => {
         if (finalRun?.phase !== 'terminal') return finalRun;
         discardPendingWorktrees();
-        if (finalRun.verdict === 'cancelled') releaseRunStagingRef(runId, projectDir);
+        if (finalRun.verdict === 'cancelled') await releaseRunStagingRefLocked(runId, projectDir);
         return finalRun;
       };
       const terminalize = (verdict, reasonCode) => cleanupTerminalRun(failOrFlagRun(verdict, reasonCode));
@@ -1968,6 +2125,7 @@ export function createLoopEngine({
         for (const id of orderedIds) pendingGitWorktrees.delete(id);
       };
 
+      preLoopSucceeded = true;
       try {
         while (completedNodes.size < compiled.order.length) {
           const snap = loopStore.getRun(runId);
@@ -2299,6 +2457,7 @@ export function createLoopEngine({
                   const recordedRefs = [];
                   let commitSha = null;
                   let checkerReportRef = null;
+                  let triageArtifactBytes = null;
 
                   if (node.workspace === 'worktree') {
                     try {
@@ -2404,12 +2563,15 @@ export function createLoopEngine({
                       if (!existsSync(abs)) {
                         throw new LoopError('MISSING_OUTPUT', `Node "${nodeId}" missing declared output "${o.path}"`);
                       }
-                      recordedRefs.push(loopStore.writeArtifactBytes(o.path, readFileSync(abs)));
+                      const outBytes = readFileSync(abs);
+                      if (o.path === 'triage.json') triageArtifactBytes = outBytes;
+                      recordedRefs.push(loopStore.writeArtifactBytes(o.path, outBytes));
                     }
                   } else if (node.workspace === 'read-only') {
                     const reportObj = dispatchRes?.review || dispatchRes?.json || dispatchRes;
                     const reportPath = declaredOuts[0]?.path || `${nodeId}-report.json`;
                     const reportBuf = Buffer.from(JSON.stringify(reportObj, null, 2) + '\n', 'utf8');
+                    if (reportPath === 'triage.json') triageArtifactBytes = reportBuf;
                     checkerReportRef = loopStore.writeArtifactBytes(reportPath, reportBuf);
                     recordedRefs.push(checkerReportRef);
                   }
@@ -2451,6 +2613,58 @@ export function createLoopEngine({
                         const detail = mismatch.map(r => `${r.nodeId}: receipt ${r.status}, report ${r.stdoutSha256 || 'n/a'}, checker ${reportObj.reportSha256 ?? 'n/a'}`).join('; ');
                         finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: 'CHECKER_REPORT_MISMATCH', checkerVerdict: 'report_mismatch' });
                         throw new LoopError('CHECKER_REPORT_MISMATCH', `Checker "${nodeId}" did not review the committed upstream report (${detail})`, { statusCode: 409 });
+                      }
+                    }
+                    if (node.kind === 'check' && nodeId === 'independent-triage' && typeof onTriageComplete === 'function') {
+                      let rawTriageBytes = triageArtifactBytes;
+                      if (!rawTriageBytes && recordedRefs.length > 0) {
+                        const triageRef = recordedRefs.find(r => r.path === 'triage.json') || checkerReportRef;
+                        if (triageRef && typeof loopStore.readArtifactBytes === 'function') {
+                          try { rawTriageBytes = loopStore.readArtifactBytes(triageRef.sha256); } catch { rawTriageBytes = null; }
+                        }
+                      }
+                      let triagePayload = null;
+                      if (rawTriageBytes) {
+                        try {
+                          const parsed = JSON.parse(rawTriageBytes.toString('utf8'));
+                          if (parsed && typeof parsed === 'object') triagePayload = parsed;
+                        } catch (parseErr) {
+                          log.warn('Failed to parse independent-triage artifact JSON', {
+                            runId, nodeId, attemptId, error: parseErr.message,
+                          });
+                        }
+                      }
+                      const runForTriage = loopStore.getRun(runId);
+                      const projectId = runForTriage?.provenance?.scope?.projectId || runForTriage?.projectId || null;
+                      // A05/D10: credential-derived provider from attempt assignment only, never payload-asserted.
+                      const credentialTriageProvider = typeof assignment?.provider === 'string' && assignment.provider.trim()
+                        ? assignment.provider.trim()
+                        : null;
+                      try {
+                        await onTriageComplete({
+                          run: runForTriage,
+                          projectId,
+                          nodeId,
+                          attemptId,
+                          triageProvider: credentialTriageProvider,
+                          triage: triagePayload,
+                          triageBytes: rawTriageBytes,
+                        });
+                      } catch (triageErr) {
+                        const code = triageErr?.code || 'TRIAGE_WRITEBACK_FAILED';
+                        log.warn('Independent triage writeback failed', {
+                          errorCode: code,
+                          loopId: manifest.loopId,
+                          runId,
+                          nodeId,
+                          attemptId,
+                          agentId: assignment?.agentId ?? null,
+                          error: triageErr?.message || String(triageErr),
+                        });
+                        finishAttempt('failed', { sessionId, outputs: recordedRefs, errorCode: code, checkerVerdict: 'rejected' });
+                        throw triageErr instanceof LoopError
+                          ? triageErr
+                          : new LoopError(code, triageErr?.message || 'Independent triage writeback failed', { statusCode: 409 });
                       }
                     }
                     updateAttempt({ checkerVerdict: 'approve' });
@@ -2939,6 +3153,7 @@ export function createLoopEngine({
                 const nonRetryable = new Set([
                   'FAN_IN_SHORTFALL',
                   'INDEPENDENCE_UNAVAILABLE',
+                  'SAME_PROVIDER_TRIAGE',
                   'CHECKER_REJECTED',
                   'PERSONA_TAMPERED',
                   'REVIEW_SHA_MISMATCH',
@@ -3094,6 +3309,7 @@ export function createLoopEngine({
         const definitiveFailCodes = new Set([
           'ANCHOR_ASSERTION_FAILED',
           'CHECKER_REJECTED',
+          'SAME_PROVIDER_TRIAGE',
           'INTEGRATION_CONFLICT',
           'UNDECLARED_WRITE',
           'SYMLINK_ESCAPE',
@@ -3103,28 +3319,28 @@ export function createLoopEngine({
           return terminalize('failed', err.code);
         }
         return terminalize('flagged', err.code || 'RETRY_EXHAUSTED');
-      } finally {
-        runSettled = true;
-        clearInterval(cancelWatch);
-        activeCancelHubs.delete(runId);
-        activeRunPromises.delete(runId);
-        try { loopStore.releaseRunExecution(runId, executionOwnerToken); } catch {}
-        // The run is durably parked before the hook runs, so an interrupted hook is recoverable by a rescan.
-        if (typeof onRunAwaitingApproval === 'function') {
-          try {
-            const parked = loopStore.getRun(runId);
-            if (parked?.phase === 'awaiting_approval') await onRunAwaitingApproval(parked);
-          } catch {}
-        }
       }
-    })();
+        } finally {
+          cleanupExecutionResources();
+          // The run is durably parked before the hook runs, so an interrupted hook is recoverable by a rescan.
+          if (preLoopSucceeded && typeof onRunAwaitingApproval === 'function') {
+            try {
+              const parked = loopStore.getRun(runId);
+              if (parked?.phase === 'awaiting_approval') await onRunAwaitingApproval(parked);
+            } catch {}
+          }
+        }
+      })();
 
-    activeRunPromises.set(runId, runPromise);
-    // The awaiting-approval hook may finalize the run (policy grant) after this promise's value was chosen:
-    // an awaited caller gets the settled run, exactly as storage now holds it.
-    const settled = await runPromise;
-    const stored = loopStore.getRun(runId);
-    return stored && settled && stored.phase !== settled.phase ? stored : settled;
+      activeRunPromises.set(runId, runPromise);
+      // The awaiting-approval hook may finalize the run (policy grant) after this promise's value was chosen:
+      // an awaited caller gets the settled run, exactly as storage now holds it.
+      const settled = await runPromise;
+      const stored = loopStore.getRun(runId);
+      return stored && settled && stored.phase !== settled.phase ? stored : settled;
+    } finally {
+      cleanupExecutionResources();
+    }
   }
 
   /**
@@ -3150,6 +3366,9 @@ export function createLoopEngine({
       if (r._promotionClaimed) {
         throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be cancelled mid-CAS`, { statusCode: 409 });
       }
+      if (r.phase === 'finalizing') {
+        throw new LoopError('FINALIZATION_IN_PROGRESS', `Run "${runId}" is actively finalizing approval/evidence and cannot be cancelled`, { statusCode: 409 });
+      }
       if (!localPromise && r.phase !== 'queued' && r.phase !== 'awaiting_approval') {
         const owner = resolveExecutionOwner(runId);
         ownedByLiveRemote = Boolean(owner)
@@ -3173,9 +3392,15 @@ export function createLoopEngine({
     return finalizeCancelledRun(runId);
   }
 
-  function finalizeCancelledRun(runId) {
+  async function finalizeCancelledRun(runId) {
     let flipped = false;
     const finalRun = loopStore.updateRunAtomic(runId, (r) => {
+      if (r._promotionClaimed) {
+        throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be cancelled mid-CAS`, { statusCode: 409 });
+      }
+      if (r.phase === 'finalizing') {
+        throw new LoopError('FINALIZATION_IN_PROGRESS', `Run "${runId}" is actively finalizing approval/evidence and cannot be cancelled`, { statusCode: 409 });
+      }
       if (r.phase !== 'terminal') {
         r.phase = 'terminal';
         r.verdict = 'cancelled';
@@ -3186,7 +3411,10 @@ export function createLoopEngine({
       return r;
     });
     if (flipped && finalRun.provenance?.source?.stagedRef) {
-      releaseRunStagingRef(runId, (typeof resolveRunContext === 'function' ? resolveRunContext(finalRun) : null)?.projectDir ?? null);
+      await releaseRunStagingRefLocked(
+        runId,
+        (typeof resolveRunContext === 'function' ? resolveRunContext(finalRun) : null)?.projectDir ?? null,
+      );
     }
     return finalRun;
   }

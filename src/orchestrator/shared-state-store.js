@@ -1,7 +1,7 @@
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { EventEmitter } from 'events';
-import Database from '../persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { createLogger } from '../logger.js';
 import { createDatabaseWithRecovery } from './db-recovery.js';
 
@@ -53,9 +53,9 @@ export class VersionConflictError extends Error {
  *   4. Reads always return the current version alongside the value so
  *      callers can perform compare-and-swap cycles.
  *
- * Crash recovery: WAL journal mode + FULL synchronous ensures committed
- * writes survive process crashes.  Uncommitted transactions are rolled
- * back automatically by SQLite on next open.
+ * Crash recovery: WAL journal mode + NORMAL synchronous (via applyStandardPragmas)
+ * preserves durability across process crashes under WAL. Uncommitted transactions
+ * are rolled back automatically by SQLite on next open.
  */
 export class SharedStateStore {
   /**
@@ -79,7 +79,7 @@ export class SharedStateStore {
     });
 
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
+    applyStandardPragmas(this.db);
     this._initTables();
     this._prepareStatements();
   }

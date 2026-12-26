@@ -369,8 +369,9 @@ export class CircuitBreaker {
     if (entry.state === STATES.OPEN && entry.openedAt !== null) {
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
       const hadPin = Boolean(entry.cooldownUntil);
+      const effectiveThreshold = entry.failureReasons.includes('billing') ? 1 : thresholds.failureThreshold;
       const readyAt = Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
-      if (!hadPin && recentCount < thresholds.failureThreshold) {
+      if (!hadPin && recentCount < effectiveThreshold) {
         entry.state = STATES.CLOSED;
         entry.openedAt = null;
         entry.cooldownUntil = null;
@@ -504,7 +505,8 @@ export class CircuitBreaker {
       entry.failureTimestamps.push(Date.now());
       entry.failureReasons.push(reason);
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
-      if (recentCount >= thresholds.failureThreshold) {
+      const effectiveThreshold = reason === 'billing' ? 1 : thresholds.failureThreshold;
+      if (recentCount >= effectiveThreshold) {
         entry.state = STATES.OPEN;
         entry.openedAt = Date.now();
         this._emitTransition(provider, STATES.OPEN, STATES.CLOSED, {
@@ -665,8 +667,9 @@ export class CircuitBreaker {
     if (entry.state === STATES.OPEN && entry.openedAt !== null) {
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
       const hadPin = Boolean(entry.cooldownUntil);
+      const effectiveThreshold = entry.failureReasons.includes('billing') ? 1 : thresholds.failureThreshold;
       const readyAt = Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
-      if (!hadPin && recentCount < thresholds.failureThreshold) {
+      if (!hadPin && recentCount < effectiveThreshold) {
         entry.state = STATES.CLOSED;
         entry.openedAt = null;
         entry.cooldownUntil = null;
@@ -769,7 +772,8 @@ export class CircuitBreaker {
       entry.failureTimestamps.push(Date.now());
       entry.failureReasons.push(reason);
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
-      if (recentCount >= thresholds.failureThreshold) {
+      const effectiveThreshold = reason === 'billing' ? 1 : thresholds.failureThreshold;
+      if (recentCount >= effectiveThreshold) {
         entry.state = STATES.OPEN;
         entry.openedAt = Date.now();
         this._emitTransition(null, STATES.OPEN, STATES.CLOSED, {
@@ -1194,8 +1198,17 @@ export class CircuitBreaker {
     if (entry.held) return { blocked: true };
     if (entry.state === STATES.OPEN && entry.openedAt !== null) {
       const thresholds = this._getThresholds(key);
-      const recent = entry.failureTimestamps.filter(ts => ts > now - thresholds.maxFailureAgeMs).length;
-      if ((entry.cooldownUntil || recent >= thresholds.failureThreshold) &&
+      const cutoff = now - thresholds.maxFailureAgeMs;
+      let recent = 0;
+      let hasRecentBilling = false;
+      for (let i = 0; i < entry.failureTimestamps.length; i += 1) {
+        if (entry.failureTimestamps[i] > cutoff) {
+          recent += 1;
+          if (entry.failureReasons?.[i] === 'billing') hasRecentBilling = true;
+        }
+      }
+      const effectiveThreshold = hasRecentBilling ? 1 : thresholds.failureThreshold;
+      if ((entry.cooldownUntil || recent >= effectiveThreshold) &&
           now < Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0)) {
         return { blocked: true, cooldownUntil: entry.cooldownUntil || null };
       }

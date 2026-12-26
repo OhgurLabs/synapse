@@ -6,8 +6,11 @@
 import { randomBytes } from 'crypto';
 import { existsSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { createLogger } from '../logger.js';
 import { ensureWorktreeDirExcluded } from './git-worktrees.js';
-import { SteeringStore } from './steering-store.js';
+import { resolveSteeringStore } from './steering-store.js';
+
+const log = createLogger('steering-delivery');
 
 export const STEERING_FILE_NAME = '.synapse-steering.md';
 
@@ -32,26 +35,48 @@ export function executionAckMethod({ redispatch = false, fileWritten = false } =
   return 'prompt';
 }
 
+/** Positive finite rev, or null so omitted and null warm hashes stay equal. */
+export function steeringRevFrom(steering) {
+  const rev = steering?.rev;
+  return Number.isFinite(rev) && rev > 0 ? rev : null;
+}
+
+function emptySteeringContext(projectDir, store = null) {
+  return { block: '', rev: 0, directives: [], store, projectDir: projectDir || null };
+}
+
 export function readSteeringRev(projectDir, projectId) {
   if (!projectDir || !projectId) return null;
   try {
-    const rev = new SteeringStore(projectDir, projectId).getSteeringRev({ projectId });
-    return rev > 0 ? rev : null;
-  } catch {
+    const store = resolveSteeringStore(projectDir, projectId);
+    if (!store || typeof store.getSteeringRev !== 'function') return null;
+    return steeringRevFrom({ rev: store.getSteeringRev({ projectId }) });
+  } catch (err) {
+    log.warn('Failed to read steering rev', { projectId, error: err?.message });
     return null;
   }
 }
 
 export function loadSteeringContext(projectDir, projectId, { campaignId = null, taskId = null } = {}) {
-  if (!projectDir || !projectId) {
-    return { block: '', rev: 0, directives: [], store: null, projectDir: projectDir || null };
-  }
+  if (!projectDir || !projectId) return emptySteeringContext(projectDir);
   try {
-    const store = new SteeringStore(projectDir, projectId);
+    const store = resolveSteeringStore(projectDir, projectId);
+    if (!store || typeof store.resolveSteering !== 'function') {
+      return emptySteeringContext(projectDir);
+    }
     const resolved = store.resolveSteering({ projectId, campaignId, taskId });
-    return { ...resolved, store, projectDir };
-  } catch {
-    return { block: '', rev: 0, directives: [], store: null, projectDir };
+    const rev = steeringRevFrom(resolved);
+    if (rev === null) return emptySteeringContext(projectDir, store);
+    return {
+      block: typeof resolved?.block === 'string' ? resolved.block : '',
+      rev,
+      directives: Array.isArray(resolved?.directives) ? resolved.directives : [],
+      store,
+      projectDir,
+    };
+  } catch (err) {
+    log.warn('Failed to load steering context', { projectId, error: err?.message });
+    return emptySteeringContext(projectDir);
   }
 }
 

@@ -11,8 +11,21 @@
  * @depends window.SynapseWebSocket.authFetch
  * @init No init required; functions work standalone
  */
+import { isSafeHref } from './markdown-sanitize.js';
+
 (function () {
   'use strict';
+
+  const DEFAULT_JAEGER_URL = 'http://localhost:16686';
+
+  function buildJaegerTraceUrl(traceId) {
+    const rawBase = window.__SYNAPSE_JAEGER_URL__ || DEFAULT_JAEGER_URL;
+    if (typeof rawBase !== 'string') return null;
+    const trimmed = rawBase.trim();
+    if (!isSafeHref(trimmed) || /^mailto:/i.test(trimmed)) return null;
+    const base = trimmed.replace(/\/+$/, '');
+    return `${base}/trace/${encodeURIComponent(traceId.trim())}`;
+  }
 
   // --- State ---
   let healthCache = null;
@@ -72,9 +85,7 @@
       return null;
     }
 
-    // Default Jaeger UI endpoint
-    const jaegerBaseUrl = window.__SYNAPSE_JAEGER_URL__ || 'http://localhost:16686';
-    return `${jaegerBaseUrl}/trace/${traceId.trim()}`;
+    return buildJaegerTraceUrl(traceId);
   }
 
   /**
@@ -101,8 +112,7 @@
       return null;
     }
 
-    const jaegerBaseUrl = window.__SYNAPSE_JAEGER_URL__ || 'http://localhost:16686';
-    return `${jaegerBaseUrl}/trace/${traceId.trim()}`;
+    return buildJaegerTraceUrl(traceId);
   }
 
   /**

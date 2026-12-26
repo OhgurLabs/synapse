@@ -4,12 +4,12 @@
  * Daemon tasks cycle: executing → reviewing → sleeping → executing.
  */
 
-import { writeFileSync, renameSync, existsSync, readFileSync, statSync, lstatSync, readdirSync } from 'fs';
+import { writeFileSync, renameSync, existsSync, readFileSync, statSync, lstatSync, readdirSync, unlinkSync } from 'fs';
 import { execFile, execSync, execFileSync } from 'child_process';
 import { join, basename, isAbsolute, relative, sep } from 'path';
 import { homedir } from 'os';
 import { recordAttributedSession, pruneAttributedSessions } from './session-pruner.js';
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { promisify } from 'util';
 import { createLogger } from '../logger.js';
 import { logHeartbeat } from './routine-log.js';
@@ -20,6 +20,7 @@ import { startSpan, endSpan, addSpanEvent } from '../tracing.js';
 import { isAgentEligibleNow, filterEligibleAgentEntries } from './agent-availability.js';
 import { rankIndexOf, rankPickupDecision } from '../agent-priority.js';
 import { parseStructuredJson } from './structured-json.js';
+import { FAILED_DISPATCH_PREVIEW_MAX_CHARS } from './state-db.js';
 
 const PRIORITY_ORDER = { critical: 0, high: 1, elevated: 2, normal: 3 };
 import { setAgentThinking, setAgentIdle } from './health-aggregator.js';
@@ -28,7 +29,7 @@ import { loadAllProjects, detectPatterns } from './pattern-detection.js';
 import { generateScheduledReport } from './report-generator.js';
 import { createAgentCookies } from './agent-cookies.js';
 import { createWorktreeActivityChecker } from './activity-watchdog.js';
-import { canDispatchReadOnlyConsult, dispatchRecordedConsult, classifyCbFailureReason, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
+import { canDispatchReadOnlyConsult, dispatchRecordedConsult, classifyCbFailureReason, isModelNotFoundResponse, isRateLimitResponse, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
 import {
   AGENT_TIERS,
   extractConsultMarker,
@@ -38,17 +39,43 @@ import {
   stripSynapseMarkers,
 } from './consult-protocol.js';
 import {
+  applySignalFloor,
+  captureInitialPlanSubtaskCount,
   createEscalationStore,
+  evaluateGrowthSignals,
+  evaluateP0,
+  floorTier,
+  normalizeSubtaskEscalation,
   policyWithDefaults,
   resolvePolicy,
+  subtaskTierForAgent,
   tierForAgent,
 } from './escalation-policy.js';
 import { providerMetricsStore } from './provider-metrics-store.js';
-import { getAgentCostTier } from '../tasks.js';
+import {
+  classifyPermanentFailureReason,
+  classifyProviderFailure,
+  isTransientRetryableError,
+  normalizeProviderAttempts,
+  providerAttemptScore,
+  providerYieldDecision,
+  recordProviderAttempt,
+} from './provider-attempts.js';
+import {
+  getAgentCostTier,
+  CRASH_RESUME_CAP,
+  RESTART_RESUME_CAP,
+  RESTART_RESUME_WINDOW_CAP,
+  RESTART_RESUME_WINDOW_MS,
+  TERMINAL_TASK_STATUSES,
+} from '../tasks.js';
+import { computeBackoffWithJitter } from '../utils/backoff.js';
 import { rosterAllowsAgent, rosterAllowsAgentAnyRole, resolveRosterAgentIds, toRosterRoleKey } from '../roster.js';
 import { isLocalInference } from '../provider-capabilities.js';
 import { projectMayTakeSlot } from './slot-fairness.js';
+import { orderProjectsForPickup } from './project-pickup-order.js';
 import { checkoutBranch, isPathCommittedClean, isGitRepo, getCurrentBranch } from './git-branches.js';
+import { isSafeBranchRef } from './git-remotes.js';
 import {
   ExecutionContract,
   SharedPoolArbiter,
@@ -58,17 +85,26 @@ import {
   installSharedPoolBoundary,
 } from './execution-contract.js';
 import {
-  createSubtaskWorktree,
+  createSubtaskWorktreeLocked,
   integrateSubtaskWorktree,
   preserveTimeoutWorktree,
   recordRetainedWorktree,
-  discardSubtaskWorktree,
+  discardSubtaskWorktreeLocked,
   pruneOrphanedWorktrees,
   describeWorktreeBranchDrift,
   buildAssignedWorktreeExecutionPrompt,
   prependAssignedWorktreeBranch,
   withRepoIntegrationLock,
+  integratingAttemptIds,
+  assertConfinedWorktreePath,
+  listDirtyWorktreePaths,
+  findProtectedVaultPaths,
 } from './git-worktrees.js';
+import {
+  applySalvagedResume,
+  buildResumedPromptSection,
+  cleanupSubtaskSalvageRefs,
+} from './worktree-resume.js';
 import { SteeringStore } from './steering-store.js';
 import {
   affectedTasks,
@@ -78,22 +114,46 @@ import {
   inFlightSteeringTargets,
   loadSteeringContext,
   prependSteeringBlock,
+  steeringRevFrom,
 } from './steering-delivery.js';
 import { isAgentPaused, serializeAgentsConfig, saveAgentsConfig } from './agents.js';
+import { verifyPersonaIntegrity as _verifyPersonaIntegrity } from './permissions.js';
 import { runRuntimeGuardrails } from './runtime-guardrails.js';
 import { hasHadCrossProviderReview, getFirstReviewProvider, selectCrossProviderReviewer, createCrossProviderReviewSubtask } from './cross-provider-review.js';
 import { runValidationPipeline } from './code-validation.js';
 import { calculateTrustScore, formatApprovalRequest } from './trust-score.js';
+import { reapEscapedDescendants } from '../containment.js';
+import { stateDbExists } from './state-db.js';
+import { resolveSettingsStateDir } from './settings-overrides-store.js';
+import { scrubEnvAndSecrets } from './self-audit-harvester.js';
+import {
+  DEFAULT_SELF_HEAL_CONFIG,
+  collectActiveSelfHealWorktreeTargets as _collectActiveSelfHealWorktreeTargets,
+  openSelfHealEngineDb as _openSelfHealEngineDb,
+  loadSelfHealConfig as _loadSelfHealConfig,
+  recordRepairReviewOutcome as _recordRepairReviewOutcome,
+  handleRepairTaskTerminal as _handleRepairTaskTerminal,
+  reconcileSelfHealRemediations as _reconcileSelfHealRemediations,
+} from './self-heal-engine.js';
 
 const log = createLogger('lifecycle');
+
+const WORKTREE_FAILURE_RETRY_CAP = CRASH_RESUME_CAP;
+const WORKTREE_FAILURE_BASE_BACKOFF_MS = 2000;
+const WORKTREE_FAILURE_MAX_BACKOFF_MS = 30000;
 
 /**
  * Identify reviewer/verifier/auditor subtasks whose review should follow
  * sibling implementation subtasks within the same task.
  */
+const REVIEWER_SUBTASK_ROLES = new Set(['reviewer', 'verifier', 'auditor']);
+
 export function isReviewerSubtask(subtask) {
-  const role = String(subtask?.suggestedRole || subtask?.role || '').toLowerCase();
-  return role === 'reviewer' || role === 'verifier' || role === 'auditor' || Boolean(subtask?.meta?.auditTask);
+  const role = String(subtask?.role || '').trim().toLowerCase();
+  const suggestedRole = String(subtask?.suggestedRole || '').trim().toLowerCase();
+  return REVIEWER_SUBTASK_ROLES.has(role)
+    || REVIEWER_SUBTASK_ROLES.has(suggestedRole)
+    || subtask?.meta?.auditTask === true;
 }
 
 const SHELL_ALLOW_TOOLS = new Set(['*', 'all', 'bash', 'sh', 'shell', 'exec', 'run_command', 'terminal']);
@@ -186,6 +246,422 @@ export function hasOnlyReadOnlyReviewers({
   return reviewers.length > 0 && reviewers.every(([, agent]) => isReadOnlyAgent(agent));
 }
 
+export const SHELL_REVIEWER_HARD_STOP_REASON = 'no_shell_capable_reviewer_available';
+export const PROVIDER_ATTEMPTS_EXHAUSTED_REASON = 'provider_attempts_exhausted';
+export const MAX_AUTO_UNPARKS = 3;
+export const AUTO_UNPARK_BASE_BACKOFF_MS = 60_000;
+
+export const MAX_TRANSIENT_PLANNER_RETRIES = 4;
+export const TRANSIENT_PLANNER_BASE_BACKOFF_MS = 15_000;
+export const TRANSIENT_PLANNER_ERROR_RE = /\berror:\s*interrupted\b|\bECONNRESET\b|\bETIMEDOUT\b|\b(?:502|503|504)\b|\bbad gateway\b|\bservice unavailable\b|\bgateway time[- ]?out\b/i;
+
+export function transientPlannerBackoffMs(attemptCount) {
+  const n = Math.max(1, Math.floor(Number(attemptCount) || 1));
+  return TRANSIENT_PLANNER_BASE_BACKOFF_MS * (2 ** (n - 1));
+}
+
+export function autoUnparkBackoffMs(unparkCount) {
+  const n = Math.max(1, Math.floor(Number(unparkCount) || 1));
+  return AUTO_UNPARK_BASE_BACKOFF_MS * (2 ** (n - 1));
+}
+
+export function collectTaskFailedProviders(task, { now = Date.now() } = {}) {
+  const out = new Set();
+  const add = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const provider of list) if (provider) out.add(provider);
+  };
+  // Task-level failedProviders remain authoritative for explicit P0 exclusions.
+  add(task?.failedProviders);
+  add(task?.metadata?.failedProviders);
+  // Subtask-level failures use structured providerAttempts / soft yield semantics
+  // (Bug #24 / v0.2.1-A): never hard-exclude a provider from P0 once its yield
+  // window expires, during temporary retry backoff, or when no alternate exists.
+  for (const st of task?.subtasks || []) {
+    const attempts = normalizeProviderAttempts(st);
+    for (const [provider, entry] of Object.entries(attempts)) {
+      if (!entry || (entry.count || 0) <= 0) continue;
+      const decision = providerYieldDecision({
+        subtask: st,
+        provider,
+        alternateEligible: false,
+        now,
+      });
+      if (decision.yield && decision.reason !== 'retry_backoff') {
+        out.add(provider);
+      }
+    }
+  }
+  return [...out];
+}
+
+function readShellReviewerAutoUnparkState(task) {
+  const esc = task?.metadata?.escalation && typeof task.metadata.escalation === 'object' ? task.metadata.escalation : {};
+  const hs = task?.metadata?.hardStop && typeof task.metadata.hardStop === 'object' ? task.metadata.hardStop : {};
+  const escCount = Number.isFinite(esc.autoUnparkCount) ? Math.max(0, Math.floor(esc.autoUnparkCount)) : 0;
+  const hsCount = Number.isFinite(hs.autoUnparkCount) ? Math.max(0, Math.floor(hs.autoUnparkCount)) : 0;
+  const count = Math.max(escCount, hsCount);
+  const lastAtRaw = esc.lastAutoUnparkAt || hs.lastAutoUnparkAt || null;
+  const lastAtMs = lastAtRaw ? Date.parse(lastAtRaw) : NaN;
+  const nextAtRaw = esc.nextAutoUnparkAt || hs.nextAutoUnparkAt || null;
+  const nextAtMs = nextAtRaw ? Date.parse(nextAtRaw) : NaN;
+  return {
+    count,
+    lastAtRaw,
+    lastAtMs: Number.isFinite(lastAtMs) ? lastAtMs : null,
+    nextAtRaw,
+    nextAtMs: Number.isFinite(nextAtMs) ? nextAtMs : null,
+  };
+}
+
+const SUBTASK_TIERS = new Set(['L1', 'L2', 'L3']);
+
+/**
+ * Role compatibility for one project: the global role matrix, then the
+ * project's pull-model grants — the operator-ruled developer review opt-in
+ * (2026-08-15) and an explicit roster roles entry as the capability grant for
+ * that role (#103). Without an entry for the role the global matrix stands.
+ */
+export function canAgentHandleRoleForProject(agents, stateManager, agentId, neededRole, projectId) {
+  if (canRoleHandleSuggestedRole(agents?.[agentId]?.role, neededRole)) return true;
+  if (!projectId) return false;
+  if (normalizeSuggestedRole(neededRole) === 'reviewer'
+      && agents?.[agentId]?.role === 'developer'
+      && stateManager?.getProjectReviewDeveloperFallback?.(projectId) === true) return true;
+  const spec = effectiveProjectRoster(stateManager, projectId);
+  if (!spec || Array.isArray(spec) || !spec.roles) return false;
+  const normalized = toRosterRoleKey(normalizeSuggestedRole(neededRole) || neededRole);
+  if (!normalized || !spec.roles[normalized]) return false;
+  return rosterAllowsAgent(spec, agentId, agents[agentId], normalized);
+}
+
+/** The one subtask class Bug #23 covers: a reviewer subtask that needs shell/CLI execution. */
+export function isShellReviewerSubtask(subtask) {
+  return normalizeSuggestedRole(subtask?.suggestedRole) === 'reviewer' && subtaskRequiresShell(subtask);
+}
+
+/**
+ * Agents that produced a task's non-review work — current assignee plus the
+ * append-only worker history. An independent reviewer is nobody in here.
+ */
+function taskSiblingAuthors(task, subtask, agents) {
+  const authors = new Set();
+  for (const other of task?.subtasks || []) {
+    if (!other || (subtask?.id != null && other.id === subtask.id) || isReviewerSubtask(other)) continue;
+    const workers = Array.isArray(other.workerHistory) ? other.workerHistory : [];
+    for (const id of [...workers, other.assignee]) {
+      if (id && id !== 'system' && agents?.[id]) authors.add(id);
+    }
+  }
+  return authors;
+}
+
+/**
+ * Return normalized contributor agent IDs excluded from claiming this subtask.
+ */
+export function getExcludedContributors(subtask) {
+  const raw = subtask?.meta?.excludeContributors;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  for (const id of raw) {
+    if (typeof id === 'string' && id && id !== 'system' && !out.includes(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function isCircuitAvailableForAgent(id, agent, circuitBreaker) {
+  if (!circuitBreaker) return true;
+  if (typeof circuitBreaker.canRequest === 'function' && circuitBreaker.canRequest(id) === false) return false;
+  const provider = agent?.provider || null;
+  if (provider && typeof circuitBreaker.canRequestProvider === 'function') {
+    if (circuitBreaker.canRequestProvider(provider) === false) return false;
+    const bucketKey = rateLimitBreakerKey(provider, agent?.model || null);
+    if (bucketKey && bucketKey !== String(provider).toLowerCase() && circuitBreaker.canRequestProvider(bucketKey) === false) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True when at least one agent NOT in `excludeSet` is structurally eligible
+ * on the active project roster for `subtask`.
+ *
+ * Deliberately ignores transient busyness (and pace/quota/pool caps) so a busy
+ * independent reviewer still blocks contributor self-review. When `task` and at
+ * least one of `isAgentCoolingDown` / `circuitBreaker` are supplied for a
+ * non-author `agentId` (not in `taskSiblingAuthors`), non-excluded reviewers
+ * that are currently cooling down or circuit-breaker open are ignored so a
+ * stale `excludeContributors` entry cannot deadlock the milestone. Inactive,
+ * paused, governor, off-roster, role-incompatible, read-only-for-shell,
+ * code:review-denied (for reviewer subtasks), complexity-gated, and
+ * tier-mismatched agents do NOT count.
+ *
+ * Prevents deadlocking 1-agent or small rosters when every active eligible
+ * agent is in `excludeContributors`.
+ */
+export function hasStructurallyEligibleNonContributor({
+  projectId = null,
+  task = null,
+  subtask = null,
+  agents = null,
+  stateManager = null,
+  rosterSpec = null,
+  escalationPolicy = null,
+  hasPermission = null,
+  complexityGate = null,
+  excludeSet = null,
+  includeShellReviewerFallback = false,
+  isAgentCoolingDown = null,
+  circuitBreaker = null,
+  agentId = null,
+} = {}) {
+  const excluded = excludeSet instanceof Set
+    ? excludeSet
+    : new Set(getExcludedContributors(subtask));
+  if (excluded.size === 0) return false;
+  const hasAvailabilityCheck = Boolean(
+    task && (typeof isAgentCoolingDown === 'function' || circuitBreaker)
+  );
+  const checkAvailability = hasAvailabilityCheck
+    && (agentId == null || !taskSiblingAuthors(task, subtask, agents).has(agentId));
+  const projRoster = rosterSpec ?? (projectId ? effectiveProjectRoster(stateManager, projectId) : null);
+  const neededRole = subtask?.suggestedRole || null;
+  const rosterRole = neededRole || 'developer';
+  const isReview = isReviewerSubtask(subtask);
+  const needsShell = Boolean(subtask && subtaskRequiresShell(subtask));
+  const devFallback = includeShellReviewerFallback
+    && Boolean(projectId && stateManager?.getProjectReviewDeveloperFallback?.(projectId) === true);
+  const reqTier = typeof subtask?.meta?.requiredTier === 'string' && SUBTASK_TIERS.has(subtask.meta.requiredTier)
+    ? subtask.meta.requiredTier
+    : null;
+  const policy = reqTier ? (escalationPolicy ?? (projectId ? loadEscalationPolicy(stateManager, projectId) : null)) : null;
+  const COMPLEXITY_ORDER = { low: 1, medium: 2, high: 3 };
+
+  for (const [id, agent] of Object.entries(agents || {})) {
+    if (!agent || excluded.has(id)) continue;
+    if (agent.role === 'governor') continue;
+    if (agent._status && agent._status !== 'active') continue;
+    if (isAgentPaused(id)) continue;
+    if (checkAvailability) {
+      if (typeof isAgentCoolingDown === 'function' && isAgentCoolingDown(id)) continue;
+      if (circuitBreaker && !isCircuitAvailableForAgent(id, agent, circuitBreaker)) continue;
+    }
+    if (typeof hasPermission === 'function' && !hasPermission(id, 'task:execute')) continue;
+    if (isReview && (agent._denyActions || []).includes('code:review')) continue;
+    if (needsShell && isReadOnlyAgent(agent)) continue;
+    if (reqTier && tierForAgent(agent, policy) !== reqTier) continue;
+    if (complexityGate && subtask?.complexity) {
+      const maxComp = complexityGate[agent.provider || id] ?? null;
+      if (maxComp && (COMPLEXITY_ORDER[subtask.complexity] || 2) > (COMPLEXITY_ORDER[maxComp] || 2)) continue;
+    }
+
+    const onRoleRoster = rosterAllowsAgent(projRoster, id, agent, rosterRole)
+      && canAgentHandleRoleForProject(agents, stateManager, id, neededRole, projectId);
+    if (onRoleRoster) return true;
+
+    if (includeShellReviewerFallback) {
+      if (agent.role === 'architect' && rosterAllowsAgent(projRoster, id, agent, 'architect')) return true;
+      if (devFallback && agent.role === 'developer' && rosterAllowsAgent(projRoster, id, agent, 'developer')) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enforce `subtask.meta.excludeContributors` for `agentId` ONLY when >= 1
+ * structurally eligible non-contributor exists on the active roster (and, for
+ * non-authors when `task` plus cooldown/breaker checks are supplied, is not
+ * cooling down or circuit-breaker open).
+ */
+export function isAgentExcludedAsContributor(agentId, opts = {}) {
+  const excluded = getExcludedContributors(opts.subtask);
+  if (excluded.length === 0) return false;
+  const excludeSet = new Set(excluded);
+  if (!excludeSet.has(agentId)) return false;
+  return hasStructurallyEligibleNonContributor({ ...opts, excludeSet, agentId });
+}
+
+/** Why an agent `isAgentEligibleNow` rejected cannot run — label only, never a gate. */
+function ineligibleReason(id, agent, { isAgentCoolingDown, circuitBreaker }) {
+  const status = agent._status && agent._status !== 'active' ? agent._status : null;
+  if (status === 'paused' || isAgentPaused(id)) return 'paused';
+  if (status) return `status:${status}`;
+  if (typeof isAgentCoolingDown === 'function' && isAgentCoolingDown(id)) return 'cooling_down';
+  if (circuitBreaker && !circuitBreaker.canRequest(id)) return 'circuit_open';
+  return 'ineligible';
+}
+
+/**
+ * Bug #23. Who can execute one shell-requiring reviewer subtask for a project
+ * right now.
+ *
+ * `roles.reviewer` REPLACES the top-level roster for review work (src/roster.js).
+ * That is right while a listed shell-capable reviewer is eligible, but once every
+ * listed one is paused, cooling, or breaker-open the subtask is unclaimable — with
+ * a shell-capable project architect idle — and the task sat in `executing` forever
+ * (observed 2026-12-24: 9.5h–12h, one warning line, no escalation).
+ *
+ * Candidates, in preference order:
+ *   1. `inRole` — shell-capable agents `roles.reviewer` allows;
+ *   2. only when (1) is empty, `fallback` — shell-capable project architects by
+ *      the roster's own `architect` decision, then developers when the project
+ *      opted into reviewDeveloperFallback. Non-authors of the task's sibling work
+ *      come before authors (D10): an author reviews only when nobody independent
+ *      is left.
+ * The roster stays a hard boundary (nothing outside it is ever a candidate),
+ * read-only agents are never candidates, and a busy agent counts as available
+ * because it frees up. `unavailable` maps each roster candidate that cannot
+ * claim right now to the reason.
+ */
+export function scanShellReviewerCandidates({
+  projectId,
+  task = null,
+  subtask = null,
+  agents,
+  stateManager,
+  isAgentCoolingDown,
+  circuitBreaker,
+  escalationPolicy = null,
+  nowMs = Date.now(),
+} = {}) {
+  const roster = effectiveProjectRoster(stateManager, projectId);
+  const developerFallback = Boolean(projectId && stateManager?.getProjectReviewDeveloperFallback?.(projectId) === true);
+  const requiredTier = SUBTASK_TIERS.has(subtask?.meta?.requiredTier) ? subtask.meta.requiredTier : null;
+  // Tiered subtasks are the only ones that consult the escalation policy.
+  const policy = requiredTier ? (escalationPolicy ?? loadEscalationPolicy(stateManager, projectId)) : null;
+  const taskExcludedProviders = new Set(collectTaskFailedProviders(task, { now: nowMs }));
+  const excludedContributors = getExcludedContributors(subtask);
+  const excludeSet = excludedContributors.length > 0 ? new Set(excludedContributors) : null;
+  const authors = taskSiblingAuthors(task, subtask, agents);
+  const excludeCache = new Map();
+  const isExcludedForCandidate = (candidateId) => {
+    if (!excludeSet?.has(candidateId)) return false;
+    const isAuthor = authors.has(candidateId);
+    if (!excludeCache.has(isAuthor)) {
+      excludeCache.set(isAuthor, hasStructurallyEligibleNonContributor({
+        projectId,
+        task,
+        subtask,
+        agents,
+        stateManager,
+        rosterSpec: roster,
+        escalationPolicy: policy,
+        hasPermission: null,
+        excludeSet,
+        includeShellReviewerFallback: isShellReviewerSubtask(subtask),
+        isAgentCoolingDown: isAuthor ? null : isAgentCoolingDown,
+        circuitBreaker: isAuthor ? null : circuitBreaker,
+      }));
+    }
+    return excludeCache.get(isAuthor);
+  };
+  const rawInRole = [];
+  const rawArchitects = [];
+  const rawDevelopers = [];
+  const unavailable = {};
+  for (const [id, agent] of Object.entries(agents || {})) {
+    if (!agent || agent.role === 'governor') continue;
+    let rawPool;
+    if (rosterAllowsAgent(roster, id, agent, 'reviewer') && canAgentHandleRoleForProject(agents, stateManager, id, 'reviewer', projectId)) rawPool = rawInRole;
+    else if (agent.role === 'architect' && rosterAllowsAgent(roster, id, agent, 'architect')) rawPool = rawArchitects;
+    else if (developerFallback && agent.role === 'developer' && rosterAllowsAgent(roster, id, agent, 'developer')) rawPool = rawDevelopers;
+    else continue;
+    if (isExcludedForCandidate(id)) unavailable[id] = 'excluded_contributor';
+    else if (isReadOnlyAgent(agent)) unavailable[id] = 'read_only';
+    else if (!isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker })) {
+      unavailable[id] = ineligibleReason(id, agent, { isAgentCoolingDown, circuitBreaker });
+    } else if (!isCircuitAvailableForAgent(id, agent, circuitBreaker)) {
+      unavailable[id] = 'circuit_open';
+    } else if (requiredTier && tierForAgent(agent, policy) !== requiredTier) unavailable[id] = 'tier_mismatch';
+    else if (taskExcludedProviders.has(agent.provider || id)) unavailable[id] = 'provider_failed';
+    else rawPool.push({ id, provider: agent.provider || id });
+  }
+  const allEligible = [...rawInRole, ...rawArchitects, ...rawDevelopers];
+  const inRoleIds = new Set(rawInRole.map(c => c.id));
+  const filterByYield = (candidates, alternatePool) => {
+    const out = [];
+    for (const { id, provider } of candidates) {
+      if (subtask) {
+        const alternates = alternatePool
+          .filter(other => other.provider !== provider)
+          .map(other => ({ provider: other.provider, score: providerAttemptScore(subtask, other.provider) }));
+        const decision = providerYieldDecision({
+          subtask,
+          provider,
+          alternateEligible: alternates,
+          now: nowMs,
+        });
+        if (decision.yield && decision.reason !== 'retry_backoff') {
+          unavailable[id] = 'provider_failed';
+          continue;
+        }
+      }
+      out.push(id);
+    }
+    return out;
+  };
+  // D10: in-role reviewers only yield to other in-role reviewers or independent fallbacks, never to sibling authors.
+  const inRoleAlternates = allEligible.filter(c => inRoleIds.has(c.id) || !authors.has(c.id));
+  const inRole = filterByYield(rawInRole, inRoleAlternates);
+  const architects = filterByYield(rawArchitects, allEligible);
+  const developers = filterByYield(rawDevelopers, allEligible);
+  let fallback = [];
+  if (inRole.length === 0) {
+    const independent = (ids) => ids.filter(id => !authors.has(id));
+    const authored = (ids) => ids.filter(id => authors.has(id));
+    fallback = [independent(architects), independent(developers), authored(architects), authored(developers)]
+      .find(ids => ids.length > 0) || [];
+  }
+  return { inRole, fallback, unavailable };
+}
+
+/** Bug #23: does `roles.reviewer` still hold an agent that can run a shell-requiring review right now? */
+export function hasShellCapableReviewerInRole({ projectId, agents, stateManager, isAgentCoolingDown, circuitBreaker } = {}) {
+  return scanShellReviewerCandidates({ projectId, agents, stateManager, isAgentCoolingDown, circuitBreaker }).inRole.length > 0;
+}
+
+/**
+ * Bug #23: the queued shell-requiring reviewer subtasks of a task that no
+ * shell-capable roster agent may claim ({ subtaskIds, unavailable }), or null.
+ * Operator holds, backoff timers, and intra-task ordering are waits rather than
+ * strandings, and a task with a subtask still in flight is still moving; none of
+ * those park a task. One claimable reviewer subtask means the task is not stranded.
+ * Pass `ignoreSubtaskBackoff: true` from recovery checks so a transient subtask
+ * `cooldownUntil`/`nextRetryAt` does not make an awaiting_operator task look recovered.
+ */
+export function findStrandedShellReviewerSubtask({
+  projectId,
+  task,
+  agents,
+  stateManager,
+  isAgentCoolingDown,
+  circuitBreaker,
+  escalationPolicy = null,
+  nowMs = Date.now(),
+  ignoreSubtaskBackoff = false,
+} = {}) {
+  const subtasks = task?.subtasks || [];
+  if (subtasks.some(st => st?.status === 'claimed' || st?.status === 'executing')) return null;
+  const subtaskIds = [];
+  const unavailable = {};
+  for (const st of subtasks) {
+    if (st.status !== 'queued' || !isShellReviewerSubtask(st)) continue;
+    if (st.meta?.humanHold === true || st.meta?.requiredTier === 'human') continue;
+    if (!ignoreSubtaskBackoff
+        && ((st.cooldownUntil && new Date(st.cooldownUntil).getTime() > nowMs)
+            || (st.nextRetryAt && new Date(st.nextRetryAt).getTime() > nowMs))) continue;
+    if (isSubtaskBlockedByIntraTaskWork(task, st)) continue;
+    const scan = scanShellReviewerCandidates({ projectId, task, subtask: st, agents, stateManager, isAgentCoolingDown, circuitBreaker, escalationPolicy, nowMs });
+    if (scan.inRole.length > 0 || scan.fallback.length > 0) return null;
+    subtaskIds.push(st.id);
+    Object.assign(unavailable, scan.unavailable);
+  }
+  return subtaskIds.length > 0 ? { subtaskIds, unavailable } : null;
+}
+
 /** Strip raw LLM requiresShell opt-outs and split shell verification away from read-only reviewer gates. */
 export function enforceReadOnlyReviewerPlan(subtasks, readOnlyReviewerRoster = false) {
   const list = Array.isArray(subtasks) ? subtasks : [];
@@ -272,13 +748,179 @@ export function isWorktreeIsolationActiveForProject({ projectDir, repoConfig = n
   return isGitRepo(projectDir);
 }
 
+const CONCRETE_PATH_UNSAFE_RE = /[*?[\]{}<>|]/;
+const TEXT_REPO_PATH_RE = /(?:^|[^\w./-])((?:\.\/)?(?:[A-Za-z0-9_.@+-]+\/)+[A-Za-z0-9_.@+-]+(?:\.[A-Za-z0-9]+)*)/g;
+
 /**
- * Allow parallel non-audit implementation subtasks across distinct tasks in the
- * same project when isolated per-subtask git worktrees are active (keeping
- * intra-task subtasks sequential and avoiding cross-campaign checkout races).
- * Falls back to strict 1-per-project serialization when worktrees are off.
+ * Normalize one explicit path token. Globs, URLs, and empty tokens are not
+ * identifiable file scope — missing scope serializes rather than guessing.
  */
-export function canDispatchSubtaskInProject({ task, allTasks = [], worktreeIsolationActive = false } = {}) {
+function normalizeConcretePath(raw) {
+  if (typeof raw !== 'string') return null;
+  let p = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+  if (!p) return null;
+  p = p.replace(/\\/g, '/');
+  p = p.replace(/:\d+(?:[-:]\d+)*$/, '');
+  p = p.replace(/[),:;]+$/g, '');
+  p = p.replace(/\.+$/g, '');
+  p = p.replace(/^(?:\.\/)+/, '');
+  p = p.replace(/\/+$/g, '');
+  if (!p || CONCRETE_PATH_UNSAFE_RE.test(p) || /^[a-z][a-z0-9+.-]*:\/\//i.test(p)) return null;
+  // Absolute paths are not comparable to repo-relative scope without a known
+  // project root; fail closed rather than guessing disjointness.
+  if (p.startsWith('/')) return null;
+  const parts = [];
+  for (const seg of p.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  if (parts.length === 0) return null;
+  return parts.join('/');
+}
+
+/**
+ * Collect normalized structured file tokens. Returns false if any non-empty
+ * token fails normalization (glob, URL, unsafe characters, absolute path), so
+ * the whole scope is ambiguous rather than silently narrowed to the tokens
+ * that happened to resolve.
+ */
+function addStructuredFilePaths(set, value) {
+  if (value == null) return true;
+  if (Array.isArray(value)) {
+    let ok = true;
+    for (const item of value) {
+      if (!addStructuredFilePaths(set, item)) ok = false;
+    }
+    return ok;
+  }
+  if (typeof value === 'object') {
+    const raw = value.path ?? value.file ?? value.filename ?? null;
+    if (raw != null) return addStructuredFilePaths(set, String(raw));
+    return true;
+  }
+  if (typeof value !== 'string' && typeof value !== 'number') return true;
+  for (const token of String(value).split(/[,\s]+/)) {
+    if (!token) continue;
+    const norm = normalizeConcretePath(token);
+    if (!norm) return false;
+    set.add(norm);
+  }
+  return true;
+}
+
+function addTextRepoPaths(set, text) {
+  if (typeof text !== 'string' || text.length === 0) return;
+  const normalized = text.replace(/\\/g, '/');
+  TEXT_REPO_PATH_RE.lastIndex = 0;
+  let match;
+  while ((match = TEXT_REPO_PATH_RE.exec(normalized)) !== null) {
+    const norm = normalizeConcretePath(match[1]);
+    // Fail closed for prose: only a token whose final segment names a file
+    // (carries an extension) is repo scope. Bare word/word tokens such as
+    // "and/or", "N/A", "pass/fail", "L1/L2", or "12/24/2026" are not paths.
+    if (norm && norm.includes('/') && !isDirectoryScope(norm)) set.add(norm);
+  }
+}
+
+/**
+ * Identifiable target paths for a subtask, or null when scope is ambiguous.
+ * Collects subtask.files, subtask.targetFiles, subtask.meta.files, and
+ * explicit repo paths parsed from subtask.text (for example src/foo.js).
+ * A null scope must serialize — never treat "no paths" as disjoint.
+ */
+export function collectSubtaskFileScope(subtask) {
+  if (!subtask || typeof subtask !== 'object') return null;
+  const paths = new Set();
+  if (!addStructuredFilePaths(paths, subtask.files)) return null;
+  if (!addStructuredFilePaths(paths, subtask.targetFiles)) return null;
+  if (!addStructuredFilePaths(paths, subtask.meta?.files)) return null;
+  addTextRepoPaths(paths, subtask.text);
+  return paths.size > 0 ? paths : null;
+}
+
+function isDirectoryScope(filePath) {
+  const base = filePath.slice(filePath.lastIndexOf('/') + 1);
+  return !base.includes('.');
+}
+
+function pathScopesOverlap(left, right) {
+  if (left === right) return true;
+  if (isDirectoryScope(left) && right.startsWith(`${left}/`)) return true;
+  if (isDirectoryScope(right) && left.startsWith(`${right}/`)) return true;
+  return false;
+}
+
+function fileScopesDisjoint(left, right) {
+  if (!left || !right || left.size === 0 || right.size === 0) return false;
+  for (const a of left) {
+    for (const b of right) {
+      if (pathScopesOverlap(a, b)) return false;
+    }
+  }
+  return true;
+}
+
+function dependencyIdsOf(subtask) {
+  const deps = subtask?.dependsOn;
+  if (deps == null || deps === '') return [];
+  if (Array.isArray(deps)) return deps.filter(id => id != null && id !== '');
+  if (typeof deps === 'string') return [deps];
+  return null;
+}
+
+function subtaskDependsOnDone(task, subtask) {
+  const deps = dependencyIdsOf(subtask);
+  if (deps == null) return false;
+  if (deps.length === 0) return true;
+  const byId = new Map();
+  for (const sibling of (task?.subtasks || [])) {
+    if (sibling && sibling.id != null) byId.set(sibling.id, sibling);
+  }
+  return deps.every(id => byId.get(id)?.status === 'done');
+}
+
+/**
+ * Same-task parallel claim under worktree isolation. Reviewers stay held,
+ * unmet dependsOn stays held, and missing or overlapping file scope serializes.
+ */
+function canClaimAlongsideActiveSiblings(task, candidate, activeSiblings) {
+  if (!candidate || !activeSiblings || activeSiblings.length === 0) return false;
+  if (isReviewerSubtask(candidate)) return false;
+  if (!subtaskDependsOnDone(task, candidate)) return false;
+  const candidateScope = collectSubtaskFileScope(candidate);
+  if (!candidateScope) return false;
+  let compared = 0;
+  for (const entry of activeSiblings) {
+    const sibling = entry?.subtask || entry;
+    if (!sibling || (sibling.id != null && sibling.id === candidate.id)) continue;
+    compared += 1;
+    const siblingScope = collectSubtaskFileScope(sibling);
+    if (!fileScopesDisjoint(candidateScope, siblingScope)) return false;
+  }
+  return compared > 0;
+}
+
+/**
+ * Allow parallel non-audit implementation subtasks when isolated per-subtask
+ * git worktrees are active. Distinct tasks in the same campaign may run
+ * concurrently. A queued non-reviewer sibling in the same parent task may also
+ * be claimed beside active siblings only when every dependsOn id is done and
+ * both sides have identifiable, completely disjoint file scopes (files,
+ * targetFiles, meta.files, or explicit repo paths in text). Overlap or missing
+ * scope serializes. Cross-campaign checkout races stay serialized, and
+ * worktreeIsolationActive=false keeps strict 1-per-project serialization.
+ *
+ * Pass `subtask` to evaluate one candidate. Omit it to ask whether any queued
+ * sibling in `task` is eligible — seekAndExecute uses that as the task gate,
+ * then re-checks each candidate so an overlapping sibling is not claimed just
+ * because a disjoint one is.
+ */
+export function canDispatchSubtaskInProject({ task, subtask = null, allTasks = [], worktreeIsolationActive = false } = {}) {
   const activeImplEntries = [];
   for (const t of (allTasks || [])) {
     if (t?.status !== 'executing') continue;
@@ -291,16 +933,20 @@ export function canDispatchSubtaskInProject({ task, allTasks = [], worktreeIsola
   if (activeImplEntries.length === 0) return true;
   if (!worktreeIsolationActive) return false;
 
-  // Within the same task, subtasks often sequence edits -> tests -> review.
-  if (activeImplEntries.some(entry => entry.task.id === task?.id)) return false;
-
-  // Only allow concurrent tasks sharing the same campaign scope so two campaigns
-  // never race checkoutBranch(workingDir, campaign.branch) on the shared checkout.
+  // Two campaigns must never race checkoutBranch on the shared project checkout,
+  // even when same-task file scopes would otherwise be disjoint.
   const candidateCampaignId = task?.campaignId || null;
   if (activeImplEntries.some(entry => (entry.task.campaignId || null) !== candidateCampaignId)) {
     return false;
   }
-  return true;
+
+  const sameTaskActive = activeImplEntries.filter(entry => entry.task?.id === task?.id);
+  if (sameTaskActive.length === 0) return true;
+
+  const candidates = subtask
+    ? [subtask]
+    : (task?.subtasks || []).filter(s => s && s.status === 'queued');
+  return candidates.some(candidate => canClaimAlongsideActiveSiblings(task, candidate, sameTaskActive));
 }
 
 /**
@@ -422,6 +1068,32 @@ export function syncBranchPrAfterCommit({
 const NOOP_FILE_KEYWORDS = ['fix', 'edit', 'change', 'update', 'implement', 'write', 'modify', 'add', 'remove', 'delete', 'create', 'make', 'set', 'replace'];
 
 /**
+ * Parse `git status -z --porcelain` NUL-delimited output into unique changed
+ * file paths while skipping untracked (`??`) and ignored (`!!`) entries.
+ * Never invokes a shell and preserves spaces, newlines, and metacharacters.
+ */
+export function parseGitStatusPorcelainZ(raw) {
+  const tokens = String(raw || '').split('\0');
+  const seen = new Set();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4 || entry[2] !== ' ') continue;
+    const status = entry.slice(0, 2);
+    const x = status[0];
+    const y = status[1];
+    const isRenameOrCopy = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    const filePath = entry.slice(3);
+    if (isRenameOrCopy) {
+      // Porcelain v1 -z emits "XY new_path\0old_path\0" for renames/copies.
+      i += 1;
+    }
+    if (status === '??' || status === '!!') continue;
+    if (filePath.length > 0) seen.add(filePath);
+  }
+  return Array.from(seen);
+}
+
+/**
  * Worktree-aware no-op detection: inspects integrated worktree outcome when
  * worktree isolation is enabled, or checks both uncommitted working-tree edits
  * and committed HEAD advances vs `baselineHeadSha` in shared-checkout mode.
@@ -445,11 +1117,12 @@ export function detectSubtaskNoOp({
 
   if (!contextDir) return null;
   try {
-    const changedFiles = execSync(`git status --porcelain | grep -v "??" | cut -f 2- -d " " | sed 's/.* -> //' | sort | uniq`, {
-      cwd: contextDir, encoding: 'utf8', stdio: 'pipe',
-    }).trim().split('\n').filter(f => f.trim().length > 0);
-    const modifiedFiles = execSync('git diff --name-only', {
-      cwd: contextDir, encoding: 'utf8', stdio: 'pipe',
+    const statusRaw = execFileSync('git', ['status', '-z', '--porcelain'], {
+      cwd: contextDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const changedFiles = parseGitStatusPorcelainZ(statusRaw);
+    const modifiedFiles = execFileSync('git', ['diff', '--name-only'], {
+      cwd: contextDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     }).trim().split('\n').filter(f => f.trim().length > 0);
     let committedFiles = [];
     if (baselineHeadSha) {
@@ -488,6 +1161,12 @@ export function handleOwnedExecutionTimeout({
   provider,
   reason,
   beforeTerminalWrite,
+  error = null,
+  exitInfo = null,
+  salvaged = false,
+  lastPreservationSha = null,
+  deferProviderPenalty = false,
+  allowEscalation = true,
 } = {}) {
   const freshTask = taskManager.getTask(projectId, taskId);
   const freshSt = freshTask?.subtasks?.find(s => s.id === subtaskId) || null;
@@ -510,6 +1189,9 @@ export function handleOwnedExecutionTimeout({
   }
   const settled = taskManager.settleOwnedTimeout(projectId, taskId, subtaskId, {
     agentId, attemptId, fenceToken, reason, provider, beforeTerminalWrite,
+    error, exitInfo, salvaged, lastPreservationSha,
+    recordProviderFailure: !deferProviderPenalty,
+    allowEscalation,
   });
   if (!settled || settled.outcome === 'stale') {
     return { action: 'discard', outcome: 'stale', ownsPersisted: true, ownsInMemory: true, requeued: 'stale' };
@@ -524,6 +1206,8 @@ export function handleOwnedExecutionTimeout({
     escalated: false,
     failed: settled.failed !== false,
     error: settled.error,
+    exhaustionReason: settled.exhaustionReason || PROVIDER_ATTEMPTS_EXHAUSTED_REASON,
+    noAlternateProvider: Boolean(settled.noAlternateProvider),
     ownsPersisted: true,
     ownsInMemory: true,
     requeued: 'exhausted',
@@ -663,16 +1347,34 @@ export async function runFunctionalChecks(diffStat, projectDir, port) {
   // ── JS syntax check ─────────────────────────────────────────
   // node --check is fast and catches parse errors the diff might miss.
   const jsFiles = changedFiles.filter(f => f.endsWith('.js') && existsSync(join(projectDir, f)));
-  for (const jsFile of jsFiles) {
+  const syntaxResults = await Promise.all(jsFiles.map(async (jsFile) => {
     try {
-      execFileSync('node', ['--check', join(projectDir, jsFile)], { stdio: 'pipe' });
+      await execFileAsync('node', ['--check', join(projectDir, jsFile)], { encoding: 'utf8' });
+      return null;
     } catch (e) {
       const msg = (e.stderr?.toString() || e.message || '').split('\n')[0];
-      failures.push({ file: jsFile, issue: `Syntax error: ${msg}`, severity: 'critical' });
+      return { file: jsFile, issue: `Syntax error: ${msg}`, severity: 'critical' };
     }
+  }));
+  for (const failure of syntaxResults) {
+    if (failure) failures.push(failure);
   }
 
   return failures;
+}
+
+/**
+ * True when a failed subtask row represents historical terminalization noise
+ * rather than an unresolved failure: either auto-terminalized when its parent
+ * task moved to a terminal status (`src/tasks.js` writes `Auto-terminalized:
+ * parent task marked ...`), or explicitly marked superseded by a replan.
+ */
+export function isSupersededOrAutoTerminalized(st) {
+  if (!st || st.status !== 'failed') return false;
+  if (typeof st.error === 'string' && st.error.trimStart().startsWith('Auto-terminalized:')) {
+    return true;
+  }
+  return Boolean(st.superseded || st.supersededBy || st.meta?.superseded || st.meta?.supersededBy);
 }
 
 /**
@@ -687,13 +1389,18 @@ export async function runFunctionalChecks(diffStat, projectDir, port) {
  *   - zero of its subtasks succeeded (0/M), or
  *   - it fell short of its own plan by 3+ subtasks (a chopped run).
  *
+ * Audit subtasks and historical auto-terminalized / pre-replan superseded
+ * failed rows are excluded from `total - done`.
+ *
  * Returns { block: boolean, reason: string|null }. Pure — exported for tests.
  */
 export function evaluateDoneCriteriaGate(task) {
   if (!task?.doneCriteria || typeof task.doneCriteria !== 'string' || !task.doneCriteria.trim()) {
     return { block: false, reason: null };
   }
-  const subtasks = (task.subtasks || []).filter(st => !st?.meta?.auditTask);
+  const subtasks = (task.subtasks || []).filter(
+    st => !st?.meta?.auditTask && !isSupersededOrAutoTerminalized(st)
+  );
   const total = subtasks.length;
   if (total === 0) return { block: false, reason: null };
   const done = subtasks.filter(st => st.status === 'done').length;
@@ -732,7 +1439,16 @@ export function extractBalancedBlocks(text, open, close, maxBlocks = 8) {
 
 /** Verdict statuses a reviewer or audit subtask can record. */
 export const REVIEW_VERDICT_STATUSES = Object.freeze(['approved', 'rejected', 'commented']);
-const REVIEW_STATUS_RE = /"status"\s*:\s*"(approved|rejected|commented)"/;
+const REVIEW_STATUS_RE = /"(?:status|verdict)"\s*:\s*"(approved|pass|passed|rejected|fail|failed|commented)"/i;
+
+function normalizeReviewVerdictToken(token) {
+  if (typeof token !== 'string') return null;
+  const lower = token.trim().toLowerCase();
+  if (lower === 'approved' || lower === 'pass' || lower === 'passed') return 'approved';
+  if (lower === 'rejected' || lower === 'fail' || lower === 'failed') return 'rejected';
+  if (lower === 'commented') return 'commented';
+  return null;
+}
 
 function normalizeReviewFinding(f) {
   if (!f || typeof f !== 'object') return null;
@@ -747,13 +1463,15 @@ function normalizeReviewFinding(f) {
 
 /**
  * Parse structured ReviewFeedback from a reviewer's response.
- * Expected format: { status: 'approved'|'rejected'|'commented', findings: [...], summary: '...' }
+ * Expected format: { status|verdict: 'approved'|'pass'|'passed'|'rejected'|'fail'|'failed'|'commented', findings: [...], summary: '...' }
  * Returns null if no structured feedback is found.
  *
- * Tolerant to truncation: subtask results are stored capped, so the top-level
- * object is often cut mid-findings. When the balanced object no longer parses,
- * the status still comes from the (early) status field and every finding that
- * is itself a complete object survives.
+ * Uses string- and escape-aware brace balancing so literal braces and escaped
+ * quotes inside finding/summary strings never corrupt JSON.parse. Also tolerant
+ * to truncation: subtask results are stored capped, so the top-level object is
+ * often cut mid-findings. When the balanced object no longer parses, the status
+ * still comes from the (early) status/verdict field and every finding that is
+ * itself a complete object survives.
  */
 export function parseReviewFeedback(response) {
   if (!response || typeof response !== 'string') return null;
@@ -764,29 +1482,29 @@ export function parseReviewFeedback(response) {
   const start = response.lastIndexOf('{', statusMatch.index);
   if (start === -1) return null;
 
-  // Balance braces to find the complete JSON object
-  let depth = 0;
-  let end = -1;
-  for (let i = start; i < response.length; i++) {
-    if (response[i] === '{') depth++;
-    else if (response[i] === '}') {
-      depth--;
-      if (depth === 0) { end = i + 1; break; }
-    }
-  }
-
-  if (end !== -1) {
+  // Balance braces (string- and escape-aware) to find the complete JSON object.
+  // Walking enclosing '{' positions and keeping the outermost valid verdict
+  // object lets valid objects where "findings" appears before "status"/"verdict"
+  // parse intact while never letting a nested finding block override the outer
+  // verdict field.
+  let outerVerdict = null;
+  for (let pos = start, attempts = 0; pos !== -1 && attempts < 64; pos = pos === 0 ? -1 : response.lastIndexOf('{', pos - 1), attempts++) {
+    const [balanced] = extractBalancedBlocks(response.slice(pos), '{', '}', 1);
+    if (!balanced) continue;
+    if (pos + balanced.length <= statusMatch.index) continue;
     try {
-      const parsed = JSON.parse(response.substring(start, end));
-      if (parsed.status && REVIEW_VERDICT_STATUSES.includes(parsed.status)) {
-        return {
-          status: parsed.status,
+      const parsed = JSON.parse(balanced);
+      const status = normalizeReviewVerdictToken(parsed.status) || normalizeReviewVerdictToken(parsed.verdict);
+      if (status) {
+        outerVerdict = {
+          status,
           findings: Array.isArray(parsed.findings) ? parsed.findings.map(normalizeReviewFinding).filter(Boolean) : [],
           summary: parsed.summary || '',
         };
       }
-    } catch { /* fall through to the tolerant path */ }
+    } catch { /* fall through to enclosing block or the tolerant path */ }
   }
+  if (outerVerdict) return outerVerdict;
 
   // Truncated top-level object: recover status, summary and whole findings.
   // Scan INSIDE the findings array: started at the outer '{' the scan never
@@ -806,7 +1524,8 @@ export function parseReviewFeedback(response) {
   const summaryMatch = response.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/);
   let summary = summaryMatch ? summaryMatch[1] : '';
   try { summary = JSON.parse(`"${summary}"`); } catch { /* keep the raw capture */ }
-  return { status: statusMatch[1], findings, summary };
+  const status = normalizeReviewVerdictToken(statusMatch[1]);
+  return status ? { status, findings, summary } : null;
 }
 
 /**
@@ -901,10 +1620,55 @@ export function resolveRejectedReviewFindings(findings, { searchRoots = [], prev
   return { valid, discarded, synthesized };
 }
 
+const NON_VERDICT_FAIL_RE = new RegExp([
+  // Negations: "no FAIL", "no remaining FAIL", "without any FAIL", "zero FAIL"
+  String.raw`\b(?:no|zero|without)\s+(?:any\s+|further\s+|remaining\s+|new\s+|more\s+)?fail(?:ed|s|ures?)?\b`,
+  // Remediated/resolved references: "fixed the FAIL cycle", "resolved FAIL", "addressed the previous FAIL"
+  String.raw`\b(?:fix(?:ed|es|ing)?|resolv(?:ed|es|ing)?|address(?:ed|es|ing)?|clear(?:ed|s|ing)?|eliminat(?:ed|es|ing)?|remediat(?:ed|es|ing)?|recover(?:ed|s|ing)?\s+from)\s+(?:(?:the|a|an|all|any|that|this|prior|previous|earlier|old|last)\s+){0,3}fail(?:ed|s|ures?)?(?:\s+cycle)?\b`,
+  // Passive remediations: "the FAIL cycle is now fixed", "FAIL was resolved"
+  String.raw`\bfail(?:ed|s|ures?)?(?:\s+cycle)?\s+(?:is|was|has\s+been|are|were)\s+(?:now\s+)?(?:fixed|resolved|addressed|cleared|eliminated|remediated|closed|gone)\b`,
+  // Historical references: "previous FAIL", "prior FAIL", "earlier FAIL"
+  String.raw`\b(?:prior|previous|earlier|old|former|original|initial)\s+fail(?:ed|s|ures?)?(?:\s+cycle)?\b`,
+].join('|'), 'gi');
+
+const EXPLICIT_VERDICT_WORD_RE = /(?:^|\n)\s*(?:[*_#>`-]+\s*)*(?:verdict|status|review|result)(?:[*_`]+)?\s*[:=\u2014\u2013-]\s*(?:[*_`]+)?(approved|pass|passed|rejected|fail|failed|commented)(?:[*_`]+)?\b/i;
+const STANDALONE_FAIL_RE = /(?:^|\n)\s*(?:[*_#>`-]+\s*)*(?:[*_`]+)?(?:FAIL(?:[*_`]+)?(?:\s*[:\u2014\u2013.,;!?()-]|\s|$)|fail(?:[*_`]+)?(?:\s*[:\u2014\u2013]|\s*(?:\n|$)))/;
+const STANDALONE_PASS_RE = /(?:^|\n)\s*(?:[*_#>`-]+\s*)*(?:[*_`]+)?(?:PASS(?:[*_`]+)?(?:\s*[:\u2014\u2013.,;!?()-]|\s|$)|pass(?:[*_`]+)?(?:\s*[:\u2014\u2013]|\s*(?:\n|$)))/;
+
+/**
+ * Shared prose fallback for reviewer/audit outputs that omit structured JSON.
+ *
+ * Returns 'approved' | 'rejected' | 'commented' | null. Tightens FAIL/PASS
+ * matching so approving prose mentioning remediated or negated failures
+ * (e.g. "fixed the FAIL cycle", "resolved FAIL", "no FAIL") does not flip to
+ * 'rejected', while standalone FAIL/PASS verdicts still resolve.
+ */
+export function parseReviewVerdictProse(text) {
+  if (!text || typeof text !== 'string') return null;
+
+  const explicitMatch = text.match(EXPLICIT_VERDICT_WORD_RE);
+  if (explicitMatch) {
+    const normalized = normalizeReviewVerdictToken(explicitMatch[1]);
+    if (normalized) return normalized;
+  }
+
+  const hasStandaloneFail = STANDALONE_FAIL_RE.test(text);
+  const hasStandalonePass = STANDALONE_PASS_RE.test(text);
+  if (hasStandaloneFail && !hasStandalonePass) return 'rejected';
+  if (hasStandalonePass && !hasStandaloneFail) return 'approved';
+
+  const cleaned = text.replace(NON_VERDICT_FAIL_RE, ' ');
+  const hasFail = /\bFAIL\b/i.test(cleaned);
+  const hasPass = /\bPASS\b/i.test(cleaned.replace(/\b[Pp]ass\s+\d+\b/g, ' '));
+  if (hasFail && !hasPass) return 'rejected';
+  if (hasPass) return 'approved';
+  return null;
+}
+
 /**
  * Verdict a finished reviewer/audit subtask carries, or null when the subtask
  * is not a review. The verdict recorded at completion wins; older rows fall
- * back to parsing the (possibly capped) result text with the same PASS/FAIL
+ * back to parsing the (possibly capped) result text with the same prose
  * fallback the completion path uses. Returns 'unparseable' for a review whose
  * result carries no verdict at all.
  */
@@ -916,9 +1680,7 @@ export function subtaskReviewVerdict(st) {
   const text = typeof st.result === 'string' ? st.result : (st.result?.text ?? '');
   const feedback = parseReviewFeedback(text);
   if (feedback?.status) return feedback.status;
-  if (/\bFAIL\b/i.test(text) && !/\bPASS\b/i.test(text)) return 'rejected';
-  if (/\bPASS\b/i.test(text)) return 'approved';
-  return 'unparseable';
+  return parseReviewVerdictProse(text) || 'unparseable';
 }
 
 /**
@@ -956,10 +1718,74 @@ function fixRoundComplete(subtasks, review) {
 }
 
 /**
+ * Whether a review verdict counts as passing (non-blocking).
+ */
+function isPassingReviewVerdict(verdict) {
+  return verdict === 'approved' || verdict === 'commented';
+}
+
+/**
+ * Whether a later task-level audit (`later`, at index `laterIndex`) with a
+ * passing verdict ran after rework/commits completed subsequent to rejection
+ * `st` (at index `rejectIndex`).
+ *
+ * Tied fix rows (`meta.reviewOf === st.id`) are excluded from "subsequent
+ * rework": when a fix round has a failed, incomplete, or missing expected row,
+ * surviving done siblings from that same incomplete round must not let another
+ * reviewer's approval slip through (B2 / D05 / D10).
+ *
+ * Accepted rework/commit evidence between `st` and `later`:
+ * - A done non-reviewer work subtask not tied to `st`'s own fix round
+ *   (`!isReviewerSubtask(work) && work.meta?.reviewOf !== st.id`) that
+ *   finished strictly after `st` (and after every failed fix row tied to
+ *   `st`) and before `later`.
+ * - When `st` has no failed/incomplete/missing tied fix round, a distinct
+ *   non-empty `meta.baseSha` on `later` vs `st` indicating commits landed
+ *   between the rejection and the later audit.
+ */
+function hasReworkOrCommitAfterRejection(subtasks, st, rejectIndex, later, laterIndex) {
+  const expected = Array.isArray(st.meta?.expectedFindingIds) && st.meta.expectedFindingIds.length > 0
+    ? st.meta.expectedFindingIds
+    : null;
+  const tiedFixes = [];
+  for (let k = 0; k < subtasks.length; k++) {
+    const row = subtasks[k];
+    if (row && row.meta?.reviewOf === st.id) tiedFixes.push({ row, index: k });
+  }
+  const failedTiedFixes = tiedFixes.filter(({ row }) => row.status === 'failed');
+  const hasIncompleteTiedFix = tiedFixes.some(({ row }) => row.status !== 'done');
+  const doneIds = new Set(
+    tiedFixes
+      .filter(({ row }) => row.status === 'done')
+      .map(({ row }) => row.meta?.reviewFinding?.findingId)
+  );
+  const hasMissingExpectedFix = Boolean(expected && expected.some(id => !doneIds.has(id)));
+  const hasBrokenFixRound = hasIncompleteTiedFix || hasMissingExpectedFix;
+
+  const reworkCompletedBetween = subtasks.some((work, k) => {
+    if (!work || work.status !== 'done') return false;
+    if (isReviewerSubtask(work)) return false;
+    if (work.meta?.reviewOf === st.id) return false;
+    if (!finishedAfter(work, st, k, rejectIndex)) return false;
+    if (!finishedAfter(later, work, laterIndex, k)) return false;
+    return failedTiedFixes.every(({ row, index }) => finishedAfter(work, row, k, index));
+  });
+  if (reworkCompletedBetween) return true;
+
+  if (!hasBrokenFixRound) {
+    const rejectSha = typeof st.meta?.baseSha === 'string' && st.meta.baseSha.trim() ? st.meta.baseSha.trim() : null;
+    const laterSha = typeof later.meta?.baseSha === 'string' && later.meta.baseSha.trim() ? later.meta.baseSha.trim() : null;
+    if (rejectSha && laterSha && rejectSha !== laterSha) return true;
+  }
+
+  return false;
+}
+
+/**
  * Review-verdict gate for a task whose audit work is complete. Pure and
  * exported for direct testing.
  *
- * A rejection is unresolved unless one of two things answered it:
+ * A rejection is unresolved unless one of three things answered it:
  * - its OWN fix round completed (fixRoundComplete): every fix subtask tied to
  *   the rejecting row (meta.reviewOf) is done, and every finding the review
  *   expected (meta.expectedFindingIds) has such a row. Fix rows carry no
@@ -968,11 +1794,20 @@ function fixRoundComplete(subtasks, review) {
  *   unfinished or MISSING sibling leaves the rejection standing, and a
  *   completed round for another review answers nothing;
  * - the SAME reviewer retracted it: a LATER review row by that reviewer that
- *   SUCCEEDED (status done) and approved. A failed row is no retraction even
- *   when its recorded verdict says approved — the attempt did not finish.
- * Another reviewer's approval or a comment never clears it: two independent
- * reviewers (planner reviewer plus audit) can disagree, and only the
- * rejecting reviewer can retract a rejection.
+ *   SUCCEEDED (status done) and returned a passing verdict ('approved' or
+ *   'commented'). A failed row is no retraction even when its recorded verdict
+ *   says approved or commented — the attempt did not finish;
+ * - a cross-provider task-level audit superseded it: a LATER task-level audit
+ *   (meta.auditTask === true) with status done, an identifiable assignee, and
+ *   a passing verdict ('approved' or 'commented') that ran after rework/commits
+ *   completed subsequent to the rejection (and after any failed fix rows tied
+ *   to it). Surviving done siblings of an incomplete tied fix round never
+ *   count as subsequent rework, and a changed meta.baseSha alone only counts
+ *   when the rejection has no failed/incomplete/missing tied fix round, so
+ *   B2/D05/D10 remain strictly enforced.
+ * A non-audit sibling reviewer's approval or comment never clears another
+ * reviewer's rejection, nor does an audit that ran without subsequent rework
+ * or commits.
  * An audit subtask (meta.auditTask) whose result carries no verdict is also a
  * block — an unparseable audit is not an approval.
  *
@@ -984,7 +1819,7 @@ export function evaluateReviewVerdictGate(task) {
   const unparseable = [];
   subtasks.forEach((st, i) => {
     const verdict = subtaskReviewVerdict(st);
-    if (verdict === null || verdict === 'approved' || verdict === 'commented') return;
+    if (verdict === null || isPassingReviewVerdict(verdict)) return;
     if (verdict === 'unparseable') {
       if (st.meta?.auditTask === true) unparseable.push(st.assignee || st.id);
       return;
@@ -995,12 +1830,21 @@ export function evaluateReviewVerdictGate(task) {
       later !== st
       && later.status === 'done'
       && later.assignee === reviewer
-      && subtaskReviewVerdict(later) === 'approved'
+      && isPassingReviewVerdict(subtaskReviewVerdict(later))
       && finishedAfter(later, st, j, i));
-    if (!fixRoundDone && !retracted) rejectedBy.push(reviewer);
+    const supersededByAudit = subtasks.some((later, j) =>
+      later !== st
+      && later.status === 'done'
+      && later.meta?.auditTask === true
+      && Boolean(later.assignee)
+      && later.assignee !== reviewer
+      && isPassingReviewVerdict(subtaskReviewVerdict(later))
+      && finishedAfter(later, st, j, i)
+      && hasReworkOrCommitAfterRejection(subtasks, st, i, later, j));
+    if (!fixRoundDone && !retracted && !supersededByAudit) rejectedBy.push(reviewer);
   });
   if (rejectedBy.length > 0) {
-    return { block: true, reason: `review rejected by ${[...new Set(rejectedBy)].map(a => `@${a}`).join(', ')} — no completed fix round or same-reviewer approval answered it` };
+    return { block: true, reason: `review rejected by ${[...new Set(rejectedBy)].map(a => `@${a}`).join(', ')} — no completed fix round, same-reviewer retraction, or superseding audit answered it` };
   }
   if (unparseable.length > 0) {
     return { block: true, reason: `audit verdict missing or unparseable from ${[...new Set(unparseable)].map(a => `@${a}`).join(', ')}` };
@@ -1227,6 +2071,13 @@ export async function runCommitGuard(files, projectDir, guardConfig) {
 
 /** Detect files changed since baseline and commit them to the project repo. */
 async function detectAndCommitProjectChanges(projectDir, projectId, task, commitConfig) {
+  if (!projectDir) return [];
+  // Review auto-commit writes the shared campaign checkout. Serialize it with
+  // worktree integration so two finishes cannot interleave index/HEAD updates.
+  return withRepoIntegrationLock(projectDir, () => commitDetectedProjectChanges(projectDir, projectId, task, commitConfig));
+}
+
+async function commitDetectedProjectChanges(projectDir, projectId, task, commitConfig) {
   try {
     const { stdout: currentStatus } = await execFileAsync(
       'git', ['status', '--porcelain'], { cwd: projectDir }
@@ -1487,8 +2338,11 @@ export function resolveHarnessSessionFile(harness, sessionId, { homeDir = homedi
  * @returns {{newStatus: string, reason: string, extras: Object|null}}
  */
 export function evaluateRecoveryPromotion(task) {
+  if (hasPendingAuditWork(task)) {
+    return { newStatus: 'reviewing', reason: 'Recovery: pending audit work', extras: null };
+  }
   const subtasks = task.subtasks || [];
-  const failedCount = subtasks.filter(st => st && st.status === 'failed').length;
+  const failedCount = subtasks.filter(st => st && st.status === 'failed' && !isSupersededOrAutoTerminalized(st)).length;
   const doneCount = subtasks.filter(st => st && st.status === 'done').length;
   const allEmpty = subtasks.length > 0 && subtasks.every(st =>
     !st.result || (typeof st.result === 'string' && st.result.trim().length === 0) ||
@@ -1513,6 +2367,177 @@ export function evaluateRecoveryPromotion(task) {
     };
   }
   return { newStatus: 'done', reason: 'Recovery: audit complete, all passed', extras: null };
+}
+
+const PENDING_AUDIT_STATUSES = new Set(['queued', 'claimed', 'executing']);
+
+/**
+ * True while a task-level audit subtask (meta.auditTask) is queued, claimed,
+ * or executing, or while that task's review is in flight. Callers must not
+ * promote the task or clear its subtasks wholesale. Startup requeue/dedup
+ * excludes the audit rows themselves; sibling claimed/executing rows are
+ * still recovered.
+ */
+export function hasPendingAuditWork(task, auditTasksInFlight = null) {
+  if (!task) return false;
+  if (task.id && auditTasksInFlight && typeof auditTasksInFlight.has === 'function'
+    && auditTasksInFlight.has(task.id)) {
+    return true;
+  }
+  return (task.subtasks || []).some(st =>
+    st && st.meta && st.meta.auditTask && PENDING_AUDIT_STATUSES.has(st.status)
+  );
+}
+
+/** Crash, timeout, or a malformed artifact. These stay reviewing → failed. */
+const HARD_REVIEW_ERROR_RE = /\b(?:crash(?:ed)?|timeout|timed out|malformed artifact)\b/i;
+
+export function isHardReviewErrorText(text) {
+  return HARD_REVIEW_ERROR_RE.test(String(text || ''));
+}
+
+function reviewResultText(subtask) {
+  if (!subtask) return '';
+  const result = typeof subtask.result === 'string'
+    ? subtask.result
+    : (subtask.result?.text || '');
+  return `${subtask.error || ''} ${result}`;
+}
+
+/**
+ * A finished audit whose text carries no verdict. A failed row is a hard
+ * error, not a miss — recovery still promotes that to failed.
+ */
+export function isMissingAuditVerdict(subtask) {
+  if (!subtask || subtask.status !== 'done') return false;
+  if (subtask.meta?.auditTask !== true && !isReviewerSubtask(subtask)) return false;
+  if (isHardReviewErrorText(reviewResultText(subtask))) return false;
+  if (subtask.verdict === 'unparseable') return true;
+  return subtaskReviewVerdict(subtask) === 'unparseable';
+}
+
+function reviewAuthorIds(task) {
+  const ids = [];
+  for (const st of task?.subtasks || []) {
+    if (!st?.assignee || st.assignee === 'system') continue;
+    if (st.meta?.auditTask === true || st.suggestedRole === 'reviewer') continue;
+    ids.push(st.assignee);
+  }
+  return ids;
+}
+
+function asReviewerEntries(agents) {
+  if (!agents) return [];
+  if (Array.isArray(agents)) return agents.filter(Boolean);
+  if (agents instanceof Map) {
+    return [...agents.entries()].map(([id, agent]) => ({ ...agent, id: agent?.id || id }));
+  }
+  return Object.entries(agents).map(([id, agent]) => ({ ...agent, id: agent?.id || id }));
+}
+
+/**
+ * Next reviewer at or above `tier`, never the author and never a reviewer
+ * already excluded (the one who just missed). Governors do not pick up work.
+ * Paused, pace-capped, and failed-provider agents are skipped, not awaited.
+ */
+export function selectDifferentReviewer(agents, { tier = 'L2', excludeIds = [], failedProviders = [] } = {}) {
+  const required = tier === 'L3' ? 'L3' : 'L2';
+  const min = required === 'L3' ? 3 : 2;
+  const excluded = new Set(excludeIds.filter(id => id && id !== 'system'));
+  const failed = new Set(Array.isArray(failedProviders) ? failedProviders.filter(Boolean) : []);
+  const rank = (agent) => {
+    const agentTier = subtaskTierForAgent(agent);
+    return agentTier === 'L1' ? 1 : agentTier === 'L2' ? 2 : agentTier === 'L3' ? 3 : 0;
+  };
+  const eligible = asReviewerEntries(agents).filter(agent => {
+    if (!agent?.id || excluded.has(agent.id)) return false;
+    if (agent.role === 'governor') return false;
+    if (agent.paused === true || agent.status === 'paused' || agent._status === 'paused' || isAgentPaused(agent.id)) return false;
+    if (agent._status && agent._status !== 'active') return false;
+    if (agent.paceCapped === true) return false;
+    if (agent.provider && failed.has(agent.provider)) return false;
+    if (!canRoleHandleSuggestedRole(agent.role, 'reviewer')) return false;
+    return rank(agent) >= min;
+  });
+  eligible.sort((a, b) => rank(a) - rank(b) || String(a.id).localeCompare(String(b.id)));
+  return eligible[0]?.id || null;
+}
+
+/**
+ * P2: a missing or unparseable audit verdict steps one tier and names a
+ * different reviewer. The second miss floors L3. Counters are the values to
+ * persist; the task status stays reviewing.
+ */
+export function planMissingVerdictRereview(task, agents, { excludeIds = [], failedProviders = [], thresholds = null } = {}) {
+  const record = normalizeSubtaskEscalation(task?.metadata?.escalation);
+  const reviewCycle = Math.max(record.reviewCycle, Number.isFinite(task?.reviewCycle) ? Math.floor(task.reviewCycle) : 0) + 1;
+  const missingVerdictCycles = record.missingVerdictCycles + 1;
+  const counters = {
+    totalSubtasks: Array.isArray(task?.subtasks) ? task.subtasks.length : 0,
+    initialPlanSubtaskCount: record.initialPlanSubtaskCount,
+    reviewCycle,
+    missingVerdictCycles,
+    replanCount: record.replanCount,
+  };
+  const signals = evaluateGrowthSignals(counters, thresholds ?? undefined);
+  // This path is the miss. Step even when a raised threshold has not fired S3.
+  signals.S3 = true;
+  const tierFloor = applySignalFloor(record.tierFloor, signals, counters, thresholds ?? undefined);
+  const exclude = new Set([
+    ...excludeIds,
+    ...reviewAuthorIds(task),
+    ...(task?.subtasks || []).filter(st => st?.meta?.auditTask && st.assignee).map(st => st.assignee),
+  ]);
+  const reviewerId = selectDifferentReviewer(agents, {
+    tier: tierFloor,
+    excludeIds: [...exclude],
+    failedProviders,
+  });
+  return {
+    action: 'rereview',
+    status: 'reviewing',
+    reviewCycle,
+    missingVerdictCycles,
+    tier: tierFloor,
+    tierFloor,
+    reviewerId,
+    signals,
+    counters,
+  };
+}
+
+/**
+ * Recovery must not promote reviewing → failed for a missing verdict (D2).
+ * Hard errors (failed row, crash, timeout, malformed artifact, all-empty)
+ * stay on the existing promotion path.
+ */
+export function shouldHoldReviewForMissingVerdict(task) {
+  const subtasks = task?.subtasks || [];
+  if (subtasks.length === 0) return false;
+  // Only a failed review row is a hard review error. A failed implementation
+  // row is not: the missing audit verdict must still re-review, never fail.
+  if (subtasks.some(st => isReviewerSubtask(st) && st?.status === 'failed')) return false;
+  if (subtasks.some(st => isReviewerSubtask(st) && isHardReviewErrorText(reviewResultText(st)))) return false;
+  const allEmpty = subtasks.every(st =>
+    !st?.result || (typeof st.result === 'string' && st.result.trim().length === 0) ||
+    (typeof st.result === 'object' && (!st.result.text || st.result.text.trim().length === 0))
+  );
+  if (allEmpty) return false;
+  const gate = evaluateReviewVerdictGate(task);
+  return Boolean(gate.block && /audit verdict missing or unparseable/.test(gate.reason || ''));
+}
+
+/**
+ * Counters written by a miss survive failed → queued → planning. Returns null
+ * when the task has no escalation record and no review cycle to keep.
+ */
+export function preservedEscalationAcrossHop(task) {
+  const raw = task?.metadata?.escalation;
+  const hasRecord = raw && typeof raw === 'object' && !Array.isArray(raw);
+  const top = Number.isFinite(task?.reviewCycle) && task.reviewCycle > 0 ? Math.floor(task.reviewCycle) : 0;
+  if (!hasRecord && top === 0) return null;
+  const record = normalizeSubtaskEscalation(raw);
+  return { ...record, reviewCycle: Math.max(record.reviewCycle, top) };
 }
 
 export function orderPlannerCandidates(plannerPool, priority = null) {
@@ -1585,6 +2610,113 @@ export function orderPlannerCandidates(plannerPool, priority = null) {
     }
   }
   return out;
+}
+
+function planTextOf(subtask) {
+  if (typeof subtask === 'string') return subtask;
+  return subtask?.text ?? '';
+}
+
+/** Case- and whitespace-insensitive title for delta identity. */
+export function normalizePlanTitle(text) {
+  return String(text ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function planRoleOf(subtask) {
+  if (!subtask || typeof subtask !== 'object') return null;
+  const role = subtask.role || subtask.suggestedRole || null;
+  if (!role) return null;
+  const normalized = String(role).trim().toLowerCase();
+  return normalized === 'executor' ? 'implementer' : normalized;
+}
+
+function planComplexityOf(subtask) {
+  if (!subtask || typeof subtask !== 'object' || !subtask.complexity) return 'medium';
+  return String(subtask.complexity);
+}
+
+/** Identity for a planned subtask: normalized title plus a spec hash. */
+export function planDeltaKey(subtask) {
+  const title = normalizePlanTitle(planTextOf(subtask));
+  const spec = JSON.stringify({
+    text: title,
+    role: planRoleOf(subtask),
+    complexity: planComplexityOf(subtask),
+  });
+  const hash = createHash('sha256').update(spec).digest('hex');
+  return `${title}\u0000${hash}`;
+}
+
+/**
+ * Candidates minus existing work. Completed rows are never re-added.
+ * Key is normalized title + spec hash, so a whitespace/case retitle of the
+ * same role and complexity is the same subtask.
+ */
+export function selectPlanDelta(candidates, existing) {
+  const seen = new Set((existing || []).map(planDeltaKey));
+  const delta = [];
+  for (const candidate of candidates || []) {
+    const key = planDeltaKey(candidate);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    delta.push(candidate);
+  }
+  return delta;
+}
+
+/**
+ * Findings still open: not marked resolved, and no completed fix subtask
+ * carries the same finding id. Empty reviewFindings is zero.
+ */
+export function openValidFindingsCount(task) {
+  const findings = Array.isArray(task?.reviewFindings) ? task.reviewFindings : [];
+  if (findings.length === 0) return 0;
+  const doneFixIds = new Set();
+  for (const st of task?.subtasks || []) {
+    if (st?.status !== 'done') continue;
+    const finding = st?.meta?.reviewFinding;
+    const id = finding?.findingId || finding?.id;
+    if (id) doneFixIds.add(String(id));
+  }
+  let open = 0;
+  for (const finding of findings) {
+    if (!finding || typeof finding !== 'object') continue;
+    if (finding.resolved === true || finding.status === 'resolved' || finding.status === 'done') continue;
+    const id = finding.findingId || finding.id;
+    if (id && doneFixIds.has(String(id))) continue;
+    open += 1;
+  }
+  return open;
+}
+
+/**
+ * Planner tier for the next planTask. Stored floor is monotonic. S1 or S2
+ * already visible in the current subtask count raises it to L2. S4
+ * (replanCount >= 2) floors further re-plans at L3 (P3). S3 stays on the
+ * review path.
+ */
+export function requiredPlanTier(task, thresholds = null) {
+  const record = normalizeSubtaskEscalation(task?.metadata?.escalation);
+  const signals = evaluateGrowthSignals({
+    totalSubtasks: Array.isArray(task?.subtasks) ? task.subtasks.length : 0,
+    initialPlanSubtaskCount: record.initialPlanSubtaskCount,
+    reviewCycle: record.reviewCycle,
+    missingVerdictCycles: record.missingVerdictCycles,
+    replanCount: record.replanCount,
+  }, thresholds ?? undefined);
+  return applySignalFloor(record.tierFloor, { S1: signals.S1, S2: signals.S2, S4: signals.S4 }, record, thresholds ?? undefined);
+}
+
+function agentMeetsPlanFloor(agent, floor) {
+  if (!floor || floor === 'L1') return true;
+  const agentTier = subtaskTierForAgent(agent);
+  if (!agentTier) return false;
+  return floorTier(floor, agentTier) === agentTier;
+}
+
+/** A review subtask after a plan requires new work or open findings (D1). */
+export function shouldSpawnPlanReview(subtasksAdded, openValidFindings) {
+  return subtasksAdded > 0 || openValidFindings > 0;
 }
 
 /**
@@ -1827,8 +2959,61 @@ export function collectActiveLoopWorktreeAttemptIds(loopStore) {
   return ids;
 }
 
-/** Union of live execution-contract attempts and non-terminal Loop attempts. */
-export function activeWorktreeAttemptIds(executionContract, loopStore) {
+const TERMINAL_WORKTREE_TASK_STATUSES = new Set(['done', 'failed', 'cancelled', 'completed', 'archived']);
+const TERMINAL_WORKTREE_SUBTASK_STATUSES = new Set(['done', 'failed', 'cancelled', 'skipped']);
+
+/**
+ * Collect worktree paths and branches still referenced by non-terminal tasks
+ * and subtasks (including requeued-pending subtasks whose attemptId was cleared)
+ * and non-terminal self-heal remediations (`queued`, `healing`, `promoting`,
+ * `awaiting_operator_approval`) so heartbeat orphan pruning never deletes them.
+ */
+export function collectReferencedWorktreeTargets(tasks = [], selfHealTargets = null) {
+  const referencedWorktreePaths = new Set();
+  const referencedBranches = new Set();
+  const addPath = (p) => {
+    if (typeof p === 'string' && p.trim()) referencedWorktreePaths.add(p.trim());
+  };
+  const addBranch = (b) => {
+    if (typeof b !== 'string') return;
+    const trimmed = b.trim().replace(/^refs\/heads\//, '');
+    if (trimmed) referencedBranches.add(trimmed);
+  };
+
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    if (!task || TERMINAL_WORKTREE_TASK_STATUSES.has(task.status)) continue;
+    const isReviewingTask = task.status === 'reviewing';
+    addPath(task.metadata?.worktreePath);
+    addBranch(task.metadata?.subtaskBranch);
+    addBranch(task.metadata?.sourceBranch);
+    for (const st of Array.isArray(task.subtasks) ? task.subtasks : []) {
+      if (!st) continue;
+      const stTerminal = TERMINAL_WORKTREE_SUBTASK_STATUSES.has(st.status);
+      if (stTerminal && !isReviewingTask) continue;
+      addPath(st.meta?.worktreePath);
+      addBranch(st.meta?.subtaskBranch);
+      addBranch(st.meta?.resumeBranch);
+      addBranch(st.meta?.sourceBranch);
+    }
+  }
+  if (selfHealTargets && typeof selfHealTargets === 'object') {
+    if (selfHealTargets.referencedWorktreePaths && typeof selfHealTargets.referencedWorktreePaths[Symbol.iterator] === 'function') {
+      for (const p of selfHealTargets.referencedWorktreePaths) addPath(p);
+    }
+    if (selfHealTargets.referencedBranches && typeof selfHealTargets.referencedBranches[Symbol.iterator] === 'function') {
+      for (const b of selfHealTargets.referencedBranches) addBranch(b);
+    }
+  }
+  return { referencedWorktreePaths, referencedBranches };
+}
+
+/**
+ * Union of live execution-contract attempts, non-terminal Loop attempts,
+ * in-flight integrations, and non-terminal self-heal repair worktree attempts.
+ * Closed (`resolved`/`dismissed`) self-heal attempt IDs are released unless a
+ * process is still running or actively integrating.
+ */
+export function activeWorktreeAttemptIds(executionContract, loopStore, selfHealTargets = null) {
   const ids = new Set();
   try {
     const active = executionContract?.getActiveAttemptIds?.();
@@ -1837,6 +3022,23 @@ export function activeWorktreeAttemptIds(executionContract, loopStore) {
     }
   } catch { /* Loop attempts still protect their worktrees. */ }
   for (const id of collectActiveLoopWorktreeAttemptIds(loopStore)) ids.add(id);
+  for (const id of integratingAttemptIds) if (id) ids.add(id);
+  if (selfHealTargets && typeof selfHealTargets === 'object') {
+    if (selfHealTargets.attemptIds && typeof selfHealTargets.attemptIds[Symbol.iterator] === 'function') {
+      for (const id of selfHealTargets.attemptIds) {
+        if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+      }
+    }
+    if (selfHealTargets.prunableAttemptIds && typeof selfHealTargets.prunableAttemptIds[Symbol.iterator] === 'function') {
+      for (const id of selfHealTargets.prunableAttemptIds) {
+        if (typeof id !== 'string' || !id.trim()) continue;
+        const trimmed = id.trim();
+        if (integratingAttemptIds.has(trimmed)) continue;
+        if (executionContract?.getAttempt?.(trimmed)?.processRunning === true) continue;
+        ids.delete(trimmed);
+      }
+    }
+  }
   return ids;
 }
 
@@ -1874,6 +3076,7 @@ export function createLifecycleSystem(deps) {
   } = deps;
 
   const registerPersonaHash = deps.registerPersonaHash || null;
+  const verifyPersonaIntegrity = deps.verifyPersonaIntegrity || _verifyPersonaIntegrity;
   const isRolePaused = deps.isRolePaused || null;
   // BYOH PR workflow Phase 1.3 — auto-open PR on subtask claim when the
   // project enforces the universal PR gate. Optional dep: when prStore is
@@ -1881,7 +3084,22 @@ export function createLifecycleSystem(deps) {
   const prStore = deps.prStore || null;
   const loopStore = deps.loopStore || null;
   const drainController = deps.drainController || null;
-  const isDraining = () => drainController?.isDraining?.() === true;
+  let shuttingDown = false;
+  let shutdownReason = null;
+  function beginShutdown(reason = 'shutdown') {
+    if (shuttingDown) return { shuttingDown: true, reason: shutdownReason };
+    shuttingDown = true;
+    shutdownReason = String(reason || 'shutdown');
+    idleLoopsActive = false;
+    lifecycleGeneration++;
+    clearWakeTimers();
+    log.info('Lifecycle entering shutdown — suppressing worktree discards and punitive writes', {
+      reason: shutdownReason,
+    });
+    return { shuttingDown: true, reason: shutdownReason };
+  }
+  const isShuttingDown = () => shuttingDown;
+  const isDraining = () => shuttingDown || drainController?.isDraining?.() === true;
   const councilService = deps.councilService || null;
   const harnessRegistry = deps.harnessRegistry || { getHarness };
   const resolveVerifiedRuntime = deps.resolveVerifiedRuntime || null;
@@ -1901,6 +3119,455 @@ export function createLifecycleSystem(deps) {
   const timelineStore = deps.timelineStore || null;
   const performanceStore = deps.performanceStore || null;
   const sandbox = deps.sandbox || null;
+  const reapEscaped = deps.reapEscapedDescendants || reapEscapedDescendants;
+  const createSubtaskWorktreeFn = typeof deps.createSubtaskWorktree === 'function' ? deps.createSubtaskWorktree : createSubtaskWorktreeLocked;
+  const preserveTimeoutWorktreeFn = typeof deps.preserveTimeoutWorktree === 'function' ? deps.preserveTimeoutWorktree : preserveTimeoutWorktree;
+  const recoveryBaseDir = deps.baseDir || stateManager?.baseDir || PROJECT_DIR || null;
+  const readRestartHandoffDep = typeof deps.readRestartHandoff === 'function' ? deps.readRestartHandoff : null;
+  const clearRestartHandoffDep = typeof deps.clearRestartHandoff === 'function' ? deps.clearRestartHandoff : null;
+  const openSelfHealEngineDb = deps.openSelfHealEngineDb || _openSelfHealEngineDb;
+  const loadSelfHealConfig = deps.loadSelfHealConfig || _loadSelfHealConfig;
+  const collectActiveSelfHealWorktreeTargets = deps.collectActiveSelfHealWorktreeTargets || _collectActiveSelfHealWorktreeTargets;
+  const recordRepairReviewOutcome = deps.recordRepairReviewOutcome || _recordRepairReviewOutcome;
+  const handleRepairTaskTerminal = deps.handleRepairTaskTerminal || _handleRepairTaskTerminal;
+  const reconcileSelfHealRemediations = deps.reconcileSelfHealRemediations || _reconcileSelfHealRemediations;
+  const isSelfHealPauseAllActive = typeof deps.isPauseAllActive === 'function'
+    ? deps.isPauseAllActive
+    : (typeof deps.isSelfHealPauseAllActive === 'function' ? deps.isSelfHealPauseAllActive : null);
+  const getSelfHealDb = typeof deps.getSelfHealDb === 'function' ? deps.getSelfHealDb : null;
+  const selfHealCanaryOptions = deps.selfHealCanaryOptions && typeof deps.selfHealCanaryOptions === 'object'
+    ? deps.selfHealCanaryOptions
+    : null;
+
+  function resolveProjectSelfHealDbForLifecycle(projectId, { readonly = false } = {}) {
+    const project = typeof stateManager?.getProject === 'function'
+      ? stateManager.getProject(projectId)
+      : null;
+    if (getSelfHealDb) {
+      const injected = getSelfHealDb(projectId, { readonly, project });
+      return { db: injected || null, owned: false, project };
+    }
+    if (!stateManager) return { db: null, owned: false, project };
+    const candidates = [];
+    if (typeof stateManager.projectsDir === 'string' && stateManager.projectsDir) {
+      candidates.push(join(stateManager.projectsDir, projectId));
+    }
+    if (project?.projectDir) {
+      candidates.push(join(project.projectDir, '.synapse'));
+    }
+    for (const dir of candidates) {
+      if (stateDbExists(dir)) {
+        const db = openSelfHealEngineDb(join(dir, 'state.sqlite'), { readonly });
+        return { db, owned: true, project };
+      }
+    }
+    return { db: null, owned: false, project };
+  }
+
+  function closeOwnedSelfHealDbForLifecycle(handle) {
+    if (handle?.owned && handle.db && typeof handle.db.close === 'function') {
+      try { handle.db.close(); } catch { /* ignore close error */ }
+    }
+  }
+
+  function hasSelfHealRemediationTable(db) {
+    if (!db || typeof db.prepare !== 'function') return true;
+    try {
+      return Boolean(db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'self_heal_remediations'",
+      ).get());
+    } catch {
+      return false;
+    }
+  }
+
+  function readLiveSelfHealConfigForLifecycle() {
+    const dir = resolveSettingsStateDir(stateManager)
+      || (PROJECT_DIR ? join(PROJECT_DIR, '.synapse') : null);
+    if (dir && typeof loadSelfHealConfig === 'function') {
+      try {
+        return loadSelfHealConfig(dir);
+      } catch (cfgErr) {
+        log.warn('Failed to load live self-heal config; failing closed to defaults', {
+          error: scrubEnvAndSecrets(cfgErr?.message || String(cfgErr)),
+        });
+      }
+    }
+    return undefined;
+  }
+
+  function extractSelfHealFindingId(taskObj, subtaskObj) {
+    const fromSubtask = typeof subtaskObj?.meta?.findingId === 'string'
+      ? subtaskObj.meta.findingId.trim()
+      : '';
+    if (fromSubtask) return fromSubtask;
+    const fromTask = typeof taskObj?.metadata?.findingId === 'string'
+      ? taskObj.metadata.findingId.trim()
+      : '';
+    if (fromTask && (taskObj?.metadata?.selfHeal === true || taskObj?.taskCategory === 'self-heal')) {
+      return fromTask;
+    }
+    return null;
+  }
+
+  function deriveRepairAgentFromTask(taskObj) {
+    const subtasks = Array.isArray(taskObj?.subtasks) ? taskObj.subtasks : [];
+    const nonAuditWithAssignee = subtasks.filter(s => (
+      s && !isReviewerSubtask(s) && typeof s.assignee === 'string' && s.assignee.trim().length > 0
+    ));
+    const latestDone = [...nonAuditWithAssignee].reverse().find(s => s.status === 'done');
+    if (latestDone) return latestDone.assignee.trim();
+    if (nonAuditWithAssignee.length > 0) return nonAuditWithAssignee[nonAuditWithAssignee.length - 1].assignee.trim();
+    const taskAssignee = typeof taskObj?.assignee === 'string' ? taskObj.assignee.trim() : '';
+    if (taskAssignee && taskAssignee !== 'system' && taskAssignee !== 'operator') return taskAssignee;
+    return null;
+  }
+
+  const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+  const SELF_HEAL_SECRET_PATH_RE = /(?:^|\/)(\.env(?:\.[^/]+)?|auth\.json|\.?credentials[^/]*|.*\.(?:pem|key|p12|pfx))$/i;
+
+  function finalizeSelfHealWorktreeOnBranch({
+    projectDir,
+    worktreePath,
+    subtaskBranch,
+    baseSha = null,
+    commitMessage = 'fix(self-heal): repair commit',
+  }) {
+    if (!worktreePath || !existsSync(worktreePath) || !isGitRepo(worktreePath)) {
+      return {
+        ok: false,
+        retained: false,
+        error: 'Self-heal repair worktree is missing or not a git repository',
+      };
+    }
+    const actualBranch = getCurrentBranch(worktreePath);
+    if (actualBranch !== subtaskBranch) {
+      return {
+        ok: false,
+        branchDrift: true,
+        retained: true,
+        actualBranch,
+        expectedBranch: subtaskBranch,
+        error: `Self-heal repair worktree drifted from ${subtaskBranch} to ${actualBranch || '(detached)'}`,
+      };
+    }
+    const dirtyPaths = listDirtyWorktreePaths(worktreePath);
+    const blockedPaths = dirtyPaths.filter((p) => SELF_HEAL_SECRET_PATH_RE.test(p));
+    if (blockedPaths.length > 0) {
+      return {
+        ok: false,
+        secretBlocked: true,
+        retained: true,
+        blockedPaths,
+        error: `Self-heal repair worktree contains blocked secret path(s): ${blockedPaths.join(', ')}`,
+      };
+    }
+    const blockedVaultPaths = findProtectedVaultPaths(dirtyPaths);
+    if (blockedVaultPaths.length > 0) {
+      return {
+        ok: false,
+        vaultGuardBlocked: true,
+        retained: true,
+        blockedPaths: blockedVaultPaths,
+        error: `Refusing to commit protected vault path(s) in self-heal repair worktree: ${blockedVaultPaths.join(', ')}`,
+      };
+    }
+    let committed = false;
+    if (dirtyPaths.length > 0) {
+      try {
+        execFileSync('git', ['add', '-A'], {
+          cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        execFileSync('git', [
+          '-c', 'core.hooksPath=/dev/null',
+          '-c', 'user.name=Synapse Self-Heal',
+          '-c', 'user.email=self-heal@synapse.local',
+          'commit', '-q', '--no-verify', '-m', commitMessage,
+        ], {
+          cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        committed = true;
+      } catch (err) {
+        return {
+          ok: false,
+          retained: true,
+          error: `Failed to commit self-heal repair changes on ${subtaskBranch}: ${err.message}`,
+        };
+      }
+    }
+    let headSha = null;
+    try {
+      const rev = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
+        cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim().toLowerCase();
+      if (FULL_COMMIT_SHA_RE.test(rev)) headSha = rev;
+    } catch { headSha = null; }
+    if (!headSha) {
+      return {
+        ok: false,
+        retained: true,
+        error: `Could not resolve HEAD commit SHA in self-heal worktree on ${subtaskBranch}`,
+      };
+    }
+    let changedFiles = [];
+    if (baseSha && FULL_COMMIT_SHA_RE.test(String(baseSha).trim())) {
+      try {
+        changedFiles = execFileSync('git', ['diff', '--name-only', `${baseSha}..${headSha}`], {
+          cwd: projectDir || worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      } catch { changedFiles = []; }
+    }
+    return {
+      ok: true,
+      merged: false,
+      committed,
+      noChanges: !committed && changedFiles.length === 0,
+      headSha,
+      changedFiles,
+    };
+  }
+
+  function resolveSelfHealSourceBranch(taskObj, subtaskObj, remediation = null) {
+    const candidates = [
+      subtaskObj?.meta?.sourceBranch,
+      taskObj?.metadata?.subtaskBranch,
+      remediation?.subtaskBranch,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) {
+        return c.trim();
+      }
+    }
+    return null;
+  }
+
+  function resolvePinnedSelfHealReviewedSha(taskObj, subtaskObj) {
+    const candidates = [
+      subtaskObj?.meta?.reviewedSha,
+      taskObj?.metadata?.reviewedSha,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && FULL_COMMIT_SHA_RE.test(c.trim())) {
+        return c.trim().toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  function pinSelfHealReviewedShaBeforeReview({
+    projectId,
+    taskId,
+    subtask,
+    taskObj,
+    workingDir = null,
+  }) {
+    const findingId = extractSelfHealFindingId(taskObj, subtask);
+    if (!findingId) return null;
+    if (resolvePinnedSelfHealReviewedSha(taskObj, subtask)) return null;
+
+    let sourceBranch = resolveSelfHealSourceBranch(taskObj, subtask);
+    let handle = null;
+    try {
+      if (!sourceBranch) {
+        handle = resolveProjectSelfHealDbForLifecycle(projectId);
+        if (handle?.db && hasSelfHealRemediationTable(handle.db)) {
+          const remRow = handle.db.prepare(
+            'SELECT subtask_branch FROM self_heal_remediations WHERE project_id = ? AND finding_id = ?',
+          ).get(projectId, findingId);
+          if (typeof remRow?.subtask_branch === 'string' && remRow.subtask_branch.trim()) {
+            sourceBranch = remRow.subtask_branch.trim();
+          }
+        }
+      }
+    } catch (dbErr) {
+      log.warn('Failed to resolve self-heal source branch from remediation DB (non-fatal)', {
+        projectId, taskId, subtaskId: subtask?.id, findingId,
+        error: scrubEnvAndSecrets(dbErr?.message || String(dbErr)),
+      });
+    } finally {
+      closeOwnedSelfHealDbForLifecycle(handle);
+    }
+
+    if (!sourceBranch || !isSafeBranchRef(sourceBranch)) {
+      return null;
+    }
+    const repoDir = workingDir
+      || (typeof stateManager?.getProject === 'function' ? stateManager.getProject(projectId)?.projectDir : null)
+      || PROJECT_DIR
+      || null;
+    if (!repoDir || !isGitRepo(repoDir)) {
+      return null;
+    }
+
+    try {
+      const resolvedSha = execFileSync(
+        'git',
+        ['rev-parse', '--verify', `refs/heads/${sourceBranch}^{commit}`],
+        { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim().toLowerCase();
+      if (!FULL_COMMIT_SHA_RE.test(resolvedSha)) {
+        return null;
+      }
+      subtask.meta = {
+        ...(subtask.meta || {}),
+        sourceBranch,
+        reviewedSha: resolvedSha,
+      };
+      taskManager.updateSubtask(projectId, taskId, subtask.id, { meta: subtask.meta }, 'system');
+      log.info('Pinned pre-review self-heal repair commit SHA (A10)', {
+        projectId, taskId, subtaskId: subtask.id, findingId, sourceBranch, reviewedSha: resolvedSha,
+      });
+      return resolvedSha;
+    } catch (pinErr) {
+      log.warn('Could not pin pre-review self-heal repair commit SHA; review will fail closed if Tier-1 auto-merge is enabled', {
+        projectId, taskId, subtaskId: subtask?.id, findingId, sourceBranch,
+        error: scrubEnvAndSecrets(pinErr?.message || String(pinErr)),
+      });
+      return null;
+    }
+  }
+
+  async function maybeRecordSelfHealReviewOutcome({
+    projectId,
+    taskId,
+    channelId,
+    subtask,
+    taskObj,
+    reviewAgentId,
+    verdict,
+    summary = null,
+    findings = null,
+    workingDir = null,
+  }) {
+    const findingId = extractSelfHealFindingId(taskObj, subtask);
+    if (!findingId) return null;
+
+    // A05/D10: Derive reviewer identity and provider strictly from persisted
+    // orchestrator/agent records — never from payload or subtask metadata.
+    const reviewAgent = agents?.[reviewAgentId] || null;
+    const reviewProvider = typeof reviewAgent?.provider === 'string' && reviewAgent.provider.trim()
+      ? reviewAgent.provider.trim()
+      : null;
+    if (!reviewProvider) {
+      log.warn('Skipping self-heal review outcome: reviewer agent provider unavailable (fail-closed)', {
+        projectId, taskId, subtaskId: subtask?.id, findingId, reviewAgentId,
+      });
+      return null;
+    }
+
+    const repairAgentId = deriveRepairAgentFromTask(taskObj);
+    const repairAgent = repairAgentId ? (agents?.[repairAgentId] || null) : null;
+    const repairProviderFromAgent = typeof repairAgent?.provider === 'string' && repairAgent.provider.trim()
+      ? repairAgent.provider.trim()
+      : null;
+
+    // D10: Reject same-agent or same-provider review even if DB remediation row
+    // holds a stale repair_provider from hunt dispatch time.
+    if (repairAgentId && reviewAgentId && repairAgentId.toLowerCase() === reviewAgentId.toLowerCase()) {
+      log.warn('Rejected self-heal self-review (D10): reviewAgentId matches repairAgentId', {
+        projectId, taskId, subtaskId: subtask?.id, findingId, reviewAgentId, repairAgentId,
+      });
+      return null;
+    }
+    if (repairProviderFromAgent && repairProviderFromAgent.toLowerCase() === reviewProvider.toLowerCase()) {
+      log.warn('Rejected self-heal same-provider review (D10)', {
+        projectId, taskId, subtaskId: subtask?.id, findingId,
+        repairAgentId, reviewAgentId, repairProvider: repairProviderFromAgent, reviewProvider,
+      });
+      return null;
+    }
+
+    let handle = null;
+    try {
+      handle = resolveProjectSelfHealDbForLifecycle(projectId);
+      if (!handle?.db || !hasSelfHealRemediationTable(handle.db)) {
+        return null;
+      }
+
+      const project = handle.project || null;
+      const projectDir = project?.projectDir || workingDir || PROJECT_DIR || null;
+      const targetBranch = project?.defaultBranch || project?.branch || 'main';
+      const liveConfig = readLiveSelfHealConfigForLifecycle();
+
+      const rawSourceBranch = resolveSelfHealSourceBranch(taskObj, subtask);
+      // Never fall back to the reviewer subtask's own wtIntegration.postIntegrationHeadSha,
+      // which tracks the reviewer worktree on the campaign base branch, not the repair commit.
+      const reviewedSha = resolvePinnedSelfHealReviewedSha(taskObj, subtask);
+      const hasPinnedRepairCommit = Boolean(
+        rawSourceBranch && isSafeBranchRef(rawSourceBranch) && reviewedSha,
+      );
+
+      // Fail closed if Tier-1 auto-merge is enabled without a valid pinned
+      // repair commit (sourceBranch + 40-hex reviewedSha): disable auto-merge
+      // for this call so recordRepairReviewOutcome transitions cleanly to
+      // awaiting_operator_approval instead of throwing MISSING_REVIEWED_SHA or
+      // resolving without merging/canary and leaving state='healing'.
+      if (verdict === 'PASS' && liveConfig?.tier1AutoMergeEnabled === true && !hasPinnedRepairCommit) {
+        log.warn('Self-heal Tier-1 auto-merge failed closed to awaiting_operator_approval: missing valid pinned reviewedSha/sourceBranch (A10)', {
+          projectId, taskId, subtaskId: subtask?.id, findingId,
+          sourceBranch: rawSourceBranch,
+          hasReviewedSha: Boolean(reviewedSha),
+        });
+      }
+      const effectiveConfig = hasPinnedRepairCommit
+        ? liveConfig
+        : { ...DEFAULT_SELF_HEAL_CONFIG, ...(liveConfig || {}), tier1AutoMergeEnabled: false };
+
+      const changedPaths = Array.isArray(taskObj?.metadata?.changedPaths)
+        && taskObj.metadata.changedPaths.length > 0
+        ? taskObj.metadata.changedPaths.filter(p => typeof p === 'string' && p.trim().length > 0)
+        : undefined;
+
+      const outcome = await recordRepairReviewOutcome(handle.db, {
+        projectId,
+        findingId,
+        verdict,
+        actor: reviewAgentId,
+        reviewAgentId,
+        reviewProvider,
+        ...(repairAgentId ? { repairAgentId } : {}),
+        ...(repairProviderFromAgent ? { repairProvider: repairProviderFromAgent } : {}),
+        ...(effectiveConfig ? { config: effectiveConfig } : {}),
+        ...(projectDir ? { projectDir, baseDir: projectDir } : {}),
+        targetBranch,
+        ...(hasPinnedRepairCommit ? { sourceBranch: rawSourceBranch, reviewedSha } : {}),
+        ...(changedPaths ? { changedPaths } : {}),
+        ...(hasPinnedRepairCommit && selfHealCanaryOptions ? { canary: selfHealCanaryOptions } : {}),
+        ...(summary ? { summary } : {}),
+        ...(Array.isArray(findings) && findings.length > 0 ? { findings } : {}),
+        isPauseAllActive: () => {
+          if (!isSelfHealPauseAllActive) return false;
+          try { return Boolean(isSelfHealPauseAllActive()); } catch { return true; }
+        },
+      });
+
+      const nextState = outcome?.remediation?.state || 'unknown';
+      log.info('Recorded self-heal repair review outcome', {
+        projectId, taskId, subtaskId: subtask?.id, findingId, verdict,
+        outcome: outcome?.outcome || null,
+        state: nextState,
+        requiresOperatorApproval: Boolean(outcome?.requiresOperatorApproval),
+        rolledBack: Boolean(outcome?.rolledBack),
+      });
+
+      if (outcome?.outcome) {
+        addMessage(projectId, channelId, 'System',
+          `Self-heal finding ${findingId} review ${verdict} (@${reviewAgentId}) -> ${nextState} (${outcome.outcome})`,
+          'system');
+      }
+
+      return outcome;
+    } catch (shErr) {
+      log.warn('Failed to record self-heal repair review outcome (non-fatal)', {
+        projectId, taskId, subtaskId: subtask?.id, findingId, verdict,
+        code: shErr?.code || null,
+        error: scrubEnvAndSecrets(shErr?.message || String(shErr)),
+      });
+      return null;
+    } finally {
+      closeOwnedSelfHealDbForLifecycle(handle);
+    }
+  }
 
   let strategistEvaluate = deps.strategistEvaluate || null; // injected later for circular dep
   let heartbeatRunning = false;
@@ -1914,6 +3581,7 @@ export function createLifecycleSystem(deps) {
   // Phase 1A: Shared-Pool K-Slot Arbiter & Single Authoritative Execution Contract
   const poolArbiter = deps.poolArbiter || new SharedPoolArbiter({
     maxConcurrentPoolSessions: config.executionContract?.maxConcurrentPoolSessions ?? 4,
+    poolLimits: config.executionContract?.poolLimits,
     evictionCooldownMs: config.executionContract?.evictionCooldownMs ?? 600_000,
   });
   const executionContractStatePath = deps.executionContractStatePath !== undefined
@@ -1925,23 +3593,294 @@ export function createLifecycleSystem(deps) {
     statePath: executionContractStatePath,
   });
 
+  // Helper: collect all currently live attempt IDs across executionContract,
+  // loopStore, agentCookies (including persisted subtask attemptId), and sandbox.
+  function collectLiveAttemptIds({ excludeAttemptId = null } = {}) {
+    const ids = activeWorktreeAttemptIds(executionContract, loopStore);
+    try {
+      if (typeof agentCookies?.entries === 'function') {
+        for (const [, cookie] of agentCookies.entries()) {
+          if (!cookie) continue;
+          if (typeof cookie.attemptId === 'string' && cookie.attemptId.trim()) {
+            ids.add(cookie.attemptId.trim());
+          }
+          if (cookie.projectId && cookie.taskId && cookie.subtaskId && taskManager?.getTask) {
+            try {
+              const t = taskManager.getTask(cookie.projectId, cookie.taskId);
+              const st = t?.subtasks?.find(s => s.id === cookie.subtaskId);
+              const attId = st?.meta?.attemptId;
+              if (typeof attId === 'string' && attId.trim()) {
+                ids.add(attId.trim());
+              }
+            } catch { /* fail-soft */ }
+          }
+        }
+      }
+    } catch { /* fail-soft */ }
+    try {
+      if (typeof sandbox?.getActiveProcesses === 'function') {
+        for (const proc of sandbox.getActiveProcesses()) {
+          if (proc && typeof proc.attemptId === 'string' && proc.attemptId.trim()) {
+            ids.add(proc.attemptId.trim());
+          }
+        }
+      }
+    } catch { /* fail-soft */ }
+    if (excludeAttemptId) ids.delete(excludeAttemptId);
+    return ids;
+  }
+
+  // Fail-soft containment reaper helper: never throws, logs only counts (A08).
+  async function reapAttemptProcessesSafely({
+    attemptId = null,
+    worktreePath = null,
+    phase = 'teardown',
+    excludeAttemptId = null,
+    graceMs = 250,
+  } = {}) {
+    if (!attemptId && !worktreePath) return { reaped: 0 };
+    try {
+      const result = await reapEscaped({
+        attemptId: attemptId || null,
+        worktreePath: worktreePath || null,
+        activeAttemptIds: collectLiveAttemptIds({ excludeAttemptId }),
+        graceMs,
+      });
+      const reaped = Number(result?.reaped || 0);
+      if (reaped > 0) {
+        log.info('Reaped escaped descendant processes around worktree teardown', {
+          phase,
+          attemptId: attemptId || null,
+          reaped,
+        });
+      }
+      return result || { reaped };
+    } catch (err) {
+      log.warn('Fail-soft escaped process reap failed', {
+        phase,
+        attemptId: attemptId || null,
+        error: err?.code || err?.message || String(err),
+      });
+      return { reaped: 0, error: true };
+    }
+  }
+
+  function triggerAttemptProcessReap(opts) {
+    try {
+      Promise.resolve(reapAttemptProcessesSafely(opts)).catch(() => {});
+    } catch { /* strictly fail-soft */ }
+  }
+
   // Finding #2: Install shared pool boundary across all agents so non-subtask dispatches
   // (strategist, planTask, reviewTask, PR review, chat execution, etc.) enforce K-slots & eviction.
   installSharedPoolBoundary(agents, poolArbiter, { executionContract });
 
+  const cleanupSalvageRefsSafely = (projectId, taskId, subtaskId, reason) => {
+    if (!projectId || !taskId || !subtaskId) return;
+    try {
+      const projDir = stateManager?.getProject?.(projectId)?.projectDir || null;
+      if (!projDir || !isGitRepo(projDir)) return;
+      cleanupSubtaskSalvageRefs({ projectDir: projDir, taskId, subtaskId });
+    } catch (err) {
+      log.warn('Failed to clean up subtask salvage refs (non-fatal)', {
+        projectId, taskId, subtaskId, reason, error: err.message,
+      });
+    }
+  };
+
+  function isLikelySelfHealRepairTask(taskObj) {
+    if (!taskObj || typeof taskObj !== 'object') return false;
+    return Boolean(
+      taskObj.metadata?.selfHeal === true
+      || taskObj.taskCategory === 'self-heal'
+      || (typeof taskObj.metadata?.findingId === 'string' && taskObj.metadata.findingId.trim())
+    );
+  }
+
+  const SELF_HEAL_REPAIR_TERMINAL_STATUSES = new Set(['failed', 'cancelled', 'done', 'archived']);
+
+  function maybeHandleSelfHealRepairTaskTerminal({
+    projectId,
+    taskId,
+    status,
+    reason = null,
+    actor = 'system',
+  } = {}) {
+    if (!projectId || !taskId) return null;
+    const normalizedStatus = typeof status === 'string' ? status.trim().toLowerCase() : '';
+    if (!SELF_HEAL_REPAIR_TERMINAL_STATUSES.has(normalizedStatus)) return null;
+
+    let taskObj = null;
+    try {
+      taskObj = typeof taskManager?.getTaskReadOnly === 'function'
+        ? taskManager.getTaskReadOnly(projectId, taskId)
+        : (typeof taskManager?.getTask === 'function' ? taskManager.getTask(projectId, taskId) : null);
+    } catch { /* proceed best-effort */ }
+
+    if (taskObj && !isLikelySelfHealRepairTask(taskObj)) return null;
+
+    const effectiveReason = (typeof reason === 'string' && reason.trim())
+      ? reason.trim()
+      : (typeof taskObj?.failureReason === 'string' && taskObj.failureReason.trim()
+          ? taskObj.failureReason.trim()
+          : (typeof taskObj?.error === 'string' && taskObj.error.trim()
+              ? taskObj.error.trim()
+              : null));
+
+    let shHandle = null;
+    try {
+      shHandle = resolveProjectSelfHealDbForLifecycle(projectId, { readonly: false });
+      if (!shHandle?.db || !hasSelfHealRemediationTable(shHandle.db)) return null;
+      const result = handleRepairTaskTerminal(shHandle.db, {
+        projectId,
+        taskId,
+        status: normalizedStatus,
+        reason: effectiveReason,
+        actor: actor || 'system',
+        source: 'task_terminal_hook',
+        config: readLiveSelfHealConfigForLifecycle(),
+      });
+      if (result?.transitioned) {
+        log.info('Exited self-heal remediation(s) from healing after repair task terminal state', {
+          projectId,
+          taskId,
+          status: normalizedStatus,
+          transitionedCount: result.transitionedCount,
+          findingIds: result.updated.map((u) => u.findingId),
+        });
+      }
+      return result;
+    } catch (err) {
+      log.warn('Failed to handle self-heal repair task terminal transition (non-fatal)', {
+        projectId,
+        taskId,
+        status: normalizedStatus,
+        error: scrubEnvAndSecrets(err?.message || String(err)),
+      });
+      return null;
+    } finally {
+      closeOwnedSelfHealDbForLifecycle(shHandle);
+    }
+  }
+
+  function maybeReconcileSelfHealRemediations(projectId) {
+    if (!projectId) return null;
+    let readHandle = null;
+    let needsWrite = false;
+    try {
+      readHandle = resolveProjectSelfHealDbForLifecycle(projectId, { readonly: true });
+      if (!readHandle?.db || !hasSelfHealRemediationTable(readHandle.db)) return null;
+      const healingRows = readHandle.db.prepare(`
+        SELECT finding_id, task_id
+        FROM self_heal_remediations
+        WHERE project_id = ? AND state = 'healing' AND task_id IS NOT NULL
+      `).all(projectId);
+      if (healingRows.length === 0) return null;
+      for (const row of healingRows) {
+        const task = typeof taskManager?.getTaskReadOnly === 'function'
+          ? taskManager.getTaskReadOnly(projectId, row.task_id)
+          : (typeof taskManager?.getTask === 'function' ? taskManager.getTask(projectId, row.task_id) : null);
+        const status = typeof task?.status === 'string' ? task.status.trim().toLowerCase() : '';
+        if (SELF_HEAL_REPAIR_TERMINAL_STATUSES.has(status)) {
+          needsWrite = true;
+          break;
+        }
+      }
+    } catch (err) {
+      log.warn('Skipping self-heal remediation reconcile check (non-fatal)', {
+        projectId,
+        error: scrubEnvAndSecrets(err?.message || String(err)),
+      });
+      return null;
+    } finally {
+      closeOwnedSelfHealDbForLifecycle(readHandle);
+    }
+
+    if (!needsWrite) return null;
+
+    let writeHandle = null;
+    try {
+      writeHandle = resolveProjectSelfHealDbForLifecycle(projectId, { readonly: false });
+      if (!writeHandle?.db || !hasSelfHealRemediationTable(writeHandle.db)) return null;
+      const result = reconcileSelfHealRemediations(writeHandle.db, {
+        projectId,
+        taskManager,
+        config: readLiveSelfHealConfigForLifecycle(),
+        actor: 'system',
+      });
+      if (result?.transitionedCount > 0) {
+        log.info('Reconciled stuck healing self-heal remediation(s) from terminal repair task(s)', {
+          projectId,
+          checkedCount: result.checkedCount,
+          transitionedCount: result.transitionedCount,
+          findingIds: result.transitioned.map((u) => u.findingId),
+        });
+      }
+      return result;
+    } catch (err) {
+      log.warn('Failed to reconcile self-heal remediations during heartbeat (non-fatal)', {
+        projectId,
+        error: scrubEnvAndSecrets(err?.message || String(err)),
+      });
+      return null;
+    } finally {
+      closeOwnedSelfHealDbForLifecycle(writeHandle);
+    }
+  }
+
   // Finding #1: Wire persisted claim expiry, requeue, and operator task/subtask cancellation
   // directly into ExecutionContract cancellation so stale workers are immediately fenced & aborted.
+  // Also delete refs/synapse/salvage/<taskId>/<subtaskId>/* on terminal cancelled task/subtask paths
+  // (never on retry/requeue/re-interruption).
   if (typeof taskManager?.onSubtaskInvalidated === 'function') {
     taskManager.onSubtaskInvalidated((evt) => {
       if (!evt) return;
       if (evt.type === 'task_cancelled') {
         executionContract.cancelTaskAttempts(evt.projectId, evt.taskId, evt.reason || 'task_cancelled');
+        maybeHandleSelfHealRepairTaskTerminal({
+          projectId: evt.projectId,
+          taskId: evt.taskId,
+          status: 'cancelled',
+          reason: evt.reason || 'task_cancelled',
+          actor: evt.agent || 'system',
+        });
+        try {
+          const cancelledTask = taskManager.getTask?.(evt.projectId, evt.taskId);
+          for (const st of (cancelledTask?.subtasks || [])) {
+            if (st?.id) cleanupSalvageRefsSafely(evt.projectId, evt.taskId, st.id, 'task_cancelled');
+          }
+        } catch (err) {
+          log.warn('Failed to enumerate cancelled task subtasks for salvage ref cleanup', {
+            projectId: evt.projectId, taskId: evt.taskId, error: err.message,
+          });
+        }
       } else if (evt.subtaskId) {
         executionContract.cancelSubtaskAttempts(
           { projectId: evt.projectId, taskId: evt.taskId, subtaskId: evt.subtaskId },
           evt.reason || evt.type || 'subtask_invalidated'
         );
+        if (evt.type === 'subtask_cancelled') {
+          cleanupSalvageRefsSafely(evt.projectId, evt.taskId, evt.subtaskId, 'subtask_cancelled');
+        }
       }
+    });
+  }
+
+  // Opus P1-4: Exit healing -> needs_operator_attention immediately when a
+  // linked self-heal repair task transitions to a terminal status (failed,
+  // cancelled, done, or archived) without a recorded review outcome.
+  if (typeof eventBus?.on === 'function') {
+    eventBus.on('task:status_changed', (evt) => {
+      if (!evt) return;
+      const st = typeof evt.status === 'string' ? evt.status.trim().toLowerCase() : '';
+      if (!SELF_HEAL_REPAIR_TERMINAL_STATUSES.has(st)) return;
+      maybeHandleSelfHealRepairTaskTerminal({
+        projectId: evt.projectId,
+        taskId: evt.taskId,
+        status: st,
+        reason: evt.reason || null,
+        actor: evt.agent || 'system',
+      });
     });
   }
 
@@ -2204,7 +4143,39 @@ export function createLifecycleSystem(deps) {
   // used as a concurrency guard — agentCookies + CAS subtask claim handle mutual exclusion.
   let activePickups = 0;
   let idleLoopsActive = false;
+  let lifecycleGeneration = 0;
   const idleLoopTimers = new Map(); // agentId → current timer (initial AND rescheduled polls — every pending timer must be cancellable on stop)
+  const inFlightIdlePolls = new Set(); // agentIds currently executing seekAndExecute via idle poll
+  const pendingWake = new Set(); // agentIds with a coalesced wake requested while in-flight
+  const agentWakeTimers = new Map(); // agentId → debounced event-driven wake timer
+  const lastAgentWakeAt = new Map(); // agentId → epoch ms of last fired event-driven wake
+  let planningWakeTimer = null;
+  let planningWakePending = false;
+  let planningWakeAll = false;
+  const planningWakeProjectIds = new Set();
+  const WAKE_COALESCE_MS = Number.isFinite(config.tasks?.wakeCoalesceMs) ? Math.max(0, config.tasks.wakeCoalesceMs) : 150;
+  const WAKE_JITTER_MS = Number.isFinite(config.tasks?.wakeJitterMs) ? Math.max(0, config.tasks.wakeJitterMs) : 250;
+  const WAKE_AGENT_COOLDOWN_MS = Number.isFinite(config.tasks?.wakeAgentCooldownMs) ? Math.max(0, config.tasks.wakeAgentCooldownMs) : 1000;
+  const wakeRandom = typeof deps.wakeRandom === 'function' ? deps.wakeRandom : Math.random;
+
+  function computeWakeDelayMs() {
+    if (WAKE_JITTER_MS <= 0) return WAKE_COALESCE_MS;
+    const r = Math.max(0, Math.min(0.999999, Number(wakeRandom()) || 0));
+    return WAKE_COALESCE_MS + Math.floor(r * (WAKE_JITTER_MS + 1));
+  }
+
+  function clearWakeTimers() {
+    for (const t of agentWakeTimers.values()) clearTimeout(t);
+    agentWakeTimers.clear();
+    pendingWake.clear();
+    if (planningWakeTimer) {
+      clearTimeout(planningWakeTimer);
+      planningWakeTimer = null;
+    }
+    planningWakePending = false;
+    planningWakeAll = false;
+    planningWakeProjectIds.clear();
+  }
 
   // ─── Heartbeat state ──────────────────────────────────────────
   let lastHeartbeatCompleted = Date.now(); // updated at end of each successful heartbeatTick
@@ -2240,8 +4211,72 @@ export function createLifecycleSystem(deps) {
     return false;
   }
 
+  const TRANSIENT_POOL_EVICTION_RE = /pool_eviction_tripped|in eviction cooldown/i;
+  const TRANSIENT_POOL_BUSY_RE = /pool_capacity_exhausted|duplicate[_ ]spawn|already has an active process|per-agent exclusivity/i;
+
+  function classifyTransientPoolError(err) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || err || '');
+    if (TRANSIENT_POOL_EVICTION_RE.test(code) || TRANSIENT_POOL_EVICTION_RE.test(msg)) {
+      return 'eviction_cooldown';
+    }
+    if (TRANSIENT_POOL_BUSY_RE.test(code) || TRANSIENT_POOL_BUSY_RE.test(msg)) {
+      return 'pool_busy';
+    }
+    return null;
+  }
+
+  function readLastTaskStatusReason(projectId, taskId) {
+    if (!taskManager?._eventsPath || !taskId) return '';
+    try {
+      const eventsPath = taskManager._eventsPath(projectId);
+      if (!existsSync(eventsPath)) return '';
+      const raw = readFileSync(eventsPath, 'utf8');
+      const lines = raw.trim().split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line || !line.includes(taskId)) continue;
+        try {
+          const evt = JSON.parse(line);
+          if (evt?.taskId === taskId && evt?.action === 'task_status_changed' && evt?.reason) {
+            return String(evt.reason);
+          }
+        } catch { /* skip malformed line */ }
+      }
+    } catch { /* non-fatal */ }
+    return '';
+  }
+
+  function isTaskEvictionCooldownFailure(projectId, task) {
+    const candidates = [
+      task?.error,
+      task?.deferReason,
+      task?.metadata?.lastError,
+      task?.metadata?.failureReason,
+      ...(Array.isArray(task?.subtasks) ? task.subtasks.map(s => s?.error) : []),
+    ];
+    for (const c of candidates) {
+      if (c && TRANSIENT_POOL_EVICTION_RE.test(String(c))) return true;
+    }
+    const lastReason = readLastTaskStatusReason(projectId, task?.id);
+    if (lastReason && TRANSIENT_POOL_EVICTION_RE.test(lastReason)) return true;
+    return false;
+  }
+
+  function areAllEligibleAgentsPoolEvicted() {
+    if (!poolArbiter || typeof poolArbiter.isEvicted !== 'function') return false;
+    const eligible = Object.keys(agents).filter(a =>
+      isAgentEligibleNow(agents, a, { isAgentCoolingDown, circuitBreaker })
+    );
+    return eligible.length > 0 && eligible.every(a => Boolean(poolArbiter.isEvicted(resolveAgentPoolKey(agents[a]))));
+  }
+
   function deferTaskForCooldown(projectId, channelId, taskId, taskTitle, agentId, mins, reasonPrefix = 'Planning deferred') {
-    const untilMs = agentCooldowns?.get(agentId) || (Date.now() + mins * 60_000);
+    const cooldown = agentCooldowns?.get?.(agentId);
+    const candidateTs = cooldown?.until ?? cooldown;
+    const untilMs = (Number.isFinite(candidateTs) && candidateTs > 0)
+      ? candidateTs
+      : (Date.now() + mins * 60_000);
     const untilIso = new Date(untilMs).toISOString();
     taskManager.deferTask(projectId, taskId, untilIso, 'system', `${reasonPrefix}: ${agentId} rate limited (${mins}m cooldown)`);
     addMessage(projectId, channelId, 'System',
@@ -2410,12 +4445,391 @@ export function createLifecycleSystem(deps) {
   const HEARTBEAT_INTERVAL_MS = config.tasks.heartbeatIntervalMs;
   const planningTasksInFlight = new Set();
   const auditTasksInFlight = new Set(); // prevents double review dispatch (heartbeat + completion chain)
-  // Deduplicate one-time diagnostics when a read-only agent skips a shell subtask with no shell-capable fallback
+  const taskSpans = new Map(); // taskId -> OTel Span (side-table so non-cloneable Spans never attach to task objects)
+  function deleteTaskSpanIfMatches(taskId, span = null) {
+    if (!taskId) return;
+    if (!span || taskSpans.get(taskId) === span) {
+      taskSpans.delete(taskId);
+    }
+  }
+  function endTaskSpan(taskId, span, options = {}) {
+    if (!span) return;
+    endSpan(span, options);
+    deleteTaskSpanIfMatches(taskId, span);
+  }
+  // Dedupe the one-time diagnostic for a shell subtask a read-only agent skips when no
+  // shell-capable role match is eligible (roles outside the Bug #23 park)
   const readOnlyShellSkippedNotified = new Set();
   const deferralNotified = new Set(); // U6: dedupe the "planning queued" notice so it posts once per deferral, not every retry tick
   const planningEmptyDefers = new Map(); // #110: taskId → consecutive empty-planner-output deferrals (fail after 3)
+  const planningTransientDefers = new Map(); // taskId → consecutive transient planning error deferrals (fail after 4)
   const idleStrategistKickAt = new Map(); // projectId -> timestamp ms
   const IDLE_STRATEGIST_KICK_THROTTLE_MS = Math.max(30_000, HEARTBEAT_INTERVAL_MS * 2);
+
+  // Tasks P0 has parked. The 30s heartbeat must not call planTask on these
+  // even if a stale in-memory snapshot still says planning.
+  const planningRetryDropped = new Set();
+
+  function readRequeueCount(task) {
+    const top = Number.isFinite(task?.requeueCount) ? Math.max(0, Math.floor(task.requeueCount)) : 0;
+    const nested = Number.isFinite(task?.metadata?.escalation?.requeueCount)
+      ? Math.max(0, Math.floor(task.metadata.escalation.requeueCount))
+      : 0;
+    return Math.max(top, nested);
+  }
+
+  function escalationCountersFor(task) {
+    const record = normalizeSubtaskEscalation(task?.metadata?.escalation);
+    return {
+      totalSubtasks: Array.isArray(task?.subtasks) ? task.subtasks.length : 0,
+      initialPlanSubtaskCount: record.initialPlanSubtaskCount,
+      reviewCycle: Math.max(record.reviewCycle, Number.isFinite(task?.reviewCycle) ? Math.floor(task.reviewCycle) : 0),
+      missingVerdictCycles: record.missingVerdictCycles,
+      replanCount: record.replanCount,
+    };
+  }
+
+  /** Resolved global-plus-project escalation policy for growth thresholds. */
+  function escalationPolicyForProject(projectId) {
+    if (!projectId || !stateManager) return policyWithDefaults({});
+    return loadEscalationPolicy(stateManager, projectId);
+  }
+
+  function annotateAgentForP0(id, agent) {
+    let paceCapped = agent?.paceCapped === true;
+    if (!paceCapped && agent) {
+      try {
+        paceCapped = isPaceAllowed(agent.provider, agent.model, { agent })?.allowed === false;
+      } catch {
+        paceCapped = false;
+      }
+    }
+    return {
+      ...agent,
+      id: agent?.id || id,
+      paused: agent?.paused === true
+        || agent?.status === 'paused'
+        || agent?._status === 'paused'
+        || isAgentPaused(id),
+      paceCapped,
+    };
+  }
+
+  function planningEligibilityGate(task, policy = null) {
+    const projectId = task?.project || task?.projectId;
+    // recoverTasks loads a snapshot and mutates it. A store without getTask
+    // (the exclusion-recovery fixture) must use that snapshot; calling a
+    // missing getTask aborted recovery before stale exclusions could clear.
+    const live = projectId && task?.id && typeof taskManager.getTask === 'function'
+      ? (taskManager.getTask(projectId, task.id) || task)
+      : task;
+    const resolved = policy || escalationPolicyForProject(projectId);
+    const roster = Object.entries(agents || {})
+      .filter(([, agent]) => agent && agent.role !== 'governor')
+      .map(([id, agent]) => annotateAgentForP0(id, agent));
+    return evaluateP0({
+      agents: roster,
+      tier: requiredPlanTier(live, resolved),
+      failedProviders: collectTaskFailedProviders(live),
+      counters: escalationCountersFor(live),
+      hardStopOnNoEligibleTier: resolved.hardStopOnNoEligibleTier !== false,
+    });
+  }
+
+  /**
+   * P3: requeueCount is a hard limit. Keep the higher of the top-level field
+   * and metadata.escalation.requeueCount so failed → queued → planning cannot
+   * drop the brake. S4 floors further re-plans at L3.
+   */
+  function restoreRequeueBrake(taskObj, thresholds = null) {
+    const count = readRequeueCount(taskObj);
+    if (count > 0) taskObj.requeueCount = count;
+    const meta = taskObj.metadata && typeof taskObj.metadata === 'object' && !Array.isArray(taskObj.metadata)
+      ? { ...taskObj.metadata }
+      : {};
+    const prior = meta.escalation && typeof meta.escalation === 'object' ? meta.escalation : {};
+    const record = { ...normalizeSubtaskEscalation(prior), ...prior, requeueCount: count };
+    const signals = evaluateGrowthSignals({
+      totalSubtasks: Array.isArray(taskObj.subtasks) ? taskObj.subtasks.length : 0,
+      initialPlanSubtaskCount: record.initialPlanSubtaskCount,
+      reviewCycle: Math.max(record.reviewCycle, Number.isFinite(taskObj.reviewCycle) ? Math.floor(taskObj.reviewCycle) : 0),
+      missingVerdictCycles: record.missingVerdictCycles,
+      replanCount: record.replanCount,
+    }, thresholds ?? undefined);
+    if (signals.S4) {
+      record.tierFloor = floorTier(record.tierFloor, 'L3');
+      record.tier = floorTier(record.tier, record.tierFloor);
+    }
+    meta.escalation = record;
+    taskObj.metadata = meta;
+    return count;
+  }
+
+  /**
+   * P0 zero eligible: park the task. Status is written directly: TASK_TRANSITIONS
+   * models the exits from awaiting_operator, not an entry into it. The heartbeat
+   * planning branch keys off status === 'planning',
+   * so this drop is what ends the 30-second retry. failedProviders are not
+   * cleared — clearing them is how the spin re-enters.
+   */
+  function applyAwaitingOperatorHardStop(projectId, taskId, hardStop, channelId, title) {
+    planningTasksInFlight.delete(taskId);
+    planningRetryDropped.add(taskId);
+    planningEmptyDefers.delete(taskId);
+    planningTransientDefers.delete(taskId);
+    deferralNotified.delete(taskId);
+    const thresholds = escalationPolicyForProject(projectId);
+    taskManager._saveWithRetry(projectId, (d) => {
+      const t = d.tasks.find(x => x.id === taskId);
+      if (!t) return d;
+      t.status = 'awaiting_operator';
+      t.updatedAt = new Date().toISOString();
+      t.completedAt = null;
+      restoreRequeueBrake(t, thresholds);
+      const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+        ? { ...t.metadata }
+        : {};
+      meta.hardStop = hardStop;
+      t.metadata = meta;
+      return d;
+    });
+    addMessage(projectId, channelId || 'general', 'System',
+      `Task "${title || taskId}" needs an operator decision (${hardStop?.reason || 'no_eligible_agent'}). Automatic work is stopped.`,
+      'system');
+    log.warn('P0 hard stop: no eligible agent — awaiting_operator', {
+      projectId, taskId, reason: hardStop?.reason, tier: hardStop?.tier,
+    });
+    return false;
+  }
+
+  function hardStopPlanningIfNoEligible(projectId, task, channelId) {
+    if (!task) return false;
+    if (task.status === 'awaiting_operator' || planningRetryDropped.has(task.id)) return true;
+    const gate = planningEligibilityGate(task);
+    if (gate.action !== 'hard_stop') return false;
+    applyAwaitingOperatorHardStop(projectId, task.id, gate.hardStop, channelId || task.channel, task.title);
+    return true;
+  }
+
+  /**
+   * Park a task in `awaiting_operator` when a subtask exhausts its bounded
+   * attempt budget and no higher-tier or alternate eligible provider remains.
+   * Preserves the subtask error and structured attempt history so the task is
+   * never left queued forever and operator requeue can resume it cleanly.
+   */
+  function parkTaskProviderAttemptsExhausted({
+    projectId,
+    taskId,
+    subtaskId,
+    channelId,
+    title,
+    agentProvider,
+    errorMessage,
+    failureReason = null,
+    targets = null,
+  }) {
+    const freshTask = taskManager.getTask(projectId, taskId);
+    if (!freshTask || freshTask.status === 'done' || freshTask.status === 'cancelled') return null;
+    const freshSt = freshTask.subtasks?.find(s => s.id === subtaskId) || null;
+    const preservedError = errorMessage || freshSt?.error || 'Provider attempts exhausted';
+    const resolvedFailureReason = failureReason || freshSt?.failureReason || null;
+    const hardStop = {
+      reason: PROVIDER_ATTEMPTS_EXHAUSTED_REASON,
+      fromStatus: freshTask.status,
+      subtaskId,
+      subtaskError: preservedError,
+      ...(resolvedFailureReason ? { failureReason: resolvedFailureReason } : {}),
+      provider: agentProvider || null,
+      providerAttempts: normalizeProviderAttempts(freshSt),
+      failedProviders: Array.isArray(freshSt?.failedProviders) ? [...freshSt.failedProviders] : [],
+      retryAttempts: freshSt?.retryAttempts || 0,
+      retryCount: freshSt?.retryCount || 0,
+      escalationCount: freshSt?.escalationCount || 0,
+      complexity: freshSt?.complexity || 'medium',
+      exhaustedAt: new Date().toISOString(),
+      excluded: {
+        alternateEligible: targets?.alternateEligible?.map(a => a.provider).filter(Boolean) || [],
+        higherTierEligible: targets?.higherTierEligible?.map(a => a.agentId).filter(Boolean) || [],
+      },
+    };
+    applyAwaitingOperatorHardStop(
+      projectId,
+      taskId,
+      hardStop,
+      channelId || freshTask.channel,
+      title || freshTask.title,
+    );
+    return hardStop;
+  }
+
+  /**
+   * Bug #23: park a task whose queued shell-requiring reviewer subtasks no
+   * shell-capable roster agent may claim. The same park as the planning P0 hard
+   * stop (status + metadata.hardStop, one System notice, one warn) so heartbeat
+   * and pickup treat it identically. The row is re-validated on save: a claim
+   * that landed after the scan is never clobbered, and a task another poll
+   * already parked is left alone. Returns true when the caller must skip the task.
+   */
+  function hardStopIfShellReviewersExhausted(projectId, task, channelId, escalationPolicy = null) {
+    const stranded = findStrandedShellReviewerSubtask({
+      projectId, task, agents, stateManager, isAgentCoolingDown, circuitBreaker, escalationPolicy,
+    });
+    if (!stranded) return false;
+    const { subtaskIds, unavailable } = stranded;
+    const prevAutoUnpark = readShellReviewerAutoUnparkState(task);
+    const hardStop = {
+      reason: SHELL_REVIEWER_HARD_STOP_REASON,
+      fromStatus: task.status,
+      subtaskIds,
+      unavailable,
+      ...(prevAutoUnpark.count > 0 ? {
+        autoUnparkCount: prevAutoUnpark.count,
+        lastAutoUnparkAt: prevAutoUnpark.lastAtRaw,
+        nextAutoUnparkAt: prevAutoUnpark.nextAtRaw,
+      } : {}),
+      ...(prevAutoUnpark.count >= MAX_AUTO_UNPARKS ? { autoUnparkExhausted: true } : {}),
+    };
+    let parked = false;
+    taskManager._saveWithRetry(projectId, (d) => {
+      const t = d.tasks.find(x => x.id === task.id);
+      if (!t) return d;
+      if (t.status === 'awaiting_operator') { parked = true; return d; }
+      const stillQueued = subtaskIds.every(id => t.subtasks?.some(st => st.id === id && st.status === 'queued'));
+      if (t.status !== hardStop.fromStatus || !stillQueued) return d;
+      t.status = 'awaiting_operator';
+      t.updatedAt = new Date().toISOString();
+      t.completedAt = null;
+      const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+        ? { ...t.metadata }
+        : {};
+      meta.hardStop = hardStop;
+      t.metadata = meta;
+      parked = true;
+      return d;
+    });
+    if (!parked) return false;
+    const why = Object.entries(unavailable).map(([id, reason]) => `${id}: ${reason}`).join(', ')
+      || 'no shell-capable reviewer or architect on the project roster';
+    addMessage(projectId, channelId || 'general', 'System',
+      `Task "${task.title || task.id}" needs an operator decision (${SHELL_REVIEWER_HARD_STOP_REASON}): `
+      + `subtask ${subtaskIds.join(', ')} requires shell execution and no eligible shell-capable reviewer `
+      + `or project architect can claim it (${why}). Subtask pickup is stopped.`,
+      'system');
+    log.warn('Shell-reviewer hard stop: no shell-capable agent can claim — awaiting_operator', {
+      projectId, taskId: task.id, subtaskIds, unavailable,
+    });
+    return true;
+  }
+
+  /**
+   * Bug #23 follow-up: the shell-reviewer park is a wait, not a verdict. Once a
+   * shell-capable reviewer or fallback architect is eligible again (cooldown
+   * expired, agent resumed, roster updated) the task goes back to the status it
+   * was parked from and the pull model claims the subtask. Only this park reason
+   * is touched — a planning hard stop still waits for the operator. The row is
+   * re-validated on save: a resume or cancel that landed after the scan is never
+   * clobbered. Returns true when the task was resumed.
+   */
+  function unparkIfShellReviewerRecovered(projectId, task, channelId, escalationPolicy = null, { nowMs = Date.now() } = {}) {
+    if (task?.status !== 'awaiting_operator' || task.metadata?.hardStop?.reason !== SHELL_REVIEWER_HARD_STOP_REASON) return false;
+    const unparkState = readShellReviewerAutoUnparkState(task);
+    if (unparkState.count >= MAX_AUTO_UNPARKS) {
+      log.debug('Shell-reviewer auto-unpark cap reached — waiting for operator', {
+        projectId, taskId: task.id, autoUnparkCount: unparkState.count, maxAutoUnparks: MAX_AUTO_UNPARKS,
+      });
+      return false;
+    }
+    if (unparkState.count > 0) {
+      const requiredBackoffMs = autoUnparkBackoffMs(unparkState.count);
+      const readyAtMs = unparkState.nextAtMs != null
+        ? unparkState.nextAtMs
+        : (unparkState.lastAtMs != null ? unparkState.lastAtMs + requiredBackoffMs : null);
+      if (readyAtMs != null && nowMs < readyAtMs) {
+        log.debug('Shell-reviewer auto-unpark deferred by exponential backoff', {
+          projectId,
+          taskId: task.id,
+          autoUnparkCount: unparkState.count,
+          retryAfterMs: readyAtMs - nowMs,
+          nextAutoUnparkAt: new Date(readyAtMs).toISOString(),
+        });
+        return false;
+      }
+    }
+    const stranded = findStrandedShellReviewerSubtask({
+      projectId, task, agents, stateManager, isAgentCoolingDown, circuitBreaker, escalationPolicy, nowMs, ignoreSubtaskBackoff: true,
+    });
+    if (stranded) return false;
+    let restoredStatus = null;
+    let nextCount = 0;
+    let nextAutoUnparkAt = null;
+    taskManager._saveWithRetry(projectId, (d) => {
+      const t = d.tasks.find(x => x.id === task.id);
+      if (t?.status !== 'awaiting_operator' || t.metadata?.hardStop?.reason !== SHELL_REVIEWER_HARD_STOP_REASON) return d;
+      const liveState = readShellReviewerAutoUnparkState(t);
+      if (liveState.count >= MAX_AUTO_UNPARKS) return d;
+      if (liveState.count > 0) {
+        const requiredBackoffMs = autoUnparkBackoffMs(liveState.count);
+        const readyAtMs = liveState.nextAtMs != null
+          ? liveState.nextAtMs
+          : (liveState.lastAtMs != null ? liveState.lastAtMs + requiredBackoffMs : null);
+        if (readyAtMs != null && nowMs < readyAtMs) return d;
+      }
+      nextCount = liveState.count + 1;
+      const backoffMs = autoUnparkBackoffMs(nextCount);
+      const nowIso = new Date(nowMs).toISOString();
+      nextAutoUnparkAt = new Date(nowMs + backoffMs).toISOString();
+      restoredStatus = t.metadata.hardStop.fromStatus || 'executing';
+      t.status = restoredStatus;
+      t.updatedAt = nowIso;
+      const meta = { ...t.metadata };
+      delete meta.hardStop;
+      const priorEsc = meta.escalation && typeof meta.escalation === 'object' ? meta.escalation : {};
+      meta.escalation = {
+        ...normalizeSubtaskEscalation(priorEsc),
+        ...priorEsc,
+        autoUnparkCount: nextCount,
+        lastAutoUnparkAt: nowIso,
+        nextAutoUnparkAt,
+      };
+      t.metadata = meta;
+      return d;
+    });
+    if (!restoredStatus) return false;
+    planningRetryDropped.delete(task.id);
+    log.info('Shell-reviewer hard stop cleared — resuming task', {
+      projectId, taskId: task.id, restoredStatus, autoUnparkCount: nextCount, maxAutoUnparks: MAX_AUTO_UNPARKS, nextAutoUnparkAt,
+    });
+    addMessage(projectId, channelId || 'general', 'System',
+      `Shell-reviewer hard stop cleared — resuming task "${task.title || task.id}" (${restoredStatus}, auto-unpark ${nextCount}/${MAX_AUTO_UNPARKS}): `
+      + 'a shell-capable reviewer or project architect is eligible again.', 'system');
+    return true;
+  }
+
+  /**
+   * Bug #23 parks shell-requiring REVIEWER subtasks nobody can claim. A shell
+   * subtask of any other role is outside that fix and keeps the one-time
+   * diagnostic it had before: a read-only roster must not stall silently.
+   */
+  function noteUnclaimableShellSubtask(task, st, agentId, neededRole, projRosterSpec, channelId) {
+    const { project: projectId } = task;
+    const rosterRole = neededRole || 'developer';
+    const hasShellCapablePeer = Object.entries(agents || {}).some(([id, peer]) =>
+      peer && !isReadOnlyAgent(peer)
+      && isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents: new Set() })
+      && rosterAllowsAgent(projRosterSpec, id, peer, rosterRole)
+      && _canAgentHandleRoleForProject(id, neededRole, projectId)
+    );
+    if (hasShellCapablePeer) return;
+    const diagKey = `${task.id}:${st.id}:${agentId}`;
+    if (readOnlyShellSkippedNotified.has(diagKey)) return;
+    readOnlyShellSkippedNotified.add(diagKey);
+    log.warn('seekAndExecute: shell-requiring subtask cannot run on read-only agent and no shell-capable role match is eligible', {
+      agentId, projectId, taskId: task.id, subtaskId: st.id, role: neededRole,
+    });
+    addMessage(projectId, channelId, 'System',
+      `Subtask "${st.id}" requires shell execution and cannot run on read-only agent @${agentId} (no eligible shell-capable ${neededRole || 'agent'}).`,
+      'system');
+  }
 
   /** Pick the best available non-governor agent for a reflection call (architects first). */
   function selectArchitectForReflection(projectId) {
@@ -2510,6 +4924,19 @@ export function createLifecycleSystem(deps) {
     }
     planningTasksInFlight.add(taskId);
     try {
+      const abortIfTaskMissingOrTerminal = (stage = 'planTask') => {
+        const current = taskManager.getTask(projectId, taskId);
+        if (current && !TERMINAL_TASK_STATUSES.has(current.status)) return false;
+        log.info('planTask: task is missing or terminal — skipping mutation', {
+          projectId, taskId, stage, status: current?.status || 'missing',
+        });
+        if (taskSpan) {
+          addSpanEvent(taskSpan, 'task_planning_aborted_terminal', { stage, status: current?.status || 'missing' });
+          endTaskSpan(taskId, taskSpan, { success: false });
+        }
+        return true;
+      };
+      if (abortIfTaskMissingOrTerminal('entry')) return false;
       // OTel: Add planning start event
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_planning_start', { status: 'planning' });
@@ -2527,7 +4954,7 @@ export function createLifecycleSystem(deps) {
       taskManager.updateTaskStatus(projectId, taskId, 'executing', 'system', 'Verbatim one-shot: subtask pre-planned, skipping planner');
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'executing' });
-        endSpan(taskSpan, { success: true });
+        endTaskSpan(taskId, taskSpan, { success: true });
       }
       return false;
     }
@@ -2538,7 +4965,7 @@ export function createLifecycleSystem(deps) {
         allDone ? 'Verbatim one-shot completed' : 'Verbatim one-shot retry-once-then-flag exhausted — never re-plan on failure');
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: nextStatus });
-        endSpan(taskSpan, { success: allDone });
+        endTaskSpan(taskId, taskSpan, { success: allDone });
       }
       return false;
     }
@@ -2559,7 +4986,7 @@ export function createLifecycleSystem(deps) {
       taskManager.updateTaskStatus(projectId, taskId, 'executing', 'system', 'Already has subtasks');
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'executing' });
-        endSpan(taskSpan, { success: true });
+        endTaskSpan(taskId, taskSpan, { success: true });
       }
       return false;
     }
@@ -2660,12 +5087,49 @@ export function createLifecycleSystem(deps) {
       ? available.filter(([id]) => hasPermission(id, 'task:plan'))
       : available;
     const plannerPool = (eligible.length > 0 || anyRosterAgentCanPlan) ? eligible : available;
+    // P1: a task already at S1/S2, or whose stored floor was raised on a
+    // previous re-plan exit, must not be planned by an L1 agent. Higher
+    // tiers stay eligible. An empty tiered pool falls through to the
+    // existing no-agent deferral; the hard stop is a separate path.
+    const escalationPolicy = escalationPolicyForProject(projectId);
+    const storedForFloor = taskManager.getTask(projectId, taskId) || task;
+    const planFloor = requiredPlanTier(storedForFloor, escalationPolicy);
+    // P0 before any planner send. Zero eligible (paused, pace-capped, or
+    // failedProviders) at this tier or higher hard-stops. Busy or cooling
+    // agents are still eligible — those keep the existing deferral.
+    const admissionGate = planningEligibilityGate(storedForFloor, escalationPolicy);
+    if (admissionGate.action === 'hard_stop') {
+      if (abortIfTaskMissingOrTerminal('admission_hard_stop')) return false;
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'awaiting_operator' });
+        endTaskSpan(taskId, taskSpan, { success: false });
+      }
+      return applyAwaitingOperatorHardStop(projectId, taskId, admissionGate.hardStop, channelId, task.title);
+    }
+    const tieredPlannerPool = planFloor === 'L1'
+      ? plannerPool
+      : plannerPool.filter(([, agent]) => agentMeetsPlanFloor(agent, planFloor));
+    if (planFloor !== 'L1') {
+      log.info('Planning tier floor applied', {
+        taskId, planFloor, before: plannerPool.length, after: tieredPlannerPool.length,
+      });
+    }
     const orderedPlannerCandidates = orderPlannerCandidates(
-      plannerPool,
+      tieredPlannerPool,
       stateManager.getEffectiveAgentPriority?.(projectId) ?? null,
     );
     if (orderedPlannerCandidates.length === 0) {
-      // Don't fail — revert to queued so retry isn't burned
+      const emptyGate = planningEligibilityGate(storedForFloor, escalationPolicy);
+      if (emptyGate.action === 'hard_stop') {
+        if (abortIfTaskMissingOrTerminal('empty_pool_hard_stop')) return false;
+        if (taskSpan) {
+          addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'awaiting_operator' });
+          endTaskSpan(taskId, taskSpan, { success: false });
+        }
+        return applyAwaitingOperatorHardStop(projectId, taskId, emptyGate.hardStop, channelId, task.title);
+      }
+      // Don't fail — revert to queued so retry isn't burned. P0 already
+      // passed, so this is a temporary empty pool (busy / cooling), not a spin.
       taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', 'Planning deferred: no agents available');
       // U6: post the notice once per deferral, not on every retry tick.
       if (!deferralNotified.has(taskId)) {
@@ -2684,8 +5148,11 @@ export function createLifecycleSystem(deps) {
     const planMaxTurns = config.tasks.planningMaxTurns;
     const planningThinking = config.tasks.planningThinking || 'low';
     let lastPlannerFailure = null;
+    const modelNotFoundFailures = [];
     let planningTimedOut = false;
     let cooldownDefer = null; // soonest retry among rate-limited planners if all fallbacks are exhausted
+    let transientPoolDefer = null; // transient pool eviction cooldown or pool busy / duplicate spawn
+    let transientPlannerDefer = null; // exit-1 interrupted / ECONNRESET / ETIMEDOUT / 502-504 bounded deferral
 
     for (let i = 0; i < orderedPlannerCandidates.length; i++) {
       const [plannerId, planner] = orderedPlannerCandidates[i];
@@ -2723,7 +5190,7 @@ export function createLifecycleSystem(deps) {
       }
       acquiredPlannerSlot = true;
       recordPaceDispatch(plannerProvider, planner.model, planner);
-      agentCookies.checkout(plannerId, { type: 'planning', projectId, taskId });
+      const plannerCookieToken = agentCookies.checkout(plannerId, { type: 'planning', projectId, taskId });
       const thinkingKey = `${projectId}#${channelId}#${plannerId}`;
       setAgentThinking(thinkingAgents, thinkingKey);
       broadcastToChannel(projectId, channelId, { type: 'status', speaker: plannerId, status: 'thinking' });
@@ -2757,7 +5224,11 @@ export function createLifecycleSystem(deps) {
             catch { /* already aborted */ }
           },
         );
-        if (response && MODEL_NOT_FOUND_RE && MODEL_NOT_FOUND_RE.test(response)) {
+        if (shuttingDown) {
+          log.info('Shutdown in progress — suppressing planner failure handling', { taskId, plannerId, attempt: i + 1 });
+          return false;
+        }
+        if (response && MODEL_NOT_FOUND_RE && isModelNotFoundResponse(response, { modelNotFoundRe: MODEL_NOT_FOUND_RE })) {
           log.error('Planner model not found — config error', { taskId, plannerId, attempt: i + 1 });
           // plannerProvider, not plannerId: a bare string key is PROVIDER scope in
           // the breaker, so the agent id minted a phantom provider entry that
@@ -2765,9 +5236,10 @@ export function createLifecycleSystem(deps) {
           // provider) and polluted status/persisted state. Provider scoping
           // matches the execution-path sites for the same failure classes.
           if (circuitBreaker) circuitBreaker.recordFailure(plannerProvider, null, 'auth_error');
+          modelNotFoundFailures.push({ plannerId, message: String(response).trim().slice(0, 120) });
           continue;
         }
-        if (response && RATE_LIMIT_RE.test(response)) {
+        if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
           const mins = setAgentCooldown(plannerId, response);
           if (circuitBreaker) circuitBreaker.recordFailure(rateLimitBreakerKey(plannerProvider, planner.model), null, 'rate_limit');
           if (!cooldownDefer || mins < cooldownDefer.mins) cooldownDefer = { plannerId, mins };
@@ -2778,6 +5250,19 @@ export function createLifecycleSystem(deps) {
         recordProviderTurn(stateManager, planner, response);
         const parsed = parseStructuredJson(response, 'array');
         if (!parsed.ok && parsed.reason === 'not_found') {
+          if (response && TRANSIENT_PLANNER_ERROR_RE.test(response)) {
+            if (!transientPlannerDefer) {
+              transientPlannerDefer = {
+                plannerId,
+                message: String(response).trim().slice(0, 300),
+                error: new Error(String(response).trim().slice(0, 300)),
+              };
+            }
+            log.warn('Planner returned transient error text; trying fallback without burning maxRequeues', {
+              taskId, plannerId, attempt: i + 1,
+            });
+            continue;
+          }
           lastPlannerFailure = { kind: 'no_structured_output', plannerId, response };
           log.warn('Planner returned no structured output; trying fallback', { taskId, plannerId, attempt: i + 1 });
           continue;
@@ -2809,7 +5294,9 @@ export function createLifecycleSystem(deps) {
         subtasks = enforceReadOnlyReviewerPlan(subtasks, readOnlyReviewerRoster);
 
         if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(planner)) === false) {
-          if (!stateManager.projectLifecycle?.isReadOnly(projectId)) taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', 'Project execution hold');
+          if (!stateManager.projectLifecycle?.isReadOnly(projectId) && !abortIfTaskMissingOrTerminal('project_hold')) {
+            taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', 'Project execution hold');
+          }
           return false;
         }
 
@@ -2817,29 +5304,171 @@ export function createLifecycleSystem(deps) {
           const tag = s.role ? ` [${s.role}/${s.complexity}]` : '';
           return `${idx + 1}. ${s.text}${tag}`;
         }).join('\n');
+
+        // Live rows, not the caller's snapshot: a re-plan of already-done
+        // work must not append those titles again.
+        if (abortIfTaskMissingOrTerminal('before_plan_commit')) return false;
+        const live = taskManager.getTask(projectId, taskId) || task;
+        const existing = Array.isArray(live.subtasks) ? live.subtasks : [];
+        const delta = selectPlanDelta(subtasks, existing);
+        const subtasksAdded = delta.length;
+        const isReplan = existing.length > 0;
+        const priorRaw = live.metadata && typeof live.metadata === 'object' && !Array.isArray(live.metadata)
+          ? live.metadata.escalation
+          : null;
+        const baseline = existing.length > 0 ? existing.length : subtasksAdded;
+        const captured = captureInitialPlanSubtaskCount(priorRaw, baseline);
+        // The review path increments task.reviewCycle; keep the higher of it
+        // and the stored escalation counter so a re-plan never regresses it.
+        const liveReviewCycle = Math.max(
+          captured.reviewCycle,
+          Number.isFinite(live.reviewCycle) ? Math.max(0, Math.floor(live.reviewCycle)) : 0,
+        );
+        const counters = { ...captured, reviewCycle: liveReviewCycle };
+        const totalAfter = existing.length + subtasksAdded;
+        const signals = evaluateGrowthSignals({
+          totalSubtasks: totalAfter,
+          initialPlanSubtaskCount: captured.initialPlanSubtaskCount,
+          reviewCycle: liveReviewCycle,
+          missingVerdictCycles: captured.missingVerdictCycles,
+          replanCount: captured.replanCount,
+        }, escalationPolicy);
+        // S1 or S2 at re-plan exit floors the next planner at L2 and forces
+        // the delta already computed above. First plan captures the baseline
+        // and does not floor, even if the first batch is large.
+        let escalation = {
+          ...(priorRaw && typeof priorRaw === 'object' ? priorRaw : {}),
+          ...captured,
+          reviewCycle: liveReviewCycle,
+        };
+        // Count this re-plan after the floor decision so the next plan sees
+        // it. S4 (>= 2) then forces L3. The 9x growth test's third call still
+        // sees replanCount 1 and stays at the L2 reviewer.
+        if (isReplan) escalation.replanCount = captured.replanCount + 1;
+        escalation.requeueCount = readRequeueCount(live);
+        const floorSignals = { S1: signals.S1, S2: signals.S2, S4: signals.S4 };
+        if (isReplan && (floorSignals.S1 || floorSignals.S2 || floorSignals.S4)) {
+          const floored = applySignalFloor(captured.tierFloor, floorSignals, counters, escalationPolicy);
+          const tierFloor = floorTier(captured.tierFloor, floored);
+          escalation = {
+            ...escalation,
+            tier: floorTier(captured.tier, tierFloor),
+            tierFloor,
+            deltaPlan: true,
+          };
+          log.info('Re-plan growth floored planner tier', {
+            taskId, tierFloor, totalSubtasks: totalAfter,
+            initialPlanSubtaskCount: captured.initialPlanSubtaskCount,
+            S1: signals.S1, S2: signals.S2, S4: signals.S4,
+          });
+        }
+
+        const openFindings = openValidFindingsCount(live);
+        const allDone = existing.length > 0 && existing.every(s => s.status === 'done');
+        // planning → done/reviewing is not a direct transition. Hop the
+        // legal chain so the terminal status is the one the RFC requires.
+        const advancePlannedStatus = (targetStatus, reason) => {
+          const current = () => taskManager.getTask(projectId, taskId)?.status;
+          const liveStatus = current();
+          if (!liveStatus || TERMINAL_TASK_STATUSES.has(liveStatus)) return;
+          const step = (to) => {
+            const st = current();
+            if (!st || TERMINAL_TASK_STATUSES.has(st) || st === to) return;
+            taskManager.updateTaskStatus(projectId, taskId, to, 'system', reason);
+          };
+          if (targetStatus === 'executing') {
+            step('executing');
+            return;
+          }
+          if (current() === 'queued' || current() === 'planning') step('executing');
+          if (current() === 'executing') step('reviewing');
+          if (targetStatus === 'done' && current() === 'reviewing') step('done');
+        };
+
+        let outcome = 'executing';
+        let outcomeReason = 'Planning complete';
+        if (subtasksAdded === 0 && allDone && openFindings === 0) {
+          outcome = 'done';
+          outcomeReason = 'Planning delta empty: all subtasks done, no open findings';
+        } else if (subtasksAdded === 0) {
+          outcome = 'reviewing';
+          outcomeReason = 'Planning delta empty: no new subtasks';
+        }
+
         // TaskManager doesn't expose `_save` — only `_saveWithRetry`. Earlier
         // code referenced the wrong method name and silently failed planning.
         taskManager._saveWithRetry(projectId, (d) => {
           const taskObj = d.tasks.find(t => t.id === taskId);
-          if (taskObj) {
-            taskObj.plan = planText;
-            taskObj.updatedAt = new Date().toISOString();
-          }
+          if (!taskObj || TERMINAL_TASK_STATUSES.has(taskObj.status)) return d;
+          taskObj.plan = planText;
+          const meta = taskObj.metadata && typeof taskObj.metadata === 'object' && !Array.isArray(taskObj.metadata)
+            ? { ...taskObj.metadata }
+            : {};
+          meta.escalation = escalation;
+          delete meta.planningTransientAttempts;
+          delete meta.planningTransientBackoffUntil;
+          delete meta.planningConfigError;
+          taskObj.metadata = meta;
+          taskObj.updatedAt = new Date().toISOString();
           return d;
         });
 
+        if (abortIfTaskMissingOrTerminal('before_add_subtasks')) return false;
         planningEmptyDefers.delete(taskId); // planning succeeded — reset the empty-output deferral count
-        taskManager.addSubtasks(projectId, taskId, subtasks, planner.name);
-        taskManager.updateTaskStatus(projectId, taskId, 'executing', 'system', 'Planning complete');
+        planningTransientDefers.delete(taskId); // planning succeeded — reset transient error deferral count
+        if (subtasksAdded > 0) {
+          taskManager.addSubtasks(projectId, taskId, delta, planner.name);
+        }
+        // D1: a zero-delta plan must not create a review subtask unless
+        // open findings still need one. New implementation rows are not a
+        // review — they execute first.
+        const spawnReview = subtasksAdded === 0
+          && shouldSpawnPlanReview(subtasksAdded, openFindings)
+          && !existing.some(s => s?.meta?.auditTask === true && !['done', 'failed', 'cancelled'].includes(s.status));
+        if (spawnReview) {
+          if (abortIfTaskMissingOrTerminal('before_add_review_subtask')) return false;
+          taskManager.addSubtasks(projectId, taskId, [{
+            // The re-plan number keeps a fresh review row from colliding with
+            // an earlier completed audit row in addSubtasks' text dedupe.
+            text: `Review open findings for task ${taskId} (${openFindings} open, re-plan ${escalation.replanCount})`,
+            role: 'reviewer',
+            complexity: 'high',
+            meta: { auditTask: true, parentTaskId: taskId, openFindings },
+          }], 'system');
+        }
+        if (abortIfTaskMissingOrTerminal('before_advance_status')) return false;
+        advancePlannedStatus(outcome, outcomeReason);
 
-        // Task is now executing — agents' idle loops (10s staggered) will pick up the
-        // first subtask naturally. No broadcast needed; that's the pull model.
+        // Positive transitions only: wake eligible workers immediately after
+        // plan completion / review enqueue / task completion freeing a WIP slot.
+        if (outcome === 'executing' && subtasksAdded > 0) {
+          const roles = delta.some(s => !s.role)
+            ? null
+            : [...new Set(delta.map(s => s.role).filter(Boolean))];
+          wakeIdleAgents({ projectId, ...(roles ? { roles } : {}) });
+        } else if (spawnReview) {
+          wakeIdleAgents({ projectId, roles: ['reviewer'] });
+        } else if (outcome === 'done') {
+          triggerPlanningPass(projectId);
+        }
 
-        addMessage(projectId, channelId, 'System',
-          `Task planned with ${subtasks.length} subtasks:\n${planText}\n\nExecution starting...`, 'system');
+        if (outcome === 'executing') {
+          const deltaText = delta.map((s, idx) => {
+            const tag = s.role ? ` [${s.role}/${s.complexity}]` : '';
+            return `${idx + 1}. ${s.text}${tag}`;
+          }).join('\n');
+          addMessage(projectId, channelId, 'System',
+            `Task planned with ${subtasksAdded} new subtask(s) (${existing.length} already present):\n${deltaText}\n\nExecution starting...`, 'system');
+        } else if (outcome === 'done') {
+          addMessage(projectId, channelId, 'System',
+            `Re-plan of "${task.title}" added no new subtasks and all work is done. Marked done.`, 'system');
+        } else {
+          addMessage(projectId, channelId, 'System',
+            `Re-plan of "${task.title}" added no new subtasks. Moved to review.`, 'system');
+        }
         if (taskSpan) {
-          addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'executing' });
-          endSpan(taskSpan, { success: true });
+          addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: outcome });
+          endTaskSpan(taskId, taskSpan, { success: true });
         }
         return true;
       } catch (err) {
@@ -2855,6 +5484,10 @@ export function createLifecycleSystem(deps) {
           planningTimedOut = true;
           break;
         }
+        if (shuttingDown) {
+          log.info('Shutdown in progress — suppressing planner error handling', { taskId, plannerId, attempt: i + 1, error: err?.message || String(err) });
+          return false;
+        }
         if (MODEL_NOT_FOUND_RE && MODEL_NOT_FOUND_RE.test(err.message)) {
           log.error('Planner model not found — config error', { taskId, plannerId, error: err.message.slice(0, 200), attempt: i + 1 });
           // plannerProvider, not plannerId: a bare string key is PROVIDER scope in
@@ -2863,6 +5496,7 @@ export function createLifecycleSystem(deps) {
           // provider) and polluted status/persisted state. Provider scoping
           // matches the execution-path sites for the same failure classes.
           if (circuitBreaker) circuitBreaker.recordFailure(plannerProvider, null, 'auth_error');
+          modelNotFoundFailures.push({ plannerId, message: String(err.message || err).trim().slice(0, 120) });
           continue;
         }
         if (RATE_LIMIT_RE.test(err.message)) {
@@ -2872,19 +5506,71 @@ export function createLifecycleSystem(deps) {
           log.warn('Planner error matched rate limit; trying fallback', { taskId, plannerId, mins, attempt: i + 1 });
           continue;
         }
-        if (/already has an active process|per-agent exclusivity/i.test(err.message || '')) {
-          log.info('Planner is busy with another active process; trying fallback', {
-            taskId, plannerId, attempt: i + 1,
+        const transientPoolKind = classifyTransientPoolError(err);
+        if (transientPoolKind === 'eviction_cooldown') {
+          if (!transientPoolDefer || transientPoolDefer.kind !== 'eviction_cooldown') {
+            transientPoolDefer = {
+              kind: 'eviction_cooldown',
+              plannerId,
+              poolKey: err?.poolKey || null,
+              cooldownUntil: Number.isFinite(err?.cooldownUntil) ? err.cooldownUntil : null,
+              message: String(err?.message || err || 'pool_eviction_tripped'),
+            };
+          }
+          log.warn('Planner pool is in eviction cooldown; trying fallback without failing task', {
+            taskId, plannerId, poolKey: err?.poolKey || null, attempt: i + 1,
+          });
+          continue;
+        }
+        if (transientPoolKind === 'pool_busy') {
+          if (!transientPoolDefer) {
+            transientPoolDefer = {
+              kind: 'pool_busy',
+              plannerId,
+              poolKey: err?.poolKey || null,
+              cooldownUntil: null,
+              message: String(err?.message || err || 'pool_capacity_exhausted'),
+            };
+          }
+          log.info('Planner pool or agent is busy; trying fallback without failing task', {
+            taskId, plannerId, code: err?.code || null, attempt: i + 1,
+          });
+          continue;
+        }
+        const errText = `${err?.code || ''} ${err?.message || String(err || '')}`.trim();
+        if (TRANSIENT_PLANNER_ERROR_RE.test(errText)) {
+          if (!transientPlannerDefer) {
+            transientPlannerDefer = { plannerId, message: errText, error: err };
+          }
+          log.warn('Planner hit transient error; trying fallback without burning maxRequeues', {
+            taskId, plannerId, error: errText.slice(0, 200), attempt: i + 1,
           });
           continue;
         }
         lastPlannerFailure = { kind: 'planner_error', plannerId, error: err };
         log.warn('Planner failed; trying fallback', { taskId, plannerId, error: err.message, attempt: i + 1 });
       } finally {
-        agentCookies.checkin(plannerId);
+        agentCookies.checkin(plannerId, plannerCookieToken);
         setAgentIdle(thinkingAgents, thinkingKey);
         if (acquiredPlannerSlot) releasePlannerProviderSlot(plannerProvider);
       }
+    }
+
+    if (shuttingDown) {
+      log.info('Shutdown in progress — leaving planning task intact for handoff recovery', { taskId, projectId });
+      return false;
+    }
+
+    if (abortIfTaskMissingOrTerminal('post_loop')) return false;
+
+    if (!lastPlannerFailure && !cooldownDefer && !transientPlannerDefer && !transientPoolDefer && !planningTimedOut && modelNotFoundFailures.length > 0) {
+      const summary = modelNotFoundFailures.map(f => `${f.plannerId}: ${f.message}`).join('; ');
+      lastPlannerFailure = {
+        kind: 'planner_config_error',
+        plannerId: modelNotFoundFailures[modelNotFoundFailures.length - 1].plannerId,
+        error: new Error(`Planner model not found — ${summary}`),
+        failures: modelNotFoundFailures,
+      };
     }
 
     if (planningTimedOut) {
@@ -2899,7 +5585,7 @@ export function createLifecycleSystem(deps) {
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_planning_timeout', { timeoutMs: planTimeout });
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'queued' });
-        endSpan(taskSpan, { success: false });
+        endTaskSpan(taskId, taskSpan, { success: false });
       }
       return;
     }
@@ -2907,6 +5593,72 @@ export function createLifecycleSystem(deps) {
     if (cooldownDefer && !lastPlannerFailure) {
       deferTaskForCooldown(projectId, channelId, taskId, task.title, cooldownDefer.plannerId, cooldownDefer.mins, 'Task planning deferred');
       return;
+    }
+
+    if (transientPlannerDefer && !lastPlannerFailure) {
+      const liveForTransient = taskManager.getTask(projectId, taskId) || task;
+      const persistedAttempts = Number(liveForTransient?.metadata?.planningTransientAttempts) || 0;
+      const attemptNum = Math.max(planningTransientDefers.get(taskId) || 0, persistedAttempts) + 1;
+      if (attemptNum <= MAX_TRANSIENT_PLANNER_RETRIES) {
+        planningTransientDefers.set(taskId, attemptNum);
+        const backoffMs = transientPlannerBackoffMs(attemptNum);
+        const backoffUntilIso = new Date(Date.now() + backoffMs).toISOString();
+        taskManager._saveWithRetry(projectId, (d) => {
+          const t = d.tasks.find(x => x.id === taskId);
+          if (!t || TERMINAL_TASK_STATUSES.has(t.status)) return d;
+          const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+            ? { ...t.metadata }
+            : {};
+          meta.planningTransientAttempts = attemptNum;
+          meta.planningTransientBackoffUntil = backoffUntilIso;
+          t.metadata = meta;
+          t.updatedAt = new Date().toISOString();
+          return d;
+        });
+        const reason = `Planning deferred: transient planner error (retry ${attemptNum}/${MAX_TRANSIENT_PLANNER_RETRIES}, backoff ${Math.round(backoffMs / 1000)}s): ${transientPlannerDefer.message.slice(0, 120)}`;
+        try {
+          taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', reason);
+        } catch (statusErr) {
+          log.warn('Planning transient error requeue did not apply', { taskId, projectId, error: statusErr.message });
+        }
+        addMessage(projectId, channelId, 'System',
+          `Temporary planning error for “${task.title}” — retrying in ${Math.round(backoffMs / 1000)}s (${attemptNum}/${MAX_TRANSIENT_PLANNER_RETRIES}).`, 'system');
+        if (taskSpan) {
+          addSpanEvent(taskSpan, 'task_planning_deferred', {
+            reason: 'transient_planner_error',
+            attempt: attemptNum,
+            backoffMs,
+          });
+          addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'queued' });
+          endSpan(taskSpan, { success: false });
+        }
+        log.warn('Planning deferred due to transient planner error without burning maxRequeues', {
+          taskId, projectId, attempt: attemptNum, maxRetries: MAX_TRANSIENT_PLANNER_RETRIES, backoffMs,
+        });
+        return false;
+      }
+      planningTransientDefers.delete(taskId);
+      taskManager._saveWithRetry(projectId, (d) => {
+        const t = d.tasks.find(x => x.id === taskId);
+        if (!t || TERMINAL_TASK_STATUSES.has(t.status)) return d;
+        const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+          ? { ...t.metadata }
+          : {};
+        delete meta.planningTransientAttempts;
+        delete meta.planningTransientBackoffUntil;
+        t.metadata = meta;
+        t.updatedAt = new Date().toISOString();
+        return d;
+      });
+      const failReason = `Planning error after ${MAX_TRANSIENT_PLANNER_RETRIES} transient retries: ${transientPlannerDefer.message}`;
+      taskManager.updateTaskStatus(projectId, taskId, 'failed', 'system', failReason);
+      addMessage(projectId, channelId, 'System', `Task planning error: ${failReason}`, 'system');
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
+        addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'transient_planner_error_exhausted', error: failReason });
+        endSpan(taskSpan, { success: false, error: transientPlannerDefer.error });
+      }
+      return false;
     }
 
     if (lastPlannerFailure?.kind === 'no_structured_output') {
@@ -2926,7 +5678,7 @@ export function createLifecycleSystem(deps) {
           `Couldn’t break “${task.title}” into steps just yet — retrying in 2 minutes (${emptyCount}/3).`, 'system');
         if (taskSpan) {
           addSpanEvent(taskSpan, 'task_planning_deferred', { reason: 'no_structured_output', attempt: emptyCount });
-          endSpan(taskSpan, { success: false });
+          endTaskSpan(taskId, taskSpan, { success: false });
         }
         return false;
       }
@@ -2937,7 +5689,7 @@ export function createLifecycleSystem(deps) {
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
         addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'no_structured_output' });
-        endSpan(taskSpan, { success: false, error: new Error('No structured output') });
+        endTaskSpan(taskId, taskSpan, { success: false, error: new Error('No structured output') });
       }
       return false;
     }
@@ -2947,7 +5699,7 @@ export function createLifecycleSystem(deps) {
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
         addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'invalid_json' });
-        endSpan(taskSpan, { success: false, error: new Error('Invalid JSON') });
+        endTaskSpan(taskId, taskSpan, { success: false, error: new Error('Invalid JSON') });
       }
       return false;
     }
@@ -2957,7 +5709,39 @@ export function createLifecycleSystem(deps) {
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
         addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'empty_subtask_list' });
-        endSpan(taskSpan, { success: false, error: new Error('Empty subtask list') });
+        endTaskSpan(taskId, taskSpan, { success: false, error: new Error('Empty subtask list') });
+      }
+      return false;
+    }
+    if (lastPlannerFailure?.kind === 'planner_config_error') {
+      const failReason = `Planning config error (model not found): ${lastPlannerFailure.error.message}`;
+      planningEmptyDefers.delete(taskId);
+      planningTransientDefers.delete(taskId);
+      taskManager.updateTaskStatus(projectId, taskId, 'failed', 'system', failReason);
+      taskManager._saveWithRetry(projectId, (d) => {
+        const t = d.tasks.find(x => x.id === taskId);
+        if (!t || t.status !== 'failed') return d;
+        t.requeueExhausted = true;
+        t.requeueCount = readRequeueCount(t);
+        const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+          ? { ...t.metadata }
+          : {};
+        meta.planningConfigError = {
+          reason: 'model_not_found',
+          message: lastPlannerFailure.error.message,
+          planners: lastPlannerFailure.failures.map(f => f.plannerId),
+          at: new Date().toISOString(),
+        };
+        t.metadata = meta;
+        t.updatedAt = new Date().toISOString();
+        return d;
+      });
+      addMessage(projectId, channelId, 'System',
+        `Task planning stopped — ${failReason}. Update the planner model configuration and re-queue manually.`, 'system');
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
+        addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'planner_config_error', error: failReason });
+        endTaskSpan(taskId, taskSpan, { success: false, error: lastPlannerFailure.error });
       }
       return false;
     }
@@ -2967,12 +5751,64 @@ export function createLifecycleSystem(deps) {
       if (taskSpan) {
         addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'failed' });
         addSpanEvent(taskSpan, 'task_planning_failed', { reason: 'planner_error', error: lastPlannerFailure.error.message });
-        endSpan(taskSpan, { success: false, error: lastPlannerFailure.error });
+        endTaskSpan(taskId, taskSpan, { success: false, error: lastPlannerFailure.error });
       }
       return false;
     }
 
-    log.info('Planning attempt exhausted without hard failure; keeping task in planning for retry', {
+    const exhaustedGate = planningEligibilityGate(taskManager.getTask(projectId, taskId) || task, escalationPolicy);
+    if (exhaustedGate.action === 'hard_stop') {
+      log.info('Planning attempt exhausted with no eligible planner — hard stop, not a 30s retry', {
+        taskId, projectId,
+      });
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'awaiting_operator' });
+        endTaskSpan(taskId, taskSpan, { success: false });
+      }
+      return applyAwaitingOperatorHardStop(projectId, taskId, exhaustedGate.hardStop, channelId, task.title);
+    }
+
+    if (transientPoolDefer && !lastPlannerFailure) {
+      const reason = transientPoolDefer.kind === 'eviction_cooldown'
+        ? 'Planning deferred: pool in eviction cooldown'
+        : 'Planning deferred: pool busy';
+      try {
+        taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', reason);
+      } catch (statusErr) {
+        log.warn('Planning transient pool deferral did not apply', { taskId, projectId, error: statusErr.message });
+      }
+      if (!deferralNotified.has(taskId)) {
+        deferralNotified.add(taskId);
+        addMessage(projectId, channelId, 'System',
+          `${reason} — “${task.title}” remains queued and will retry automatically.`, 'system');
+      }
+      if (taskSpan) {
+        addSpanEvent(taskSpan, 'task_planning_deferred', {
+          reason: transientPoolDefer.kind,
+          poolKey: transientPoolDefer.poolKey,
+        });
+        addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'queued' });
+        endTaskSpan(taskId, taskSpan, { success: false });
+      }
+      return false;
+    }
+    const reason = 'Planning deferred: all eligible planners transiently unavailable';
+    try {
+      taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system', reason);
+    } catch (statusErr) {
+      log.warn('Planning transient exhaustion requeue did not apply', { taskId, projectId, error: statusErr.message });
+    }
+    if (!deferralNotified.has(taskId)) {
+      deferralNotified.add(taskId);
+      addMessage(projectId, channelId, 'System',
+        `${reason} — “${task.title}” remains queued and will retry automatically.`, 'system');
+    }
+    if (taskSpan) {
+      addSpanEvent(taskSpan, 'task_planning_deferred', { reason: 'transient_exhaustion' });
+      addSpanEvent(taskSpan, 'task_status_change', { from: 'planning', to: 'queued' });
+      endTaskSpan(taskId, taskSpan, { success: false });
+    }
+    log.info('Planning attempt exhausted transiently; reverted planning->queued without burning maxRequeues', {
       taskId, projectId,
     });
     return false;
@@ -2981,6 +5817,39 @@ export function createLifecycleSystem(deps) {
     }
   }
 
+
+  /**
+   * Apply one provider attempt to the persisted subtask row. Used by
+   * execution/timeout handlers so capability-failure history lands in
+   * meta.providerAttempts (and legacy failedProviders when requested) without
+   * touching non-capability or salvaged failures.
+   */
+  function recordSubtaskProviderAttempt(projectId, taskId, subtaskId, provider, {
+    capabilityFailure = true, reason = null, salvaged = false, at = Date.now(), updateFailedProviders = true,
+  } = {}) {
+    if (!provider) return null;
+    try {
+      const freshTask = taskManager.getTask?.(projectId, taskId);
+      const freshSt = freshTask?.subtasks?.find(s => s.id === subtaskId);
+      if (!freshSt) return null;
+      const rec = recordProviderAttempt(freshSt, provider, {
+        capabilityFailure, reason, salvaged, at, updateFailedProviders,
+      });
+      if (rec.changed) {
+        const patch = {
+          meta: { ...(freshSt.meta || {}), providerAttempts: rec.providerAttempts },
+        };
+        if (updateFailedProviders) patch.failedProviders = rec.failedProviders;
+        taskManager.updateSubtask(projectId, taskId, subtaskId, patch, 'system');
+      }
+      return rec;
+    } catch (err) {
+      log.warn('Failed to record provider attempt', {
+        projectId, taskId, subtaskId, provider, error: err.message,
+      });
+      return null;
+    }
+  }
 
   function shouldClearFailedProvidersExclusion(subtask, projectId = null) {
     if (!subtask || subtask.status !== 'queued') return false;
@@ -3030,24 +5899,8 @@ export function createLifecycleSystem(deps) {
     return canRoleHandleSuggestedRole(agentRole, neededRole);
   }
 
-  // Roster-role authority (#103, operator design): a roster spec's explicit
-  // roles entry (e.g. roles.architect naming a local agent) IS the
-  // capability grant for that role on that project — the operator's
-  // per-project mapping overrides the global role matrix. Without an entry
-  // for the role, the global matrix stands.
   function _canAgentHandleRoleForProject(agentId, neededRole, projectId) {
-    if (_canAgentHandleRole(agentId, neededRole)) return true;
-    if (!projectId) return false;
-    // Operator ruling 2026-08-15: a project may opt developers into review
-    // (fallback when no reviewer/architect is free). Pull-model grant.
-    if (normalizeSuggestedRole(neededRole) === 'reviewer'
-        && agents[agentId]?.role === 'developer'
-        && stateManager.getProjectReviewDeveloperFallback?.(projectId) === true) return true;
-    const spec = effectiveProjectRoster(stateManager, projectId);
-    if (!spec || Array.isArray(spec) || !spec.roles) return false;
-    const normalized = toRosterRoleKey(normalizeSuggestedRole(neededRole) || neededRole);
-    if (!normalized || !spec.roles[normalized]) return false;
-    return rosterAllowsAgent(spec, agentId, agents[agentId], normalized);
+    return canAgentHandleRoleForProject(agents, stateManager, agentId, neededRole, projectId);
   }
 
   // Failover follows the operator's priority ranks:
@@ -3066,16 +5919,20 @@ export function createLifecycleSystem(deps) {
     const failedProviders = Array.isArray(subtask?.failedProviders)
       ? subtask.failedProviders.filter(Boolean)
       : [];
-    const excludedProviders = new Set([blockedProvider, ...failedProviders].filter(Boolean));
+    const providerAttempts = normalizeProviderAttempts(subtask);
     const priority = stateManager.getEffectiveAgentPriority?.(projectId) ?? null;
     const rankedIds = new Set(priority?.ranks || []);
     const rosterSpec = effectiveProjectRoster(stateManager, projectId);
     const fallbackRole = subtask?.suggestedRole || 'developer';
 
+    // Only the circuit-broken provider is excluded from the fallback pool.
+    // Prior capability failures are passed as structured providerAttempts so
+    // routeSubtask soft-deprioritizes them without hard-banning the sole
+    // remaining eligible roster provider.
     const pool = Object.entries(agents || {})
       .filter(([id, agent]) =>
         agent
-        && !excludedProviders.has(agent.provider || id)
+        && (agent.provider || id) !== blockedProvider
         && (!rosterSpec || rosterAllowsAgent(rosterSpec, id, agent, fallbackRole))
         && (!isLocalInference(agent) || rankedIds.has(id))
         && (!subtaskRequiresShell(subtask) || !isReadOnlyAgent(agent))
@@ -3100,7 +5957,8 @@ export function createLifecycleSystem(deps) {
       {
         complexity: subtask.complexity || 'medium',
         suggestedRole: subtask.suggestedRole || null,
-        failedProviders: [...excludedProviders],
+        failedProviders: Array.from(new Set([blockedProvider, ...failedProviders].filter(Boolean))),
+        providerAttempts,
         requiredTier: subtask.meta?.requiredTier || null,
         humanHold: subtask.meta?.humanHold === true,
         preferredAgentId: subtask.meta?.preferredAgentId || null,
@@ -3163,9 +6021,15 @@ export function createLifecycleSystem(deps) {
   }
 
   function campaignBlocksSlotDemand(projectId, task, terminalBlocks, cache) {
-    if (!task?.campaignId || typeof campaignManager?.getCampaign !== 'function') return false;
+    if (!task?.campaignId) return false;
+    const readCampaign = typeof campaignManager?.getCampaignReadOnly === 'function'
+      ? (pid, cid) => campaignManager.getCampaignReadOnly(pid, cid)
+      : (typeof campaignManager?.getCampaign === 'function'
+        ? (pid, cid) => campaignManager.getCampaign(pid, cid)
+        : null);
+    if (!readCampaign) return false;
     if (!cache.has(task.campaignId)) {
-      cache.set(task.campaignId, campaignManager.getCampaign(projectId, task.campaignId) ?? null);
+      cache.set(task.campaignId, readCampaign(projectId, task.campaignId) ?? null);
     }
     const camp = cache.get(task.campaignId);
     // Deleted campaigns are not runnable demand and must not reserve a slot.
@@ -3179,20 +6043,629 @@ export function createLifecycleSystem(deps) {
     return false;
   }
 
+  function agentCircuitAllows(agentId, agent) {
+    if (!circuitBreaker) return true;
+    const provider = agent?.provider || null;
+    if (provider && typeof circuitBreaker.canRequestProvider === 'function') {
+      if (!circuitBreaker.canRequestProvider(provider)) return false;
+      const bucketKey = rateLimitBreakerKey(provider, agent?.model || null);
+      if (bucketKey && bucketKey !== String(provider).toLowerCase() && !circuitBreaker.canRequestProvider(bucketKey)) return false;
+      return true;
+    }
+    if (typeof circuitBreaker.canRequest === 'function' && !circuitBreaker.canRequest(agentId)) return false;
+    return true;
+  }
+
+  function slotDemandAgentEligible(agentId, agent) {
+    if (!agent || agent.role === 'governor') return false;
+    if (agent._status && agent._status !== 'active') return false;
+    if (typeof isAgentPaused === 'function' && isAgentPaused(agentId)) return false;
+    if (typeof isAgentCoolingDown === 'function' && isAgentCoolingDown(agentId)) return false;
+    if (!agentCircuitAllows(agentId, agent)) return false;
+    return true;
+  }
+
+  /**
+   * Collect other eligible roster providers (with their capability-failure
+   * scores) for a subtask so providerYieldDecision can yield within the 15s
+   * window only when a strictly better alternate can actually claim right now.
+   */
+  function collectAlternateEligibleProviders({
+    projectId,
+    subtask,
+    agentId,
+    agentProvider,
+    rosterSpec = null,
+    escalationPolicy = null,
+    shellReviewerScans = null,
+    includeBusy = true,
+    requireExecutePermission = true,
+    nowMs = Date.now(),
+  }) {
+    const alternateEligible = [];
+    const projRosterSpec = rosterSpec ?? effectiveProjectRoster(stateManager, projectId);
+    const COMPLEXITY_ORDER = { low: 1, medium: 2, high: 3 };
+    const complexityGate = config.tasks?.complexityGate || null;
+    const neededRole = subtask?.suggestedRole || null;
+    const rosterRole = neededRole || 'developer';
+    const reqTier = typeof subtask?.meta?.requiredTier === 'string' && SUBTASK_TIERS.has(subtask.meta.requiredTier)
+      ? subtask.meta.requiredTier
+      : null;
+    const policy = reqTier ? (escalationPolicy ?? escalationPolicyForProject(projectId)) : escalationPolicy;
+    for (const [otherId, otherAgent] of Object.entries(agents || {})) {
+      if (!otherAgent || otherId === agentId) continue;
+      const otherProvider = otherAgent.provider || otherId;
+      if (otherProvider === agentProvider) continue;
+      if (!isAgentEligibleNow(agents, otherId, {
+        isAgentCoolingDown,
+        circuitBreaker,
+        busyAgents: includeBusy ? busyAgents : undefined,
+      })) continue;
+      if (circuitBreaker && typeof circuitBreaker.canRequestProvider === 'function' && !circuitBreaker.canRequestProvider(otherProvider)) continue;
+      if (requireExecutePermission && typeof hasPermission === 'function' && !hasPermission(otherId, 'task:execute')) continue;
+      const otherOnRoster = rosterAllowsAgent(projRosterSpec, otherId, otherAgent, rosterRole);
+      const otherReviewerFallback = !otherOnRoster
+        && isShellReviewerSubtask(subtask)
+        && Boolean(shellReviewerScans?.get(subtask.id)?.fallback?.includes(otherId));
+      if (!otherOnRoster && !otherReviewerFallback) continue;
+      if (subtaskRequiresShell(subtask) && isReadOnlyAgent(otherAgent)) continue;
+      if (complexityGate && subtask?.complexity) {
+        const maxComp = complexityGate[otherProvider] ?? null;
+        if (maxComp && (COMPLEXITY_ORDER[subtask.complexity] || 2) > (COMPLEXITY_ORDER[maxComp] || 2)) continue;
+      }
+      if (reqTier) {
+        if (tierForAgent(otherAgent, policy) !== reqTier) continue;
+      } else if (!otherReviewerFallback && !_canAgentHandleRoleForProject(otherId, neededRole, projectId)) {
+        continue;
+      }
+      if (includeBusy) {
+        if (projectId && stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, nowMs, quotaKeyForAgent(otherAgent)) === false) continue;
+        let otherPaceAllowed = true;
+        try {
+          otherPaceAllowed = isPaceAllowed(otherProvider, otherAgent.model || null, { agent: otherAgent }).allowed !== false;
+        } catch {
+          otherPaceAllowed = true;
+        }
+        if (!otherPaceAllowed) continue;
+        if (poolArbiter && typeof poolArbiter.canReserve === 'function') {
+          if (!poolArbiter.canReserve(resolveAgentPoolKey(otherAgent), 1)) continue;
+        }
+      }
+      alternateEligible.push({
+        provider: otherProvider,
+        score: providerAttemptScore(subtask, otherProvider),
+      });
+    }
+    return alternateEligible;
+  }
+
+  const SAME_PROVIDER_PEER_YIELD_MS = 15000;
+
+  /**
+   * Decide whether the agent that last failed this subtask (`lastFailedAgentId`)
+   * should briefly yield to an alternate idle, eligible peer on the same
+   * provider once `nextRetryAt` has elapsed. Bounded by a short yield window
+   * anchored at `nextRetryAt` (falling back to last failure / last retry time)
+   * so a stalled peer can never deadlock pickup.
+   */
+  function findSameProviderPeerRotationTarget({
+    projectId,
+    task = null,
+    subtask,
+    agentId,
+    agentProvider,
+    rosterSpec = null,
+    escalationPolicy = null,
+    shellReviewerScans = null,
+    nowMs = Date.now(),
+    yieldMs = config.tasks?.sameProviderPeerYieldMs ?? SAME_PROVIDER_PEER_YIELD_MS,
+  }) {
+    if (!subtask || !agentId || subtask.lastFailedAgentId !== agentId) return null;
+    // Respect explicit assignment (D25): never rotate away from a pinned assignee.
+    if (subtask.assignee) return null;
+
+    const windowMs = Number.isFinite(Number(yieldMs)) && Number(yieldMs) >= 0
+      ? Number(yieldMs)
+      : SAME_PROVIDER_PEER_YIELD_MS;
+
+    const nextRetryRaw = subtask.nextRetryAt;
+    const nextRetryMs = nextRetryRaw ? Date.parse(nextRetryRaw) : NaN;
+    let anchorMs = NaN;
+    if (Number.isFinite(nextRetryMs)) {
+      if (nowMs < nextRetryMs) return null;
+      anchorMs = nextRetryMs;
+    } else {
+      const attempts = subtask.meta?.providerAttempts;
+      const lastFailRaw = attempts?.[agentProvider]?.lastFailureAt || subtask.lastRetryAt || null;
+      anchorMs = lastFailRaw ? Date.parse(lastFailRaw) : NaN;
+    }
+    if (!Number.isFinite(anchorMs) || nowMs < anchorMs || (nowMs - anchorMs) >= windowMs) {
+      return null;
+    }
+
+    const projRosterSpec = rosterSpec ?? (projectId ? effectiveProjectRoster(stateManager, projectId) : null);
+    const rankPriority = projectId ? (stateManager?.getEffectiveAgentPriority?.(projectId) ?? null) : null;
+    const rankMap = rankIndexOf(rankPriority);
+    const strictRank = Boolean(rankPriority?.strict && rankMap);
+    const peers = [];
+    for (const [otherId, otherAgent] of Object.entries(agents || {})) {
+      if (!otherAgent || otherId === agentId || otherAgent.role === 'governor') continue;
+      if ((otherAgent.provider || otherId) !== agentProvider) continue;
+      if (strictRank && !rankMap.has(otherId)) continue;
+      if (canAgentClaimSubtaskNow(otherId, {
+        projectId,
+        task,
+        subtask,
+        rosterSpec: projRosterSpec,
+        escalationPolicy,
+        shellReviewerScans,
+        nowMs,
+        checkPeerRotation: false,
+      })) {
+        peers.push(otherId);
+      }
+    }
+    if (peers.length === 0) return null;
+    if (peers.length > 1 && rankMap) {
+      peers.sort((a, b) => {
+        const ra = rankMap.has(a) ? rankMap.get(a) : Number.POSITIVE_INFINITY;
+        const rb = rankMap.has(b) ? rankMap.get(b) : Number.POSITIVE_INFINITY;
+        return ra - rb;
+      });
+    }
+    return { peerId: peers[0], anchorMs, windowMs };
+  }
+
+  /**
+   * Decide whether `agentId` can actually claim `subtask` right now.
+   * Shared by rankPickupDecision contender filtering so pace-blocked,
+   * quota-held, pool/provider-capped, complexity-gated, read-only-for-shell,
+   * and soft-yielded higher-rank agents never hold the rank gate and stall
+   * eligible lower-rank peers.
+   */
+  function canAgentClaimSubtaskNow(agentId, {
+    projectId = null,
+    task = null,
+    subtask = null,
+    rosterSpec = null,
+    escalationPolicy = null,
+    shellReviewerScans = null,
+    nowMs = Date.now(),
+    checkPeerRotation = true,
+  } = {}) {
+    const agent = agents?.[agentId];
+    if (!agent || agent.role === 'governor') return false;
+    if (!isAgentEligibleNow(agents, agentId, { isAgentCoolingDown, circuitBreaker, busyAgents })) return false;
+    if (!agentCircuitAllows(agentId, agent)) return false;
+    if (typeof hasPermission === 'function' && !hasPermission(agentId, 'task:execute')) return false;
+
+    if (subtask) {
+      if (subtask.meta?.humanHold === true || subtask.meta?.requiredTier === 'human') return false;
+      if (subtask.cooldownUntil && new Date(subtask.cooldownUntil).getTime() > nowMs) return false;
+    }
+
+    const projRosterSpec = rosterSpec ?? (projectId ? effectiveProjectRoster(stateManager, projectId) : null);
+    const neededRole = subtask?.suggestedRole || null;
+    const rosterRole = neededRole || 'developer';
+    const onRoleRoster = rosterAllowsAgent(projRosterSpec, agentId, agent, rosterRole);
+    const reviewerFallback = !onRoleRoster
+      && Boolean(subtask)
+      && isShellReviewerSubtask(subtask)
+      && Boolean(shellReviewerScans?.get(subtask.id)?.fallback?.includes(agentId));
+    if (!onRoleRoster && !reviewerFallback) return false;
+    if (!reviewerFallback && !_canAgentHandleRoleForProject(agentId, neededRole, projectId)) return false;
+
+    if (subtask && subtaskRequiresShell(subtask) && isReadOnlyAgent(agent)) return false;
+
+    const agentProvider = agent.provider || agentId;
+    const COMPLEXITY_ORDER = { low: 1, medium: 2, high: 3 };
+    const complexityGate = config.tasks?.complexityGate || null;
+    if (complexityGate && subtask?.complexity) {
+      const maxComp = complexityGate[agentProvider] ?? null;
+      if (maxComp && (COMPLEXITY_ORDER[subtask.complexity] || 2) > (COMPLEXITY_ORDER[maxComp] || 2)) return false;
+    }
+
+    const reqTier = typeof subtask?.meta?.requiredTier === 'string' && SUBTASK_TIERS.has(subtask.meta.requiredTier)
+      ? subtask.meta.requiredTier
+      : null;
+    if (reqTier) {
+      const policy = escalationPolicy ?? (projectId ? loadEscalationPolicy(stateManager, projectId) : null);
+      if (tierForAgent(agent, policy) !== reqTier) return false;
+    }
+
+    if (subtask && isAgentExcludedAsContributor(agentId, {
+      projectId,
+      task,
+      subtask,
+      agents,
+      stateManager,
+      rosterSpec: projRosterSpec,
+      escalationPolicy,
+      hasPermission,
+      complexityGate,
+      includeShellReviewerFallback: isShellReviewerSubtask(subtask),
+      isAgentCoolingDown,
+      circuitBreaker,
+    })) return false;
+
+    if (projectId && stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, nowMs, quotaKeyForAgent(agent)) === false) {
+      return false;
+    }
+
+    let paceAllowed = true;
+    try {
+      paceAllowed = isPaceAllowed(agentProvider, agent.model || null, { agent }).allowed !== false;
+    } catch {
+      paceAllowed = true;
+    }
+    if (!paceAllowed) return false;
+
+    if (isLocalInference(agent)) {
+      const localBusy = agentCookies.countByProvider(agentProvider);
+      if (localBusy >= (config.sandbox?.maxPerProvider?.[agentProvider] ?? 2)) return false;
+    }
+    if (agentProvider === 'claude') {
+      const claudeCap = config.tasks?.maxConcurrentPerProvider?.claude ?? 4;
+      if (agentCookies.countByProvider('claude') >= claudeCap) return false;
+    }
+    if (poolArbiter && typeof poolArbiter.canReserve === 'function') {
+      if (!poolArbiter.canReserve(resolveAgentPoolKey(agent), 1)) return false;
+    }
+
+    if (subtask) {
+      const myProviderScore = providerAttemptScore(subtask, agentProvider);
+      const alternateEligible = myProviderScore > 0
+        ? collectAlternateEligibleProviders({
+            projectId,
+            subtask,
+            agentId,
+            agentProvider,
+            rosterSpec: projRosterSpec,
+            escalationPolicy,
+            shellReviewerScans,
+            nowMs,
+          })
+        : [];
+      const yieldDecision = providerYieldDecision({
+        subtask,
+        provider: agentProvider,
+        alternateEligible,
+        now: nowMs,
+      });
+      if (yieldDecision.yield) return false;
+      if (checkPeerRotation && findSameProviderPeerRotationTarget({
+        projectId,
+        task,
+        subtask,
+        agentId,
+        agentProvider,
+        rosterSpec: projRosterSpec,
+        escalationPolicy,
+        shellReviewerScans,
+        nowMs,
+      })) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // Non-reentrant preferred-agent wake hook point. Always dispatches
+  // asynchronously so yielding inside seekAndExecute cannot trigger
+  // synchronous re-entrant recursion.
+  function notifyPreferredAgentWake(preferredAgentId, {
+    projectId = null,
+    taskId = null,
+    subtaskId = null,
+    reason = null,
+  } = {}) {
+    if (!preferredAgentId) return false;
+    const hook = deps.onPreferredWake;
+    if (typeof hook === 'function') {
+      const timer = setTimeout(() => {
+        try {
+          hook({ agentIds: [preferredAgentId], projectId, taskId, subtaskId, reason });
+        } catch (err) {
+          log.warn('Preferred-agent wake hook failed', {
+            preferredAgentId, projectId, taskId, subtaskId, error: err.message,
+          });
+        }
+      }, 0);
+      if (typeof timer?.unref === 'function') timer.unref();
+      return true;
+    }
+    const res = wakeIdleAgents({ agentIds: [preferredAgentId], projectId });
+    return Boolean(res?.scheduled);
+  }
+
+  /**
+   * Determine whether an exhausted subtask still has an eligible alternate
+   * provider or a strictly higher-tier eligible agent on the project roster
+   * that can handle its next complexity tier. Busy agents still count because
+   * they free up; paused, cooling-down, circuit-open, off-roster, and
+   * complexity-gated agents do not.
+   */
+  function findEscalationTargets(projectId, subtask, agentId, agentProvider) {
+    const ESCALATION = ['low', 'medium', 'high'];
+    const priorComplexity = subtask?.complexity || 'medium';
+    const currentIdx = ESCALATION.indexOf(priorComplexity);
+    const nextComplexity = currentIdx < ESCALATION.length - 1 ? ESCALATION[currentIdx + 1] : priorComplexity;
+    const candidateSubtask = nextComplexity !== priorComplexity
+      ? { ...subtask, complexity: nextComplexity }
+      : subtask;
+    const alternateEligible = collectAlternateEligibleProviders({
+      projectId,
+      subtask: candidateSubtask,
+      agentId,
+      agentProvider,
+      includeBusy: false,
+      requireExecutePermission: true,
+    });
+    const policy = escalationPolicyForProject(projectId);
+    const TIER_RANK = { L1: 1, L2: 2, L3: 3 };
+    const currentTier = TIER_RANK[tierForAgent(agents?.[agentId], policy)] || 1;
+    const projRosterSpec = effectiveProjectRoster(stateManager, projectId);
+    const neededRole = subtask?.suggestedRole || null;
+    const rosterRole = neededRole || 'developer';
+    const complexityGate = config.tasks?.complexityGate || null;
+    const COMPLEXITY_ORDER = { low: 1, medium: 2, high: 3 };
+    const higherTierEligible = [];
+    for (const [otherId, otherAgent] of Object.entries(agents || {})) {
+      if (!otherAgent || otherId === agentId) continue;
+      const otherTier = tierForAgent(otherAgent, policy);
+      const otherTierRank = TIER_RANK[otherTier] || 1;
+      if (otherTierRank <= currentTier) continue;
+      const otherProvider = otherAgent.provider || otherId;
+      if (!isAgentEligibleNow(agents, otherId, { isAgentCoolingDown, circuitBreaker, busyAgents: undefined })) continue;
+      if (circuitBreaker && typeof circuitBreaker.canRequestProvider === 'function' && !circuitBreaker.canRequestProvider(otherProvider)) continue;
+      if (typeof hasPermission === 'function' && !hasPermission(otherId, 'task:execute')) continue;
+      if (!rosterAllowsAgent(projRosterSpec, otherId, otherAgent, rosterRole)) continue;
+      if (subtaskRequiresShell(subtask) && isReadOnlyAgent(otherAgent)) continue;
+      if (complexityGate && candidateSubtask?.complexity) {
+        const maxComp = complexityGate[otherProvider] ?? null;
+        if (maxComp && (COMPLEXITY_ORDER[candidateSubtask.complexity] || 2) > (COMPLEXITY_ORDER[maxComp] || 2)) continue;
+      }
+      if (!_canAgentHandleRoleForProject(otherId, neededRole, projectId)) continue;
+      higherTierEligible.push({ agentId: otherId, provider: otherProvider, tier: otherTier });
+    }
+    return {
+      alternateEligible,
+      higherTierEligible,
+      hasTarget: alternateEligible.length > 0 || higherTierEligible.length > 0,
+      nextComplexity,
+      priorComplexity,
+    };
+  }
+
+  /**
+   * A queued subtask is real slot demand only when a local-inference agent on
+   * the project roster can actually claim it right now: role/shell/tier match,
+   * allowed by providerYieldDecision (respecting nextRetryAt and 15s yield to
+   * a strictly better eligible alternate), not cooling down or circuit-open,
+   * and not held by dependencies or intra-task ordering. A wedged peer must
+   * never reserve a phantom local slot and starve active siblings.
+   */
+  function subtaskClaimableByLocalAgent(projectId, task, subtask, rosterSpec) {
+    if (!subtask || subtask.status !== 'queued') return false;
+    if (subtask.meta?.humanHold === true || subtask.meta?.requiredTier === 'human') return false;
+    const nowMs = Date.now();
+    if (subtask.cooldownUntil && new Date(subtask.cooldownUntil).getTime() > nowMs) return false;
+    if (subtask.nextRetryAt && new Date(subtask.nextRetryAt).getTime() > nowMs) return false;
+    if (isSubtaskBlockedByIntraTaskWork(task, subtask)) return false;
+    const neededRole = subtask.suggestedRole || null;
+    const rosterRole = neededRole || 'developer';
+    const requiresShell = subtaskRequiresShell(subtask);
+    const requiredTier = typeof subtask.meta?.requiredTier === 'string' && SUBTASK_TIERS.has(subtask.meta.requiredTier)
+      ? subtask.meta.requiredTier
+      : null;
+    let escalationPolicy = null;
+    for (const [agentId, agent] of Object.entries(agents || {})) {
+      if (!agent || !isLocalInference(agent)) continue;
+      if (!slotDemandAgentEligible(agentId, agent)) continue;
+      if (!rosterAllowsAgentAnyRole(rosterSpec, agentId, agent)) continue;
+      if (!rosterAllowsAgent(rosterSpec, agentId, agent, rosterRole)) continue;
+      if (requiresShell && isReadOnlyAgent(agent)) continue;
+      if (!_canAgentHandleRoleForProject(agentId, neededRole, projectId)) continue;
+      if (requiredTier) {
+        if (!escalationPolicy) escalationPolicy = escalationPolicyForProject(projectId);
+        if (tierForAgent(agent, escalationPolicy) !== requiredTier) continue;
+      }
+      const provider = agent.provider || agentId;
+      const myScore = providerAttemptScore(subtask, provider);
+      const alternateEligible = myScore > 0
+        ? collectAlternateEligibleProviders({
+            projectId,
+            subtask,
+            agentId,
+            agentProvider: provider,
+            rosterSpec,
+            escalationPolicy,
+          })
+        : [];
+      const yieldDecision = providerYieldDecision({
+        subtask,
+        provider,
+        alternateEligible,
+        now: nowMs,
+      });
+      if (yieldDecision.yield) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function projectHasEligibleLocalAgent(projectId, rosterSpec = effectiveProjectRoster(stateManager, projectId)) {
+    for (const [agentId, agent] of Object.entries(agents || {})) {
+      if (!agent || !isLocalInference(agent)) continue;
+      if (!slotDemandAgentEligible(agentId, agent)) continue;
+      if (!rosterAllowsAgentAnyRole(rosterSpec, agentId, agent)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Count currently idle, eligible planners for `projectId`.
+   * Excludes governors and honors roster membership, `task:plan` permission,
+   * active/unpaused/not-cooling/CB-closed/not-busy state, project admission,
+   * provider pace gate, and shared pool slot availability (`poolArbiter.canReserve`).
+   */
+  function countIdleEligiblePlanners(projectId) {
+    if (!projectId || !agents) return 0;
+    const nowMs = Date.now();
+    const rosterSpec = effectiveProjectRoster(stateManager, projectId);
+    let count = 0;
+    for (const [agentId, agent] of Object.entries(agents)) {
+      if (!agent || agent.role === 'governor') continue;
+      if (!rosterAllowsAgentAnyRole(rosterSpec, agentId, agent)) continue;
+      if (typeof hasPermission === 'function' && !hasPermission(agentId, 'task:plan')) continue;
+      if (!isAgentEligibleNow(agents, agentId, { isAgentCoolingDown, circuitBreaker, busyAgents })) continue;
+      if (!agentCircuitAllows(agentId, agent)) continue;
+      if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId, nowMs, quotaKeyForAgent(agent)) === false) continue;
+      const provider = agent.provider || agentId;
+      const model = agent.model || null;
+      let paceAllowed = true;
+      try {
+        paceAllowed = isPaceAllowed(provider, model, {
+          agent,
+          inFlight: plannerProviderInFlight.get(provider) ?? 0,
+          concurrencyCap: plannerProviderConcurrencyCap(provider),
+        }).allowed !== false;
+      } catch {
+        paceAllowed = true;
+      }
+      if (!paceAllowed) continue;
+      if (poolArbiter && typeof poolArbiter.canReserve === 'function') {
+        if (!poolArbiter.canReserve(resolveAgentPoolKey(agent), 1)) continue;
+      }
+      count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * True when a non-local (cloud) planner/executor is eligible on this project
+   * right now. Local-slot fairness only gates local-inference slot consumption:
+   * a cloud-capable project must never be deferred on local-slot share.
+   */
+  function projectHasEligibleNonLocalPlanner(projectId) {
+    if (!projectId || !agents) return false;
+    if (stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) return false;
+    const rosterSpec = effectiveProjectRoster(stateManager, projectId);
+    for (const [agentId, agent] of Object.entries(agents)) {
+      if (!agent || agent.role === 'governor') continue;
+      if (isLocalInference(agent)) continue;
+      if (agent._status && agent._status !== 'active') continue;
+      if (typeof isAgentPaused === 'function' && isAgentPaused(agentId)) continue;
+      if (typeof isAgentCoolingDown === 'function' && isAgentCoolingDown(agentId)) continue;
+      if (!agentCircuitAllows(agentId, agent)) continue;
+      if (busyAgents && typeof busyAgents.has === 'function' && busyAgents.has(agentId)) continue;
+      if (!rosterAllowsAgentAnyRole(rosterSpec, agentId, agent)) continue;
+      if (typeof hasPermission === 'function' && !hasPermission(agentId, 'task:plan')) continue;
+      let paceAllowed = true;
+      try {
+        paceAllowed = isPaceAllowed(agent.provider || agentId, agent.model || null, { agent }).allowed !== false;
+      } catch {
+        paceAllowed = true;
+      }
+      if (!paceAllowed) continue;
+      return true;
+    }
+    return false;
+  }
+
   function projectHasSlotDemand(proj) {
     if (!proj || proj.sealed === true || (proj.allocation ?? 100) <= 0) return false;
-    const tasks = typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : [];
+    const tasks = typeof taskManager?.listTasksReadOnly === 'function'
+      ? taskManager.listTasksReadOnly(proj.id)
+      : (typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : []);
     const cache = new Map();
+    const rosterSpec = effectiveProjectRoster(stateManager, proj.id);
+    const getTask = typeof taskManager?.getTaskReadOnly === 'function'
+      ? (depId) => taskManager.getTaskReadOnly(proj.id, depId)
+      : (typeof taskManager?.getTask === 'function'
+          ? (depId) => taskManager.getTask(proj.id, depId)
+          : null);
     for (const task of tasks) {
       if (!task) continue;
-      if (task.status === 'queued' && !campaignBlocksSlotDemand(proj.id, task, true, cache)) return true;
+      if (task.status === 'queued' && !campaignBlocksSlotDemand(proj.id, task, true, cache)) {
+        if (!taskDependenciesSatisfied(task, getTask)) continue;
+        const subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
+        if (subtasks.length === 0) {
+          // Not planned yet: a local slot is real demand only when an eligible
+          // local agent on the roster can still take the work.
+          if (projectHasEligibleLocalAgent(proj.id, rosterSpec)) return true;
+        } else if (subtasks.some(sub => subtaskClaimableByLocalAgent(proj.id, task, sub, rosterSpec))) {
+          return true;
+        }
+        continue;
+      }
       if (task.status === 'executing'
           && !campaignBlocksSlotDemand(proj.id, task, false, cache)
-          && (task.subtasks || []).some(sub => sub?.status === 'queued')) {
+          && taskDependenciesSatisfied(task, getTask)
+          && (task.subtasks || []).some(sub => subtaskClaimableByLocalAgent(proj.id, task, sub, rosterSpec))) {
         return true;
       }
     }
     return false;
+  }
+
+  // Match seekAndExecute's campaign hold, not the slot-demand helper: a missing
+  // campaign is not runnable, and terminal campaigns block new queued demand
+  // but not already-executing children.
+  function campaignBlocksPickup(projectId, task, terminalBlocks) {
+    if (!task?.campaignId) return false;
+    const camp = typeof campaignManager?.getCampaignReadOnly === 'function'
+      ? campaignManager.getCampaignReadOnly(projectId, task.campaignId)
+      : (typeof campaignManager?.getCampaign === 'function'
+        ? campaignManager.getCampaign(projectId, task.campaignId)
+        : undefined);
+    if (!camp || camp.status === 'paused' || camp.status === 'awaiting_approval') return true;
+    if (terminalBlocks && (camp.status === 'retired' || camp.status === 'failed' || camp.status === 'completed')) return true;
+    if (task.milestoneId) {
+      const ms = camp.milestones?.find(milestone => milestone.id === task.milestoneId);
+      if (ms?.requireApproval === true && ms.status !== 'active') return true;
+    }
+    return false;
+  }
+
+  function noteQueuedWait(record, now, state) {
+    state.hasQueuedWork = true;
+    const parsed = Date.parse(record?.updatedAt || record?.createdAt || '');
+    const at = Number.isFinite(parsed) ? parsed : now;
+    if (at < state.oldestAt) state.oldestAt = at;
+  }
+
+  /**
+   * Open work this pickup could take, plus how long the oldest unassigned
+   * queued item has waited. Assigned subtasks are not pickup demand.
+   * Paused, gate-held, missing, and (for not-yet-started tasks) terminal
+   * campaigns are not demand — a pause is not starvation (D03).
+   */
+  function projectPickupDemand(proj, now = Date.now()) {
+    if (!proj || proj.sealed === true || (proj.allocation ?? 100) <= 0) {
+      return { hasQueuedWork: false, stagnantMs: 0 };
+    }
+    const tasks = typeof taskManager?.listTasksReadOnly === 'function'
+      ? taskManager.listTasksReadOnly(proj.id)
+      : (typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : []);
+    const state = { hasQueuedWork: false, oldestAt: now };
+    for (const task of tasks) {
+      if (!task) continue;
+      const queuedTask = task.status === 'queued' && !campaignBlocksPickup(proj.id, task, true);
+      const openExecution = (task.status === 'executing' || task.status === 'reviewing')
+        && !campaignBlocksPickup(proj.id, task, false);
+      if (!queuedTask && !openExecution) continue;
+      const openSubs = (task.subtasks || []).filter(sub => sub && sub.status === 'queued' && !sub.assignee);
+      if (openSubs.length > 0) {
+        for (const sub of openSubs) noteQueuedWait(sub, now, state);
+      } else if (queuedTask) {
+        noteQueuedWait(task, now, state);
+      }
+    }
+    if (!state.hasQueuedWork) return { hasQueuedWork: false, stagnantMs: 0 };
+    return { hasQueuedWork: true, stagnantMs: Math.max(0, now - state.oldestAt) };
   }
 
   function projectAllowsLocalInference(projectId) {
@@ -3223,6 +6696,15 @@ export function createLifecycleSystem(deps) {
   function projectWithinLocalSlotShare(projectId, demandRoster) {
     const { totalSlots, slotsByProject } = localInferenceSlotAccounting();
     if (totalSlots < 1) return true;
+    // Work-conserving: a cloud planner/executor eligible on this project never
+    // consumes a local slot, so local-slot share must not defer its planning.
+    if (projectHasEligibleNonLocalPlanner(projectId)) return true;
+    // Work-conserving: while any local GPU slot sits idle (busy < pool), do
+    // not leave the pool idle waiting for a peer's floor. Fairness applies
+    // only once every local slot is actually held.
+    let busyLocalSlots = 0;
+    for (const held of slotsByProject.values()) busyLocalSlots += held;
+    if (busyLocalSlots < totalSlots) return true;
     const base = typeof demandRoster === 'function' ? demandRoster() : demandRoster;
     const fairnessProjects = (base || []).map(proj => ({
       ...proj,
@@ -3251,6 +6733,10 @@ export function createLifecycleSystem(deps) {
    * All other providers are uncapped — the agent's own busy state is the throttle.
    */
   const paceWakeAt = new Map();
+  // Last project the allocation draw returned. Shared across agents so a
+  // dominant project cannot be selected on consecutive polls while a peer
+  // with queued work is past the stagnation threshold.
+  let lastProjectPickupId = null;
   async function seekAndExecute(agentId) {
     paceWakeAt.delete(agentId);
     if (isDraining()) {
@@ -3332,6 +6818,16 @@ export function createLifecycleSystem(deps) {
       if (claudeBusy >= claudeCap) return earlyExit();
     }
 
+    // Shared pool capacity/eviction pre-claim gate: exit before scanning projects
+    // or writing to SQLite if this agent's pool has no available slot.
+    const agentPoolKey = resolveAgentPoolKey(agent);
+    if (poolArbiter && typeof poolArbiter.canReserve === 'function' && !poolArbiter.canReserve(agentPoolKey, 1)) {
+      log.debug('seekAndExecute: pool capped or evicted — skipping seek', {
+        agentId, agentProvider, poolKey: agentPoolKey,
+      });
+      return earlyExit();
+    }
+
     // Pace gate: dispatch rate limiter per provider/model (separate from concurrency gate)
     const agentModel = agent.model || null;
     const paceCheck = isPaceAllowed(agentProvider, agentModel, { agent });
@@ -3345,28 +6841,50 @@ export function createLifecycleSystem(deps) {
       return earlyExit();
     }
 
-    // Allocation-weighted project order. Per-project agent rosters
-    // (RosterSpec: explicit ids, model-tier classes, role matrix — see
-    // src/roster.js) gate which projects this agent may work. Any-role
-    // check here: a role entry can widen beyond the top-level spec, and
-    // the per-subtask role check below does the precise gating.
+    // Allocation-weighted project order, then an anti-monopoly cap.
+    // Per-project agent rosters (RosterSpec: explicit ids, model-tier classes,
+    // role matrix — see src/roster.js) gate which projects this agent may
+    // work. Any-role check here: a role entry can widen beyond the top-level
+    // spec, and the per-subtask role check below does the precise gating.
+    // While another admitted project has queued work past the stagnation
+    // threshold, orderProjectsForPickup will not repeat the previous pickup.
+    // When no peer is starved, the weighted draw may still prefer a dominant
+    // allocation (D08).
     const allProjects = stateManager.listProjects()
       .filter(p => (p.allocation ?? 100) > 0)
       .filter(p => stateManager.isProjectAdmittedForAutonomousWork?.(p.id, Date.now(), quotaKeyForAgent(agent)) !== false)
       .filter(p => rosterAllowsAgentAnyRole(effectiveProjectRoster(stateManager, p.id), agentId, agents[agentId]));
     if (allProjects.length === 0) return earlyExit();
-    const totalAlloc = allProjects.reduce((s, p) => s + (p.allocation ?? 100), 0);
-    let draw = Math.random() * totalAlloc;
-    let primaryProj = allProjects[0];
-    for (const p of allProjects) {
-      draw -= (p.allocation ?? 100);
-      if (draw <= 0) { primaryProj = p; break; }
+    const pickupNow = Date.now();
+    const pickupCandidates = allProjects.map(proj => {
+      const demand = projectPickupDemand(proj, pickupNow);
+      return {
+        ...proj,
+        hasQueuedWork: demand.hasQueuedWork,
+        stagnantMs: demand.stagnantMs,
+        // Only a project actually claimed this process reports a recent
+        // pickup; a skipped ordered primary must not look recently picked.
+        newPickups: lastProjectPickupId != null && proj.id === lastProjectPickupId ? 1 : 0,
+      };
+    });
+    const orderedPickup = orderProjectsForPickup({
+      projects: pickupCandidates,
+      previousPickupId: lastProjectPickupId,
+      random: Math.random,
+    });
+    if (!orderedPickup.primary) return earlyExit();
+    if (orderedPickup.monopolyBlocked) {
+      log.debug('seekAndExecute: anti-monopoly redirected project pickup', {
+        agentId,
+        previousPickupId: lastProjectPickupId,
+        primaryProjectId: orderedPickup.primary.id,
+      });
     }
-    const projects = [primaryProj, ...allProjects.filter(p => p.id !== primaryProj.id)];
+    const projects = orderedPickup.projects;
 
     // Skip an over-cap project after the allocation/roster filters so this
-    // pickup is used on an under-share project with queued work. The draw
-    // above is unchanged for projects that remain under the cap.
+    // pickup is used on an under-share project with queued work. Slot share
+    // still applies to the anti-monopoly order above.
     const slotAccounting = isLocalInference(agent) ? localInferenceSlotAccounting() : null;
     const slotFairnessProjects = slotAccounting && slotAccounting.totalSlots > 0
       ? buildSlotDemandRoster().map(proj => ({
@@ -3391,16 +6909,23 @@ export function createLifecycleSystem(deps) {
         continue;
       }
       const escalationPolicy = loadEscalationPolicy(stateManager, proj.id);
-      const allTasks = taskManager.listTasks(proj.id);
+      const allTasks = typeof taskManager?.listTasksReadOnly === 'function'
+        ? taskManager.listTasksReadOnly(proj.id)
+        : (typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : []);
       // Paused campaigns must actually PAUSE: agents kept claiming subtasks
       // of paused campaigns (pause only stopped milestone promotion), which
       // made the operator's pause lever a no-op for in-flight work — and
       // starved every other project of agents.
+      const readCampaign = (campaignId) => (
+        typeof campaignManager?.getCampaignReadOnly === 'function'
+          ? campaignManager.getCampaignReadOnly(proj.id, campaignId)
+          : (typeof campaignManager?.getCampaign === 'function' ? campaignManager.getCampaign(proj.id, campaignId) : undefined)
+      );
       const _pausedCache = new Map();
       const _taskCampaignPaused = (t) => {
         if (!t.campaignId) return false;
         if (!_pausedCache.has(t.campaignId)) {
-          const c = campaignManager?.getCampaign(proj.id, t.campaignId);
+          const c = readCampaign(t.campaignId);
           // Paused blocks — and so does `awaiting_approval`, the status the approval
           // auto-pause sets to halt further task processing (campaigns.js); it was never
           // enforced here. So does a MISSING campaign — deleting a campaign
@@ -3424,7 +6949,7 @@ export function createLifecycleSystem(deps) {
       const _taskCampaignTerminal = (t) => {
         if (!t.campaignId) return false;
         if (!_terminalCache.has(t.campaignId)) {
-          const c = campaignManager?.getCampaign(proj.id, t.campaignId);
+          const c = readCampaign(t.campaignId);
           const isTerminal = c != null
             && (c.status === 'retired' || c.status === 'failed' || c.status === 'completed');
           _terminalCache.set(t.campaignId, isTerminal);
@@ -3439,7 +6964,7 @@ export function createLifecycleSystem(deps) {
         if (!t.campaignId || !t.milestoneId) return false;
         const key = `${t.campaignId}\u0000${t.milestoneId}`;
         if (!_gateHeldCache.has(key)) {
-          const ms = campaignManager?.getCampaign(proj.id, t.campaignId)?.milestones?.find(m => m.id === t.milestoneId);
+          const ms = readCampaign(t.campaignId)?.milestones?.find(m => m.id === t.milestoneId);
           _gateHeldCache.set(key, ms?.requireApproval === true && ms.status !== 'active');
         }
         return _gateHeldCache.get(key);
@@ -3456,7 +6981,7 @@ export function createLifecycleSystem(deps) {
       const getCampaignAge = (task) => {
         if (!task.campaignId) return Infinity;
         if (!campaignAgeCache.has(task.campaignId)) {
-          const c = campaignManager?.getCampaign(proj.id, task.campaignId);
+          const c = readCampaign(task.campaignId);
           const ageTs = (c?.type === 'evergreen') && c?.cycleHistory?.length > 0
             ? new Date(c.cycleHistory.at(-1).completedAt).getTime()
             : c?.createdAt ? new Date(c.createdAt).getTime() : Infinity;
@@ -3467,19 +6992,19 @@ export function createLifecycleSystem(deps) {
       const getCampaignPriority = (task) => {
         if (!task.campaignId) return 3;
         if (!campaignPriorityCache.has(task.campaignId)) {
-          const c = campaignManager?.getCampaign(proj.id, task.campaignId);
+          const c = readCampaign(task.campaignId);
           campaignPriorityCache.set(task.campaignId, PRIORITY_ORDER[c?.priority] ?? 3);
         }
         return campaignPriorityCache.get(task.campaignId);
       };
       const getMilestonePriority = (task) => {
         if (!task.campaignId || !task.milestoneId) return 3;
-        const c = campaignManager?.getCampaign(proj.id, task.campaignId);
+        const c = readCampaign(task.campaignId);
         const ms = c?.milestones?.find(m => m.id === task.milestoneId);
         return (ms?.priority && PRIORITY_ORDER[ms.priority] !== undefined) ? PRIORITY_ORDER[ms.priority] : 3;
       };
 
-      const tasks = executingTasks.sort((a, b) => {
+      const tasks = [...executingTasks].sort((a, b) => {
         const mpA = Math.min(getCampaignPriority(a), getMilestonePriority(a));
         const mpB = Math.min(getCampaignPriority(b), getMilestonePriority(b));
         if (mpA !== mpB) return mpA - mpB;
@@ -3494,9 +7019,11 @@ export function createLifecycleSystem(deps) {
         return ta - tb;
       });
 
-      // Sequential working-tree lane per project when shared checkout is used;
-      // when isolated per-subtask git worktrees are active, distinct tasks in
-      // the same campaign may run concurrently in their own .synapse-worktrees.
+      // Sequential working-tree lane per project when shared checkout is used.
+      // When isolated per-subtask git worktrees are active, distinct tasks in
+      // the same campaign may run concurrently in their own .synapse-worktrees,
+      // and same-task non-reviewer siblings may run concurrently only when
+      // dependsOn is done and file scopes are identifiable and disjoint.
       const projWorkingDir = stateManager.getProject(proj.id)?.projectDir || PROJECT_DIR;
       const projRepoCfg = stateManager?.getProjectRepoConfig?.(proj.id);
       const worktreeIsolationActive = isWorktreeIsolationActiveForProject({
@@ -3507,6 +7034,10 @@ export function createLifecycleSystem(deps) {
 
       for (const task of tasks) {
         const { project: projectId, channel: channelId, id: taskId } = task;
+        // Bug #23: a queued shell-requiring reviewer subtask nobody shell-capable may claim is
+        // never pulled. Park it here rather than inside the predicate — getNextSubtask
+        // swallows predicate errors, and a park that failed to write must not be silent.
+        if (hardStopIfShellReviewersExhausted(projectId, task, channelId, escalationPolicy)) continue;
         const canDispatchImpl = canDispatchSubtaskInProject({ task, allTasks, worktreeIsolationActive });
         if (!canDispatchImpl && !(task.subtasks || []).some(s => s.status === 'queued' && s.meta?.auditTask)) {
           log.debug('seekAndExecute: project working tree already has an active implementation subtask', { taskId, projectId, worktreeIsolationActive });
@@ -3517,31 +7048,56 @@ export function createLifecycleSystem(deps) {
         // preventing head-of-line blocking when queued[0] is architect-only and a local dev polls.
         const nowMsForEligible = Date.now();
         const projRosterSpec = effectiveProjectRoster(stateManager, projectId);
+        // Bug #23 scans for this poll, by subtask id: the predicate re-asks for every poller
+        // outside roles.reviewer (see scanShellReviewerCandidates).
+        let shellReviewerScans = null;
+        const claimsAsShellReviewerFallback = (st) => {
+          if (!isShellReviewerSubtask(st)) return false;
+          if (!shellReviewerScans) shellReviewerScans = new Map();
+          if (!shellReviewerScans.has(st.id)) {
+            shellReviewerScans.set(st.id, scanShellReviewerCandidates({
+              projectId, task, subtask: st, agents, stateManager, isAgentCoolingDown, circuitBreaker, escalationPolicy,
+            }));
+          }
+          return shellReviewerScans.get(st.id).fallback.includes(agentId);
+        };
         const subtaskPredicate = (st) => {
-          if (!canDispatchImpl && !st.meta?.auditTask) return false;
+          // Task-level canDispatchImpl is true when ANY queued sibling is
+          // disjoint-eligible, so re-check this candidate. Audit subtasks keep
+          // the existing project-lane bypass; isSubtaskBlockedByIntraTaskWork
+          // still holds reviewers until sibling implementers finish.
+          if (!st.meta?.auditTask && !canDispatchSubtaskInProject({
+            task,
+            subtask: st,
+            allTasks,
+            worktreeIsolationActive,
+          })) return false;
           if (isSubtaskBlockedByIntraTaskWork(task, st)) return false;
           if (st.cooldownUntil && new Date(st.cooldownUntil).getTime() > nowMsForEligible) return false;
           if (st.meta?.humanHold === true || st.meta?.requiredTier === 'human') return false;
           const neededRole = st.suggestedRole || null;
           const rosterRole = neededRole || 'developer';
-          if (!rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], rosterRole)) return false;
+          const onRoleRoster = rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], rosterRole);
+          // Bug #23: roles.reviewer has no eligible shell-capable member, so a project
+          // architect (or an opted-in developer) on the roster may claim this one.
+          const reviewerFallback = !onRoleRoster && claimsAsShellReviewerFallback(st);
+          if (!onRoleRoster && !reviewerFallback) return false;
+          if (isAgentExcludedAsContributor(agentId, {
+            projectId,
+            task,
+            subtask: st,
+            agents,
+            stateManager,
+            rosterSpec: projRosterSpec,
+            escalationPolicy,
+            hasPermission,
+            complexityGate: config.tasks?.complexityGate || null,
+            includeShellReviewerFallback: isShellReviewerSubtask(st),
+            isAgentCoolingDown,
+            circuitBreaker,
+          })) return false;
           if (subtaskRequiresShell(st) && isReadOnlyAgent(agents[agentId])) {
-            const hasShellCapablePeer = Object.entries(agents || {}).some(([id, peer]) =>
-              peer && !isReadOnlyAgent(peer)
-              && isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents: new Set() })
-              && rosterAllowsAgent(projRosterSpec, id, peer, rosterRole)
-              && _canAgentHandleRoleForProject(id, neededRole, projectId)
-            );
-            const diagKey = `${taskId}:${st.id}:${agentId}`;
-            if (!hasShellCapablePeer && !readOnlyShellSkippedNotified.has(diagKey)) {
-              readOnlyShellSkippedNotified.add(diagKey);
-              log.warn('seekAndExecute: shell-requiring subtask cannot run on read-only agent and no shell-capable role match is eligible', {
-                agentId, projectId, taskId, subtaskId: st.id, role: neededRole,
-              });
-              addMessage(projectId, channelId, 'System',
-                `Subtask "${st.id}" requires shell execution and cannot run on read-only agent @${agentId} (no eligible shell-capable ${neededRole || 'agent'}).`,
-                'system');
-            }
+            if (!isShellReviewerSubtask(st)) noteUnclaimableShellSubtask(task, st, agentId, neededRole, projRosterSpec, channelId);
             return false;
           }
           if (typeof st.meta?.requiredTier === 'string' && ['L1', 'L2', 'L3'].includes(st.meta.requiredTier)) {
@@ -3553,23 +7109,13 @@ export function createLifecycleSystem(deps) {
             }
             return true;
           }
-          if (_canAgentHandleRoleForProject(agentId, neededRole, projectId)
-              && rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], rosterRole)) {
+          if (reviewerFallback) return true;
+          if (_canAgentHandleRoleForProject(agentId, neededRole, projectId) && onRoleRoster) {
             return true;
           }
           return Boolean(resolveFallbackExecution(agentId, st, projectId));
         };
         let subtask = taskManager.getNextSubtask(projectId, taskId, agentProvider, subtaskPredicate);
-        if (!subtask) {
-          subtask = taskManager.getNextSubtask(
-            projectId,
-            taskId,
-            null,
-            (st) => subtaskPredicate(st)
-              && (st.failedProviders || []).includes(agentProvider)
-              && shouldClearFailedProvidersExclusion(st, projectId),
-          );
-        }
         if (!subtask) {
           log.debug('seekAndExecute: no queued subtasks', { taskId, projectId });
           continue;
@@ -3582,6 +7128,11 @@ export function createLifecycleSystem(deps) {
           suggestedRole: subtask.suggestedRole,
           assignee: subtask.assignee,
         });
+
+        // Bug #23: this poller is outside roles.reviewer and the predicate admitted it as the
+        // architect fallback for a shell-requiring reviewer subtask.
+        const reviewerFallbackClaim = !rosterAllowsAgent(projRosterSpec, agentId, agents[agentId], subtask.suggestedRole || 'developer')
+          && claimsAsShellReviewerFallback(subtask);
 
         // Role eligibility: can this agent handle this subtask's required role (and shell needs)?
         const shellBlocked = subtaskRequiresShell(subtask) && isReadOnlyAgent(agents[agentId]);
@@ -3611,34 +7162,78 @@ export function createLifecycleSystem(deps) {
           continue;
         }
 
-        // Provider exclusion: skip if this agent's provider already failed on this subtask.
-        // If all eligible providers are excluded, auto-clear stale exclusions and retry routing.
-        if ((subtask.failedProviders || []).includes(agentProvider)) {
-          if (!shouldClearFailedProvidersExclusion(subtask, projectId)) continue;
-          const clearedAt = new Date().toISOString();
-          try {
-            taskManager.updateSubtask(projectId, taskId, subtask.id, {
-              failedProviders: [],
-              updatedAt: clearedAt,
-            }, 'system');
-            subtask.failedProviders = [];
-            subtask.updatedAt = clearedAt;
-            log.info('Cleared stale failedProviders exclusion set during pickup', {
+        // Soft provider-attempt yield (Bug #24 / v0.2.1-A): replace binary
+        // failedProviders hard-exclusion with a brief 15s yield window so any
+        // other eligible roster provider with fewer capability failures claims
+        // first. Once nextRetryAt has passed, never permanently lock out the
+        // sole eligible provider on a single-provider project.
+        const myProviderScore = providerAttemptScore(subtask, agentProvider);
+        const nowForYield = Date.now();
+        const alternateEligible = myProviderScore > 0
+          ? collectAlternateEligibleProviders({
               projectId,
-              taskId,
-              subtaskId: subtask.id,
-              role: subtask.suggestedRole || null,
-              provider: agentProvider,
-            });
-          } catch (err) {
-            log.warn('Failed to clear stale failedProviders exclusion set', {
-              projectId,
-              taskId,
-              subtaskId: subtask.id,
-              error: err.message,
-            });
-            continue;
-          }
+              subtask,
+              agentId,
+              agentProvider,
+              rosterSpec: projRosterSpec,
+              escalationPolicy,
+              shellReviewerScans,
+            })
+          : [];
+        const yieldDecision = providerYieldDecision({
+          subtask,
+          provider: agentProvider,
+          alternateEligible,
+          now: nowForYield,
+        });
+        if (yieldDecision.yield) {
+          log.debug('seekAndExecute: yielding subtask under soft provider-attempt window', {
+            projectId,
+            taskId,
+            subtaskId: subtask.id,
+            agentId,
+            provider: agentProvider,
+            reason: yieldDecision.reason,
+            alternateProvider: yieldDecision.alternateProvider,
+            providerScore: yieldDecision.providerScore,
+            alternateScore: yieldDecision.alternateScore,
+          });
+          continue;
+        }
+
+        // Same-provider peer rotation (v0.2.1-OPT3C st_3): after a transient
+        // failure and elapsed nextRetryAt, briefly yield to another idle,
+        // eligible peer on the same provider so a single flapping agent does
+        // not monopolize retries. Bounded yield window prevents deadlock if
+        // the woken peer stalls; sole eligible agent claims immediately.
+        const peerRotation = findSameProviderPeerRotationTarget({
+          projectId,
+          task,
+          subtask,
+          agentId,
+          agentProvider,
+          rosterSpec: projRosterSpec,
+          escalationPolicy,
+          shellReviewerScans,
+          nowMs: nowForYield,
+        });
+        if (peerRotation) {
+          log.debug('seekAndExecute: yielding subtask to alternate same-provider peer', {
+            projectId,
+            taskId,
+            subtaskId: subtask.id,
+            agentId,
+            provider: agentProvider,
+            preferredPeer: peerRotation.peerId,
+            reason: 'same_provider_peer_rotation',
+          });
+          notifyPreferredAgentWake(peerRotation.peerId, {
+            projectId,
+            taskId,
+            subtaskId: subtask.id,
+            reason: 'same_provider_peer_rotation',
+          });
+          continue;
         }
 
         // GRANDMA PICKS THE ORDER, NOT THE KIDS (operator ruling 2026-08-20).
@@ -3669,17 +7264,41 @@ export function createLifecycleSystem(deps) {
           // before this shipped (2026-08-20).
           const queuedSinceRaw = subtask.lastRetryAt || subtask.createdAt || null;
           const queuedSince = queuedSinceRaw ? new Date(queuedSinceRaw).getTime() : NaN;
+          const nowForRank = Date.now();
           const rosterSpecForRank = effectiveProjectRoster(stateManager, projectId);
           const contenders = Object.keys(agents || {}).filter(id =>
-            isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents })
-            && (!subtaskRequiresShell(subtask) || !isReadOnlyAgent(agents[id]))
-            && _canAgentHandleRoleForProject(id, subtask.suggestedRole || null, projectId)
-            && rosterAllowsAgent(rosterSpecForRank, id, agents[id], subtask.suggestedRole || 'developer'));
+            canAgentClaimSubtaskNow(id, {
+              projectId,
+              task,
+              subtask,
+              rosterSpec: rosterSpecForRank,
+              escalationPolicy,
+              shellReviewerScans,
+              nowMs: nowForRank,
+            }));
+          // Bug #23: every agent the architect fallback admits is a claimant too, or the rank
+          // gate would make an unranked fallback yield to nobody (forever, once grace is off).
+          if (reviewerFallbackClaim) {
+            for (const id of shellReviewerScans.get(subtask.id).fallback) {
+              if (!contenders.includes(id) && canAgentClaimSubtaskNow(id, {
+                projectId,
+                task,
+                subtask,
+                rosterSpec: rosterSpecForRank,
+                escalationPolicy,
+                shellReviewerScans,
+                nowMs: nowForRank,
+              })) {
+                contenders.push(id);
+              }
+            }
+          }
           const decision = rankPickupDecision({
             agentId,
             contenders,
             priority: rankPriority,
             queuedSinceMs: Number.isFinite(queuedSince) ? queuedSince : null,
+            nowMs: nowForRank,
             graceMs: config.tasks.rankGraceMs,
             fallbackActive: Boolean(fallbackExecution),
           });
@@ -3698,6 +7317,14 @@ export function createLifecycleSystem(deps) {
                 agentId, subtaskId: subtask.id, projectId,
                 reason: decision.reason, preferred: decision.preferred || null,
               });
+              if (decision.preferred) {
+                notifyPreferredAgentWake(decision.preferred, {
+                  projectId,
+                  taskId,
+                  subtaskId: subtask.id,
+                  reason: decision.reason,
+                });
+              }
             }
             continue;
           }
@@ -3732,8 +7359,10 @@ export function createLifecycleSystem(deps) {
 
         // Role-scoped roster gating: the project-level filter is any-role;
         // THIS subtask's role decides precise membership ("opus only
-        // reviews" must not let opus claim developer subtasks).
-        if (!rosterAllowsAgent(effectiveProjectRoster(stateManager, projectId), agentId, agent, subtask.suggestedRole || 'developer')) {
+        // reviews" must not let opus claim developer subtasks). The Bug #23
+        // architect fallback is the one off-roster claim the predicate admits.
+        if (!rosterAllowsAgent(effectiveProjectRoster(stateManager, projectId), agentId, agent, subtask.suggestedRole || 'developer')
+            && !reviewerFallbackClaim) {
           continue;
         }
 
@@ -3752,12 +7381,19 @@ export function createLifecycleSystem(deps) {
         const baseExecTimeout = config.tasks.executionTimeouts?.[agentProvider]
           ?? config.tasks.globalExecutionTimeoutMs
           ?? 600000;
-        const timeout = isVerbatim
-          ? config.tasks.oneshotTimeoutMs
-          : (agentConfiguredTimeout ?? Math.round(baseExecTimeout * complexityScale));
         const configuredHardCeiling = (Number.isFinite(Number(config.tasks?.hardCeilingMs)) && Number(config.tasks.hardCeilingMs) > 0)
           ? Number(config.tasks.hardCeilingMs)
           : null;
+        const isLocal = isLocalInference(agent);
+        const scaledTimeout = Math.round(baseExecTimeout * complexityScale);
+        // Cap complexity-scaled local execution timeouts so ollama/llama 40m * high (2x) = 80m
+        // cannot blow past the default 60m hardCeilingMs (while preserving an explicit base > ceiling).
+        const localCapMs = (isLocal && configuredHardCeiling)
+          ? Math.max(configuredHardCeiling, baseExecTimeout)
+          : null;
+        const timeout = isVerbatim
+          ? config.tasks.oneshotTimeoutMs
+          : (agentConfiguredTimeout ?? (localCapMs ? Math.min(scaledTimeout, localCapMs) : scaledTimeout));
         const hardCeilingExplicit = config.tasks?.hardCeilingConfigured === true;
         const providerTimeoutExplicit = Boolean(agentConfiguredTimeout != null || config.tasks?.explicitExecutionTimeouts?.[agentProvider]);
         const hardCeilingMs = isVerbatim
@@ -3777,9 +7413,36 @@ export function createLifecycleSystem(deps) {
           ? timeout
           : Math.max(config.sandbox?.maxProcessLifetimeMs || 0, hardCeilingMs + 300_000, timeout + 60_000);
         const leaseTimeoutMs = Math.max(timeout, hardCeilingMs) + 120_000;
+        const poolKey = resolveAgentPoolKey(agent);
+        let activeClaimToken = null;
         try {
           if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agent)) === false ||
               !isPaceAllowed(agentProvider, agentModel, { agent }).allowed) return earlyExit();
+          if (poolArbiter && typeof poolArbiter.canReserve === 'function' && !poolArbiter.canReserve(poolKey, 1)) {
+            log.debug('seekAndExecute: pool capped or evicted pre-claim — exiting without SQLite write', {
+              agentId, projectId, taskId, subtaskId: subtask.id, poolKey,
+            });
+            return earlyExit();
+          }
+          if (isAgentExcludedAsContributor(agentId, {
+            projectId,
+            task,
+            subtask,
+            agents,
+            stateManager,
+            rosterSpec: effectiveProjectRoster(stateManager, projectId),
+            escalationPolicy,
+            hasPermission,
+            complexityGate: config.tasks?.complexityGate || null,
+            includeShellReviewerFallback: isShellReviewerSubtask(subtask),
+            isAgentCoolingDown,
+            circuitBreaker,
+          })) {
+            log.debug('seekAndExecute: blocking contributor claim — structurally eligible non-contributor exists', {
+              agentId, projectId, taskId, subtaskId: subtask.id,
+            });
+            continue;
+          }
           if (task.campaignId && campaignManager?.getCampaign) {
             const freshCampaign = campaignManager.getCampaign(projectId, task.campaignId);
             if (freshCampaign && (
@@ -3790,7 +7453,12 @@ export function createLifecycleSystem(deps) {
               if (freshMs?.requireApproval === true && freshMs.status !== 'active') continue;
             }
           }
-          taskManager.claimSubtask(projectId, taskId, subtask.id, agentId, leaseTimeoutMs);
+          const claimedTask = taskManager.claimSubtask(projectId, taskId, subtask.id, agentId, leaseTimeoutMs);
+          activeClaimToken = claimedTask?.subtasks?.find(s => s.id === subtask.id)?.claimToken ?? null;
+          // Record the pickup only once a subtask is actually claimed. A roster
+          // or slot skip of the ordered primary must not clear it from the
+          // next starved-peer filter while new_pickups stays 0.
+          lastProjectPickupId = projectId;
         } catch {
           continue; // race lost — try next task
         }
@@ -3808,6 +7476,8 @@ export function createLifecycleSystem(deps) {
           const reason = fallback
             ? `Circuit breaker open for ${agentProvider}; requeued to try @${fallback.agentId} on ${fallback.provider}`
             : `Circuit breaker open for ${agentProvider}; waiting for provider recovery (no roster fallback)`;
+          const retryBackoffMs = 2000 + Math.floor(Math.random() * 3001); // 2-5s backoff
+          const nextRetryAt = new Date(Date.now() + retryBackoffMs).toISOString();
 
           taskManager.updateSubtask(projectId, taskId, subtask.id,
             {
@@ -3815,6 +7485,7 @@ export function createLifecycleSystem(deps) {
               failedProviders,
               assignee: fallback?.agentId ?? null,
               error: reason,
+              nextRetryAt,
               meta: {
                 circuitBreakerFallback: {
                   blockedProvider: agentProvider,
@@ -3830,7 +7501,6 @@ export function createLifecycleSystem(deps) {
         }
 
         // Phase 1A: Reserve shared-pool slot and mint authoritative attemptId + fenceToken
-        const poolKey = resolveAgentPoolKey(agent);
         const attempt = executionContract.createAttempt({
           projectId,
           taskId,
@@ -3841,12 +7511,15 @@ export function createLifecycleSystem(deps) {
           reservePool: true,
         });
         if (!attempt.ok) {
+          const retryBackoffMs = 2000 + Math.floor(Math.random() * 3001); // 2-5s backoff
+          const nextRetryAt = new Date(Date.now() + retryBackoffMs).toISOString();
           log.info('Shared pool capacity/eviction blocked dispatch — requeuing subtask', {
-            agentId, taskId, subtaskId: subtask.id, poolKey, reason: attempt.reason,
+            agentId, taskId, subtaskId: subtask.id, poolKey, reason: attempt.reason, retryBackoffMs,
           });
           taskManager.updateSubtask(projectId, taskId, subtask.id, {
             status: 'queued',
             error: `Deferred: ${attempt.reason} (${poolKey})`,
+            nextRetryAt,
           }, 'system');
           return true;
         }
@@ -3876,7 +7549,71 @@ export function createLifecycleSystem(deps) {
         if (agentCookies.hasPickupSlot(agentId)) {
           agentCookies.releasePickupSlot(agentId);
         }
-        agentCookies.checkout(agentId, { type: 'executing', projectId, taskId, subtaskId: subtask.id });
+        const cookieToken = agentCookies.checkout(agentId, { type: 'executing', projectId, taskId, subtaskId: subtask.id });
+        // Neon P1-1: Hoist all cleanup state above try/finally and open the try block
+        // immediately after createAttempt + cookie checkout so every early exit
+        // (!guardResult.ok, campaign branch checkout throw, worktree failure,
+        // executeNativeDelegation return/throw, pre-send throws) releases the cookie
+        // once, finishes the attempt with a terminal status, and cleans up any created
+        // non-retained worktree without swallowing original errors.
+        let workingDir = PROJECT_DIR;
+        let worktreeInfo = {
+          enabled: false,
+          workdir: workingDir,
+          worktreePath: null,
+          subtaskBranch: null,
+          baseBranch: null,
+          dirName: config.worktrees?.dirName || '.synapse-worktrees',
+        };
+        let reusedSteeringWorktree = false;
+        let reusedSelfHealWorktree = false;
+        let govLocked = [];
+        let govHashes = null;
+        let activeRawSendPromise = null;
+        let retainWorktreeOnExit = false;
+        let retainSubtaskBranchOnExit = false;
+        let seekFlight = null;
+        const handoverKey = {
+          attemptId: attempt.attemptId, projectId, taskId, subtaskId: subtask.id,
+        };
+        const armSteeringHandover = () => {
+          retainWorktreeOnExit = true;
+          retainSubtaskBranchOnExit = true;
+        };
+        let attemptFinished = false;
+        let cookieCheckedIn = false;
+        let enteredExecutionLoop = false;
+        const finishAttemptOnce = (outcome) => {
+          if (attemptFinished) return false;
+          attemptFinished = true;
+          return outcome !== undefined
+            ? executionContract.finishAttempt(attempt.attemptId, outcome)
+            : executionContract.finishAttempt(attempt.attemptId);
+        };
+        const checkinCookieOnce = () => {
+          if (cookieCheckedIn) return false;
+          cookieCheckedIn = true;
+          return agentCookies.checkin(agentId, cookieToken);
+        };
+        try {
+        let lastLeaseRenewAt = Date.now();
+        const LEASE_RENEW_THROTTLE_MS = 60_000;
+        const renewActiveLease = ({ force = false, extendMs = leaseTimeoutMs } = {}) => {
+          if (typeof taskManager?.renewSubtaskLease !== 'function') return false;
+          const now = Date.now();
+          if (!force && (now - lastLeaseRenewAt) < LEASE_RENEW_THROTTLE_MS) return false;
+          try {
+            const renewed = taskManager.renewSubtaskLease(projectId, taskId, subtask.id, {
+              agentId,
+              claimToken: activeClaimToken,
+              extendMs,
+            });
+            if (renewed) lastLeaseRenewAt = now;
+            return renewed;
+          } catch {
+            return false;
+          }
+        };
         lastNoAgentReport.delete(taskId);
 
         addMessage(projectId, channelId, 'System',
@@ -3891,22 +7628,27 @@ export function createLifecycleSystem(deps) {
         const taskContext = isVerbatim
           ? subtask.text
           : taskManager.formatForAgentContext(projectId, taskId, subtask.id, campaignManager, learningsManager, vaultQuery, agentRole, agentProvider, agentId, agentMemoryStore, taskContextMeta);
-        const workingDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
+        workingDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
 
-        // Checkout campaign branch if one exists (Phase 1: project lifecycle)
+        // Checkout campaign branch if one exists (Phase 1: project lifecycle).
+        // When isolated per-subtask worktrees are active and the campaign branch
+        // already exists, skip locking/switching the shared checkout because
+        // createSubtaskWorktree branches directly from campaign.branch.
         if (task.campaignId && campaignManager) {
           try {
             const campaign = campaignManager.getCampaign(projectId, task.campaignId);
             if (campaign?.branch) {
-              const doCheckout = async () => {
-                if (getCurrentBranch(workingDir) === campaign.branch) return true;
-                return checkoutBranch(workingDir, campaign.branch);
-              };
-              const checkedOut = isGitRepo(workingDir)
-                ? await withRepoIntegrationLock(workingDir, doCheckout)
-                : await doCheckout();
-              if (!checkedOut) {
-                throw new Error(`Campaign branch checkout failed: ${campaign.branch}`);
+              if (!worktreeIsolationActive) {
+                const doCheckout = async () => {
+                  if (getCurrentBranch(workingDir) === campaign.branch) return true;
+                  return checkoutBranch(workingDir, campaign.branch);
+                };
+                const checkedOut = isGitRepo(workingDir)
+                  ? await withRepoIntegrationLock(workingDir, doCheckout)
+                  : await doCheckout();
+                if (!checkedOut) {
+                  throw new Error(`Campaign branch checkout failed: ${campaign.branch}`);
+                }
               }
               agentCookies.touchPreparing?.(agentId);
             } else if (campaign) {
@@ -4028,10 +7770,19 @@ export function createLifecycleSystem(deps) {
         // because the operator has explicitly opted out of git ops.
         try {
           const guardRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
+          const guardCampaignBranch = (task.campaignId && campaignManager)
+            ? campaignManager.getCampaign(projectId, task.campaignId)?.branch || null
+            : null;
+          const skipSharedCheckoutBranchGuard = Boolean(
+            worktreeIsolationActive
+            && guardCampaignBranch
+            && guardCampaignBranch !== 'main'
+            && guardCampaignBranch !== 'master'
+          );
           const guardResult = runRuntimeGuardrails({
             projectDir: workingDir,
             options: {
-              requireNonProtectedBranch: true,
+              requireNonProtectedBranch: !skipSharedCheckoutBranchGuard,
               repoMode: guardRepoCfg?.mode || 'local',
             },
           });
@@ -4040,7 +7791,7 @@ export function createLifecycleSystem(deps) {
               agentId, taskId, subtaskId: subtask.id,
               errors: guardResult.errors, branch: guardResult.state?.branch,
             });
-            executionContract.finishAttempt(attempt.attemptId, 'guardrail_blocked');
+            finishAttemptOnce('guardrail_blocked');
             taskManager.updateSubtask(projectId, taskId, subtask.id, {
               status: 'queued',
               error: `Guardrail: ${guardResult.errors.join('; ')}`,
@@ -4061,10 +7812,69 @@ export function createLifecycleSystem(deps) {
         // Phase 1A: Optional per-subtask isolated git worktree.
         // An interrupt redispatch reuses the salvaged worktree and branch
         // instead of minting a new attempt directory.
-        let worktreeInfo = { enabled: false, workdir: workingDir, worktreePath: null, subtaskBranch: null, baseBranch: null };
+        // Restart salvage pickup ALWAYS creates the worktree from current
+        // campaignBranch B_now (never passing resumeHeadSha/resumeBranch as
+        // baseBranch/campaignBranch), then applies the salvaged commit via
+        // applySalvagedResume() (Case A hard reset / Case B 3-way merge).
+        worktreeInfo = {
+          enabled: false,
+          workdir: workingDir,
+          worktreePath: null,
+          subtaskBranch: null,
+          baseBranch: null,
+          dirName: config.worktrees?.dirName || '.synapse-worktrees',
+        };
+        let resumeResult = null;
+        reusedSteeringWorktree = false;
+        reusedSelfHealWorktree = false;
+        const origBaseSha = subtask.meta?.resumeOrigBaseSha || subtask.meta?.baseSha || null;
+        const hasRestartResumeMarker = Boolean(subtask.meta?.resumeBranch || subtask.meta?.resumeHeadSha);
         try {
           const redisp = subtask.meta?.steeringRedispatch;
+          const selfHealFindingIdForWt = !isReviewerSubtask(subtask)
+            ? extractSelfHealFindingId(task, subtask)
+            : null;
+          const healWtCandidate = typeof subtask.meta?.worktreePath === 'string'
+            ? subtask.meta.worktreePath.trim()
+            : '';
+          const healBranchCandidate = typeof subtask.meta?.subtaskBranch === 'string'
+            ? subtask.meta.subtaskBranch.trim()
+            : '';
+          const taskHealBranch = typeof task.metadata?.subtaskBranch === 'string'
+            ? task.metadata.subtaskBranch.trim()
+            : '';
+          let validSelfHealWt = null;
+          if (
+            !redisp?.worktreePath
+            && selfHealFindingIdForWt
+            && healWtCandidate
+            && existsSync(healWtCandidate)
+            && healBranchCandidate
+            && isSafeBranchRef(healBranchCandidate)
+            && (!taskHealBranch || taskHealBranch === healBranchCandidate)
+          ) {
+            const healDirName = subtask.meta?.worktreeDirName
+              || config.worktrees?.dirName
+              || '.synapse-worktrees';
+            try {
+              const confined = assertConfinedWorktreePath(workingDir, healWtCandidate, healDirName);
+              if (getCurrentBranch(confined) === healBranchCandidate) {
+                validSelfHealWt = { worktreePath: confined, subtaskBranch: healBranchCandidate, dirName: healDirName };
+              }
+            } catch (confineErr) {
+              log.warn('Refusing to reuse unconfined self-heal repair worktree (A11)', {
+                projectId, taskId, subtaskId: subtask.id, findingId: selfHealFindingIdForWt,
+                error: confineErr.message,
+              });
+            }
+          }
           if (redisp?.worktreePath && existsSync(redisp.worktreePath)) {
+            reusedSteeringWorktree = true;
+            const steeringDirName = redisp.worktreeDirName
+              || redisp.dirName
+              || subtask.meta?.worktreeDirName
+              || config.worktrees?.dirName
+              || '.synapse-worktrees';
             worktreeInfo = {
               enabled: true,
               workdir: redisp.worktreePath,
@@ -4072,14 +7882,32 @@ export function createLifecycleSystem(deps) {
               subtaskBranch: redisp.branch || subtask.meta?.subtaskBranch || null,
               baseBranch: redisp.baseBranch || subtask.meta?.baseBranch || null,
               baseSha: redisp.baseSha || subtask.meta?.baseSha || null,
+              dirName: steeringDirName,
               reason: 'steering_redispatch',
+            };
+          } else if (validSelfHealWt) {
+            reusedSelfHealWorktree = true;
+            retainWorktreeOnExit = true;
+            retainSubtaskBranchOnExit = true;
+            const activeCampaign = (task.campaignId && campaignManager)
+              ? campaignManager.getCampaign(projectId, task.campaignId)
+              : null;
+            worktreeInfo = {
+              enabled: true,
+              workdir: validSelfHealWt.worktreePath,
+              worktreePath: validSelfHealWt.worktreePath,
+              subtaskBranch: validSelfHealWt.subtaskBranch,
+              baseBranch: task.metadata?.baseBranch || subtask.meta?.baseBranch || activeCampaign?.branch || null,
+              baseSha: subtask.meta?.baseSha || task.metadata?.baseSha || null,
+              dirName: validSelfHealWt.dirName,
+              reason: 'self_heal_repair',
             };
           } else {
             const wtRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
             const activeCampaign = (task.campaignId && campaignManager)
               ? campaignManager.getCampaign(projectId, task.campaignId)
               : null;
-            worktreeInfo = createSubtaskWorktree({
+            worktreeInfo = await createSubtaskWorktreeFn({
               projectDir: workingDir,
               campaignBranch: activeCampaign?.branch || null,
               subtaskId: subtask.id,
@@ -4087,19 +7915,63 @@ export function createLifecycleSystem(deps) {
               repoConfig: wtRepoCfg,
               worktreesConfig: config.worktrees,
             });
+            if (worktreeInfo.enabled && hasRestartResumeMarker) {
+              const resumeDirName = worktreeInfo.dirName
+                || config.worktrees?.dirName
+                || subtask.meta?.worktreeDirName
+                || '.synapse-worktrees';
+              resumeResult = applySalvagedResume({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: worktreeInfo.subtaskBranch,
+                campaignBranch: worktreeInfo.baseBranch,
+                resumeBranch: subtask.meta?.resumeBranch || null,
+                resumeHeadSha: subtask.meta?.resumeHeadSha || null,
+                origBaseSha,
+                dirName: resumeDirName,
+              });
+            }
           }
           if (worktreeInfo.enabled) {
+            const resolvedWtDirName = worktreeInfo.dirName
+              || (reusedSteeringWorktree ? subtask.meta?.worktreeDirName : null)
+              || config.worktrees?.dirName
+              || subtask.meta?.worktreeDirName
+              || '.synapse-worktrees';
+            worktreeInfo.dirName = resolvedWtDirName;
             executionContract.updateAttemptWorktree(attempt.attemptId, {
               worktreePath: worktreeInfo.worktreePath,
               branchName: worktreeInfo.subtaskBranch,
+              worktreeDirName: resolvedWtDirName,
             });
             const nextMeta = {
               ...(subtask.meta || {}),
               worktreePath: worktreeInfo.worktreePath,
+              worktreeDirName: resolvedWtDirName,
               subtaskBranch: worktreeInfo.subtaskBranch,
               baseSha: worktreeInfo.baseSha || subtask.meta?.baseSha || null,
               baseBranch: worktreeInfo.baseBranch || subtask.meta?.baseBranch || null,
             };
+            if (hasRestartResumeMarker && !nextMeta.resumeOrigBaseSha && origBaseSha) {
+              nextMeta.resumeOrigBaseSha = origBaseSha;
+            }
+            if (resumeResult) {
+              // Retain resumeBranch/resumeHeadSha/resumeChangedFiles across dispatch
+              // so a second interruption preserves them.
+              nextMeta.resumedFromRestart = true;
+              if (resumeResult.conflict) {
+                nextMeta.resumeConflict = {
+                  salvageRef: resumeResult.salvageRef,
+                  conflictFiles: resumeResult.conflictFiles,
+                  diffCommand: resumeResult.diffCommand,
+                  baseSha: resumeResult.baseSha,
+                  targetSha: resumeResult.targetSha,
+                  error: resumeResult.error,
+                };
+              } else {
+                delete nextMeta.resumeConflict;
+              }
+            }
             if (nextMeta.steeringRedispatch && nextMeta.steeringRedispatch.interruptedAttemptId !== attempt.attemptId) {
               delete nextMeta.steeringRedispatch;
             }
@@ -4114,17 +7986,165 @@ export function createLifecycleSystem(deps) {
         } catch (wtErr) {
           // Finding #5: Never silently fall back to executing in the shared checkout when
           // enabled worktree isolation fails (git lock, branch error, runtime-tree refusal).
+          // P0-5: Discard any freshly created worktree (never a pre-existing steeringRedispatch
+          // worktree), apply bounded retry backoff or park awaiting_operator at cap, and clear
+          // unresolvable salvage markers while retaining diagnostic history so polling cannot livelock.
+          const shouldDiscardWorktree = Boolean(
+            worktreeInfo?.enabled
+            && worktreeInfo.worktreePath
+            && !reusedSteeringWorktree
+            && !reusedSelfHealWorktree
+            && worktreeInfo.reason !== 'steering_redispatch'
+            && worktreeInfo.reason !== 'self_heal_repair'
+          );
+          if (shouldDiscardWorktree) {
+            try {
+              await discardSubtaskWorktreeLocked({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: worktreeInfo.subtaskBranch,
+                dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+              });
+            } catch (discardErr) {
+              log.warn('Best-effort discard of failed worktree threw', {
+                projectId,
+                taskId,
+                subtaskId: subtask.id,
+                attemptId: attempt.attemptId,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: worktreeInfo.subtaskBranch,
+                error: discardErr.message,
+              });
+            }
+          }
+
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const persistedTask = typeof taskManager.getTaskReadOnly === 'function'
+            ? taskManager.getTaskReadOnly(projectId, taskId)
+            : (typeof taskManager.getTask === 'function' ? taskManager.getTask(projectId, taskId) : null);
+          const persistedSubtask = persistedTask?.subtasks?.find(s => s.id === subtask.id) || null;
+          const prevMeta = (persistedSubtask?.meta && typeof persistedSubtask.meta === 'object')
+            ? persistedSubtask.meta
+            : (subtask.meta && typeof subtask.meta === 'object' ? subtask.meta : {});
+          const prevFailureCount = Number.isInteger(prevMeta.worktreeFailureCount) && prevMeta.worktreeFailureCount >= 0
+            ? prevMeta.worktreeFailureCount
+            : 0;
+          const shouldPark = prevFailureCount >= WORKTREE_FAILURE_RETRY_CAP;
+          const nextFailureCount = shouldPark ? prevFailureCount : prevFailureCount + 1;
+          const isUnresolvableSalvage = wtErr?.code === 'SALVAGE_UNRESOLVABLE';
+
+          const nextMeta = {
+            ...prevMeta,
+            attemptId: null,
+            fenceToken: null,
+            worktreeFailureCount: nextFailureCount,
+            lastWorktreeFailureAt: nowIso,
+            lastWorktreeFailureError: wtErr.message,
+            lastWorktreeFailureCode: wtErr?.code || null,
+          };
+          if (isUnresolvableSalvage) {
+            nextMeta.lastFailedSalvage = {
+              resumeBranch: prevMeta.resumeBranch ?? subtask.meta?.resumeBranch ?? null,
+              resumeHeadSha: prevMeta.resumeHeadSha ?? subtask.meta?.resumeHeadSha ?? null,
+              resumeOrigBaseSha: prevMeta.resumeOrigBaseSha ?? origBaseSha ?? null,
+              code: wtErr.code,
+              error: wtErr.message,
+              failedAt: nowIso,
+            };
+            nextMeta.resumeBranch = null;
+            nextMeta.resumeHeadSha = null;
+            nextMeta.resumeOrigBaseSha = null;
+            nextMeta.resumeConflict = null;
+          }
+
           log.error('Worktree isolation failed — aborting subtask dispatch (fail-closed, no shared checkout fallback)', {
-            projectId, taskId, subtaskId: subtask.id, agentId, error: wtErr.message,
+            projectId,
+            taskId,
+            subtaskId: subtask.id,
+            agentId,
+            error: wtErr.message,
+            code: wtErr?.code || null,
+            worktreeFailureCount: nextFailureCount,
+            parked: shouldPark,
+            salvageCleared: isUnresolvableSalvage,
+            discardedFreshWorktree: shouldDiscardWorktree,
           });
-          executionContract.finishAttempt(attempt.attemptId, 'worktree_failed');
-          agentCookies.checkin(agentId);
-          taskManager.updateSubtask(projectId, taskId, subtask.id, {
-            status: 'queued',
-            error: `Worktree isolation failed: ${wtErr.message}`,
-          }, 'system');
-          addMessage(projectId, channelId, 'System',
-            `Subtask deferred: "${subtask.text}" — worktree isolation failed (${wtErr.message})`, 'system');
+          if (!shouldDiscardWorktree && (reusedSteeringWorktree || reusedSelfHealWorktree || worktreeInfo?.reason === 'steering_redispatch' || worktreeInfo?.reason === 'self_heal_repair')) {
+            retainWorktreeOnExit = true;
+            retainSubtaskBranchOnExit = true;
+          }
+          finishAttemptOnce('worktree_failed');
+          checkinCookieOnce();
+
+          if (shouldPark) {
+            const parkReason = 'worktree_failure_cap_exceeded';
+            nextMeta.parkReason = parkReason;
+            const parkError = `Worktree isolation failed: ${wtErr.message} (parked in awaiting_operator: worktree failure cap (${WORKTREE_FAILURE_RETRY_CAP}) exceeded)`;
+            if (typeof taskManager._saveWithRetry === 'function') {
+              taskManager._saveWithRetry(projectId, (d) => {
+                const t = d.tasks.find(x => x.id === taskId);
+                if (!t || TERMINAL_TASK_STATUSES.has(t.status)) return d;
+                const st = (t.subtasks || []).find(s => s.id === subtask.id);
+                if (!st || (st.status !== 'executing' && st.status !== 'claimed')) return d;
+                const priorTaskStatus = t.status;
+                st.assignee = null;
+                st.claimedUntil = null;
+                st.completedAt = null;
+                st.nextRetryAt = null;
+                st.backoffMs = null;
+                delete st.claimedAt;
+                delete st.claimedBy;
+                st.status = 'awaiting_operator';
+                st.error = parkError;
+                st.meta = nextMeta;
+                st.updatedAt = nowIso;
+                t.status = 'awaiting_operator';
+                t.completedAt = null;
+                t.updatedAt = nowIso;
+                t.metadata = {
+                  ...(t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata) ? t.metadata : {}),
+                  hardStop: {
+                    reason: parkReason,
+                    fromStatus: priorTaskStatus,
+                    subtaskId: subtask.id,
+                    worktreeFailureCount: nextFailureCount,
+                    error: wtErr.message,
+                    parkedAt: nowIso,
+                  },
+                };
+                return d;
+              });
+            } else {
+              taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                status: 'queued',
+                assignee: null,
+                error: parkError,
+                nextRetryAt: null,
+                backoffMs: null,
+                meta: nextMeta,
+              }, 'system');
+            }
+            addMessage(projectId, channelId, 'System',
+              `Subtask deferred: "${subtask.text}" — worktree isolation failed (${wtErr.message}); parked in awaiting_operator after ${WORKTREE_FAILURE_RETRY_CAP} retries`, 'system');
+          } else {
+            const backoffMs = computeBackoffWithJitter(
+              nextFailureCount - 1,
+              WORKTREE_FAILURE_BASE_BACKOFF_MS,
+              WORKTREE_FAILURE_MAX_BACKOFF_MS,
+            );
+            const nextRetryAt = new Date(nowMs + backoffMs).toISOString();
+            taskManager.updateSubtask(projectId, taskId, subtask.id, {
+              status: 'queued',
+              assignee: null,
+              error: `Worktree isolation failed: ${wtErr.message}`,
+              nextRetryAt,
+              backoffMs,
+              meta: nextMeta,
+            }, 'system');
+            addMessage(projectId, channelId, 'System',
+              `Subtask deferred: "${subtask.text}" — worktree isolation failed (${wtErr.message})`, 'system');
+          }
           return true;
         }
         const execWorkingDir = worktreeInfo.enabled ? worktreeInfo.workdir : workingDir;
@@ -4135,6 +8155,20 @@ export function createLifecycleSystem(deps) {
               cwd: execWorkingDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
             }).trim() || null;
           } catch { baselineHeadSha = null; }
+        }
+
+        // Pin the repair branch's 40-hex commit SHA before a self-heal reviewer
+        // subtask executes so A10 detects post-review branch drift and Tier-1
+        // promotion never confuses the reviewer's own worktree integration SHA
+        // with the repair commit.
+        if (isReviewerSubtask(subtask) && extractSelfHealFindingId(task, subtask)) {
+          pinSelfHealReviewedShaBeforeReview({
+            projectId,
+            taskId,
+            subtask,
+            taskObj: task,
+            workingDir,
+          });
         }
 
         // Phase 3 Pillar 2 (P1 #1): Declarative BYOH Native Delegation Gate (explicit option only — NEVER from prompt text!)
@@ -4225,8 +8259,8 @@ export function createLifecycleSystem(deps) {
                 });
               }
             }
-            executionContract.finishAttempt(attempt.attemptId, 'succeeded');
-            agentCookies.checkin(agentId);
+            finishAttemptOnce('succeeded');
+            checkinCookieOnce();
             taskManager.updateSubtask(projectId, taskId, subtask.id, {
               status: 'done',
               result: `Native delegation (${nativeReq.mode}) succeeded at ${nativeRes.nativeHeadSha}`,
@@ -4235,8 +8269,8 @@ export function createLifecycleSystem(deps) {
             return true;
           }
           if (nativeRes.kind === 'stopped') {
-            executionContract.finishAttempt(attempt.attemptId, 'failed');
-            agentCookies.checkin(agentId);
+            finishAttemptOnce('failed');
+            checkinCookieOnce();
             taskManager.updateSubtask(projectId, taskId, subtask.id, {
               status: 'failed',
               error: `Native delegation stopped (${nativeRes.code})`,
@@ -4273,8 +8307,8 @@ export function createLifecycleSystem(deps) {
         }
 
         // ─── Governance file locking ─────────────────────────────────
-        let govLocked = [];
-        let govHashes = null;
+        govLocked = [];
+        govHashes = null;
         if (lockGovernanceFiles) {
           govLocked = lockGovernanceFiles(PROJECT_DIR);
           govHashes = hashGovernanceFiles ? hashGovernanceFiles(PROJECT_DIR) : null;
@@ -4282,7 +8316,8 @@ export function createLifecycleSystem(deps) {
 
         const dispatchStartTime = Date.now();
         let dispatchSpan = null;
-        if (task.taskSpan) {
+        const activeTaskSpan = taskSpans.get(task.id);
+        if (activeTaskSpan) {
           dispatchSpan = startSpan('dispatch.agent', {
             agentId,
             provider: agent.provider || 'unknown',
@@ -4292,7 +8327,7 @@ export function createLifecycleSystem(deps) {
             taskCategory: 'subtask',
             success: false,
             durationMs: 0,
-          }, task.taskSpan.spanContext());
+          }, activeTaskSpan.spanContext());
         }
 
         const dispatchTraceId = getTraceId(dispatchSpan);
@@ -4385,12 +8420,18 @@ export function createLifecycleSystem(deps) {
             || circuitBreaker?.canAgentRequest?.(candidate.id) === false),
         };
         const resumeAdvice = advice => `\n\n=== Read-only consultant advice ===\n${JSON.stringify(advice)}\nEvaluate this advice and continue your assigned subtask.`;
-        const steering = isVerbatim
-          ? { block: '', rev: 0, directives: [], store: null }
+        const loadedSteering = isVerbatim
+          ? null
           : loadSteeringContext(workingDir, projectId, {
               campaignId: task.campaignId || null,
               taskId,
             });
+        const steering = {
+          block: typeof loadedSteering?.block === 'string' ? loadedSteering.block : '',
+          rev: steeringRevFrom(loadedSteering) ?? 0,
+          directives: Array.isArray(loadedSteering?.directives) ? loadedSteering.directives : [],
+          store: loadedSteering?.store ?? null,
+        };
         const steeringRedispatch = !isVerbatim && Boolean(subtask.meta?.steeringRedispatch);
         let steeringFileWritten = false;
         if (!isVerbatim && steering.block && worktreeInfo.enabled && worktreeInfo.worktreePath && existsSync(worktreeInfo.worktreePath)) {
@@ -4407,7 +8448,7 @@ export function createLifecycleSystem(deps) {
             });
           }
         }
-        if (!isVerbatim) agent.steeringRev = steering.rev > 0 ? steering.rev : null;
+        if (!isVerbatim) agent.steeringRev = steeringRevFrom(steering);
         const withSteering = (prompt) => (isVerbatim ? prompt : prependSteeringBlock(prompt, steering.block));
         let executionPrompt = withSteering(consultResumeExecutionPrompt(taskContext, worktreeInfo, { verbatim: isVerbatim }));
         if (!isVerbatim && subtask.meta?.pendingConsult?.response) {
@@ -4450,6 +8491,26 @@ export function createLifecycleSystem(deps) {
             });
           }
         };
+        if (!isVerbatim && hasRestartResumeMarker) {
+          const resumeApplied = resumeResult
+            ? resumeResult.applied === true
+            : Boolean(
+              worktreeInfo.enabled
+              && worktreeInfo.reason === 'steering_redispatch'
+              && subtask.meta?.resumedFromRestart
+              && !subtask.meta?.resumeConflict
+            );
+          const resumedSection = buildResumedPromptSection({
+            resumeBranch: subtask.meta?.resumeBranch || null,
+            resumeHeadSha: subtask.meta?.resumeHeadSha || null,
+            resumeChangedFiles: Array.isArray(subtask.meta?.resumeChangedFiles) ? subtask.meta.resumeChangedFiles : [],
+            conflict: resumeResult?.conflict ? resumeResult : (subtask.meta?.resumeConflict || null),
+            mode: resumeResult?.mode || null,
+            diffCommand: resumeResult?.diffCommand || subtask.meta?.resumeConflict?.diffCommand || null,
+            applied: resumeApplied,
+          });
+          executionPrompt = `${resumedSection}\n\n${executionPrompt}`;
+        }
         if (!isVerbatim && typeof subtask.meta?.lastPreservationBranch === 'string') {
           const branch = subtask.meta.lastPreservationBranch.trim();
           let branchExists = false;
@@ -4465,19 +8526,24 @@ export function createLifecycleSystem(deps) {
             const preservedFilesList = Array.isArray(subtask.meta.lastPreservedFiles) && subtask.meta.lastPreservedFiles.length
               ? ' (modified files: ' + subtask.meta.lastPreservedFiles.slice(0, 12).map(f => JSON.stringify(String(f))).join(', ') + ')'
               : '';
-            executionPrompt += '\n\n=== Salvaged Partial Work ===\nA previous attempt timed out after writing partial edits and salvaged them onto branch ' + branch + preservedFilesList + '. Inspect `git log -n 3 ' + branch + '` and `git diff HEAD...' + branch + '` and build on that progress instead of rewriting from scratch.';
+            if (subtask.meta?.mergeConflict === true) {
+              executionPrompt += '\n\n=== Merge Conflict Recovery ===\nA previous attempt finished committing work onto branch ' + branch + preservedFilesList + ', but integrating it into the target branch hit a merge conflict. Inspect `git log -n 3 ' + branch + '` and `git diff HEAD...' + branch + '`, then rebase or merge the finished commit from ' + branch + ' (`git cherry-pick ' + branch + '` or `git merge ' + branch + '`), resolve any merge conflicts, verify your changes, and do NOT rewrite the work from scratch.';
+            } else {
+              executionPrompt += '\n\n=== Salvaged Partial Work ===\nA previous attempt timed out after writing partial edits and salvaged them onto branch ' + branch + preservedFilesList + '. Inspect `git log -n 3 ' + branch + '` and `git diff HEAD...' + branch + '` and build on that progress instead of rewriting from scratch.';
+            }
           }
         }
         let resumedAfterConsult = false;
         let rawResponse;
         let response;
-        let activeRawSendPromise = null;
-        let retainWorktreeOnExit = false;
-        let retainSubtaskBranchOnExit = false;
+        activeRawSendPromise = null;
+        retainWorktreeOnExit = reusedSelfHealWorktree;
+        retainSubtaskBranchOnExit = reusedSelfHealWorktree;
         let sendReleased = false;
         let releaseSend;
-        const seekFlight = {
+        seekFlight = {
           attemptId: attempt.attemptId,
+          cookieToken,
           pending: null,
           committed: false,
           deferredCommit: false,
@@ -4497,9 +8563,6 @@ export function createLifecycleSystem(deps) {
           },
         };
         seekFlights.set(attempt.attemptId, seekFlight);
-        const handoverKey = {
-          attemptId: attempt.attemptId, projectId, taskId, subtaskId: subtask.id,
-        };
         const awaitSendSettled = async () => {
           if (!activeRawSendPromise) return true;
           const STILL_RUNNING = Symbol('still_running');
@@ -4509,10 +8572,78 @@ export function createLifecycleSystem(deps) {
           ]);
           return res !== STILL_RUNNING;
         };
-        const armSteeringHandover = () => {
-          retainWorktreeOnExit = true;
-          retainSubtaskBranchOnExit = true;
+        const discardFencedWorktreeWithSalvage = async (phaseLabel) => {
+          if (!worktreeInfo.enabled) return;
+          await reapAttemptProcessesSafely({
+            attemptId: attempt.attemptId,
+            worktreePath: worktreeInfo.worktreePath,
+            phase: 'pre_fence_discard',
+            excludeAttemptId: attempt.attemptId,
+          });
+          let salvage = null;
+          const wtState = inspectWorktreeChanges(workingDir, worktreeInfo.worktreePath, worktreeInfo.baseSha);
+          if (wtState.hasCommitsAhead || wtState.isDirty || wtState.checkFailed) {
+            try {
+              salvage = preserveTimeoutWorktree({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: worktreeInfo.subtaskBranch,
+                baseSha: wtState.effectiveBaseSha || worktreeInfo.baseSha,
+                subtaskId: subtask.id,
+                dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+              });
+              retainWorktreeOnExit = reusedSelfHealWorktree || Boolean(salvage?.mustRetainWorktree);
+              retainSubtaskBranchOnExit = reusedSelfHealWorktree || Boolean(salvage?.mustRetainBranch);
+              if (salvage?.preserved) {
+                log.warn('Preserved worktree edits/commits before fence-loss discard', {
+                  projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
+                  phase: phaseLabel,
+                  preservationBranch: salvage.preservationBranch,
+                  headSha: salvage.headSha,
+                  salvagedUncommitted: salvage.salvagedUncommitted,
+                });
+              } else if (salvage?.mustRetainWorktree || salvage?.mustRetainBranch) {
+                log.warn('Retaining fence-loss worktree/branch fail-closed after incomplete salvage', {
+                  projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
+                  phase: phaseLabel,
+                  mustRetainWorktree: salvage.mustRetainWorktree,
+                  mustRetainBranch: salvage.mustRetainBranch,
+                  blockedPaths: salvage.blockedPaths || [],
+                });
+              }
+            } catch (salvErr) {
+              retainWorktreeOnExit = true;
+              retainSubtaskBranchOnExit = true;
+              recordRetainedWorktree({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                assignedBranch: worktreeInfo.subtaskBranch,
+                reason: 'fence_loss_salvage_exception',
+              });
+              log.warn('Failed to salvage worktree on fence loss — retaining fail-closed', {
+                projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId,
+                phase: phaseLabel, error: salvErr.message,
+              });
+            }
+          }
+          if (!retainWorktreeOnExit && !salvage?.mustRetainWorktree) {
+            try {
+              await discardSubtaskWorktreeLocked({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: retainSubtaskBranchOnExit ? null : worktreeInfo.subtaskBranch,
+                dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+              });
+            } catch { /* best-effort */ }
+            await reapAttemptProcessesSafely({
+              attemptId: attempt.attemptId,
+              worktreePath: worktreeInfo.worktreePath,
+              phase: 'post_fence_discard',
+              excludeAttemptId: attempt.attemptId,
+            });
+          }
         };
+        enteredExecutionLoop = true;
         try {
           for (let turn = 0; ; turn++) {
             seekFlight.integrating = false;
@@ -4532,30 +8663,74 @@ export function createLifecycleSystem(deps) {
               inactivityTimeoutMs,
               hardCeilingMs,
               checkActivity: outerCheckWorktree,
+              onProgress: () => renewActiveLease(),
               onWatchdog: (wd) => { activeWatchdog = wd; },
             } : null;
+            const sendAbort = new AbortController();
+            const onAttemptAbort = () => {
+              try { sendAbort.abort(attempt.signal.reason); } catch { /* already aborted */ }
+            };
+            if (attempt.signal) {
+              if (attempt.signal.aborted) {
+                onAttemptAbort();
+              } else {
+                attempt.signal.addEventListener('abort', onAttemptAbort, { once: true });
+              }
+            }
+            const sendMaxTimeSec = isVerbatim
+              ? null
+              : Math.max(1, Math.ceil((useWatchdog ? hardCeilingMs : timeout) / 1000));
+            let innerSendPromise = null;
             let rawSendPromise;
-            rawSendPromise = Promise.resolve().then(() => agent.send(executionPrompt, execWorkingDir, {
-              maxTurns,
-              bypassPermissions: canBypass,
-              maxLifetimeMs: effectiveMaxLifetimeMs,
-              sessionId: resumedAfterConsult ? null : sessionId,
-              resumeSession: !resumedAfterConsult && canResumeSession,
-              signal: attempt.signal,
-              attemptId: attempt.attemptId,
-              timeoutMs: isVerbatim ? null : (agentConfiguredTimeout || timeout),
-              inactivityTimeoutMs: useWatchdog ? inactivityTimeoutMs : null,
-              hardCeilingMs: useWatchdog ? hardCeilingMs : null,
-              checkActivity: innerCheckWorktree,
-              onActivity: useWatchdog ? (bytes) => activeWatchdog?.touch?.(bytes) : null,
-              isVerbatim,
-              sandboxLimits: agent._sandboxLimits || null,
-            })).finally(() => {
+            try {
+              innerSendPromise = agent.send(executionPrompt, execWorkingDir, {
+                maxTurns,
+                bypassPermissions: canBypass,
+                maxLifetimeMs: effectiveMaxLifetimeMs,
+                sessionId: resumedAfterConsult ? null : sessionId,
+                resumeSession: !resumedAfterConsult && canResumeSession,
+                signal: sendAbort.signal,
+                attemptId: attempt.attemptId,
+                timeoutMs: isVerbatim ? null : (agentConfiguredTimeout || timeout),
+                inactivityTimeoutMs: useWatchdog ? inactivityTimeoutMs : null,
+                hardCeilingMs: useWatchdog ? hardCeilingMs : null,
+                maxTime: sendMaxTimeSec,
+                checkActivity: innerCheckWorktree,
+                onActivity: useWatchdog ? (bytes) => { activeWatchdog?.touch?.(bytes); renewActiveLease(); } : () => renewActiveLease(),
+                isVerbatim,
+                sandboxLimits: agent._sandboxLimits || null,
+              });
+              rawSendPromise = Promise.resolve(innerSendPromise);
+            } catch (syncErr) {
+              rawSendPromise = Promise.reject(syncErr);
+            }
+            let abortFired = false;
+            const cancelInFlightSend = (reason = 'timeout', cancelErr = null) => {
+              if (abortFired) return;
+              abortFired = true;
+              const abortReason = typeof reason === 'string' ? reason : 'timeout';
+              const signalReason = cancelErr ?? (reason instanceof Error ? reason : abortReason);
+              try { innerSendPromise?.abort?.(abortReason); }
+              catch (abortError) {
+                log.warn('Could not abort timed-out agent send', {
+                  projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId, error: abortError.message,
+                });
+              }
+              try { sendAbort.abort(signalReason); }
+              catch { /* already aborted */ }
+            };
+            rawSendPromise = rawSendPromise.finally(() => {
+              if (attempt.signal) {
+                try { attempt.signal.removeEventListener('abort', onAttemptAbort); } catch { /* ignore */ }
+              }
               executionContract.markProcessExited(attempt.attemptId);
+              agentCookies.markFinalizing?.(agentId, { expectedToken: cookieToken });
+              renewActiveLease({ force: true });
               if (attemptSendPromises.get(attempt.attemptId) === rawSendPromise) {
                 attemptSendPromises.delete(attempt.attemptId);
               }
             });
+            rawSendPromise.abort = (reason = 'abort') => cancelInFlightSend(reason);
             activeRawSendPromise = rawSendPromise;
             attemptSendPromises.set(attempt.attemptId, rawSendPromise);
             seekFlight.sendPromise = rawSendPromise;
@@ -4564,10 +8739,19 @@ export function createLifecycleSystem(deps) {
               rawSendPromise,
               useWatchdog ? hardCeilingMs : timeout,
               agent.name,
-              null,
+              (timeoutErr) => cancelInFlightSend('timeout', timeoutErr),
               watchdogOpts
             );
             setAgentIdle(thinkingAgents, thinkingKey);
+
+            if (shuttingDown) {
+              retainWorktreeOnExit = true;
+              retainSubtaskBranchOnExit = true;
+              log.info('Shutdown in progress — suppressing post-response mutation and worktree discard', {
+                agentId, projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId,
+              });
+              return true;
+            }
 
             if (steeringInterruptOwnsWorktree(handoverKey)) {
               // Abort landed before this turn's outcome. Keep the worktree
@@ -4577,21 +8761,31 @@ export function createLifecycleSystem(deps) {
             }
 
             if (!checkOwnedFence()) {
-              log.warn('Fenced stale attempt after agent.send — discarding worktree and outcome', {
+              log.warn('Fenced stale attempt after agent.send — checking worktree before discard', {
                 projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
               });
+              await discardFencedWorktreeWithSalvage('post_send_fence_loss');
               return true;
             }
             seekFlight.integrating = true;
             acknowledgePromptSteering();
             response = typeof rawResponse === 'string' ? rawResponse
               : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
-            if (response.trim() && !RATE_LIMIT_RE.test(response)) {
+            if (response.trim() && !isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
               recordProviderTurn(stateManager, agent, rawResponse, turn ? `${attempt.attemptId}:consult:${turn}` : attempt.attemptId);
             }
 
+            const consultTimeoutMs = (Number(markerContext.policy?.consultTimeoutSec) > 0
+              ? Number(markerContext.policy.consultTimeoutSec) * 1000
+              : 90_000) + 15_000;
+            agentCookies.markConsulting?.(agentId, { timeoutMs: consultTimeoutMs, expectedToken: cookieToken });
+            renewActiveLease({ force: true, extendMs: Math.max(leaseTimeoutMs, consultTimeoutMs + 60_000) });
             const consult = await handleConsultOnlyOutput({ ...markerContext, text: response });
-            if (!consult) break;
+            if (!consult) {
+              agentCookies.markFinalizing?.(agentId, { expectedToken: cookieToken });
+              renewActiveLease({ force: true });
+              break;
+            }
             if (consult.action === 'stale') return true;
             if (consult.action === 'escalated') {
               addMessage(projectId, channelId, 'System',
@@ -4614,6 +8808,11 @@ export function createLifecycleSystem(deps) {
             const retried = taskManager.retrySubtask(projectId, taskId, subtask.id, failedRun);
             if (retried === false && checkOwnedFence()) {
               taskManager.updateSubtask(projectId, taskId, subtask.id, { status: 'failed', error: reason }, 'system');
+              parkTaskProviderAttemptsExhausted({
+                projectId, taskId, subtaskId: subtask.id, channelId, title: task.title,
+                agentProvider, errorMessage: reason,
+                targets: findEscalationTargets(projectId, subtask, agentId, agentProvider),
+              });
             }
             addMessage(projectId, channelId, 'System', `Consult blocked: ${reason}.`, 'system');
             if (dispatchSpan) endSpan(dispatchSpan, { success: false });
@@ -4625,13 +8824,18 @@ export function createLifecycleSystem(deps) {
           // (previously only a terse error string survived). Truncated: this
           // is a debugging breadcrumb, not an archive.
           try {
+            const stStatus = subtask?.status;
+            const stripPreviews = stStatus === 'done' || stStatus === 'cancelled';
+            const previewCap = stStatus === 'failed' ? FAILED_DISPATCH_PREVIEW_MAX_CHARS : 4000;
             taskManager.updateSubtask(projectId, taskId, subtask.id, {
               meta: {
                 lastDispatch: {
                   agentId,
                   at: new Date().toISOString(),
-                  promptPreview: String(executionPrompt || '').slice(0, 4000),
-                  responsePreview: String(response || '').slice(0, 4000),
+                  ...(stripPreviews ? {} : {
+                    promptPreview: String(executionPrompt || '').slice(0, previewCap),
+                    responsePreview: String(response || '').slice(0, previewCap),
+                  }),
                   // Harness session identifier and the model that produced it.
                   //
                   // Recorded so a later dispatch in the same task series can
@@ -4722,8 +8926,32 @@ export function createLifecycleSystem(deps) {
           }
 
           if (response && response.trim()) {
+            // Model-not-found is a config error, not a rate limit.
+            // Before failing/requeueing a non-reviewer subtask on an exit-0 text
+            // classifier match, check whether the worktree already has commits
+            // ahead of baseSha — committed work proves the model worked.
+            const modelNotFoundMatch = Boolean(MODEL_NOT_FOUND_RE && isModelNotFoundResponse(response, { modelNotFoundRe: MODEL_NOT_FOUND_RE }));
+            const rateLimitMatch = !modelNotFoundMatch && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE });
+            let bypassClassifierFailure = false;
+            if ((modelNotFoundMatch || rateLimitMatch) && !isReviewerSubtask(subtask) && worktreeInfo.enabled) {
+              const wtCheck = inspectWorktreeChanges(workingDir, worktreeInfo.worktreePath, worktreeInfo.baseSha);
+              if (wtCheck?.hasCommitsAhead) {
+                bypassClassifierFailure = true;
+                log.warn('Bypassing exit-0 classifier failure — worktree already has committed work ahead of baseSha', {
+                  projectId,
+                  taskId,
+                  subtaskId: subtask.id,
+                  agentId,
+                  classifier: modelNotFoundMatch ? 'model_not_found' : 'rate_limit',
+                  headSha: wtCheck.headSha,
+                  baseSha: wtCheck.effectiveBaseSha,
+                  checkFailed: wtCheck.checkFailed,
+                });
+              }
+            }
+
             // Model-not-found is a config error, not a rate limit
-            if (MODEL_NOT_FOUND_RE && MODEL_NOT_FOUND_RE.test(response)) {
+            if (modelNotFoundMatch && !bypassClassifierFailure) {
               log.error('Agent model not found during execution — config error', { taskId, agentId });
               if (circuitBreaker) circuitBreaker.recordFailure(agentProvider, null, 'auth_error');
               if (dispatchSpan) {
@@ -4749,8 +8977,8 @@ export function createLifecycleSystem(deps) {
               return true;
             }
 
-            // Rate limit detection
-            if (RATE_LIMIT_RE.test(response)) {
+            // Rate limit detection (exit-0 stdout guarded against prose false positives)
+            if (rateLimitMatch && !bypassClassifierFailure) {
               const mins = setAgentCooldown(agentId, response);
               if (circuitBreaker) circuitBreaker.recordFailure(rateLimitBreakerKey(agentProvider, agentModel), null, 'rate_limit');
               // Record infra failure (rate_limit is infrastructure, not quality)
@@ -4809,24 +9037,67 @@ export function createLifecycleSystem(deps) {
             if (!checkOwnedFence()) {
               // Steering interrupt already cancelled this fence. The worktree
               // is being handed to the redispatch — do not discard it here.
-              if (steeringInterruptOwnsWorktree({
+              if (shuttingDown || steeringInterruptOwnsWorktree({
                 attemptId: attempt.attemptId, projectId, taskId, subtaskId: subtask.id,
               })) {
                 retainWorktreeOnExit = true;
                 retainSubtaskBranchOnExit = true;
-              } else if (worktreeInfo.enabled) {
-                try {
-                  discardSubtaskWorktree({
-                    projectDir: workingDir,
-                    worktreePath: worktreeInfo.worktreePath,
-                    subtaskBranch: worktreeInfo.subtaskBranch,
-                  });
-                } catch { /* best-effort */ }
+              } else {
+                await discardFencedWorktreeWithSalvage('pre_integration_fence_loss');
               }
               return true;
             }
             let wtIntegration = null;
-            if (worktreeInfo.enabled) {
+            if (worktreeInfo.enabled && reusedSelfHealWorktree) {
+              // Self-heal repair worktree stays isolated on remediation.subtaskBranch
+              // until independent cross-provider review + canary/operator approval (A10/A11/D06).
+              retainWorktreeOnExit = true;
+              retainSubtaskBranchOnExit = true;
+              wtIntegration = finalizeSelfHealWorktreeOnBranch({
+                projectDir: workingDir,
+                worktreePath: worktreeInfo.worktreePath,
+                subtaskBranch: worktreeInfo.subtaskBranch,
+                baseSha: worktreeInfo.baseSha,
+                commitMessage: `fix(${projectId}): self-heal subtask ${subtask.id} by @${agentId}`,
+              });
+              if (!wtIntegration.ok) {
+                const recoveryMeta = {
+                  worktreePath: worktreeInfo.worktreePath,
+                  subtaskBranch: worktreeInfo.subtaskBranch,
+                  transitionReason: `worktree_failed: ${wtIntegration.error}`,
+                  worktreeFailureReason: wtIntegration.error || 'worktree_failed',
+                };
+                log.warn('Self-heal repair worktree finalization failed — retaining worktree for inspection', {
+                  projectId, taskId, subtaskId: subtask.id, agentId,
+                  branchDrift: Boolean(wtIntegration.branchDrift),
+                  secretBlocked: Boolean(wtIntegration.secretBlocked),
+                  vaultGuardBlocked: Boolean(wtIntegration.vaultGuardBlocked),
+                  error: wtIntegration.error,
+                });
+                addMessage(projectId, channelId, 'System',
+                  `Self-heal repair worktree finalization failed: ${wtIntegration.error}`, 'system');
+                const stillOwned = checkOwnedFence();
+                finishAttemptOnce('worktree_failed');
+                if (!stillOwned) return true;
+                const requeueOutcome = applyNonPunitiveSubtaskRequeue(projectId, taskId, subtask.id, subtask, {
+                  ...recoveryMeta,
+                  kind: 'crash',
+                  interruptedByShutdown: false,
+                  expectedAttemptId: attempt.attemptId,
+                  expectedFenceToken: attempt.fenceToken,
+                });
+                if (requeueOutcome?.outcome === 'stale' || requeueOutcome?.outcome === 'terminal' || requeueOutcome?.outcome === 'missing') {
+                  return true;
+                }
+                try {
+                  taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                    meta: recoveryMeta,
+                    ...(requeueOutcome?.parked ? {} : { error: recoveryMeta.transitionReason }),
+                  }, 'system');
+                } catch { /* non-blocking metadata persistence */ }
+                return true;
+              }
+            } else if (worktreeInfo.enabled) {
               wtIntegration = await integrateSubtaskWorktree({
                 projectDir: workingDir,
                 worktreePath: worktreeInfo.worktreePath,
@@ -4836,35 +9107,127 @@ export function createLifecycleSystem(deps) {
                 checkFence: checkOwnedFence,
                 commitMessage: `feat(${projectId}): subtask ${subtask.id} by @${agentId}`,
                 repoConfig: stateManager?.getProjectRepoConfig?.(projectId),
+                dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
               });
               if (!wtIntegration.ok) {
                 if (wtIntegration.fenced) {
+                  if (!wtIntegration.preserved) {
+                    retainWorktreeOnExit = true;
+                    retainSubtaskBranchOnExit = true;
+                  }
                   return true;
                 }
-                if (wtIntegration.branchDrift) {
-                  const preserved = wtIntegration.preserved === true;
-                  log.error(preserved
-                    ? 'Worktree branch drift — commits preserved, integration skipped'
-                    : 'Worktree branch drift — preservation pin failed (preserved: false), integration skipped', {
-                    projectId, taskId, subtaskId: subtask.id, agentId,
-                    error: wtIntegration.error,
-                    headSha: wtIntegration.headSha,
-                    actualBranch: wtIntegration.actualBranch,
-                    expectedBranch: wtIntegration.expectedBranch,
-                    preserved,
+                if (wtIntegration.conflict || wtIntegration.branchDrift) {
+                  const outcome = handleNonPunitiveIntegrationBlock({
+                    projectId,
+                    taskId,
+                    subtask,
+                    agentId,
+                    channelId,
+                    attemptId: attempt.attemptId,
+                    wtIntegration,
                   });
-                  addMessage(projectId, channelId, 'System',
-                    `Subtask blocked: ${wtIntegration.error}`, 'system');
-                  executionContract.finishAttempt(attempt.attemptId, 'branch_drift');
-                  taskManager.updateSubtask(projectId, taskId, subtask.id, {
-                    status: 'queued',
-                    error: wtIntegration.error,
-                  }, 'system');
+                  if (outcome.retainWorktree) retainWorktreeOnExit = true;
+                  if (outcome.retainSubtaskBranch) retainSubtaskBranchOnExit = true;
                   return true;
                 }
-                throw new Error(wtIntegration.error || 'Subtask worktree integration failed');
+                const preserved = wtIntegration.preserved === true;
+                const retainOnFailure = !preserved;
+                const shouldRecordRetainedPaths = retainOnFailure && wtIntegration.retained !== false;
+                if (retainOnFailure) {
+                  retainWorktreeOnExit = true;
+                  retainSubtaskBranchOnExit = true;
+                }
+                const preservationBranch = wtIntegration.preservationBranch || null;
+                const preservationSha = wtIntegration.preparedCommitSha || wtIntegration.headSha || null;
+                const preservedFiles = !wtIntegration.deletionBlocked
+                  && !wtIntegration.vaultGuardBlocked
+                  && Array.isArray(wtIntegration.changedFiles)
+                  && wtIntegration.changedFiles.length
+                  ? wtIntegration.changedFiles.slice(0, 50)
+                  : null;
+                const transitionReason = wtIntegration.error
+                  ? `worktree_failed: ${wtIntegration.error}`
+                  : 'worktree_failed';
+                const recoveryMeta = {
+                  ...(preservationBranch ? { lastPreservationBranch: preservationBranch } : {}),
+                  ...(preservationSha ? { lastPreservationSha: preservationSha } : {}),
+                  ...(preservedFiles ? { lastPreservedFiles: preservedFiles } : {}),
+                  ...(shouldRecordRetainedPaths && (subtask.meta?.worktreePath || worktreeInfo.worktreePath)
+                    ? { worktreePath: subtask.meta?.worktreePath ?? worktreeInfo.worktreePath }
+                    : {}),
+                  ...(shouldRecordRetainedPaths && (subtask.meta?.subtaskBranch || worktreeInfo.subtaskBranch)
+                    ? { subtaskBranch: subtask.meta?.subtaskBranch ?? worktreeInfo.subtaskBranch }
+                    : {}),
+                  transitionReason,
+                  worktreeFailureReason: wtIntegration.error || 'worktree_failed',
+                };
+                log.warn('Worktree integration failed — preserving/retaining work instead of discarding', {
+                  projectId,
+                  taskId,
+                  subtaskId: subtask.id,
+                  agentId,
+                  preserved,
+                  retained: wtIntegration.retained ?? retainOnFailure,
+                  preservationBranch,
+                  preservationSha,
+                  error: wtIntegration.error,
+                  transitionReason,
+                });
+                addMessage(projectId, channelId, 'System',
+                  `Subtask worktree integration failed: ${wtIntegration.error || 'Subtask worktree integration failed'}`, 'system');
+                const stillOwned = checkOwnedFence();
+                finishAttemptOnce('worktree_failed');
+                if (!stillOwned) {
+                  log.warn('Skipping worktree_failed requeue — attempt fence lost', {
+                    projectId,
+                    taskId,
+                    subtaskId: subtask.id,
+                    attemptId: attempt.attemptId,
+                    agentId,
+                  });
+                  return true;
+                }
+                const requeueOutcome = applyNonPunitiveSubtaskRequeue(projectId, taskId, subtask.id, subtask, {
+                  ...recoveryMeta,
+                  kind: 'crash',
+                  interruptedByShutdown: false,
+                  expectedAttemptId: attempt.attemptId,
+                  expectedFenceToken: attempt.fenceToken,
+                });
+                if (requeueOutcome?.outcome === 'stale' || requeueOutcome?.outcome === 'terminal' || requeueOutcome?.outcome === 'missing') {
+                  log.warn('Skipping worktree_failed metadata write — subtask no longer owned or task terminal', {
+                    projectId,
+                    taskId,
+                    subtaskId: subtask.id,
+                    attemptId: attempt.attemptId,
+                    agentId,
+                    outcome: requeueOutcome.outcome,
+                  });
+                  return true;
+                }
+                if (requeueOutcome?.parked) {
+                  log.warn('Non-conflict worktree_failed hit crash resume cap — parked in awaiting_operator', {
+                    projectId,
+                    taskId,
+                    subtaskId: subtask.id,
+                    attemptId: attempt.attemptId,
+                    agentId,
+                    reason: requeueOutcome.reason,
+                    crashResumeCount: requeueOutcome.crashResumeCount,
+                  });
+                }
+                try {
+                  taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                    meta: recoveryMeta,
+                    ...(requeueOutcome?.parked ? {} : { error: transitionReason }),
+                  }, 'system');
+                } catch { /* non-blocking metadata persistence */ }
+                return true;
               }
               if (wtIntegration.merged && wtIntegration.postIntegrationHeadSha && prStore && worktreeInfo.baseBranch) {
+                agentCookies.touchFinalizing?.(agentId, { expectedToken: cookieToken });
+                renewActiveLease({ force: true });
                 try {
                   const prRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
                   const activeCamp = (task.campaignId && campaignManager)
@@ -4961,10 +9324,8 @@ export function createLifecycleSystem(deps) {
               reviewFeedback = parseReviewFeedback(response);
             }
 
-            // Determine reviewer verdict: use structured feedback if available, else fall back to FAIL/PASS regex
-            const feedbackStatus = reviewFeedback?.status ||
-              (/\bFAIL\b/i.test(response) && !/\bPASS\b/i.test(response) ? 'rejected' :
-               /\bPASS\b/i.test(response) ? 'approved' : null);
+            // Determine reviewer verdict: use structured feedback if available, else fall back to prose verdict parser
+            const feedbackStatus = reviewFeedback?.status || parseReviewVerdictProse(typeof response === 'string' ? response : String(response ?? ''));
 
             // Mark subtask done — coerce response to string (agents may return objects).
             // A reviewer's verdict is recorded on the row: the capped result text can
@@ -4973,6 +9334,17 @@ export function createLifecycleSystem(deps) {
             const resultSummary = noOpWarning
               ? responseStr.substring(0, 900) + '...\n\u26a0 ' + noOpWarning
               : (responseStr.length > 1000 ? responseStr.substring(0, 1000) + '...' : responseStr);
+            // Clean up salvage refs only after integrateSubtaskWorktree succeeded and fence held.
+            if (workingDir && (hasRestartResumeMarker || subtask.meta?.resumedFromRestart)) {
+              try {
+                cleanupSubtaskSalvageRefs({ projectDir: workingDir, taskId, subtaskId: subtask.id });
+              } catch (cleanupErr) {
+                log.warn('Failed to clean up subtask salvage refs after completion (non-fatal)', {
+                  projectId, taskId, subtaskId: subtask.id, error: cleanupErr.message,
+                });
+              }
+            }
+
             taskManager.updateSubtask(projectId, taskId, subtask.id,
               {
                 status: 'done', result: resultSummary,
@@ -4980,7 +9352,13 @@ export function createLifecycleSystem(deps) {
                   lastPreservationBranch: null,
                   lastPreservationSha: null,
                   lastPreservedFiles: null,
+                  mergeConflict: null,
                   consecutiveUnsalvagedTimeouts: 0,
+                  resumeBranch: null,
+                  resumeHeadSha: null,
+                  resumeChangedFiles: null,
+                  interruptedByShutdown: null,
+                  resumeConflict: null,
                 },
                 ...(subtask.suggestedRole === 'reviewer' ? { verdict: feedbackStatus || 'unparseable' } : {}),
               }, agentId);
@@ -5255,12 +9633,40 @@ export function createLifecycleSystem(deps) {
                 }
                 }
               }
+
+              await maybeRecordSelfHealReviewOutcome({
+                projectId,
+                taskId,
+                channelId,
+                subtask,
+                taskObj: taskManager.getTask(projectId, taskId) || taskForReview,
+                reviewAgentId: agentId,
+                verdict: 'FAIL',
+                summary: feedbackSummary,
+                findings: validFindings,
+                workingDir,
+                wtIntegration,
+              });
             } else if (subtask.suggestedRole === 'reviewer' && feedbackStatus === 'approved') {
               // Reviewer-subtask approval path
               const feedbackSummary = reviewFeedback?.summary || 'Changes approved';
               log.info('Reviewer subtask approved', { agentId, taskId, projectId, subtaskId: subtask.id });
               addMessage(projectId, channelId, 'System',
                 `Review approved — ${feedbackSummary} (@${agentId})`, 'system');
+
+              const selfHealReviewResult = await maybeRecordSelfHealReviewOutcome({
+                projectId,
+                taskId,
+                channelId,
+                subtask,
+                taskObj: taskManager.getTask(projectId, taskId) || taskForReview,
+                reviewAgentId: agentId,
+                verdict: 'PASS',
+                summary: feedbackSummary,
+                findings: reviewFeedback?.findings || [],
+                workingDir,
+                wtIntegration,
+              });
 
               // Review-and-Revise: Emit revision-accepted event
               if (isReviewAndReviseSubtask && eventBus) {
@@ -5301,7 +9707,12 @@ export function createLifecycleSystem(deps) {
               // recovery sweep applies: a reviewer's approval only says the work
               // is acceptable now; it does not retire another reviewer's (or
               // their own earlier) rejection whose fix round failed.
-              if (isReviewAndReviseSubtask) {
+              // D06/A13: fail closed on self-heal repair tasks — never promote
+              // via review-and-revise unless self-heal explicitly cleared
+              // operator approval.
+              const selfHealBlocksDone = Boolean(extractSelfHealFindingId(taskForReview, subtask))
+                && selfHealReviewResult?.requiresOperatorApproval !== false;
+              if (isReviewAndReviseSubtask && !selfHealBlocksDone) {
                 const verdictGate = evaluateReviewVerdictGate(taskManager.getTask(projectId, taskId));
                 if (verdictGate.block) {
                   log.warn('Review-and-revise: approval did not promote to done — rejection still unresolved', {
@@ -5357,6 +9768,20 @@ export function createLifecycleSystem(deps) {
               // Comments don't block task completion — allow normal flow to continue
             }
 
+            // D2/D3: a missing or unparseable audit verdict is a soft miss.
+            // Increment the review brake and re-dispatch at tier+1. Do not
+            // promote reviewing → failed; that transition is for hard errors.
+            const missingAuditVerdict = (subtask.suggestedRole === 'reviewer' || subtask.meta?.auditTask === true)
+              && (feedbackStatus == null || !REVIEW_VERDICT_STATUSES.includes(feedbackStatus))
+              && !isHardReviewErrorText(`${response || ''} ${subtask.error || ''}`);
+            if (missingAuditVerdict) {
+              applyMissingVerdictRereview(projectId, taskId, {
+                missedBy: agentId,
+                channelId,
+                subtaskId: subtask.id,
+              });
+            }
+
             if (eventBus) {
               emitTelemetry(eventBus, 'subtask_done', {
                 agentId, taskId, projectId, phase: 'subtask_lifecycle',
@@ -5383,12 +9808,15 @@ export function createLifecycleSystem(deps) {
 
             // Fire-and-forget vault note creation from git diff
             if (vaultWriter) {
+              agentCookies.touchFinalizing?.(agentId, { expectedToken: cookieToken });
+              renewActiveLease({ force: true });
               try {
                 const subtaskProjectDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
                 const subtaskChangedFiles = vaultWriter._getChangedFiles(subtaskProjectDir);
                 vaultWriter.onSubtaskComplete({
                   projectId, taskId, subtaskId: subtask.id, agentId,
                   result: resultSummary, workingDir: subtaskProjectDir,
+                  changedFiles: subtaskChangedFiles,
                 });
                 // Bump lastVerified on related module notes
                 if (subtaskChangedFiles.length > 0) {
@@ -5511,6 +9939,334 @@ export function createLifecycleSystem(deps) {
               if (succBucket && succBucket !== agentProvider) circuitBreaker.recordSuccessProvider?.(succBucket);
             }
           } else {
+            // P0-4: Commit-aware recovery before empty_response failure/escalation.
+            // If a non-reviewer subtask exited 0 with empty stdout but already
+            // committed work ahead of baseSha in its isolated worktree, synthesize
+            // a bounded summary from git log --stat, integrate, and mark done.
+            if (subtask.suggestedRole !== 'reviewer' && !isReviewerSubtask(subtask) && worktreeInfo.enabled) {
+              const emptyWtCheck = inspectWorktreeChanges(workingDir, worktreeInfo.worktreePath, worktreeInfo.baseSha);
+              if (emptyWtCheck?.hasCommitsAhead) {
+                let statOutput = '';
+                try {
+                  const logArgs = (emptyWtCheck.effectiveBaseSha && emptyWtCheck.headSha)
+                    ? ['log', '--stat', `${emptyWtCheck.effectiveBaseSha}..${emptyWtCheck.headSha}`]
+                    : ['log', '-n', '1', '--stat'];
+                  statOutput = execFileSync('git', logArgs, {
+                    cwd: worktreeInfo.worktreePath,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                  }).trim();
+                } catch {
+                  statOutput = '';
+                }
+                const header = `[Recovered from committed work after empty response${emptyWtCheck.headSha ? ` (${emptyWtCheck.headSha.slice(0, 9)})` : ''}]`;
+                const maxStatLen = Math.max(0, 980 - header.length - 1);
+                const boundedStat = statOutput.length > maxStatLen
+                  ? `${statOutput.slice(0, Math.max(0, maxStatLen - 3))}...`
+                  : statOutput;
+                const recoveredSummary = boundedStat ? `${header}\n${boundedStat}` : header;
+
+                if (!checkOwnedFence()) {
+                  retainWorktreeOnExit = true;
+                  retainSubtaskBranchOnExit = true;
+                  log.warn('Fenced stale attempt before commit-aware empty-response integration — retaining committed worktree', {
+                    projectId,
+                    taskId,
+                    subtaskId: subtask.id,
+                    attemptId: attempt.attemptId,
+                    agentId,
+                    headSha: emptyWtCheck.headSha,
+                    baseSha: emptyWtCheck.effectiveBaseSha,
+                  });
+                  return true;
+                }
+
+                log.warn('Empty response from non-reviewer subtask with commits ahead — recovering committed work', {
+                  projectId,
+                  taskId,
+                  subtaskId: subtask.id,
+                  agentId,
+                  headSha: emptyWtCheck.headSha,
+                  baseSha: emptyWtCheck.effectiveBaseSha,
+                  checkFailed: emptyWtCheck.checkFailed,
+                });
+                const wtIntegration = reusedSelfHealWorktree
+                  ? finalizeSelfHealWorktreeOnBranch({
+                    projectDir: workingDir,
+                    worktreePath: worktreeInfo.worktreePath,
+                    subtaskBranch: worktreeInfo.subtaskBranch,
+                    baseSha: worktreeInfo.baseSha,
+                    commitMessage: `fix(${projectId}): self-heal subtask ${subtask.id} by @${agentId}`,
+                  })
+                  : await integrateSubtaskWorktree({
+                    projectDir: workingDir,
+                    worktreePath: worktreeInfo.worktreePath,
+                    subtaskBranch: worktreeInfo.subtaskBranch,
+                    campaignBranch: worktreeInfo.baseBranch,
+                    attemptId: attempt.attemptId,
+                    checkFence: checkOwnedFence,
+                    commitMessage: `feat(${projectId}): subtask ${subtask.id} by @${agentId}`,
+                    repoConfig: stateManager?.getProjectRepoConfig?.(projectId),
+                    dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+                  });
+
+                if (!wtIntegration.ok) {
+                  if (wtIntegration.fenced) {
+                    if (!wtIntegration.preserved) {
+                      retainWorktreeOnExit = true;
+                      retainSubtaskBranchOnExit = true;
+                    }
+                    log.warn('Commit-aware empty-response integration fenced — skipping done transition and empty_response penalty', {
+                      projectId,
+                      taskId,
+                      subtaskId: subtask.id,
+                      attemptId: attempt.attemptId,
+                      agentId,
+                      preserved: wtIntegration.preserved === true,
+                      preservationBranch: wtIntegration.preservationBranch || null,
+                    });
+                    return true;
+                  }
+                  if (wtIntegration.conflict || wtIntegration.branchDrift) {
+                    const outcome = handleNonPunitiveIntegrationBlock({
+                      projectId,
+                      taskId,
+                      subtask,
+                      agentId,
+                      channelId,
+                      attemptId: attempt.attemptId,
+                      wtIntegration,
+                      contextLabel: 'after empty-response commit recovery',
+                    });
+                    if (outcome.retainWorktree) retainWorktreeOnExit = true;
+                    if (outcome.retainSubtaskBranch) retainSubtaskBranchOnExit = true;
+                    return true;
+                  }
+                  const preserved = wtIntegration.preserved === true;
+                  if (!preserved) {
+                    retainWorktreeOnExit = true;
+                    retainSubtaskBranchOnExit = true;
+                  }
+                  const preservationBranch = wtIntegration.preservationBranch || null;
+                  const preservationSha = wtIntegration.preparedCommitSha || wtIntegration.headSha || null;
+                  const preservedFiles = Array.isArray(wtIntegration.changedFiles) && wtIntegration.changedFiles.length
+                    ? wtIntegration.changedFiles.slice(0, 50)
+                    : null;
+                  const transitionReason = wtIntegration.error
+                    ? `worktree_failed_after_empty_response: ${wtIntegration.error}`
+                    : 'worktree_failed_after_empty_response';
+                  const recoveryMeta = {
+                    ...(preservationBranch ? { lastPreservationBranch: preservationBranch } : {}),
+                    ...(preservationSha ? { lastPreservationSha: preservationSha } : {}),
+                    ...(preservedFiles ? { lastPreservedFiles: preservedFiles } : {}),
+                    ...(!preserved && (subtask.meta?.worktreePath || worktreeInfo.worktreePath)
+                      ? { worktreePath: subtask.meta?.worktreePath ?? worktreeInfo.worktreePath }
+                      : {}),
+                    ...(!preserved && (subtask.meta?.subtaskBranch || worktreeInfo.subtaskBranch)
+                      ? { subtaskBranch: subtask.meta?.subtaskBranch ?? worktreeInfo.subtaskBranch }
+                      : {}),
+                    transitionReason,
+                    worktreeFailureReason: wtIntegration.error || 'worktree_failed',
+                  };
+                  log.warn('Commit-aware empty-response integration failed — preserving work without empty_response penalty', {
+                    projectId,
+                    taskId,
+                    subtaskId: subtask.id,
+                    agentId,
+                    preserved,
+                    preservationBranch,
+                    error: wtIntegration.error,
+                    transitionReason,
+                  });
+                  addMessage(projectId, channelId, 'System',
+                    `Subtask integration failed after empty-response commit recovery: ${wtIntegration.error}`, 'system');
+                  const stillOwned = checkOwnedFence();
+                  executionContract.finishAttempt(attempt.attemptId, 'worktree_failed');
+                  if (!stillOwned) {
+                    log.warn('Skipping worktree_failed requeue after empty-response commit recovery — attempt fence lost', {
+                      projectId,
+                      taskId,
+                      subtaskId: subtask.id,
+                      attemptId: attempt.attemptId,
+                      agentId,
+                    });
+                    return true;
+                  }
+                  const requeueOutcome = applyNonPunitiveSubtaskRequeue(projectId, taskId, subtask.id, subtask, {
+                    ...recoveryMeta,
+                    kind: 'crash',
+                    interruptedByShutdown: false,
+                    expectedAttemptId: attempt.attemptId,
+                    expectedFenceToken: attempt.fenceToken,
+                  });
+                  if (requeueOutcome?.outcome === 'stale' || requeueOutcome?.outcome === 'terminal' || requeueOutcome?.outcome === 'missing') {
+                    log.warn('Skipping worktree_failed metadata write after empty-response commit recovery — subtask no longer owned or task terminal', {
+                      projectId,
+                      taskId,
+                      subtaskId: subtask.id,
+                      attemptId: attempt.attemptId,
+                      agentId,
+                      outcome: requeueOutcome.outcome,
+                    });
+                    return true;
+                  }
+                  if (requeueOutcome?.parked) {
+                    log.warn('Non-conflict worktree_failed hit crash resume cap — parked in awaiting_operator', {
+                      projectId,
+                      taskId,
+                      subtaskId: subtask.id,
+                      attemptId: attempt.attemptId,
+                      agentId,
+                      reason: requeueOutcome.reason,
+                      crashResumeCount: requeueOutcome.crashResumeCount,
+                    });
+                  }
+                  try {
+                    // Persist recovery metadata after requeue/park so stale or terminal outcomes never
+                    // overwrite ownership; preserve the park error message when parked.
+                    taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                      meta: recoveryMeta,
+                      ...(requeueOutcome?.parked ? {} : { error: transitionReason }),
+                    }, 'system');
+                  } catch { /* non-blocking metadata persistence */ }
+                  return true;
+                }
+
+                if (!wtIntegration.noChanges) {
+                  if (wtIntegration.merged && wtIntegration.postIntegrationHeadSha && prStore && worktreeInfo.baseBranch) {
+                    agentCookies.touchFinalizing?.(agentId, { expectedToken: cookieToken });
+                    renewActiveLease({ force: true });
+                    try {
+                      const prRepoCfg = stateManager?.getProjectRepoConfig?.(projectId);
+                      const activeCamp = (task.campaignId && campaignManager)
+                        ? campaignManager.getCampaign(projectId, task.campaignId) : null;
+                      syncBranchPrAfterCommit({
+                        prStore,
+                        prRepoCfg,
+                        projectId,
+                        taskId,
+                        campaignId: task.campaignId || null,
+                        campaignTitle: activeCamp?.title || null,
+                        taskTitle: task.title || null,
+                        agentId,
+                        agentRole: agent.role || null,
+                        sourceBranch: worktreeInfo.baseBranch,
+                        workingDir,
+                        commitSha: wtIntegration.postIntegrationHeadSha,
+                        filesChanged: wtIntegration.changedFiles?.length ?? 0,
+                        addMessage,
+                        channelId,
+                        threadId: task.threadId,
+                      });
+                    } catch (prCommitErr) {
+                      log.warn('Failed to open/update PR after empty-response commit recovery (non-fatal)', {
+                        projectId, branch: worktreeInfo.baseBranch, error: prCommitErr.message,
+                      });
+                    }
+                  }
+
+                  if (!checkOwnedFence()) {
+                    log.warn('Fenced stale attempt after commit-aware empty-response integration — skipping done transition', {
+                      projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId, agentId,
+                    });
+                    return true;
+                  }
+
+                  if (workingDir && (hasRestartResumeMarker || subtask.meta?.resumedFromRestart)) {
+                    try {
+                      cleanupSubtaskSalvageRefs({ projectDir: workingDir, taskId, subtaskId: subtask.id });
+                    } catch (cleanupErr) {
+                      log.warn('Failed to clean up subtask salvage refs after recovered completion (non-fatal)', {
+                        projectId, taskId, subtaskId: subtask.id, error: cleanupErr.message,
+                      });
+                    }
+                  }
+
+                  taskManager.updateSubtask(projectId, taskId, subtask.id, {
+                    status: 'done',
+                    result: recoveredSummary,
+                    meta: {
+                      lastPreservationBranch: null,
+                      lastPreservationSha: null,
+                      lastPreservedFiles: null,
+                      mergeConflict: null,
+                      consecutiveUnsalvagedTimeouts: 0,
+                      resumeBranch: null,
+                      resumeHeadSha: null,
+                      resumeChangedFiles: null,
+                      interruptedByShutdown: null,
+                      resumeConflict: null,
+                    },
+                  }, agentId);
+
+                  if (performanceStore) {
+                    const durationMs = Date.now() - dispatchStartTime;
+                    const category = subtask.suggestedRole || 'implementer';
+                    performanceStore.updateAgentPerformance(agentId, category, true, durationMs, task.campaignId || null);
+                  }
+                  if (eventBus) {
+                    emitTelemetry(eventBus, 'subtask_done', {
+                      agentId, taskId, projectId, phase: 'subtask_lifecycle',
+                      payload: {
+                        subtaskId: subtask.id,
+                        subtaskText: subtask.text,
+                        complexity: subtask.complexity || 'medium',
+                        status: 'done',
+                        result: recoveredSummary.substring(0, 500),
+                        recoveredFromEmptyResponse: true,
+                      },
+                    });
+                  }
+                  if (checkpointManager) {
+                    try {
+                      const campaign = campaignManager.findCampaignByTask(projectId, taskId);
+                      if (campaign) {
+                        checkpointManager.createCheckpoint({
+                          projectId, campaignId: campaign.id, taskId, subtaskId: subtask.id,
+                        });
+                      }
+                    } catch (checkpointErr) {
+                      log.warn('Checkpoint creation failed after recovered completion (non-blocking)', {
+                        projectId, taskId, subtaskId: subtask.id, error: checkpointErr.message,
+                      });
+                    }
+                  }
+                  if (vaultWriter) {
+                    agentCookies.touchFinalizing?.(agentId, { expectedToken: cookieToken });
+                    renewActiveLease({ force: true });
+                    try {
+                      const subtaskProjectDir = stateManager.getProject(projectId)?.projectDir || PROJECT_DIR;
+                      const subtaskChangedFiles = vaultWriter._getChangedFiles(subtaskProjectDir);
+                      vaultWriter.onSubtaskComplete({
+                        projectId, taskId, subtaskId: subtask.id, agentId,
+                        result: recoveredSummary, workingDir: subtaskProjectDir,
+                        changedFiles: subtaskChangedFiles,
+                      });
+                      if (subtaskChangedFiles.length > 0) {
+                        vaultWriter.bumpVerified(projectId, subtaskChangedFiles);
+                      }
+                    } catch (vaultErr) {
+                      log.warn('Vault write failed on recovered subtask complete (non-blocking)', {
+                        projectId, taskId, subtaskId: subtask.id, error: vaultErr.message,
+                      });
+                    }
+                  }
+                  addMessage(projectId, channelId, 'System',
+                    `Subtask completed (recovered from committed work after empty response): "${subtask.text}" by @${agentId}`, 'system');
+                  if (scoreboard) {
+                    const elapsed = Date.now() - (subtask.claimedAt ? new Date(subtask.claimedAt).getTime() : Date.now());
+                    scoreboard.record(agentId, { success: true, durationMs: elapsed, complexity: subtask.complexity || 'medium', provider: agentProvider });
+                  }
+                  if (circuitBreaker) {
+                    circuitBreaker.recordSuccess(agentProvider);
+                    const succBucket = rateLimitBreakerKey(agentProvider, agentModel);
+                    if (succBucket && succBucket !== agentProvider) circuitBreaker.recordSuccessProvider?.(succBucket);
+                  }
+                  return true;
+                }
+              }
+            }
+
             // Empty response — escalate to higher-tier agent
             if (circuitBreaker) circuitBreaker.recordFailure(agentProvider, null, 'empty_response');
             // Record infra failure in performance store (empty_response is infrastructure, not quality)
@@ -5519,7 +10275,49 @@ export function createLifecycleSystem(deps) {
               const category = subtask.suggestedRole || 'implementer';
               performanceStore.updateAgentPerformance(agentId, category, false, durationMs, task.campaignId || null, 'empty_response');
             }
-            const escalated = taskManager.escalateSubtask(projectId, taskId, subtask.id, agentProvider, { agentId, claimedAt: subtask.claimedAt });
+            const targets = findEscalationTargets(projectId, subtask, agentId, agentProvider);
+            if (!targets.hasTarget && typeof taskManager.retrySameProviderSubtask === 'function') {
+              const sameMaxRetries = Number.isInteger(config.tasks?.sameProviderMaxRetries) && config.tasks.sameProviderMaxRetries >= 0
+                ? config.tasks.sameProviderMaxRetries
+                : 2;
+              const retriedSame = taskManager.retrySameProviderSubtask(projectId, taskId, subtask.id, {
+                agentId,
+                claimedAt: subtask.claimedAt,
+                provider: agentProvider,
+                error: 'Empty response',
+                reason: 'empty_response',
+                failureReason: 'empty_response',
+                maxRetries: sameMaxRetries,
+                backoffMsList: config.tasks?.sameProviderBackoffMs,
+              });
+              if (retriedSame === 'stale') return true;
+              if (retriedSame) {
+                const afterRetry = taskManager.getTask(projectId, taskId)?.subtasks.find(s => s.id === subtask.id);
+                const retryCount = afterRetry?.meta?.sameProviderRetries || 1;
+                const backoffMs = afterRetry?.backoffMs || 0;
+                const nextRetryAt = afterRetry?.nextRetryAt || null;
+                addMessage(projectId, channelId, 'System',
+                  `Subtask returned empty response by @${agentId} \u2014 retrying same provider (attempt ${retryCount}/${sameMaxRetries}, backoff ${backoffMs}ms)`, 'system');
+                if (eventBus) {
+                  emitTelemetry(eventBus, 'subtask_retried', {
+                    agentId, taskId, projectId, phase: 'subtask_lifecycle',
+                    payload: {
+                      subtaskId: subtask.id, subtaskText: subtask.text,
+                      complexity: subtask.complexity || 'medium',
+                      reason: 'empty_response', provider: agentProvider,
+                      sameProviderRetries: retryCount, backoffMs, nextRetryAt,
+                      lastFailedAgentId: afterRetry?.lastFailedAgentId || agentId,
+                    },
+                  });
+                }
+                return true;
+              }
+            }
+            const escalated = taskManager.escalateSubtask(projectId, taskId, subtask.id, agentProvider, {
+              agentId, claimedAt: subtask.claimedAt, provider: agentProvider, error: 'Empty response', reason: 'empty_response',
+              failureReason: 'empty_response',
+              allowEscalation: targets.hasTarget,
+            });
             let reflection = null; // populated in terminal else; used by pattern_detected learning below
             if (escalated === 'stale') return true; // claim changed hands — outcome already superseded
             if (escalated) {
@@ -5533,7 +10331,7 @@ export function createLifecycleSystem(deps) {
               }
             } else {
               const finalError = 'Empty response \u2014 all providers exhausted';
-              if (!subtask.meta?.reflectionAttempted) {
+              if (targets.hasTarget && !subtask.meta?.reflectionAttempted) {
                 reflection = await reflectOnTerminalSubtask(projectId, taskId, subtask, finalError);
               }
               if (reflection?.newText) {
@@ -5547,7 +10345,11 @@ export function createLifecycleSystem(deps) {
                   `Subtask reformulated by @${reflection.architectId}: "${reflection.newText.substring(0, 120)}"`, 'system');
               } else {
                 taskManager.updateSubtask(projectId, taskId, subtask.id,
-                  { status: 'failed', error: finalError }, agentId);
+                  { status: 'failed', error: finalError, failureReason: 'empty_response' }, agentId);
+                parkTaskProviderAttemptsExhausted({
+                  projectId, taskId, subtaskId: subtask.id, channelId, title: task.title,
+                  agentProvider, errorMessage: finalError, failureReason: 'empty_response', targets,
+                });
                 addMessage(projectId, channelId, 'System',
                   `Subtask failed (empty response): "${subtask.text}" by @${agentId} \u2014 all providers exhausted`, 'system');
                 if (eventBus) {
@@ -5589,6 +10391,16 @@ export function createLifecycleSystem(deps) {
           }
 
         } catch (err) {
+          if (shuttingDown) {
+            retainWorktreeOnExit = true;
+            retainSubtaskBranchOnExit = true;
+            setAgentIdle(thinkingAgents, thinkingKey);
+            log.info('Shutdown in progress — suppressing punitive failure handling and worktree discard', {
+              agentId, projectId, taskId, subtaskId: subtask.id, attemptId: attempt.attemptId,
+              error: String(err?.message || err).slice(0, 200),
+            });
+            return true;
+          }
           if (steeringInterruptOwnsWorktree(handoverKey)) {
             // The aborted attempt still owns the worktree. Do not discard it
             // and do not mutate the subtask — interrupt redispatch requeues
@@ -5641,7 +10453,9 @@ export function createLifecycleSystem(deps) {
           };
 
           let settledTimeout = null;
+          let timeoutTargets = null;
           if (isTimeout) {
+            timeoutTargets = findEscalationTargets(projectId, subtask, agentId, agentProvider);
             // Ownership + fence are captured inside handleOwnedExecutionTimeout
             // BEFORE cancelAttempt. Cancel + await child exit before git salvage
             // so child writes / index.lock cannot race preserveTimeoutWorktree.
@@ -5656,6 +10470,12 @@ export function createLifecycleSystem(deps) {
               agentId,
               provider: agentProvider,
               reason: err.message,
+              error: err,
+              exitInfo: errExitInfo,
+              // Salvage is known only after the child exits; defer the provider
+              // penalty so a salvaged timeout never bans the provider.
+              deferProviderPenalty: true,
+              allowEscalation: timeoutTargets.hasTarget,
             });
             childSettled = await awaitChildExit();
           } else if (isLifetimeOrSignalKill) {
@@ -5667,6 +10487,7 @@ export function createLifecycleSystem(deps) {
 
           let preservedDrift = null;
           let salvagedTimeout = false;
+          let salvageHeadSha = null;
           if (worktreeInfo.enabled) {
             if ((isTimeout || isLifetimeOrSignalKill) && !childSettled) {
               retainWorktreeOnExit = true;
@@ -5724,9 +10545,15 @@ export function createLifecycleSystem(deps) {
                 addMessage(projectId, channelId, 'System', preservedDrift.message, 'system');
               } else {
                 if (isTimeout && settledTimeout?.outcome === 'stale') {
-                  retainWorktreeOnExit = false;
-                  retainSubtaskBranchOnExit = false;
+                  retainWorktreeOnExit = reusedSelfHealWorktree;
+                  retainSubtaskBranchOnExit = reusedSelfHealWorktree;
                 } else if (isTimeout || isLifetimeOrSignalKill) {
+                  await reapAttemptProcessesSafely({
+                    attemptId: attempt.attemptId,
+                    worktreePath: worktreeInfo.worktreePath,
+                    phase: 'pre_timeout_preserve',
+                    excludeAttemptId: attempt.attemptId,
+                  });
                   try {
                     const salvage = preserveTimeoutWorktree({
                       projectDir: workingDir,
@@ -5734,11 +10561,13 @@ export function createLifecycleSystem(deps) {
                       subtaskBranch: worktreeInfo.subtaskBranch,
                       baseSha: worktreeInfo.baseSha,
                       subtaskId: subtask.id,
+                      dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
                     });
-                    retainWorktreeOnExit = Boolean(salvage?.mustRetainWorktree);
-                    retainSubtaskBranchOnExit = Boolean(salvage?.mustRetainBranch);
+                    retainWorktreeOnExit = reusedSelfHealWorktree || Boolean(salvage?.mustRetainWorktree);
+                    retainSubtaskBranchOnExit = reusedSelfHealWorktree || Boolean(salvage?.mustRetainBranch);
                     if (salvage?.preserved) {
                       salvagedTimeout = true;
+                      salvageHeadSha = salvage.headSha || null;
                       let preservedFiles = [];
                       try {
                         if (salvage.headSha && worktreeInfo.baseSha) {
@@ -5798,17 +10627,49 @@ export function createLifecycleSystem(deps) {
                     });
                   }
                 }
-                if (!retainWorktreeOnExit) {
+                if (!retainWorktreeOnExit && !reusedSelfHealWorktree) {
+                  await reapAttemptProcessesSafely({
+                    attemptId: attempt.attemptId,
+                    worktreePath: worktreeInfo.worktreePath,
+                    phase: 'pre_error_discard',
+                    excludeAttemptId: attempt.attemptId,
+                  });
                   try {
-                    discardSubtaskWorktree({
+                    await discardSubtaskWorktreeLocked({
                       projectDir: workingDir,
                       worktreePath: worktreeInfo.worktreePath,
                       subtaskBranch: retainSubtaskBranchOnExit ? null : worktreeInfo.subtaskBranch,
+                      dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
                     });
                   } catch { /* best-effort */ }
+                  await reapAttemptProcessesSafely({
+                    attemptId: attempt.attemptId,
+                    worktreePath: worktreeInfo.worktreePath,
+                    phase: 'post_error_discard',
+                    excludeAttemptId: attempt.attemptId,
+                  });
                 }
               }
             }
+          }
+
+          // Timeout settlement was deferred above; now that salvage is known,
+          // record the provider attempt. Salvaged timeouts are non-capability
+          // and never increment counts or add failedProviders.
+          if (isTimeout && settledTimeout && settledTimeout.outcome !== 'stale' && settledTimeout.action !== 'discard') {
+            const classification = classifyProviderFailure({
+              error: err,
+              exitInfo: errExitInfo,
+              salvaged: salvagedTimeout,
+              lastPreservationSha: salvageHeadSha || null,
+            });
+            recordSubtaskProviderAttempt(projectId, taskId, subtask.id, agentProvider, {
+              capabilityFailure: classification.capabilityFailure,
+              reason: err?.message || settledTimeout.error || classification.reason,
+              salvaged: salvagedTimeout,
+              at: new Date().toISOString(),
+              updateFailedProviders: settledTimeout.outcome === 'retry',
+            });
           }
 
           if (isTimeout && settledTimeout?.outcome !== 'stale') {
@@ -5849,9 +10710,17 @@ export function createLifecycleSystem(deps) {
             const settled = settledTimeout;
             setAgentIdle(thinkingAgents, thinkingKey);
             if (settled.action === 'exhausted') {
+              if (!settled.escalated && settled.failed !== false) {
+                taskManager.updateSubtask(projectId, taskId, subtask.id,
+                  { failureReason: 'timeout' }, 'system');
+                parkTaskProviderAttemptsExhausted({
+                  projectId, taskId, subtaskId: subtask.id, channelId, title: task.title,
+                  agentProvider, errorMessage: settled.error || err.message, failureReason: 'timeout', targets: timeoutTargets,
+                });
+              }
               const exhaustedText = settled.escalated
                 ? `Subtask timed out by @${agentId} (${err.message}) — retry budget exhausted, escalating to higher-tier agent`
-                : `Subtask failed: "${subtask.text}" by @${agentId} — ${err.message} (retry budget exhausted)`;
+                : `Subtask failed: "${subtask.text}" by @${agentId} — ${err.message} (provider attempts exhausted — awaiting operator)`;
               addMessage(projectId, channelId, 'System', exhaustedText, 'system');
               return true;
             }
@@ -5937,13 +10806,18 @@ export function createLifecycleSystem(deps) {
           // Debugging breadcrumb (after rollback so it survives the restore):
           // what was asked + what the transport error was.
           try {
+            const stStatus = subtask?.status;
+            const stripPreviews = stStatus === 'done' || stStatus === 'cancelled';
+            const previewCap = stStatus === 'failed' ? FAILED_DISPATCH_PREVIEW_MAX_CHARS : 4000;
             taskManager.updateSubtask(projectId, taskId, subtask.id, {
               meta: {
                 lastDispatch: {
                   agentId,
                   at: new Date().toISOString(),
-                  promptPreview: String(taskContext || '').slice(0, 4000),
-                  responsePreview: null,
+                  ...(stripPreviews ? {} : {
+                    promptPreview: String(taskContext || '').slice(0, previewCap),
+                    responsePreview: null,
+                  }),
                   error: String(err.message || err).slice(0, 1000),
                 },
               },
@@ -5974,7 +10848,9 @@ export function createLifecycleSystem(deps) {
             // proportional duration — short for timeout/empty, long for real
             // rate-limit messages. See RATE_LIMIT_SEMANTICS.cooldownByReason.
             const failureReason = classifyCbFailureReason(err);
-            const cbKey = (failureReason === 'rate_limit' || failureReason === 'billing')
+            // Billing failures are account/provider-wide (never per-model buckets)
+            // so sibling models on the same provider are blocked together.
+            const cbKey = failureReason === 'rate_limit'
               ? rateLimitBreakerKey(agentProvider, agentModel)
               : agentProvider;
             circuitBreaker.recordFailure(cbKey, null, failureReason);
@@ -6051,26 +10927,91 @@ export function createLifecycleSystem(deps) {
             return true;
           }
 
-          // Retry with exponential backoff before escalation
-          const retried = taskManager.retrySubtask(projectId, taskId, subtask.id, { agentId, claimedAt: subtask.claimedAt });
-          if (retried === 'stale') return true; // claim changed hands — outcome superseded
+          const targets = findEscalationTargets(projectId, subtask, agentId, agentProvider);
+          const cbFailureReason = classifyCbFailureReason(err);
+          const permanentReason = classifyPermanentFailureReason({
+            error: err,
+            reason: cbFailureReason !== 'unknown' ? cbFailureReason : null,
+          });
+          const isTransient = !permanentReason && isTransientRetryableError({
+            error: err,
+            reason: cbFailureReason !== 'unknown' ? cbFailureReason : null,
+            exitInfo,
+          });
+          const resolvedFailureReason = permanentReason
+            || (cbFailureReason !== 'unknown'
+              ? cbFailureReason
+              : (isTransient ? 'transient' : String(err?.code || err?.message || 'execution_error').slice(0, 500)));
+
           let reflection = null; // populated in terminal else; used by pattern_detected learning below
-          if (retried) {
-            const subtaskAfterRetry = taskManager.getTask(projectId, taskId)?.subtasks.find(s => s.id === subtask.id);
-            const backoffMs = subtaskAfterRetry?.backoffMs || 0;
-            const retryAttempts = subtaskAfterRetry?.retryAttempts || 1;
-            addMessage(projectId, channelId, 'System',
-              `Subtask failed by @${agentId} (${err.message}) \u2014 retrying (attempt ${retryAttempts}/3, backoff ${backoffMs}ms)`, 'system');
-            if (eventBus) {
-              emitTelemetry(eventBus, 'subtask_retried', {
-                agentId, taskId, projectId, phase: 'subtask_lifecycle',
-                payload: { subtaskId: subtask.id, subtaskText: subtask.text, complexity: subtask.complexity || 'medium', reason: 'execution_error', error: err.message, provider: agentProvider, retryAttempts, backoffMs },
-              });
+          if (!targets.hasTarget && permanentReason) {
+            // Permanent auth/config/policy error on a single-provider roster: skip retry and park immediately.
+          } else if (!targets.hasTarget && isTransient && typeof taskManager.retrySameProviderSubtask === 'function') {
+            const configuredSameMax = Number.isInteger(config.tasks?.sameProviderMaxRetries) && config.tasks.sameProviderMaxRetries >= 0
+              ? config.tasks.sameProviderMaxRetries
+              : 2;
+            const sameMaxRetries = isVerbatim ? Math.min(1, configuredSameMax) : configuredSameMax;
+            const retriedSame = taskManager.retrySameProviderSubtask(projectId, taskId, subtask.id, {
+              agentId,
+              claimedAt: subtask.claimedAt,
+              provider: agentProvider,
+              error: err,
+              reason: resolvedFailureReason,
+              failureReason: resolvedFailureReason,
+              exitInfo,
+              maxRetries: sameMaxRetries,
+              backoffMsList: config.tasks?.sameProviderBackoffMs,
+            });
+            if (retriedSame === 'stale') return true;
+            if (retriedSame) {
+              const subtaskAfterRetry = taskManager.getTask(projectId, taskId)?.subtasks.find(s => s.id === subtask.id);
+              const backoffMs = subtaskAfterRetry?.backoffMs || 0;
+              const retryCount = subtaskAfterRetry?.meta?.sameProviderRetries || 1;
+              const nextRetryAt = subtaskAfterRetry?.nextRetryAt || null;
+              addMessage(projectId, channelId, 'System',
+                `Subtask failed by @${agentId} (${err.message}) \u2014 retrying same provider (attempt ${retryCount}/${sameMaxRetries}, backoff ${backoffMs}ms)`, 'system');
+              if (eventBus) {
+                emitTelemetry(eventBus, 'subtask_retried', {
+                  agentId, taskId, projectId, phase: 'subtask_lifecycle',
+                  payload: {
+                    subtaskId: subtask.id, subtaskText: subtask.text,
+                    complexity: subtask.complexity || 'medium',
+                    reason: resolvedFailureReason, error: err.message,
+                    provider: agentProvider, sameProviderRetries: retryCount,
+                    backoffMs, nextRetryAt,
+                    lastFailedAgentId: subtaskAfterRetry?.lastFailedAgentId || agentId,
+                  },
+                });
+              }
+              return true;
             }
-            return true;
+          } else {
+            // Retry with exponential backoff before escalation
+            const retried = taskManager.retrySubtask(projectId, taskId, subtask.id, {
+              agentId, claimedAt: subtask.claimedAt, provider: agentProvider, error: err, exitInfo,
+            });
+            if (retried === 'stale') return true; // claim changed hands — outcome superseded
+            if (retried) {
+              const subtaskAfterRetry = taskManager.getTask(projectId, taskId)?.subtasks.find(s => s.id === subtask.id);
+              const backoffMs = subtaskAfterRetry?.backoffMs || 0;
+              const retryAttempts = subtaskAfterRetry?.retryAttempts || 1;
+              addMessage(projectId, channelId, 'System',
+                `Subtask failed by @${agentId} (${err.message}) \u2014 retrying (attempt ${retryAttempts}/3, backoff ${backoffMs}ms)`, 'system');
+              if (eventBus) {
+                emitTelemetry(eventBus, 'subtask_retried', {
+                  agentId, taskId, projectId, phase: 'subtask_lifecycle',
+                  payload: { subtaskId: subtask.id, subtaskText: subtask.text, complexity: subtask.complexity || 'medium', reason: 'execution_error', error: err.message, provider: agentProvider, retryAttempts, backoffMs },
+                });
+              }
+              return true;
+            }
           }
-          // Retries exhausted (3 attempts) — escalate to higher-tier agent
-          const escalated = taskManager.escalateSubtask(projectId, taskId, subtask.id, agentProvider, { agentId, claimedAt: subtask.claimedAt });
+          // Retries exhausted (or permanent error on single-provider roster) — escalate only when a higher-tier or alternate eligible provider remains
+          const escalated = taskManager.escalateSubtask(projectId, taskId, subtask.id, agentProvider, {
+            agentId, claimedAt: subtask.claimedAt, provider: agentProvider, error: err, exitInfo,
+            failureReason: resolvedFailureReason,
+            allowEscalation: targets.hasTarget,
+          });
           if (escalated === 'stale') return true; // claim changed hands — outcome superseded
           if (escalated) {
             addMessage(projectId, channelId, 'System',
@@ -6085,7 +11026,7 @@ export function createLifecycleSystem(deps) {
             const finalError = isVerbatim
               ? `${err.message} — verbatim retry-once-then-flag exhausted`
               : `${err.message} — all providers exhausted`;
-            if (!isVerbatim && !subtask.meta?.reflectionAttempted) {
+            if (targets.hasTarget && !isVerbatim && !subtask.meta?.reflectionAttempted) {
               reflection = await reflectOnTerminalSubtask(projectId, taskId, subtask, err.message);
             }
             if (reflection?.newText) {
@@ -6099,7 +11040,11 @@ export function createLifecycleSystem(deps) {
                 `Subtask reformulated by @${reflection.architectId}: "${reflection.newText.substring(0, 120)}"`, 'system');
             } else {
               taskManager.updateSubtask(projectId, taskId, subtask.id,
-                { status: 'failed', error: finalError }, agentId);
+                { status: 'failed', error: finalError, failureReason: resolvedFailureReason }, agentId);
+              parkTaskProviderAttemptsExhausted({
+                projectId, taskId, subtaskId: subtask.id, channelId, title: task.title,
+                agentProvider, errorMessage: finalError, failureReason: resolvedFailureReason, targets,
+              });
               addMessage(projectId, channelId, 'System',
                 `Subtask failed: "${subtask.text}" by @${agentId} \u2014 ${err.message} (all providers exhausted)`, 'system');
               if (eventBus) {
@@ -6143,12 +11088,13 @@ export function createLifecycleSystem(deps) {
             const elapsed = Date.now() - (subtask.claimedAt ? new Date(subtask.claimedAt).getTime() : Date.now());
             scoreboard.record(agentId, { success: false, durationMs: elapsed, complexity: subtask.complexity || 'medium', provider: agentProvider });
           }
+        }
         } finally {
-          if (steeringInterruptOwnsWorktree(handoverKey) || seekFlight.pending) {
+          if (steeringInterruptOwnsWorktree(handoverKey) || seekFlight?.pending) {
             armSteeringHandover();
             // A live interrupt waiter owns salvage. Committing here races that
             // wait and can check the agent in while the child is still writing.
-            if (!seekFlight.interruptOwnsCommit) {
+            if (seekFlight && !seekFlight.interruptOwnsCommit) {
               const childLive = Boolean(executionContract.getAttempt(attempt.attemptId)?.processRunning);
               if (seekFlight.pending && !seekFlight.committed && !seekFlight.deferredCommit) {
                 if (childLive && activeRawSendPromise) {
@@ -6164,35 +11110,58 @@ export function createLifecycleSystem(deps) {
               }
             }
           }
-          if (!seekFlight.sendPromise && !executionContract.getAttempt(attempt.attemptId)?.processRunning) {
+          if (seekFlight && !seekFlight.sendPromise && !executionContract.getAttempt(attempt.attemptId)?.processRunning) {
             seekFlight.exitedWithoutChild = true;
           }
-          seekFlight.releaseSend(null);
-          executionContract.finishAttempt(attempt.attemptId);
-          if (!retainWorktreeOnExit && worktreeInfo.enabled && worktreeInfo.worktreePath && existsSync(worktreeInfo.worktreePath)) {
+          seekFlight?.releaseSend(null);
+          if (!enteredExecutionLoop && (reusedSteeringWorktree || reusedSelfHealWorktree || worktreeInfo.reason === 'steering_redispatch' || worktreeInfo.reason === 'self_heal_repair')) {
+            retainWorktreeOnExit = true;
+            retainSubtaskBranchOnExit = true;
+          }
+          finishAttemptOnce(enteredExecutionLoop ? undefined : 'failed');
+          if (!shuttingDown && !retainWorktreeOnExit && !reusedSelfHealWorktree && worktreeInfo.enabled && worktreeInfo.worktreePath && existsSync(worktreeInfo.worktreePath)) {
+            await reapAttemptProcessesSafely({
+              attemptId: attempt.attemptId,
+              worktreePath: worktreeInfo.worktreePath,
+              phase: 'pre_finally_discard',
+              excludeAttemptId: attempt.attemptId,
+            });
             try {
-              discardSubtaskWorktree({
+              await discardSubtaskWorktreeLocked({
                 projectDir: workingDir,
                 worktreePath: worktreeInfo.worktreePath,
                 subtaskBranch: retainSubtaskBranchOnExit ? null : worktreeInfo.subtaskBranch,
+                dirName: worktreeInfo.dirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
               });
             } catch { /* best-effort */ }
+            await reapAttemptProcessesSafely({
+              attemptId: attempt.attemptId,
+              worktreePath: worktreeInfo.worktreePath,
+              phase: 'post_finally_discard',
+              excludeAttemptId: attempt.attemptId,
+            });
           }
-          if (!seekFlight.deferredCommit && !seekFlight.committed && !seekFlight.interruptOwnsCommit) {
+          if (seekFlight && !seekFlight.deferredCommit && !seekFlight.committed && !seekFlight.interruptOwnsCommit) {
             seekFlight.settled = true;
             seekFlights.delete(attempt.attemptId);
           }
           // Do not release the agent while an interrupt commit is still waiting
           // on the child, or while that commit was deferred until process exit.
-          const interruptStillOwns = seekFlight.interruptOwnsCommit && !seekFlight.committed;
-          if (!seekFlight.interruptOwnsCommit && !interruptStillOwns && !seekFlight.deferredCommit) {
-            agentCookies.checkin(agentId);
+          const interruptStillOwns = Boolean(seekFlight?.interruptOwnsCommit && !seekFlight.committed);
+          let releasedExecutionCookie = false;
+          if (!seekFlight?.interruptOwnsCommit && !interruptStillOwns && !seekFlight?.deferredCommit) {
+            releasedExecutionCookie = checkinCookieOnce();
+          }
+          if (releasedExecutionCookie && !isDraining()) {
+            // slot:released — wake idle peers only for roles that actually have
+            // unblocked queued work so we never burn a reviewer's cooldown early.
+            wakeAgentsForQueuedWork(projectId);
           }
           // ─── Governance unlock + integrity check ───────────────────
           if (govLocked.length > 0 && unlockGovernanceFiles) {
             unlockGovernanceFiles(govLocked);
           }
-          if (govHashes && verifyGovernanceIntegrity) {
+          if (!shuttingDown && govHashes && verifyGovernanceIntegrity) {
             const tampered = verifyGovernanceIntegrity(PROJECT_DIR, govHashes);
             if (tampered.length > 0) {
               // A governance file can differ from the task-start snapshot for two
@@ -6209,6 +11178,24 @@ export function createLifecycleSystem(deps) {
               // snapshot/revert protection.
               const legitimate = [];
               const realTampered = [];
+              const matchesRegisteredPersona = (filePath) => {
+                const personaMatch = String(filePath || '').replace(/\\/g, '/').match(/\.synapse\/agents\/([^/]+)\/persona\.md$/);
+                if (!personaMatch) return false;
+                const targetAgentId = personaMatch[1];
+                const targetAgent = agents[targetAgentId];
+                // Only treat as memory-authoritative when the agent exists in
+                // memory with a non-empty persona matching disk AND passing
+                // verifyPersonaIntegrity() — never accept unregistered rogue
+                // persona files or wiped/empty files via fail-open defaults.
+                if (!targetAgent || typeof targetAgent.persona !== 'string' || !targetAgent.persona.trim()) {
+                  return false;
+                }
+                if (!verifyPersonaIntegrity) return false;
+                let disk = null;
+                try { disk = readFileSync(filePath, 'utf-8').trim(); } catch { return false; }
+                if (!disk || disk !== targetAgent.persona.trim()) return false;
+                return verifyPersonaIntegrity(targetAgentId, disk)?.ok === true;
+              };
               for (const t of tampered) {
                 // agents.json gets ACTOR-based attribution: the orchestrator
                 // knows exactly what it writes (serializeAgentsConfig is the
@@ -6226,6 +11213,14 @@ export function createLifecycleSystem(deps) {
                     continue;
                   }
                   realTampered.push({ ...t, isAgentsJson: true });
+                  continue;
+                }
+                if (/\.synapse\/agents\/[^/]+\/persona\.md$/.test(String(t.path || '').replace(/\\/g, '/'))) {
+                  if (matchesRegisteredPersona(t.path) || isPathCommittedClean(PROJECT_DIR, t.path)) {
+                    legitimate.push(t);
+                    continue;
+                  }
+                  realTampered.push(t);
                   continue;
                 }
                 if (isPathCommittedClean(PROJECT_DIR, t.path)) legitimate.push(t);
@@ -6256,14 +11251,21 @@ export function createLifecycleSystem(deps) {
                   continue;
                 }
                 try {
-                  // execFileSync: tPath is agent-influenced — never interpolate it into a shell string
-                  execFileSync('git', ['checkout', 'HEAD', '--', tPath], { cwd: PROJECT_DIR, stdio: 'pipe' });
+                  // execFileSync: tPath is agent-influenced — never interpolate it into a shell string.
+                  // Same checkout the campaign integration merges into: hold the repo lock so a
+                  // sibling worktree finish cannot interleave this index update.
+                  const revertGovernancePath = () => {
+                    execFileSync('git', ['checkout', 'HEAD', '--', tPath], { cwd: PROJECT_DIR, stdio: 'pipe' });
+                  };
+                  if (PROJECT_DIR) await withRepoIntegrationLock(PROJECT_DIR, revertGovernancePath);
+                  else revertGovernancePath();
                   // Re-sync persona hash after revert — prevents integrity alarm on legitimately reverted content
                   const personaMatch = tPath.match(/\.synapse\/agents\/([^/]+)\/persona\.md$/);
                   if (personaMatch && registerPersonaHash) {
                     const revertedAgentId = personaMatch[1];
                     try {
-                      const personaContent = readFileSync(join(PROJECT_DIR, tPath), 'utf-8').trim();
+                      const personaAbs = isAbsolute(tPath) ? tPath : join(PROJECT_DIR, tPath);
+                      const personaContent = readFileSync(personaAbs, 'utf-8').trim();
                       if (agents[revertedAgentId]) agents[revertedAgentId].persona = personaContent;
                       registerPersonaHash(revertedAgentId, personaContent);
                       log.info('Persona re-synced after governance revert', { agentId: revertedAgentId });
@@ -6302,6 +11304,7 @@ export function createLifecycleSystem(deps) {
               //   loop.
               const stillBroken = verifyGovernanceIntegrity(PROJECT_DIR, govHashes)
                 .filter(t => !isPathCommittedClean(PROJECT_DIR, t.path))
+                .filter(t => !matchesRegisteredPersona(t.path))
                 .filter(t => !(t.path.endsWith('.synapse/agents.json') && (() => {
                   try { return readFileSync(t.path, 'utf-8') === serializeAgentsConfig(); } catch { return false; }
                 })()));
@@ -6343,8 +11346,10 @@ export function createLifecycleSystem(deps) {
           }
         }
 
-        // Completion: this agent immediately seeks its next piece of work.
-        // No broadcast — other agents are on their own timers. No burst.
+        // Completion: this agent immediately seeks its next piece of work,
+        // and debounced wakeAgentsForQueuedWork notifies idle peers only for
+        // roles that actually have unblocked queued work (no wasted cooldowns).
+        wakeAgentsForQueuedWork(projectId);
         setImmediate(() => {
           const freshTask = taskManager.getTask(projectId, taskId);
           if (freshTask?.status === 'executing' && taskManager.isTaskComplete(projectId, taskId)) {
@@ -6369,24 +11374,111 @@ export function createLifecycleSystem(deps) {
     //   A. No subtasks (never planned)  → architect resets to queued and replans
     //   B. Queued subtask but task=failed (state inconsistency) → reset task to executing
     //   C. Failed subtasks, our provider not yet tried → reset retryCount, requeue, let next poll claim
+    const FAILED_RECOVERY_BLOCKED_CAMPAIGN_STATUSES = new Set([
+      'retired', 'completed', 'failed', 'paused', 'awaiting_approval',
+    ]);
     for (const proj of projects) {
-      const failedTasks = taskManager.listTasks(proj.id)
+      const failedSource = typeof taskManager?.listTasksReadOnly === 'function'
+        ? taskManager.listTasksReadOnly(proj.id)
+        : (typeof taskManager?.listTasks === 'function' ? taskManager.listTasks(proj.id) : []);
+      const failedTasks = [...failedSource]
         .filter(t => t.status === 'failed')
         .sort((a, b) => {
           const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
           const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
           return ta - tb; // oldest failures first
         });
+      const _failedCampaignCache = new Map();
+      const _readFailedTaskCampaign = (pid, campaignId) => {
+        const key = `${pid}\u0000${campaignId}`;
+        if (_failedCampaignCache.has(key)) return _failedCampaignCache.get(key);
+        const reader = typeof campaignManager?.getCampaignReadOnly === 'function'
+          ? (p, c) => campaignManager.getCampaignReadOnly(p, c)
+          : (typeof campaignManager?.getCampaign === 'function'
+            ? (p, c) => campaignManager.getCampaign(p, c)
+            : null);
+        let entry;
+        if (!reader) {
+          entry = { readable: false, campaign: null };
+        } else {
+          try {
+            entry = { readable: true, campaign: reader(pid, campaignId) ?? null };
+          } catch (err) {
+            log.warn('Failed task recovery: unable to read campaign state — failing closed', {
+              projectId: pid, campaignId, error: err?.message,
+            });
+            entry = { readable: false, campaign: null };
+          }
+        }
+        _failedCampaignCache.set(key, entry);
+        return entry;
+      };
+      const _getDepTask = (pid) => (depId) => {
+        if (typeof taskManager?.getTaskReadOnly === 'function') {
+          return taskManager.getTaskReadOnly(pid, depId);
+        }
+        if (typeof taskManager?.getTask === 'function') {
+          return taskManager.getTask(pid, depId);
+        }
+        return null;
+      };
 
       for (const task of failedTasks) {
-        const { project: projectId, channel: channelId, id: taskId } = task;
+        const { channel: channelId, id: taskId } = task;
+        const projectId = task.project || proj.id;
         const sts = task.subtasks || [];
         if (sts.some(s => s.meta?.verbatim === true)) continue;
         if (task.meta?.haltedByNoFixRejection === true || (isNoFixVerificationTask(task) && sts.some(s => s.reviewVerdict === 'rejected'))) continue;
+        // Mirror primary scan gates across Paths A, B, and C:
+        // requeueExhausted is terminal across all recovery paths.
+        if (task.requeueExhausted === true) {
+          log.info('Failed task recovery skipped — requeueExhausted', { taskId, projectId });
+          continue;
+        }
+        // Fail closed when a campaign-owned task's campaign is unreadable, missing,
+        // non-active (retired/completed/failed/paused/awaiting_approval), or held at
+        // a milestone approval gate.
+        if (task.campaignId) {
+          const { readable, campaign } = _readFailedTaskCampaign(projectId, task.campaignId);
+          if (!readable || !campaign || FAILED_RECOVERY_BLOCKED_CAMPAIGN_STATUSES.has(campaign.status)) {
+            log.debug('Failed task recovery skipped — campaign blocked or unreadable', {
+              projectId, taskId, campaignId: task.campaignId,
+              readable, campaignStatus: campaign?.status ?? null,
+            });
+            continue;
+          }
+          if (task.milestoneId) {
+            const ms = campaign.milestones?.find(m => m.id === task.milestoneId);
+            if (ms?.requireApproval === true && ms.status !== 'active') {
+              log.debug('Failed task recovery skipped — milestone approval gate held', {
+                projectId, taskId, campaignId: task.campaignId,
+                milestoneId: task.milestoneId, milestoneStatus: ms.status ?? null,
+              });
+              continue;
+            }
+          }
+        }
+        // Unmet dependencies must not be bypassed by failed-task revival.
+        if (!taskDependenciesSatisfied(task, _getDepTask(projectId))) {
+          log.debug('Failed task recovery skipped — unmet dependencies', {
+            projectId, taskId, dependencies: task.dependencies,
+          });
+          continue;
+        }
 
-        // Path A: never planned — architect/strategist agents replan
+        // Path A: never planned — architect/strategist agents replan.
+        // The requeue brake is a hard limit here too: failed → queued → planning
+        // must not be a free hop once maxRequeues is spent.
         if (sts.length === 0) {
           if (!_canAgentHandleRole(agentId, 'architect')) continue;
+          const maxRequeues = config.tasks?.maxRequeues ?? 1;
+          if (readRequeueCount(task) >= maxRequeues) {
+            log.info('Failed task recovery skipped — requeue brake exhausted', {
+              taskId, requeueCount: readRequeueCount(task), maxRequeues,
+            });
+            continue;
+          }
+          if (hardStopPlanningIfNoEligible(projectId, task, channelId)) continue;
           try {
             taskManager.updateTaskStatus(projectId, taskId, 'queued', 'system',
               `Recovery: replanning by @${agentId} (no subtasks found)`);
@@ -6397,8 +11489,12 @@ export function createLifecycleSystem(deps) {
             // and `campaignId` get set). Without this, planTask runs
             // with projectId=undefined and crashes on taskManager
             // validation.
-            task.project = projectId;
-            planTask(task).catch(err =>
+            const freshTask = typeof taskManager?.getTask === 'function'
+              ? taskManager.getTask(projectId, taskId)
+              : null;
+            const baseTask = freshTask || task;
+            const taskForRecoveryPlan = baseTask.project === projectId ? baseTask : { ...baseTask, project: projectId };
+            planTask(taskForRecoveryPlan).catch(err =>
               log.error('Background replan (recovery) failed', { taskId, error: err.message }));
             return true;
           } catch (e) {
@@ -6429,14 +11525,31 @@ export function createLifecycleSystem(deps) {
         // work eventually remains terminal instead of cycling forever.
         const MAX_FAILED_TASK_RECOVERIES = 10;
         const pathCRoster = effectiveProjectRoster(stateManager, projectId);
-        const retriable = sts.filter(s =>
-          s.status === 'failed' &&
-          (s.totalRetryCount || 0) < MAX_FAILED_TASK_RECOVERIES &&
-          !(s.failedProviders || []).includes(agentProvider) &&
-          (!subtaskRequiresShell(s) || !isReadOnlyAgent(agents[agentId])) &&
-          rosterAllowsAgent(pathCRoster, agentId, agents[agentId], s.suggestedRole || 'developer') &&
-          _canAgentHandleRoleForProject(agentId, s.suggestedRole || null, projectId)
-        );
+        const nowForPathC = Date.now();
+        const retriable = sts.filter(s => {
+          if (s.status !== 'failed') return false;
+          if ((s.totalRetryCount || 0) >= MAX_FAILED_TASK_RECOVERIES) return false;
+          if (subtaskRequiresShell(s) && isReadOnlyAgent(agents[agentId])) return false;
+          if (!rosterAllowsAgent(pathCRoster, agentId, agents[agentId], s.suggestedRole || 'developer')) return false;
+          if (!_canAgentHandleRoleForProject(agentId, s.suggestedRole || null, projectId)) return false;
+          const myScore = providerAttemptScore(s, agentProvider);
+          const alternateEligible = myScore > 0
+            ? collectAlternateEligibleProviders({
+                projectId,
+                subtask: s,
+                agentId,
+                agentProvider,
+                rosterSpec: pathCRoster,
+              })
+            : [];
+          const yieldDecision = providerYieldDecision({
+            subtask: s,
+            provider: agentProvider,
+            alternateEligible,
+            now: nowForPathC,
+          });
+          return !yieldDecision.yield;
+        });
         if (retriable.length === 0) continue;
 
         try {
@@ -6500,10 +11613,10 @@ export function createLifecycleSystem(deps) {
         addMessage(projectId, channelId, 'System',
           `Daemon paused — skipping sleep cycle.\n${taskDetail}`, 'system');
         // OTel: End task span on daemon paused
-        if (task.taskSpan) {
-          addSpanEvent(task.taskSpan, 'task_status_change', { from: 'reviewing', to: 'failed' });
-          endSpan(task.taskSpan, { success: false, error: new Error(`Daemon paused: ${daemonData.pauseReason || 'unknown'}`) });
-          task.taskSpan = null;
+        const daemonTaskSpan = taskSpans.get(taskId);
+        if (daemonTaskSpan) {
+          addSpanEvent(daemonTaskSpan, 'task_status_change', { from: 'reviewing', to: 'failed' });
+          endTaskSpan(taskId, daemonTaskSpan, { success: false, error: new Error(`Daemon paused: ${daemonData.pauseReason || 'unknown'}`) });
         }
         auditTasksInFlight.delete(taskId);
         return;
@@ -6520,8 +11633,9 @@ export function createLifecycleSystem(deps) {
         `Daemon cycle ${cycleNum} complete. Sleeping for ${sleepMin}m before next cycle.\n${taskDetail}`, 'system');
       broadcastToChannel(projectId, channelId, { type: 'daemon_sleeping', taskId, cycle: cycleNum, sleepMinutes: sleepMin });
       // OTel: Add task status change event for daemon sleeping
-      if (task.taskSpan) {
-        addSpanEvent(task.taskSpan, 'task_status_change', { from: 'reviewing', to: 'sleeping' });
+      const sleepingTaskSpan = taskSpans.get(taskId);
+      if (sleepingTaskSpan) {
+        addSpanEvent(sleepingTaskSpan, 'task_status_change', { from: 'reviewing', to: 'sleeping' });
       }
 
     } else {
@@ -6710,7 +11824,7 @@ export function createLifecycleSystem(deps) {
       taskManager.recordTaskCompletion(projectId);
 
        // Promote helper — sets final status + notifies channel
-        const promote = async (failed, reason, suffix = '') => {
+        const promote = async (failed, reason, suffix = '', extras = null) => {
          if (failed) {
            taskManager.updateTaskStatus(projectId, taskId, 'failed', 'system', reason);
            addMessage(projectId, channelId, 'System',
@@ -6721,12 +11835,23 @@ export function createLifecycleSystem(deps) {
            if (!isVerbatimTask && freshTask?.campaignId && !hasHadCrossProviderReview(freshTask)) {
              const firstReviewerId = getFirstReviewProvider(freshTask);
              if (firstReviewerId && agents[firstReviewerId]) {
-               const contributorIds = (freshTask.subtasks || [])
-                 .filter(s => s?.assignee && s.assignee !== 'system' && !s.meta?.auditTask)
-                 .map(s => s.assignee);
+               const contributorIds = Array.from(taskSiblingAuthors(freshTask, null, agents));
+               const crossProviderRoster = effectiveProjectRoster(stateManager, projectId);
+               const crossProviderCandidateIds = crossProviderRoster
+                 ? resolveRosterAgentIds(crossProviderRoster, agents, 'reviewer')
+                 : Object.keys(agents);
                const secondReviewer = selectCrossProviderReviewer(
-                 agents, Object.keys(agents), firstReviewerId, contributorIds,
-                 { isAgentCoolingDown, circuitBreaker, busyAgents }
+                 agents, crossProviderCandidateIds, firstReviewerId, contributorIds,
+                 {
+                   isAgentCoolingDown,
+                   circuitBreaker,
+                   busyAgents,
+                   projectRoster: crossProviderRoster,
+                   isPaceAllowed,
+                   isProjectAdmittedForAutonomousWork: stateManager?.isProjectAdmittedForAutonomousWork?.bind(stateManager) || null,
+                   projectId,
+                   quotaKeyForAgent,
+                 }
                );
                if (secondReviewer) {
                  const [secondReviewerId, secondReviewerAgent] = secondReviewer;
@@ -6734,6 +11859,7 @@ export function createLifecycleSystem(deps) {
                    secondReviewerId, freshTask.title, diffStat, diffContent
                  );
                  taskManager.addSubtasks(projectId, taskId, [reviewSub], 'system');
+                 wakeIdleAgents({ agentIds: [secondReviewerId], roles: ['reviewer'], projectId });
                  log.info('Cross-provider second review scheduled', {
                    taskId, firstReviewer: firstReviewerId,
                    firstProvider: agents[firstReviewerId]?.provider,
@@ -6833,9 +11959,18 @@ export function createLifecycleSystem(deps) {
              }
            }
 
+           if (extras) {
+             taskManager._saveWithRetry(projectId, (d) => {
+               const taskObj = d.tasks.find(x => x.id === taskId);
+               if (taskObj) Object.assign(taskObj, extras);
+               return d;
+             });
+           }
+
            taskManager.updateTaskStatus(projectId, taskId, 'done', 'system', reason);
            addMessage(projectId, channelId, 'System',
              `Task completed successfully${suffix}!\n${taskDetail}`, 'system');
+           triggerPlanningPass(projectId);
          }
          // Clear reworkInProgress flag on task completion
          taskManager._saveWithRetry(projectId, (d) => {
@@ -6847,24 +11982,20 @@ export function createLifecycleSystem(deps) {
            return d;
          });
          // OTel: End task span on done/failed
-         if (task.taskSpan) {
+         const promoteTaskSpan = taskSpans.get(taskId);
+         if (promoteTaskSpan) {
            if (failed) {
-             addSpanEvent(task.taskSpan, 'task_status_change', { from: 'reviewing', to: 'failed' });
-             endSpan(task.taskSpan, { success: false, error: new Error(reason) });
+             addSpanEvent(promoteTaskSpan, 'task_status_change', { from: 'reviewing', to: 'failed' });
+             endTaskSpan(taskId, promoteTaskSpan, { success: false, error: new Error(reason) });
            } else {
-             addSpanEvent(task.taskSpan, 'task_status_change', { from: 'reviewing', to: 'done' });
-             endSpan(task.taskSpan, { success: true });
+             addSpanEvent(promoteTaskSpan, 'task_status_change', { from: 'reviewing', to: 'done' });
+             endTaskSpan(taskId, promoteTaskSpan, { success: true });
            }
-           task.taskSpan = null;
          }
        };
 
       if (needsAudit) {
-        const contributorIds = new Set(
-          (task.subtasks || [])
-            .map(s => s?.assignee)
-            .filter(id => id && id !== 'system' && agents[id])
-        );
+        const contributorIds = taskSiblingAuthors(task, null, agents);
 
         // Derive taskCategory from task metadata, falling back to 'code-review' for standard audit tasks
         const taskCategory = task.taskCategory || task.category || 'code-review';
@@ -6907,18 +12038,22 @@ export function createLifecycleSystem(deps) {
         // Per-project agent roster: reviews stay on-roster too — an
         // all-opus-5 showdown project must not get judged by an off-roster
         // model.
-        const projAgentRoster = stateManager.getProject(projectId)?.agents;
+        const projRosterSpec = effectiveProjectRoster(stateManager, projectId);
+        const allowDevReviewFallback = stateManager.getProjectReviewDeveloperFallback?.(projectId) === true;
         // Review assignment must not land on an agent that cannot act on it:
         // paused (operator/quota), cooling down, busy, or breaker-open agents
         // are filtered with the SAME eligibility rule the seek path uses.
         // (Live 2026-08-15: a review was assigned to a quota-paused agent and
         // sat idle until another agent's work-seek rescued it 4 min later.)
-        const reviewerCandidates = (projAgentRoster
-          ? resolveRosterAgentIds(projAgentRoster, agents, 'reviewer')
-          : Object.keys(agents)
-        ).filter(id => isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents }) &&
+        const rosterReviewerIds = projRosterSpec
+          ? resolveRosterAgentIds(projRosterSpec, agents, 'reviewer')
+          : Object.keys(agents);
+        const reviewerCandidates = rosterReviewerIds.filter(id =>
+          isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents }) &&
           stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(agents[id])) !== false &&
-          isPaceAllowed(agents[id]?.provider, agents[id]?.model, { agent: agents[id] }).allowed);
+          isPaceAllowed(agents[id]?.provider, agents[id]?.model, { agent: agents[id] }).allowed &&
+          (!poolArbiter || typeof poolArbiter.canReserve !== 'function' || poolArbiter.canReserve(resolveAgentPoolKey(agents[id]), 1))
+        );
         const reviewerId = routeSubtask(
           `Review task: ${task.title}`, // subtaskText
           reviewerCandidates,            // availableAgentIds (project roster or all)
@@ -6926,7 +12061,7 @@ export function createLifecycleSystem(deps) {
           {
             suggestedRole: 'reviewer',
             // Operator ruling 2026-08-15: developers review only if this project opted in.
-            allowDeveloperReviewFallback: stateManager.getProjectReviewDeveloperFallback?.(projectId) === true,
+            allowDeveloperReviewFallback: allowDevReviewFallback,
             contributorAgentIds: Array.from(contributorIds), // Pass contributor IDs
             taskCategory: taskCategory,                      // Pass task category
           },                             // subtaskMeta
@@ -6941,40 +12076,7 @@ export function createLifecycleSystem(deps) {
           stateManager.getEffectiveAgentPriority?.(projectId) ?? null // #105 operator priority
         );
 
-        const reviewerEntry = reviewerId ? [reviewerId, agents[reviewerId]] : null;
-        // Note: crossModelReviewers etc. are internal to routeSubtask — not available here.
-        // These fallback detection flags are informational only (for log messages).
-        // Safe defaults: assume no fallback was needed if reviewer was found.
-        const usedAnyNonContributorFallback = false;
-        const usedSameModelFallback = false;
-        const usedSameAgentReviewerFallback = false;
-        if (reviewerEntry) {
-          const [reviewerId, reviewerAgent] = reviewerEntry;
-          if (usedSameModelFallback) {
-            // `contributorModels` is declared nowhere in this file, and the
-            // spread would throw if this branch ever ran. It cannot today --
-            // usedSameModelFallback is a hardcoded `false` a few lines above --
-            // but a stub flag is exactly the thing someone later makes real,
-            // and this would fail the moment they did. Dropped rather than
-            // left armed.
-            log.info('Same-model review fallback', { taskId, reviewerId });
-            addMessage(projectId, channelId, 'System',
-              `Cross-model reviewer unavailable — @${reviewerId} reviewing (same model). Preferred but not required.`,
-              'system');
-          }
-          if (usedAnyNonContributorFallback) {
-            log.info('Non-reviewer review fallback', { taskId, reviewerId, contributors: [...contributorIds] });
-            addMessage(projectId, channelId, 'System',
-              `Dedicated reviewers unavailable — @${reviewerId} reviewing (non-reviewer role). Independent perspective preserved.`,
-              'system');
-          }
-          if (usedSameAgentReviewerFallback) {
-            log.warn('Same-agent review fallback', { taskId, reviewerId, contributors: [...contributorIds] });
-            addMessage(projectId, channelId, 'System',
-              `Independent reviewer unavailable — @${reviewerId} reviewing their own work as last resort. Manual spot-check recommended.`,
-              'system');
-          }
-
+        const buildAuditSubtask = ({ assignee = null, metaExtras = {} } = {}) => {
           const deliberationSessionId = null;
           let reviewAndReviseContext = null;
           if (shouldEnableReviewAndRevise) {
@@ -6994,54 +12096,125 @@ export function createLifecycleSystem(deps) {
               maxIterations: latestTask.maxReviewIterations || reviewAndReviseConfig.maxIterations || 3,
             };
           }
-           
-           const preDetectedSection = functionalFailures.length > 0 ? [
-               '',
-               'PRE-DETECTED FAILURES (deterministic checks — already verified, do not re-litigate):',
-               ...functionalFailures.map(f => `  [${f.severity}] ${f.file}: ${f.issue}`),
-               'These are confirmed mechanical failures. Include them in your findings and check whether the same root cause breaks anything else.',
-             ] : [];
-           const reviewSubtask = {
-             text: [
-               (reviewAndReviseContext && reviewAndReviseContext.reviewIteration > 0 ? `Review changes for task: ${task.title} (re-review iteration ${reviewAndReviseContext.reviewIteration}/${reviewAndReviseContext.maxIterations})` : `Review changes for task: ${task.title}`),
-               ...preDetectedSection,
-               '',
-               'REVIEW PROCESS (Single-Pass Two-Axis Review):',
-               '[Axis 1: Spec, Done Criteria & Verification]',
-               '1. Read the git diff and verify every claim with tools — run tests/scripts, grep functions, check file paths.',
-               '2. Do NOT trust task descriptions or agent claims at face value — verify against the done criteria on disk.',
-               '[Axis 2: Repo Standards, Smells & Conventions]',
-               '3. Check AGENTS.md / GLOSSARY.md (if present) for project invariants, naming conventions, and forbidden patterns.',
-               '4. Flag secret leaks, dead code, silent swallowing, missing edge-case/error handling, or oversized unverified diffs.',
-               '5. Report findings with exact file paths and line numbers you verified.',
-               '',
-               'FINDING FORMAT (one per issue):',
-               '  severity: critical | major | minor | nit',
-               '  file: <exact path you verified exists>',
-               '  line: <line number if applicable>',
-               '  issue: <what is wrong>',
-               '  suggestion: <how to fix>',
-               '',
-               'If everything passes verification, say so explicitly with what you checked.',
-             ].join('\n'),
-             role: 'reviewer',
-             complexity: 'high',
-             assignee: reviewerId,
-             meta: {
-               auditTask: true,
-               parentTaskId: taskId,
-               reviewAndRevise: shouldEnableReviewAndRevise,
-               deliberationSessionId,
-               reviewAndReviseContext,
-             },
-           };
 
+          const preDetectedSection = functionalFailures.length > 0 ? [
+            '',
+            'PRE-DETECTED FAILURES (deterministic checks — already verified, do not re-litigate):',
+            ...functionalFailures.map(f => `  [${f.severity}] ${f.file}: ${f.issue}`),
+            'These are confirmed mechanical failures. Include them in your findings and check whether the same root cause breaks anything else.',
+          ] : [];
+          return {
+            deliberationSessionId,
+            subtask: {
+              text: [
+                (reviewAndReviseContext && reviewAndReviseContext.reviewIteration > 0 ? `Review changes for task: ${task.title} (re-review iteration ${reviewAndReviseContext.reviewIteration}/${reviewAndReviseContext.maxIterations})` : `Review changes for task: ${task.title}`),
+                ...preDetectedSection,
+                '',
+                'REVIEW PROCESS (Single-Pass Two-Axis Review):',
+                '[Axis 1: Spec, Done Criteria & Verification]',
+                '1. Read the git diff and verify every claim with tools — run tests/scripts, grep functions, check file paths.',
+                '2. Do NOT trust task descriptions or agent claims at face value — verify against the done criteria on disk.',
+                '[Axis 2: Repo Standards, Smells & Conventions]',
+                '3. Check AGENTS.md / GLOSSARY.md (if present) for project invariants, naming conventions, and forbidden patterns.',
+                '4. Flag secret leaks, dead code, silent swallowing, missing edge-case/error handling, or oversized unverified diffs.',
+                '5. Report findings with exact file paths and line numbers you verified.',
+                '',
+                'FINDING FORMAT (one per issue):',
+                '  severity: critical | major | minor | nit',
+                '  file: <exact path you verified exists>',
+                '  line: <line number if applicable>',
+                '  issue: <what is wrong>',
+                '  suggestion: <how to fix>',
+                '',
+                'If everything passes verification, say so explicitly with what you checked.',
+              ].join('\n'),
+              role: 'reviewer',
+              complexity: 'high',
+              assignee,
+              meta: {
+                auditTask: true,
+                parentTaskId: taskId,
+                reviewAndRevise: shouldEnableReviewAndRevise,
+                deliberationSessionId,
+                reviewAndReviseContext,
+                ...metaExtras,
+              },
+            },
+          };
+        };
+
+        const reviewerEntry = reviewerId ? [reviewerId, agents[reviewerId]] : null;
+        // Note: crossModelReviewers etc. are internal to routeSubtask — not available here.
+        // These fallback detection flags are informational only (for log messages).
+        // Safe defaults: assume no fallback was needed if reviewer was found.
+        const usedAnyNonContributorFallback = false;
+        const usedSameModelFallback = false;
+        const usedSameAgentReviewerFallback = false;
+        if (reviewerEntry) {
+          const [reviewerId] = reviewerEntry;
+          if (usedSameModelFallback) {
+            log.info('Same-model review fallback', { taskId, reviewerId });
+            addMessage(projectId, channelId, 'System',
+              `Cross-model reviewer unavailable — @${reviewerId} reviewing (same model). Preferred but not required.`,
+              'system');
+          }
+          if (usedAnyNonContributorFallback) {
+            log.info('Non-reviewer review fallback', { taskId, reviewerId, contributors: [...contributorIds] });
+            addMessage(projectId, channelId, 'System',
+              `Dedicated reviewers unavailable — @${reviewerId} reviewing (non-reviewer role). Independent perspective preserved.`,
+              'system');
+          }
+          if (usedSameAgentReviewerFallback) {
+            log.warn('Same-agent review fallback', { taskId, reviewerId, contributors: [...contributorIds] });
+            addMessage(projectId, channelId, 'System',
+              `Independent reviewer unavailable — @${reviewerId} reviewing their own work as last resort. Manual spot-check recommended.`,
+              'system');
+          }
+
+          const { deliberationSessionId, subtask: reviewSubtask } = buildAuditSubtask({ assignee: reviewerId });
           taskManager.addSubtasks(projectId, taskId, [reviewSubtask], 'system');
+          wakeIdleAgents({ agentIds: [reviewerId], roles: ['reviewer'], projectId });
           log.info('Review subtask created and assigned', { taskId, reviewerId, deliberationSessionId });
           addMessage(projectId, channelId, 'System', `Review subtask created and assigned to @${reviewerId}.`, 'system');
           return; // The subtask will be picked up by the assigned reviewer via seekAndExecute
         } else {
-          // No eligible reviewer found, even with fallbacks
+          // Transient unavailability (busy, cooling down, CB open, pace-blocked,
+          // quota-held, or pool-capped) must NOT silently drop the audit and let
+          // heartbeatTick auto-promote unreviewed work to done. Enqueue an
+          // unassigned role:'reviewer' audit subtask whenever at least one
+          // structurally eligible reviewer exists on the active roster.
+          const hasStructurallyEligibleReviewer = rosterReviewerIds.some(id => {
+            const a = agents[id];
+            if (!a || a.role === 'governor') return false;
+            if (a._status && a._status !== 'active') return false;
+            if (isAgentPaused(id)) return false;
+            if ((a._denyActions || []).includes('code:review')) return false;
+            if (typeof hasPermission === 'function' && !hasPermission(id, 'task:execute')) return false;
+            return a.role === 'reviewer'
+              || a.role === 'architect'
+              || (a._permissions || []).includes('code:review')
+              || (allowDevReviewFallback && a.role === 'developer')
+              || canAgentHandleRoleForProject(agents, stateManager, id, 'reviewer', projectId);
+          });
+          if (hasStructurallyEligibleReviewer) {
+            const excludedIds = Array.from(contributorIds);
+            const { subtask: reviewSubtask } = buildAuditSubtask({
+              assignee: null,
+              metaExtras: { excludeContributors: excludedIds },
+            });
+            taskManager.addSubtasks(projectId, taskId, [reviewSubtask], 'system');
+            wakeIdleAgents({ roles: ['reviewer'], projectId });
+            log.info('Review subtask queued unassigned — structurally eligible reviewers are temporarily unavailable', {
+              taskId,
+              rosterReviewerCount: rosterReviewerIds.length,
+              excludeContributors: excludedIds,
+            });
+            addMessage(projectId, channelId, 'System',
+              'Review subtask queued (unassigned) — eligible reviewers are temporarily busy/unavailable. Audit will run once a reviewer frees up.',
+              'system');
+            return;
+          }
+          // No structurally eligible reviewer exists on the roster.
           log.warn('No eligible reviewer found for task. Audit skipped.', { taskId });
           addMessage(projectId, channelId, 'System', 'No eligible reviewer found for task. Audit skipped.', 'system');
           return;
@@ -7051,23 +12224,46 @@ export function createLifecycleSystem(deps) {
         // and neither identifier is in scope here -- so it was dead code that
         // would have thrown had it ever been reached.)
       } else {
-        // No audit needed — promote based on subtask outcomes.
+        // No audit needed — promote based on subtask outcomes, unified with
+        // evaluateRecoveryPromotion so auto-terminalized/superseded historical
+        // failures and resolved partial failures behave consistently.
+        const promotionTask = taskManager.getTask(projectId, taskId) || task;
+        const subtasks = promotionTask.subtasks || [];
+        const doneCount = subtasks.filter(st => st && st.status === 'done').length;
         // Guard: if ALL subtasks returned empty results, this is an infra failure, not success.
-        const allSubtasksEmpty = (task.subtasks || []).length > 0 &&
-          (task.subtasks || []).every(st => !st.result || (typeof st.result === 'string' && st.result.trim().length === 0) ||
+        const allSubtasksEmpty = subtasks.length > 0 &&
+          subtasks.every(st => !st.result || (typeof st.result === 'string' && st.result.trim().length === 0) ||
             (typeof st.result === 'object' && (!st.result.text || st.result.text.trim().length === 0)));
         if (allSubtasksEmpty) {
           log.warn('All subtasks returned empty results — marking task as failed (infra failure)', { taskId });
           promote(true, 'all-subtasks-empty');
+        } else if (hasPendingAuditWork(promotionTask)) {
+          log.info('Pending audit work detected on no-audit path — holding reviewing', { taskId });
         } else {
+          const verdictGate = evaluateReviewVerdictGate(promotionTask);
           // #79: a criteria-bearing task must not promote to done when zero
           // subtasks succeeded or the run came up 3+ short of its own plan.
-          const criteriaGate = evaluateDoneCriteriaGate(task);
-          if (!hasFailures && criteriaGate.block) {
+          const criteriaGate = evaluateDoneCriteriaGate(promotionTask);
+          if (verdictGate.block) {
+            log.warn('Review-verdict gate blocked promotion', { taskId, reason: verdictGate.reason });
+            addMessage(projectId, channelId, 'System',
+              `Review-verdict gate: ${verdictGate.reason}. Task marked failed instead of done.`, 'system');
+            promote(true, verdictGate.reason);
+          } else if (criteriaGate.block) {
             log.warn('Done-criteria gate blocked promotion', { taskId, reason: criteriaGate.reason });
             addMessage(projectId, channelId, 'System',
               `Done-criteria gate: ${criteriaGate.reason}. Task marked failed instead of done — the stated criteria cannot have been met.`, 'system');
             promote(true, criteriaGate.reason);
+          } else if (doneCount > 0) {
+            const decision = evaluateRecoveryPromotion(promotionTask);
+            if (decision.newStatus === 'done') {
+              const reason = decision.extras ? 'audit-not-required: partial failure' : 'audit-not-required';
+              promote(false, reason, '', decision.extras);
+            } else if (decision.newStatus === 'reviewing') {
+              log.info('Pending audit work detected on no-audit path — holding reviewing', { taskId });
+            } else {
+              promote(true, decision.reason);
+            }
           } else {
             promote(hasFailures, 'audit-not-required');
           }
@@ -7077,6 +12273,226 @@ export function createLifecycleSystem(deps) {
     } finally {
       auditTasksInFlight.delete(taskId);
     }
+  }
+
+  /**
+   * Keep reviewCycle and metadata.escalation across failed → queued → planning.
+   * No-op when the task has neither a record nor a review cycle.
+   */
+  function persistEscalationAcrossHop(projectId, taskId) {
+    const thresholds = escalationPolicyForProject(projectId);
+    taskManager._saveWithRetry(projectId, (d) => {
+      const t = d.tasks.find(x => x.id === taskId);
+      if (!t) return d;
+      const kept = preservedEscalationAcrossHop(t);
+      const count = readRequeueCount(t);
+      if (!kept && count === 0) return d;
+      if (kept) {
+        t.reviewCycle = kept.reviewCycle;
+        const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+          ? { ...t.metadata }
+          : {};
+        meta.escalation = { ...(meta.escalation && typeof meta.escalation === 'object' ? meta.escalation : {}), ...kept };
+        t.metadata = meta;
+      }
+      // Re-assert the brake after the status hop. A queued → planning save
+      // must not drop requeueCount, and S4 floors the next planner at L3.
+      restoreRequeueBrake(t, thresholds);
+      return d;
+    });
+  }
+
+  /**
+   * Record a missing verdict and queue a re-review for a different agent.
+   * When no alternate structurally eligible reviewer exists on the roster,
+   * allows 1 same-reviewer retry with a strict JSON-only verdict reminder
+   * before parking awaiting_operator.
+   * Status stays reviewing. A second miss floors the tier at L3 (P2).
+   */
+  function applyMissingVerdictRereview(projectId, taskId, { missedBy = null, channelId = null, subtaskId = null } = {}) {
+    const live = taskManager.getTask(projectId, taskId);
+    if (!live || live.status === 'done' || live.status === 'cancelled' || live.status === 'failed') return null;
+    const uncounted = (live.subtasks || []).filter(st =>
+      isMissingAuditVerdict(st) && st.meta?.missingVerdictCounted !== true
+    );
+    const source = uncounted.find(st => st.id === subtaskId)
+      || uncounted.find(st => missedBy && st.assignee === missedBy)
+      || uncounted.at(-1)
+      || null;
+    const policy = escalationPolicyForProject(projectId);
+    const reviewerPool = Object.entries(agents || {})
+      .filter(([, agent]) => agent && agent.role !== 'governor')
+      .map(([id, agent]) => annotateAgentForP0(id, agent));
+    const failedProviders = collectTaskFailedProviders(live);
+    const decision = planMissingVerdictRereview(live, reviewerPool, {
+      excludeIds: missedBy ? [missedBy] : [],
+      failedProviders,
+      thresholds: policy,
+    });
+    const retryReviewerId = missedBy || source?.assignee || null;
+    let useSameReviewerRetry = false;
+    if (!decision.reviewerId && retryReviewerId && retryReviewerId !== 'system') {
+      const authorIds = new Set(reviewAuthorIds(live));
+      const alreadyRetriedSameReviewer = (live.subtasks || []).some(
+        st => st?.meta?.sameReviewerRetry === true
+      );
+      const projRosterSpec = effectiveProjectRoster(stateManager, projectId);
+      const rosterReviewerIds = projRosterSpec
+        ? new Set(resolveRosterAgentIds(projRosterSpec, agents, 'reviewer'))
+        : null;
+      const inRoster = (agent) => !rosterReviewerIds || rosterReviewerIds.has(agent.id);
+      const hasAlternateReviewer = reviewerPool.some(agent =>
+        agent?.id &&
+        agent.id !== retryReviewerId &&
+        !authorIds.has(agent.id) &&
+        agent.role !== 'governor' &&
+        !(agent._status && agent._status !== 'active') &&
+        !((agent._denyActions || []).includes('code:review')) &&
+        inRoster(agent) &&
+        canRoleHandleSuggestedRole(agent.role, 'reviewer')
+      );
+      const failedSet = new Set(failedProviders);
+      const retryAgent = reviewerPool.find(agent => agent?.id === retryReviewerId) || null;
+      const retryAgentEligible = Boolean(
+        retryAgent &&
+        !authorIds.has(retryReviewerId) &&
+        retryAgent.role !== 'governor' &&
+        !retryAgent.paused &&
+        !(retryAgent._status && retryAgent._status !== 'active') &&
+        !retryAgent.paceCapped &&
+        !(retryAgent.provider && failedSet.has(retryAgent.provider)) &&
+        !((retryAgent._denyActions || []).includes('code:review')) &&
+        inRoster(retryAgent) &&
+        canRoleHandleSuggestedRole(retryAgent.role, 'reviewer')
+      );
+      useSameReviewerRetry = !alreadyRetriedSameReviewer && !hasAlternateReviewer && retryAgentEligible;
+    }
+    const assignedReviewerId = useSameReviewerRetry ? retryReviewerId : decision.reviewerId;
+    taskManager._saveWithRetry(projectId, (d) => {
+      const taskObj = d.tasks.find(t => t.id === taskId);
+      if (!taskObj) return d;
+      taskObj.reviewCycle = decision.reviewCycle;
+      const meta = taskObj.metadata && typeof taskObj.metadata === 'object' && !Array.isArray(taskObj.metadata)
+        ? { ...taskObj.metadata }
+        : {};
+      const prior = meta.escalation && typeof meta.escalation === 'object' ? meta.escalation : {};
+      meta.escalation = {
+        ...prior,
+        ...normalizeSubtaskEscalation(prior),
+        reviewCycle: decision.reviewCycle,
+        missingVerdictCycles: decision.missingVerdictCycles,
+        tier: decision.tier,
+        tierFloor: decision.tierFloor,
+        assignedReviewerId,
+      };
+      taskObj.metadata = meta;
+      taskObj.updatedAt = new Date().toISOString();
+      if (source) {
+        const row = taskObj.subtasks.find(s => s.id === source.id);
+        if (row) row.meta = { ...(row.meta || {}), missingVerdictCounted: true };
+      }
+      return d;
+    });
+    if (!assignedReviewerId && policy.hardStopOnNoEligibleTier !== false) {
+      const p0 = evaluateP0({
+        agents: reviewerPool,
+        tier: decision.tierFloor,
+        failedProviders,
+        counters: decision.counters,
+        hardStopOnNoEligibleTier: true,
+      });
+      const hardStop = p0.hardStop || {
+        reason: 'no_eligible_reviewer',
+        tier: decision.tierFloor,
+        counters: {
+          totalSubtasks: decision.counters.totalSubtasks,
+          initialPlanSubtaskCount: decision.counters.initialPlanSubtaskCount,
+          reviewCycle: decision.counters.reviewCycle,
+          missingVerdictCycles: decision.counters.missingVerdictCycles,
+          replanCount: decision.counters.replanCount,
+        },
+        excluded: p0.excluded,
+      };
+      applyAwaitingOperatorHardStop(projectId, taskId, hardStop, channelId || live.channel, live.title);
+      log.info('Missing audit verdict — no eligible different reviewer, awaiting_operator', {
+        projectId, taskId, missedBy, tier: decision.tierFloor,
+        reviewCycle: decision.reviewCycle, missingVerdictCycles: decision.missingVerdictCycles,
+      });
+      return decision;
+    }
+    if (useSameReviewerRetry) {
+      const cycle = decision.missingVerdictCycles;
+      const sourceId = source?.id || 'audit';
+      const retryTier = tierForAgent(agents[retryReviewerId], policy);
+      taskManager.addSubtasks(projectId, taskId, [{
+        text: [
+          `Re-review missing audit verdict for ${taskId} after ${sourceId} (cycle ${cycle}, same-reviewer retry — no alternate reviewer on roster).`,
+          'Respond with STRICT JSON ONLY (no prose wrapper) matching:',
+          '{"status":"approved"|"rejected"|"commented","findings":[...],"summary":"..."}',
+        ].join('\n'),
+        role: 'reviewer',
+        complexity: 'high',
+        assignee: retryReviewerId,
+        meta: {
+          auditTask: true,
+          missingVerdictRereview: true,
+          sameReviewerRetry: true,
+          parentTaskId: taskId,
+          preferredAgentId: retryReviewerId,
+          requiredTier: retryTier,
+          reviewCycle: decision.reviewCycle,
+          missingVerdictCycles: cycle,
+        },
+      }], 'system');
+      wakeIdleAgents({ agentIds: [retryReviewerId], roles: ['reviewer'], projectId });
+    } else if (decision.reviewerId) {
+      const cycle = decision.missingVerdictCycles;
+      const sourceId = source?.id || 'audit';
+      taskManager.addSubtasks(projectId, taskId, [{
+        text: `Re-review missing audit verdict for ${taskId} after ${sourceId} (cycle ${cycle}, not @${missedBy || 'previous'})`,
+        role: 'reviewer',
+        complexity: 'high',
+        assignee: decision.reviewerId,
+        meta: {
+          auditTask: true,
+          missingVerdictRereview: true,
+          parentTaskId: taskId,
+          preferredAgentId: decision.reviewerId,
+          requiredTier: decision.tier,
+          reviewCycle: decision.reviewCycle,
+          missingVerdictCycles: cycle,
+          excludeReviewerId: missedBy || null,
+        },
+      }], 'system');
+      wakeIdleAgents({ agentIds: [decision.reviewerId], roles: ['reviewer'], projectId });
+    }
+    const fresh = taskManager.getTask(projectId, taskId);
+    if (fresh && fresh.status === 'executing') {
+      const openImpl = (fresh.subtasks || []).some(s =>
+        !s?.meta?.auditTask && (s.status === 'queued' || s.status === 'claimed' || s.status === 'executing')
+      );
+      if (!openImpl) {
+        try {
+          taskManager.updateTaskStatus(projectId, taskId, 'reviewing', 'system', 'Missing audit verdict — re-review scheduled');
+        } catch { /* already reviewing, or the transition is illegal */ }
+      }
+    }
+    const who = assignedReviewerId ? `@${assignedReviewerId}` : 'no eligible different reviewer';
+    const retryNote = useSameReviewerRetry ? ' (same-reviewer retry with strict JSON-only reminder)' : '';
+    addMessage(projectId, channelId || live.channel || 'general', 'System',
+      `Audit verdict missing — re-review ${cycleLabel(decision)} scheduled for ${who}${retryNote}. Task stays in reviewing.`,
+      'system');
+    log.info('Missing audit verdict — re-review scheduled', {
+      projectId, taskId, missedBy, reviewerId: assignedReviewerId,
+      sameReviewerRetry: useSameReviewerRetry,
+      reviewCycle: decision.reviewCycle, missingVerdictCycles: decision.missingVerdictCycles,
+      tierFloor: decision.tierFloor,
+    });
+    return useSameReviewerRetry ? { ...decision, reviewerId: retryReviewerId, sameReviewerRetry: true } : decision;
+  }
+
+  function cycleLabel(decision) {
+    return `(cycle ${decision.missingVerdictCycles}, tier ${decision.tierFloor})`;
   }
 
   /** Heartbeat tick — checks all projects for tasks needing action. Single-flight. */
@@ -7103,7 +12519,10 @@ export function createLifecycleSystem(deps) {
         try {
           const activeSessionIds = new Set();
           for (const p of stateManager.listProjects()) {
-            for (const t of taskManager.listTasks(p.id)) {
+            const pTasks = typeof taskManager.listTasksReadOnly === 'function'
+              ? taskManager.listTasksReadOnly(p.id)
+              : taskManager.listTasks(p.id);
+            for (const t of pTasks) {
               for (const st of (t.subtasks || [])) {
                 if ((st.status === 'claimed' || st.status === 'executing') && st.meta?.lastDispatch?.sessionId) {
                   activeSessionIds.add(st.meta.lastDispatch.sessionId);
@@ -7157,7 +12576,12 @@ export function createLifecycleSystem(deps) {
       for (const proj of projects) {
         if (stateManager.isProjectAdmittedForAutonomousWork?.(proj.id) === false) continue;
         taskManager.resumeDueDeferredTasks(proj.id, Date.now(), 'system', 'Deferred retry window reached');
-        const tasks = taskManager.listTasks(proj.id);
+        // Shallow-copy the frozen read-only array so tasks.sort() below does not mutate _loadCache.
+        const tasks = [
+          ...(typeof taskManager.listTasksReadOnly === 'function'
+            ? taskManager.listTasksReadOnly(proj.id)
+            : taskManager.listTasks(proj.id)),
+        ];
         logHeartbeat(log, 'Heartbeat: checking project', { projectId: proj.id, taskCount: tasks.length });
 
         // Recover tasks stuck in 'reviewing' on every heartbeat tick.
@@ -7167,10 +12591,50 @@ export function createLifecycleSystem(deps) {
         // task.status directly and saving the whole snapshot back (the old way)
         // both swallowed events and clobbered concurrent writes.
         {
-          const data = taskManager.load(proj.id);
+          const data = taskManager.load(proj.id, { clone: false });
           const promotions = [];
           for (const task of data.tasks) {
-            if (task.status !== 'reviewing' || auditTasksInFlight.has(task.id)) continue;
+            if (task.status !== 'reviewing') continue;
+            // Deadlock guard: if an auditTask subtask was left claimed/executing
+            // with no live attempt, no live agent cookie, and an expired lease
+            // (and reviewTask is not actively in flight), requeue that audit row
+            // non-punitively so it can be re-claimed while keeping the task in
+            // reviewing (hasPendingAuditWork remains true for the queued row).
+            if (!auditTasksInFlight.has(task.id)) {
+              const nowSweepMs = Date.now();
+              const staleAuditRows = (task.subtasks || []).filter(st => {
+                if (!st?.meta?.auditTask) return false;
+                if (st.status !== 'claimed' && st.status !== 'executing') return false;
+                if (st.meta?.attemptId && executionContract.isAttemptLive(st.meta.attemptId)) return false;
+                if (st.assignee && agentCookies.has(st.assignee)) {
+                  const cookie = agentCookies.get?.(st.assignee);
+                  if (cookie?.pid || cookie?.phase === 'preparing' || cookie?.phase === 'consulting' || cookie?.phase === 'finalizing') return false;
+                }
+                if (st.claimedUntil && nowSweepMs <= Date.parse(st.claimedUntil)) return false;
+                return true;
+              });
+              if (staleAuditRows.length > 0) {
+                for (const st of staleAuditRows) {
+                  try {
+                    applyNonPunitiveSubtaskRequeue(proj.id, task.id, st.id, st, {
+                      interruptedAt: st.meta?.interruptedAt || new Date().toISOString(),
+                      interruptedByShutdown: Boolean(st.meta?.interruptedByShutdown),
+                    });
+                    log.info('Task recovery: requeued stalled auditTask row in reviewing task', {
+                      projectId: proj.id, taskId: task.id, subtaskId: st.id, previousAssignee: st.assignee,
+                    });
+                  } catch (auditRecErr) {
+                    log.warn('Task recovery: failed to requeue stalled auditTask row', {
+                      projectId: proj.id, taskId: task.id, subtaskId: st.id, error: auditRecErr.message,
+                    });
+                  }
+                }
+                continue;
+              }
+            }
+            // Pending/in-flight audit work: leave the task in reviewing. Do not
+            // promote, requeue, dedup-to-done, or clear subtasks.
+            if (hasPendingAuditWork(task, auditTasksInFlight)) continue;
 
             const auditSubtasks = (task.subtasks || []).filter(st =>
               st && typeof st.meta === 'object' && st.meta && st.meta.auditTask
@@ -7182,6 +12646,18 @@ export function createLifecycleSystem(deps) {
               auditSubtasks.every(st => st.status === 'done' || st.status === 'failed');
 
             if (auditComplete && !hasQueuedWork) {
+              // D2: a missing verdict re-reviews. reviewing → failed stays
+              // reserved for hard errors (crash, timeout, malformed artifact).
+              if (shouldHoldReviewForMissingVerdict(task)) {
+                const uncounted = (task.subtasks || []).some(st =>
+                  isMissingAuditVerdict(st) && st.meta?.missingVerdictCounted !== true
+                );
+                if (uncounted) {
+                  applyMissingVerdictRereview(proj.id, task.id, { channelId: task.channel });
+                }
+                log.info('Missing audit verdict — holding reviewing', { taskId: task.id, projectId: proj.id });
+                continue;
+              }
               // Decision extracted to evaluateRecoveryPromotion (pure, tested)
               // so this sweep applies the SAME all-empty and done-criteria
               // guards as the normal promote path (#102).
@@ -7203,7 +12679,9 @@ export function createLifecycleSystem(deps) {
               }
               taskManager.updateTaskStatus(proj.id, p.taskId, p.newStatus, 'system', p.reason);
               if (p.newStatus === 'done') {
-                const doneTask = taskManager.getTask(proj.id, p.taskId);
+                const doneTask = typeof taskManager.getTaskReadOnly === 'function'
+                  ? taskManager.getTaskReadOnly(proj.id, p.taskId)
+                  : taskManager.getTask(proj.id, p.taskId);
                 addMessage(proj.id, doneTask?.channel || 'general', 'System',
                   `Task completed successfully!\n${taskManager.formatTaskDetail(proj.id, p.taskId)}`, 'system');
               }
@@ -7213,50 +12691,124 @@ export function createLifecycleSystem(deps) {
           }
         }
 
+        // Shared live-attempt predicate for both reconcileOrphanedAttempts and checkExpiredClaims:
+        // protects attempts still live in executionContract, agentCookies (live pid or
+        // preparing/consulting/finalizing phase), or sandbox.getActiveProcesses().
+        const isClaimAttemptLive = (st, task, attIdOverride = null) => {
+          if (!st) return false;
+          const rawAttId = attIdOverride || st.meta?.attemptId;
+          const attemptId = typeof rawAttId === 'string' ? rawAttId.trim() : '';
+          if (attemptId && executionContract?.isAttemptLive?.(attemptId)) return true;
+
+          const isLiveCookie = (cookie) => {
+            if (!cookie) return false;
+            if (cookie.pid) return true;
+            return cookie.phase === 'preparing' || cookie.phase === 'consulting' || cookie.phase === 'finalizing';
+          };
+          const cookieMatchesSubtask = (cookie) => {
+            if (!cookie) return false;
+            if (cookie.projectId && proj.id && cookie.projectId !== proj.id) return false;
+            if (task?.id && cookie.taskId && cookie.taskId !== task.id) return false;
+            if (st.id && cookie.subtaskId && cookie.subtaskId !== st.id) return false;
+            return Boolean(cookie.taskId || cookie.subtaskId);
+          };
+          if (st.assignee && agentCookies?.has?.(st.assignee)) {
+            const cookie = agentCookies.get?.(st.assignee);
+            const matches = (!cookie?.taskId && !cookie?.subtaskId)
+              ? (!cookie?.projectId || !proj.id || cookie.projectId === proj.id)
+              : cookieMatchesSubtask(cookie);
+            if (matches && isLiveCookie(cookie)) return true;
+          }
+          if (typeof agentCookies?.entries === 'function') {
+            for (const [, cookie] of agentCookies.entries()) {
+              if (cookieMatchesSubtask(cookie) && isLiveCookie(cookie)) return true;
+            }
+          }
+
+          if (typeof sandbox?.getActiveProcesses === 'function') {
+            try {
+              const procs = sandbox.getActiveProcesses() || [];
+              for (const proc of procs) {
+                if (!proc) continue;
+                const procAttId = typeof proc.attemptId === 'string' ? proc.attemptId.trim() : '';
+                if (attemptId && procAttId && procAttId === attemptId) return true;
+                if (task?.id && proc.taskId === task.id) {
+                  if (proc.subtaskId && proc.subtaskId === st.id) return true;
+                  if (!proc.subtaskId && st.assignee) {
+                    const target = String(st.assignee).toLowerCase();
+                    const agentName = agents?.[st.assignee]?.name;
+                    if (
+                      (proc.agentId && String(proc.agentId).toLowerCase() === target) ||
+                      (proc.agent && String(proc.agent).toLowerCase() === target) ||
+                      (agentName && proc.agent && String(proc.agent).toLowerCase() === String(agentName).toLowerCase())
+                    ) {
+                      return true;
+                    }
+                  }
+                }
+              }
+            } catch { /* fail-soft */ }
+          }
+          return false;
+        };
+
         // Phase 1A: Reap orphaned worktrees from dead attempts (sparing daemon tasks like netwatch)
         await reconcileOrphanedAttempts({
           tasks,
           projectId: proj.id,
           projectDir: proj.projectDir || PROJECT_DIR,
           executionContract,
-          isAttemptLive: (attId, st) => {
-            if (attId && executionContract.isAttemptLive(attId)) return true;
-            if (st?.assignee && agentCookies.has(st.assignee)) return true;
+          activeAttemptIds: collectLiveAttemptIds(),
+          isAttemptLive: (attId, st, task) => {
+            if (isClaimAttemptLive(st, task, attId)) return true;
             if (st?.claimedUntil && Date.now() <= Date.parse(st.claimedUntil)) return true;
             return false;
           },
-          onReapWorktree: ({ projectDir: pDir, worktreePath, subtaskBranch }) => {
-            if (pDir && (worktreePath || subtaskBranch)) {
-              discardSubtaskWorktree({ projectDir: pDir, worktreePath, subtaskBranch });
-            }
-          },
-          onReconcileSubtask: ({ projectId: rProjId, taskId: rTaskId, subtaskId: rSubId, subtask: rSub }) => {
-            try {
-              const clearedMeta = {
-                ...(rSub?.meta || {}),
-                attemptId: null,
-                fenceToken: null,
-                worktreePath: null,
-                subtaskBranch: null,
-              };
-              const isVerbatimSt = rSub?.meta?.verbatim === true;
-              const retried = taskManager.retrySubtask(rProjId, rTaskId, rSubId, {
-                agentId: rSub?.assignee,
-                claimedAt: rSub?.claimedAt,
+          onReapProcesses: ({ attemptId, worktreePath }) => reapAttemptProcessesSafely({
+            attemptId,
+            worktreePath,
+            phase: 'reconcile_orphan',
+            excludeAttemptId: attemptId,
+          }),
+          onReapWorktree: async ({ projectDir: pDir, subtaskId: sId, attemptId, worktreePath, subtaskBranch, baseSha, subtask: rSub }) => {
+            if (!pDir || (!worktreePath && !subtaskBranch)) return null;
+            const effectiveBase = baseSha || rSub?.meta?.baseSha || null;
+            const wtDirName = rSub?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees';
+            const { salvage, retainWorktree, retainBranch } = salvageOrRetainWorktree({
+              projectDir: pDir,
+              subtaskId: sId,
+              attemptId,
+              worktreePath,
+              subtaskBranch,
+              baseSha: effectiveBase,
+              dirName: wtDirName,
+              retainReason: 'orphan_salvage_exception',
+              logLabel: 'orphaned',
+            });
+
+            if (!retainWorktree) {
+              await discardSubtaskWorktreeLocked({
+                projectDir: pDir,
+                worktreePath,
+                subtaskBranch: retainBranch ? null : subtaskBranch,
+                dirName: rSub?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
               });
-              if (retried === 'stale') return;
-              if (retried) {
-                taskManager.updateSubtask(rProjId, rTaskId, rSubId, { meta: clearedMeta }, 'system');
-              } else {
-                const failReason = isVerbatimSt
-                  ? 'Orphaned attempt reconciled after crash — verbatim retry-once-then-flag exhausted'
-                  : 'Orphaned attempt reconciled after crash — retry budget exhausted';
-                taskManager.updateSubtask(rProjId, rTaskId, rSubId, {
-                  status: 'failed',
-                  error: failReason,
-                  meta: clearedMeta,
-                }, 'system');
-              }
+              await reapAttemptProcessesSafely({
+                attemptId,
+                worktreePath,
+                phase: 'post_reconcile_discard',
+                excludeAttemptId: attemptId,
+              });
+            }
+            return salvage;
+          },
+          onReconcileSubtask: ({ projectId: rProjId, taskId: rTaskId, subtaskId: rSubId, subtask: rSub, salvage }) => {
+            try {
+              const resumeMeta = buildSalvageResumeMeta(rSub, salvage, {
+                interruptedAt: rSub?.meta?.interruptedAt || new Date().toISOString(),
+                interruptedByShutdown: Boolean(rSub?.meta?.interruptedByShutdown),
+              }, { clearWorktreeOnNoSalvage: true });
+              applyNonPunitiveSubtaskRequeue(rProjId, rTaskId, rSubId, rSub, resumeMeta);
             } catch (recErr) {
               log.warn('Failed to reconcile orphaned subtask state', {
                 projectId: rProjId, taskId: rTaskId, subtaskId: rSubId, error: recErr.message,
@@ -7271,12 +12823,82 @@ export function createLifecycleSystem(deps) {
           const projDirForPrune = proj.projectDir || null;
           const projRepoMode = proj.repoConfig?.mode || 'local';
           if (projDirForPrune && projRepoMode !== 'none') {
-            pruneOrphanedWorktrees(projDirForPrune, activeWorktreeAttemptIds(executionContract, loopStore));
+            const activeCampaignIds = new Set();
+            const prunableCampaignIds = new Set();
+            const campaignBranches = new Set();
+            try {
+              const allCampaigns = typeof campaignManager?.listCampaigns === 'function'
+                ? campaignManager.listCampaigns(proj.id)
+                : [];
+              for (const c of allCampaigns) {
+                if (!c?.id) continue;
+                if (c.branch) campaignBranches.add(c.branch);
+                if (c.status === 'completed' || c.status === 'retired') {
+                  prunableCampaignIds.add(c.id);
+                  if (c.branch) prunableCampaignIds.add(c.branch);
+                } else {
+                  activeCampaignIds.add(c.id);
+                  if (c.branch) activeCampaignIds.add(c.branch);
+                }
+              }
+            } catch { /* fail closed: leave prunableCampaignIds empty */ }
+            let freshTasksForPrune = null;
+            try {
+              freshTasksForPrune = typeof taskManager.listTasksReadOnly === 'function'
+                ? taskManager.listTasksReadOnly(proj.id)
+                : taskManager.listTasks(proj.id);
+            } catch (loadErr) {
+              log.warn('Skipping orphan worktree prune: could not read project tasks', {
+                projectId: proj.id, error: loadErr.message,
+              });
+            }
+            if (Array.isArray(freshTasksForPrune)) {
+              let selfHealTargets = null;
+              let selfHealTargetsOk = true;
+              let shHandle = null;
+              try {
+                shHandle = resolveProjectSelfHealDbForLifecycle(proj.id, { readonly: true });
+                if (shHandle?.db) {
+                  selfHealTargets = collectActiveSelfHealWorktreeTargets(shHandle.db, proj.id);
+                }
+              } catch (shErr) {
+                selfHealTargetsOk = false;
+                log.warn('Skipping orphan worktree prune: could not collect self-heal worktree targets', {
+                  projectId: proj.id, error: shErr?.message || String(shErr),
+                });
+              } finally {
+                closeOwnedSelfHealDbForLifecycle(shHandle);
+              }
+              if (selfHealTargetsOk) {
+                const { referencedWorktreePaths, referencedBranches } = collectReferencedWorktreeTargets(
+                  freshTasksForPrune,
+                  selfHealTargets,
+                );
+                await pruneOrphanedWorktrees(
+                  projDirForPrune,
+                  activeWorktreeAttemptIds(executionContract, loopStore, selfHealTargets),
+                  config.worktrees?.dirName || '.synapse-worktrees',
+                  {
+                    targetBranch: proj.repoConfig?.branch || null,
+                    activeCampaignIds,
+                    prunableCampaignIds,
+                    campaignBranches,
+                    referencedWorktreePaths,
+                    referencedBranches,
+                  },
+                );
+              }
+            }
           }
         } catch { /* non-fatal (e.g. runtime tree or non-git project) */ }
 
-        // Check for expired claims first
-        taskManager.checkExpiredClaims(proj.id, agents);
+        // Opus P1-4: Reconcile any self-heal remediation stuck in 'healing' whose
+        // linked repair task already reached a terminal status (failed, cancelled,
+        // done, or archived) without a recorded review outcome.
+        maybeReconcileSelfHealRemediations(proj.id);
+
+        // Check for expired claims first, skipping any attempt that is still live
+        taskManager.checkExpiredClaims(proj.id, agents, { isAttemptLive: isClaimAttemptLive });
 
         // Sort tasks by campaign priority: critical > high > elevated > normal > no campaign
         const campaignPriorityCache = new Map();
@@ -7334,14 +12956,28 @@ export function createLifecycleSystem(deps) {
         for (const task of tasks) {
           // Skip done tasks - they're contained in completed milestones/campaigns
           if (task.status === 'done') {
+            planningRetryDropped.delete(task.id);
             log.debug('Heartbeat: skipping done task', { taskId: task.id, status: task.status });
             continue;
           }
-          // Normalize project field for legacy tasks
-          if (!task.projectId && task.project) {
-            task.projectId = task.project;
+          // P0 parked this task. Do not plan, requeue, or clear failedProviders.
+          // Bug #23: a shell-reviewer park is a wait — it resumes by itself once a
+          // shell-capable reviewer or architect is eligible again; any other park stays.
+          if (task.status === 'awaiting_operator') {
+            unparkIfShellReviewerRecovered(proj.id, task, task.channel);
+            continue;
           }
-          logHeartbeat(log, 'Heartbeat: processing task', { taskId: task.id, status: task.status, subtaskCount: task.subtasks?.length || 0, projectId: task.projectId });
+          // Clear any stale hard-stop drop marker once a task has left awaiting_operator
+          // (unless a hardStop marker is still active on a non-queued, non-terminal task).
+          if (planningRetryDropped.has(task.id) && (!task.metadata?.hardStop || TERMINAL_TASK_STATUSES.has(task.status) || task.status === 'queued')) {
+            planningRetryDropped.delete(task.id);
+          }
+          // The dropped marker only blocks the planning retry spin; an operator
+          // requeue (status queued) must re-run P0 and resume.
+          if (task.status === 'planning' && planningRetryDropped.has(task.id)) continue;
+          // Derive local taskProjectId for heartbeat logging without mutating task in-place
+          const taskProjectId = task.projectId || task.project || proj.id;
+          logHeartbeat(log, 'Heartbeat: processing task', { taskId: task.id, status: task.status, subtaskCount: task.subtasks?.length || 0, projectId: taskProjectId });
           // Debug: Log if task is the executing one we're looking for
           if (task.id === 'task_1772628126253_24682d36') {
             logHeartbeat(log, 'Heartbeat: FOUND executing task!', { taskId: task.id, status: task.status, hasActiveSubtasks: task.subtasks?.some(s => s.status === 'claimed' || s.status === 'executing') });
@@ -7372,6 +13008,11 @@ export function createLifecycleSystem(deps) {
           // Queued → planning (check drain gate, campaign/gate hold, dependencies and agent availability first)
           if (task.status === 'queued') {
             if (isDraining()) continue;
+            const transientBackoffUntil = task.metadata?.planningTransientBackoffUntil;
+            if (transientBackoffUntil) {
+              const backoffMs = new Date(transientBackoffUntil).getTime();
+              if (Number.isFinite(backoffMs) && Date.now() < backoffMs) continue;
+            }
             if (task.campaignId && campaignManager?.getCampaign) {
               const camp = campaignManager.getCampaign(proj.id, task.campaignId);
               if (camp && (
@@ -7388,11 +13029,21 @@ export function createLifecycleSystem(deps) {
             if (!taskDependenciesSatisfied(task, (depId) => taskManager.getTask(proj.id, depId))) {
               continue; // Still blocked by dependencies
             }
-            // Don't enter planning if no agents can work — avoids burning retries
-            const anyAvailable = Object.keys(agents).some(a =>
-              isAgentEligibleNow(agents, a, { isAgentCoolingDown, circuitBreaker })
-            );
-            if (!anyAvailable) continue;
+            // An operator requeue (queued) clears the parked marker so P0 is
+            // re-run before planning; a hard stop re-adds it below.
+            planningRetryDropped.delete(task.id);
+            if (hardStopPlanningIfNoEligible(proj.id, task, task.channel)) continue;
+            // Don't enter planning if no eligible planners can work — avoids burning retries
+            // and prevents idle governors or pool-capped agents from causing queued->planning->queued thrash.
+            if (countIdleEligiblePlanners(proj.id) <= 0) continue;
+            // Stay queued while all eligible agent pools are in eviction cooldown.
+            if (areAllEligibleAgentsPoolEvicted()) {
+              log.debug('Heartbeat: deferring planning — all eligible agent pools in eviction cooldown', {
+                projectId: proj.id,
+                taskId: task.id,
+              });
+              continue;
+            }
             // Stay queued — do not start another planner when this project is
             // already at its local-slot ceil and a peer is under its floor.
             // Does not mark failed and does not burn maxRequeues. planTask's
@@ -7406,6 +13057,15 @@ export function createLifecycleSystem(deps) {
             }
             try {
               taskManager.updateTaskStatus(proj.id, task.id, 'planning', 'system', 'Heartbeat: starting planning');
+              persistEscalationAcrossHop(proj.id, task.id);
+              taskManager._saveWithRetry(proj.id, (d) => {
+                const t = d.tasks.find(x => x.id === task.id);
+                if (!t?.metadata?.hardStop) return d;
+                const meta = { ...t.metadata };
+                delete meta.hardStop;
+                t.metadata = meta;
+                return d;
+              });
               if (task.campaignId) {
                 activeCountsByCampaign.set(task.campaignId, (activeCountsByCampaign.get(task.campaignId) || 0) + 1);
               }
@@ -7429,8 +13089,8 @@ export function createLifecycleSystem(deps) {
                 durationMs: 0,
               }, task.traceContext);
               taskTraceContext = taskSpan.spanContext();
-              // Store taskSpan on task object for reviewTask access
-              task.taskSpan = taskSpan;
+              // Store taskSpan in side-table Map so non-cloneable OTel Spans never attach to task objects
+              taskSpans.set(task.id, taskSpan);
               // Persist traceContext on task for subtask spans
               // Use _saveWithRetry — TaskManager doesn't expose a bare _save.
               taskManager._saveWithRetry(proj.id, (d) => {
@@ -7439,8 +13099,8 @@ export function createLifecycleSystem(deps) {
                 return d;
               });
             }
-            task.project = proj.id;  // planTask destructures task.project (see recovery path note)
-            planTask(task, taskSpan).then(async (result) => {
+            const taskForPlan = task.project === proj.id ? task : { ...task, project: proj.id };
+            planTask(taskForPlan, taskSpan).then(async (result) => {
               if (config.git.autoCommit) {
                 const projectDir = stateManager.getProject(proj.id)?.projectDir;
                 if (projectDir) {
@@ -7453,14 +13113,14 @@ export function createLifecycleSystem(deps) {
               // End task span if planning succeeds
               if (taskSpan && result) {
                 addSpanEvent(taskSpan, 'task_planning_complete', { status: 'executing' });
-                endSpan(taskSpan, { success: true });
+                endTaskSpan(task.id, taskSpan, { success: true });
               }
             }).catch(err => {
               log.error('Background planTask failed', { taskId: task.id, error: err.message });
               // End task span if planning fails
               if (taskSpan) {
                 addSpanEvent(taskSpan, 'task_planning_failed', { error: err.message });
-                endSpan(taskSpan, { success: false, error: err });
+                endTaskSpan(task.id, taskSpan, { success: false, error: err });
               }
             });
             planningStarted++;
@@ -7479,13 +13139,49 @@ export function createLifecycleSystem(deps) {
           if (task.status === 'failed') {
             const allTerminal = task.subtasks?.every(s => ['done', 'failed', 'cancelled'].includes(s.status));
             if (allTerminal) {
+              const growthThresholds = escalationPolicyForProject(proj.id);
               const maxRequeues = config.tasks?.maxRequeues ?? 1;
-              const requeueCount = task.requeueCount || 0;
-              if (requeueCount >= maxRequeues) {
-                if (!task.requeueExhausted) {
+              // Top-level and metadata.escalation.requeueCount: the hop must
+              // not reset the brake by dropping one of the two copies.
+              const requeueCount = readRequeueCount(task);
+              // Transient pool eviction cooldown: return to queued without burning
+              // maxRequeues or setting requeueExhausted.
+              if (isTaskEvictionCooldownFailure(proj.id, task)) {
+                log.warn('Heartbeat: task failed due to pool eviction cooldown — requeueing without burning maxRequeues', {
+                  taskId: task.id, projectId: proj.id, requeueCount, maxRequeues,
+                });
+                taskManager.updateTaskStatus(proj.id, task.id, 'queued', 'system', 'Planning deferred: pool in eviction cooldown');
+                task.subtasks?.forEach(st => {
+                  if (st.status === 'failed') {
+                    taskManager.updateSubtask(proj.id, task.id, st.id, {
+                      status: 'queued',
+                      error: null,
+                      assignee: null,
+                      claimedUntil: null,
+                      retryCount: 0,
+                    }, 'system');
+                  }
+                });
+                continue;
+              }
+              // Do not auto-requeue failed tasks straight into an active pool eviction cooldown.
+              if (areAllEligibleAgentsPoolEvicted()) {
+                log.debug('Heartbeat: deferring failed-task recovery — all eligible agent pools in eviction cooldown', {
+                  taskId: task.id, projectId: proj.id, requeueCount, maxRequeues,
+                });
+                continue;
+              }
+              if (task.requeueExhausted || requeueCount >= maxRequeues) {
+                if (!task.requeueExhausted || task.requeueCount !== requeueCount) {
                   taskManager._saveWithRetry(proj.id, (d) => {
                     const t = d.tasks.find(x => x.id === task.id);
-                    if (t) { t.requeueExhausted = true; t.updatedAt = new Date().toISOString(); }
+                    if (t) {
+                      t.requeueExhausted = true;
+                      t.requeueCount = requeueCount;
+                      restoreRequeueBrake(t, growthThresholds);
+                      t.requeueCount = requeueCount;
+                      t.updatedAt = new Date().toISOString();
+                    }
                     return d;
                   });
                   log.warn('Heartbeat: failed task exhausted requeue budget — operator intervention required', {
@@ -7512,7 +13208,23 @@ export function createLifecycleSystem(deps) {
               taskManager.updateTaskStatus(proj.id, task.id, 'queued', 'system', `Failed task re-queued for retry (${requeueCount + 1}/${maxRequeues})`);
               taskManager._saveWithRetry(proj.id, (d) => {
                 const t = d.tasks.find(x => x.id === task.id);
-                if (t) t.requeueCount = requeueCount + 1;
+                if (t) {
+                  t.requeueCount = requeueCount + 1;
+                  // Review counters survive failed → queued. Subtask retryCount
+                  // below is a different ladder and must not clear these.
+                  const kept = preservedEscalationAcrossHop(t);
+                  if (kept) {
+                    t.reviewCycle = kept.reviewCycle;
+                    const meta = t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+                      ? { ...t.metadata }
+                      : {};
+                    meta.escalation = { ...(meta.escalation && typeof meta.escalation === 'object' ? meta.escalation : {}), ...kept, requeueCount: requeueCount + 1 };
+                    t.metadata = meta;
+                  }
+                  // Dual-write the brake and floor L3 when S4 is already set.
+                  restoreRequeueBrake(t, growthThresholds);
+                  t.requeueCount = requeueCount + 1;
+                }
                 return d;
               });
               // Reset subtask statuses so agents can pick them up. retryCount
@@ -7569,12 +13281,9 @@ export function createLifecycleSystem(deps) {
                   return d;
                 });
                 // OTel: Add task status change event if task span exists
-                if (task.traceContext) {
-                  const data = taskManager.load(proj.id);
-                  const taskObj = data.tasks.find(t => t.id === task.id);
-                  if (taskObj && taskObj.taskSpan) {
-                    addSpanEvent(taskObj.taskSpan, 'task_status_change', { from: 'executing', to: 'reviewing' });
-                  }
+                const reviewingTaskSpan = taskSpans.get(task.id);
+                if (task.traceContext && reviewingTaskSpan) {
+                  addSpanEvent(reviewingTaskSpan, 'task_status_change', { from: 'executing', to: 'reviewing' });
                 }
                 reviewTask(task).catch(err => log.error('Background reviewTask failed', { taskId: task.id, error: err.message }));
               } else if (isComplete && auditTasksInFlight.has(task.id)) {
@@ -7582,6 +13291,10 @@ export function createLifecycleSystem(deps) {
               } else if (!isComplete) {
                 const hasQueued = task.subtasks.some(s => s.status === 'queued');
                 if (hasQueued) {
+                  // Bug #23 backstop: a shell-requiring reviewer subtask with no shell-capable
+                  // claimant is never pulled. Park it for the operator instead of logging
+                  // "relying on agent pull" every tick for hours.
+                  if (hardStopIfShellReviewersExhausted(proj.id, task, task.channel)) continue;
                   // Keep role-pause tracking symmetric with the resume check at
                   // the top of the heartbeat. Dispatch remains pull-based, but
                   // operators still need to know when every agent capable of a
@@ -7684,8 +13397,8 @@ export function createLifecycleSystem(deps) {
                   `Daemon waking up — re-planning (every ${rePlanInterval} cycles)`);
                 addMessage(proj.id, task.channel, 'System',
                   `Daemon "${task.title}" waking up for cycle ${cycleCount + 1}. Re-planning...`, 'system');
-                task.project = proj.id;  // see recovery-path note above
-                planTask(task).catch(err => log.error('Background daemon planTask failed', { taskId: task.id, error: err.message }));
+                const daemonTaskForPlan = task.project === proj.id ? task : { ...task, project: proj.id };
+                planTask(daemonTaskForPlan).catch(err => log.error('Background daemon planTask failed', { taskId: task.id, error: err.message }));
               } else {
                 taskManager.updateTaskStatus(proj.id, task.id, 'executing', 'system',
                   `Daemon waking up — cycle ${cycleCount + 1}`);
@@ -7701,6 +13414,10 @@ export function createLifecycleSystem(deps) {
           // Planning → re-plan/retry. Includes tasks with zero subtasks so failed decomposition
           // attempts cannot leave tasks permanently stuck in planning.
           if (task.status === 'planning') {
+            if (planningRetryDropped.has(task.id) || task.metadata?.hardStop) {
+              continue;
+            }
+            if (hardStopPlanningIfNoEligible(proj.id, task, task.channel)) continue;
             const updatedAtMs = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
             const planningAgeMs = updatedAtMs > 0 ? (Date.now() - updatedAtMs) : Infinity;
             const inFlight = planningTasksInFlight.has(task.id);
@@ -7724,8 +13441,8 @@ export function createLifecycleSystem(deps) {
             }
 
             if (isDraining()) continue;
-            task.project = proj.id;  // see recovery-path note above
-            planTask(task).catch(err => log.error('Background re-planTask failed', { taskId: task.id, error: err.message }));
+            const replanTask = task.project === proj.id ? task : { ...task, project: proj.id };
+            planTask(replanTask).catch(err => log.error('Background re-planTask failed', { taskId: task.id, error: err.message }));
             continue;
           }
         }
@@ -7844,6 +13561,10 @@ export function createLifecycleSystem(deps) {
       heartbeatRunning = false;
       logHeartbeat(log, "Heartbeat tick end", { durationMs: Date.now() - tickStart });
       lastHeartbeatCompleted = Date.now();
+      if (planningWakePending && !isDraining()) {
+        planningWakePending = false;
+        schedulePlanningWakeTimer();
+      }
     }
   }
 
@@ -7854,12 +13575,488 @@ export function createLifecycleSystem(deps) {
    *          false = no new changes (work was committed, mark done),
    *          null = check unavailable (no baseline, not a git repo, or fast mode).
    */
+  function inspectWorktreeChanges(projectDir, worktreePath, baseSha = null) {
+    if (!worktreePath || !existsSync(worktreePath)) {
+      return { exists: false, isDirty: false, hasCommitsAhead: false, checkFailed: false, headSha: null, effectiveBaseSha: baseSha || null };
+    }
+    try {
+      const status = execFileSync('git', ['status', '--porcelain'], {
+        cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const isDirty = Boolean(status && status.trim().length > 0);
+      let headSha = null;
+      try {
+        headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() || null;
+      } catch {
+        return { exists: true, isDirty, hasCommitsAhead: false, checkFailed: true, headSha: null, effectiveBaseSha: baseSha || null };
+      }
+
+      let effectiveBaseSha = baseSha || null;
+      if (!effectiveBaseSha && projectDir && existsSync(projectDir)) {
+        try {
+          effectiveBaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim() || null;
+        } catch {
+          effectiveBaseSha = null;
+        }
+      }
+
+      let hasCommitsAhead = false;
+      if (effectiveBaseSha && headSha) {
+        if (effectiveBaseSha !== headSha) {
+          try {
+            const aheadRaw = execFileSync('git', ['rev-list', '--count', `${effectiveBaseSha}..${headSha}`], {
+              cwd: worktreePath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim();
+            hasCommitsAhead = Number(aheadRaw) > 0;
+          } catch {
+            // If ancestry cannot be verified, fail closed and preserve rather than discarding.
+            return { exists: true, isDirty, hasCommitsAhead: true, checkFailed: true, headSha, effectiveBaseSha };
+          }
+        }
+      } else if (!effectiveBaseSha && headSha) {
+        // Without any base SHA we cannot prove 0 commits ahead — fail closed to salvage.
+        return { exists: true, isDirty, hasCommitsAhead: true, checkFailed: false, headSha, effectiveBaseSha: null };
+      }
+
+      return { exists: true, isDirty, hasCommitsAhead, checkFailed: false, headSha, effectiveBaseSha };
+    } catch {
+      return { exists: true, isDirty: false, hasCommitsAhead: false, checkFailed: true, headSha: null, effectiveBaseSha: baseSha || null };
+    }
+  }
+
+  function salvageOrRetainWorktree({
+    projectDir,
+    subtaskId,
+    attemptId = null,
+    worktreePath = null,
+    subtaskBranch = null,
+    baseSha = null,
+    dirName = null,
+    retainReason = 'orphan_salvage_exception',
+    logLabel = 'orphaned',
+  }) {
+    if (!projectDir || (!worktreePath && !subtaskBranch)) {
+      return { salvage: null, retainWorktree: false, retainBranch: false, wtState: null };
+    }
+    const wtState = inspectWorktreeChanges(projectDir, worktreePath, baseSha);
+    let salvage = null;
+    let retainWorktree = false;
+    let retainBranch = false;
+
+    if (wtState.exists && (wtState.isDirty || wtState.hasCommitsAhead || wtState.checkFailed)) {
+      try {
+        salvage = preserveTimeoutWorktreeFn({
+          projectDir,
+          worktreePath,
+          subtaskBranch,
+          baseSha: wtState.effectiveBaseSha || baseSha,
+          subtaskId,
+          dirName: dirName || config.worktrees?.dirName || '.synapse-worktrees',
+        });
+        retainWorktree = Boolean(salvage?.mustRetainWorktree);
+        retainBranch = Boolean(salvage?.mustRetainBranch);
+        let changedFiles = [];
+        if (salvage?.headSha && (wtState.effectiveBaseSha || baseSha)) {
+          const diffBase = wtState.effectiveBaseSha || baseSha;
+          try {
+            changedFiles = execFileSync('git', ['diff', '--name-only', `${diffBase}..${salvage.headSha}`], {
+              cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+            }).split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(0, 50);
+          } catch { changedFiles = []; }
+        }
+        salvage = { ...salvage, changedFiles };
+        if (salvage.preserved) {
+          log.info(`Salvaged ${logLabel} worktree edits/commits before recovery requeue`, {
+            projectDir, subtaskId, attemptId,
+            preservationBranch: salvage.preservationBranch,
+            headSha: salvage.headSha,
+            salvagedUncommitted: salvage.salvagedUncommitted,
+          });
+        } else if (retainWorktree || retainBranch) {
+          log.warn(`Retaining ${logLabel} worktree/branch fail-closed after incomplete salvage`, {
+            projectDir, subtaskId, attemptId,
+            mustRetainWorktree: retainWorktree,
+            mustRetainBranch: retainBranch,
+            blockedPaths: salvage.blockedPaths || [],
+          });
+        }
+      } catch (salvErr) {
+        retainWorktree = true;
+        retainBranch = true;
+        recordRetainedWorktree({
+          projectDir,
+          worktreePath,
+          assignedBranch: subtaskBranch,
+          reason: retainReason,
+        });
+        log.warn(`Failed to salvage ${logLabel} worktree — retaining fail-closed`, {
+          projectDir, subtaskId, attemptId, error: salvErr.message,
+        });
+        salvage = {
+          preserved: false,
+          salvagedUncommitted: false,
+          headSha: wtState.headSha || null,
+          preservationBranch: null,
+          mustRetainWorktree: true,
+          mustRetainBranch: Boolean(subtaskBranch),
+          blockedPaths: [],
+          changedFiles: [],
+        };
+      }
+    }
+
+    return { salvage, retainWorktree, retainBranch, wtState };
+  }
+
+  function buildSalvageResumeMeta(subtask, salvage, extraMeta = {}, { clearWorktreeOnNoSalvage = false } = {}) {
+    const origWorktreePath = extraMeta.worktreePath !== undefined ? extraMeta.worktreePath : (subtask?.meta?.worktreePath || null);
+    const origSubtaskBranch = extraMeta.subtaskBranch !== undefined ? extraMeta.subtaskBranch : (subtask?.meta?.subtaskBranch || null);
+    const keepWorktree = salvage ? Boolean(salvage.mustRetainWorktree) : !clearWorktreeOnNoSalvage;
+    const keepBranch = salvage ? Boolean(salvage.mustRetainBranch) : !clearWorktreeOnNoSalvage;
+    return {
+      resumeBranch: salvage?.preservationBranch
+        || (salvage?.mustRetainBranch ? origSubtaskBranch : null)
+        || extraMeta.resumeBranch
+        || subtask?.meta?.resumeBranch
+        || null,
+      resumeHeadSha: salvage?.headSha || extraMeta.resumeHeadSha || subtask?.meta?.resumeHeadSha || null,
+      resumeChangedFiles: Array.isArray(salvage?.changedFiles) && salvage.changedFiles.length > 0
+        ? salvage.changedFiles
+        : (Array.isArray(extraMeta.resumeChangedFiles) ? extraMeta.resumeChangedFiles : (subtask?.meta?.resumeChangedFiles || [])),
+      resumeSessionId: extraMeta.resumeSessionId !== undefined
+        ? extraMeta.resumeSessionId
+        : (subtask?.meta?.resumeSessionId || subtask?.meta?.sessionId || null),
+      interruptedAt: extraMeta.interruptedAt !== undefined
+        ? extraMeta.interruptedAt
+        : (subtask?.meta?.interruptedAt || new Date().toISOString()),
+      interruptedByShutdown: extraMeta.interruptedByShutdown !== undefined
+        ? Boolean(extraMeta.interruptedByShutdown)
+        : Boolean(subtask?.meta?.interruptedByShutdown),
+      worktreePath: keepWorktree ? origWorktreePath : null,
+      subtaskBranch: keepBranch ? origSubtaskBranch : null,
+      attemptId: null,
+      fenceToken: null,
+    };
+  }
+
+  function applyNonPunitiveSubtaskRequeue(projectId, taskId, subtaskId, subtask, resumeMeta = {}) {
+    const mergedMeta = {
+      ...(subtask?.meta || {}),
+      ...resumeMeta,
+      attemptId: null,
+      fenceToken: null,
+      worktreePath: resumeMeta.worktreePath !== undefined ? resumeMeta.worktreePath : null,
+      subtaskBranch: resumeMeta.subtaskBranch !== undefined ? resumeMeta.subtaskBranch : null,
+    };
+    if (typeof taskManager.requeueInterruptedSubtask === 'function') {
+      return taskManager.requeueInterruptedSubtask(projectId, taskId, subtaskId, mergedMeta);
+    }
+    // Fallback when taskManager.requeueInterruptedSubtask is unavailable:
+    // enforce terminal/stale/fence guards and the same crash/restart resume-loop
+    // caps without incrementing retryCount, failing verbatim subtasks, or
+    // recording provider failure penalties.
+    const readTask = typeof taskManager.getTaskReadOnly === 'function'
+      ? taskManager.getTaskReadOnly.bind(taskManager)
+      : (typeof taskManager.getTask === 'function' ? taskManager.getTask.bind(taskManager) : null);
+    const liveTask = readTask ? readTask(projectId, taskId) : null;
+    if (readTask && !liveTask) {
+      return { outcome: 'missing', requeued: false, parked: false, fallback: true };
+    }
+    if (liveTask && TERMINAL_TASK_STATUSES.has(liveTask.status)) {
+      return { outcome: 'terminal', requeued: false, parked: false, taskStatus: liveTask.status, fallback: true };
+    }
+    const liveSubtask = liveTask ? (liveTask.subtasks || []).find(s => s.id === subtaskId) : subtask;
+    if (liveTask && !liveSubtask) {
+      return { outcome: 'missing', requeued: false, parked: false, taskStatus: liveTask.status, fallback: true };
+    }
+    if (liveSubtask && liveSubtask.status && liveSubtask.status !== 'executing' && liveSubtask.status !== 'claimed') {
+      return {
+        outcome: 'stale',
+        requeued: false,
+        parked: false,
+        subtaskStatus: liveSubtask.status,
+        taskStatus: liveTask?.status ?? null,
+        fallback: true,
+      };
+    }
+    if (
+      liveSubtask && (
+        (mergedMeta.expectedAttemptId !== undefined && liveSubtask.meta?.attemptId !== mergedMeta.expectedAttemptId)
+        || (mergedMeta.expectedFenceToken !== undefined && liveSubtask.meta?.fenceToken !== mergedMeta.expectedFenceToken)
+        || (mergedMeta.expectedAssignee !== undefined && liveSubtask.assignee !== mergedMeta.expectedAssignee)
+        || (mergedMeta.expectedClaimedAt !== undefined && liveSubtask.claimedAt !== mergedMeta.expectedClaimedAt)
+      )
+    ) {
+      return {
+        outcome: 'stale',
+        requeued: false,
+        parked: false,
+        subtaskStatus: liveSubtask.status ?? null,
+        taskStatus: liveTask?.status ?? null,
+        fallback: true,
+      };
+    }
+
+    const nowMs = Number.isFinite(mergedMeta.nowMs) ? mergedMeta.nowMs : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const prevMeta = liveSubtask?.meta && typeof liveSubtask.meta === 'object' ? liveSubtask.meta : {};
+    const isRestart = mergedMeta.kind === 'restart'
+      || (mergedMeta.kind !== 'crash' && (mergedMeta.interruptedByShutdown ?? prevMeta.interruptedByShutdown) === true);
+    const prevCrashCount = Number.isInteger(prevMeta.crashResumeCount) && prevMeta.crashResumeCount >= 0
+      ? prevMeta.crashResumeCount
+      : 0;
+    const prevRestartCount = Number.isInteger(prevMeta.restartResumeCount) && prevMeta.restartResumeCount >= 0
+      ? prevMeta.restartResumeCount
+      : 0;
+    const windowStartMs = nowMs - RESTART_RESUME_WINDOW_MS;
+    const recentRestartTimestamps = (Array.isArray(prevMeta.restartResumeTimestamps) ? prevMeta.restartResumeTimestamps : [])
+      .map((ts) => (typeof ts === 'number' ? ts : Date.parse(ts)))
+      .filter((ms) => Number.isFinite(ms) && ms >= windowStartMs)
+      .map((ms) => new Date(ms).toISOString());
+
+    let parkReason = null;
+    let nextCrashCount = prevCrashCount;
+    let nextRestartCount = prevRestartCount;
+    let nextRestartTimestamps = recentRestartTimestamps;
+    if (isRestart) {
+      if (prevRestartCount >= RESTART_RESUME_CAP) {
+        parkReason = 'restart_resume_cap_exceeded';
+      } else if (recentRestartTimestamps.length >= RESTART_RESUME_WINDOW_CAP) {
+        parkReason = 'restart_resume_window_exceeded';
+      } else {
+        nextRestartCount = prevRestartCount + 1;
+        nextRestartTimestamps = [...recentRestartTimestamps, nowIso];
+      }
+    } else if (prevCrashCount >= CRASH_RESUME_CAP) {
+      parkReason = 'crash_resume_cap_exceeded';
+    } else {
+      nextCrashCount = prevCrashCount + 1;
+    }
+
+    const nextMeta = { ...prevMeta, ...mergedMeta };
+    delete nextMeta.expectedAttemptId;
+    delete nextMeta.expectedFenceToken;
+    delete nextMeta.expectedAssignee;
+    delete nextMeta.expectedClaimedAt;
+    delete nextMeta.nowMs;
+    nextMeta.attemptId = null;
+    nextMeta.fenceToken = null;
+    nextMeta.interruptedAt = mergedMeta.interruptedAt !== undefined ? mergedMeta.interruptedAt : nowIso;
+    nextMeta.interruptedByShutdown = isRestart;
+    nextMeta.crashResumeCount = nextCrashCount;
+    nextMeta.restartResumeCount = nextRestartCount;
+    nextMeta.restartResumeTimestamps = nextRestartTimestamps;
+
+    if (parkReason) {
+      nextMeta.parkReason = parkReason;
+      const parkError = parkReason === 'crash_resume_cap_exceeded'
+        ? `Parked in awaiting_operator: crash resume cap (${CRASH_RESUME_CAP}) exceeded`
+        : parkReason === 'restart_resume_cap_exceeded'
+          ? `Parked in awaiting_operator: restart resume cap (${RESTART_RESUME_CAP}) exceeded`
+          : `Parked in awaiting_operator: restart resume rate cap (${RESTART_RESUME_WINDOW_CAP} in 30m) exceeded`;
+      let outcome = null;
+      if (typeof taskManager._saveWithRetry === 'function') {
+        taskManager._saveWithRetry(projectId, (d) => {
+          const t = d.tasks.find(x => x.id === taskId);
+          if (!t) { outcome = { outcome: 'missing', requeued: false, parked: false, fallback: true }; return d; }
+          if (TERMINAL_TASK_STATUSES.has(t.status)) {
+            outcome = { outcome: 'terminal', requeued: false, parked: false, taskStatus: t.status, fallback: true };
+            return d;
+          }
+          const st = (t.subtasks || []).find(s => s.id === subtaskId);
+          if (!st) {
+            outcome = { outcome: 'missing', requeued: false, parked: false, taskStatus: t.status, fallback: true };
+            return d;
+          }
+          if (
+            (st.status !== 'executing' && st.status !== 'claimed')
+            || (mergedMeta.expectedAttemptId !== undefined && st.meta?.attemptId !== mergedMeta.expectedAttemptId)
+            || (mergedMeta.expectedFenceToken !== undefined && st.meta?.fenceToken !== mergedMeta.expectedFenceToken)
+            || (mergedMeta.expectedAssignee !== undefined && st.assignee !== mergedMeta.expectedAssignee)
+            || (mergedMeta.expectedClaimedAt !== undefined && st.claimedAt !== mergedMeta.expectedClaimedAt)
+          ) {
+            outcome = { outcome: 'stale', requeued: false, parked: false, subtaskStatus: st.status, taskStatus: t.status, fallback: true };
+            return d;
+          }
+          const priorTaskStatus = t.status;
+          st.assignee = null;
+          st.claimedUntil = null;
+          st.completedAt = null;
+          delete st.claimedAt;
+          delete st.claimedBy;
+          st.status = 'awaiting_operator';
+          st.error = parkError;
+          st.meta = nextMeta;
+          st.updatedAt = nowIso;
+          t.status = 'awaiting_operator';
+          t.completedAt = null;
+          t.updatedAt = nowIso;
+          t.metadata = {
+            ...(t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata) ? t.metadata : {}),
+            hardStop: {
+              reason: parkReason,
+              fromStatus: priorTaskStatus,
+              subtaskId,
+              crashResumeCount: nextCrashCount,
+              restartResumeCount: nextRestartCount,
+              restartResumeTimestamps: nextRestartTimestamps,
+              interruptedAt: nextMeta.interruptedAt,
+              interruptedByShutdown: isRestart,
+              parkedAt: nowIso,
+            },
+          };
+          return d;
+        });
+        if (outcome) return outcome;
+      } else {
+        taskManager.updateSubtask(projectId, taskId, subtaskId, {
+          status: 'awaiting_operator',
+          assignee: null,
+          error: parkError,
+          meta: nextMeta,
+        }, 'system');
+      }
+      return {
+        outcome: 'parked',
+        requeued: false,
+        parked: true,
+        kind: isRestart ? 'restart' : 'crash',
+        reason: parkReason,
+        crashResumeCount: nextCrashCount,
+        restartResumeCount: nextRestartCount,
+        restartResumeTimestamps: nextRestartTimestamps,
+        subtaskStatus: 'awaiting_operator',
+        taskStatus: 'awaiting_operator',
+        fallback: true,
+      };
+    }
+
+    taskManager.updateSubtask(projectId, taskId, subtaskId, {
+      status: 'queued',
+      assignee: null,
+      meta: nextMeta,
+    }, 'system');
+    return {
+      outcome: 'requeued',
+      requeued: true,
+      parked: false,
+      kind: isRestart ? 'restart' : 'crash',
+      reason: null,
+      crashResumeCount: nextCrashCount,
+      restartResumeCount: nextRestartCount,
+      restartResumeTimestamps: nextRestartTimestamps,
+      subtaskStatus: 'queued',
+      taskStatus: liveTask?.status ?? null,
+      fallback: true,
+    };
+  }
+
+  function handleNonPunitiveIntegrationBlock({
+    projectId,
+    taskId,
+    subtask,
+    agentId,
+    channelId,
+    attemptId,
+    wtIntegration,
+    contextLabel = '',
+  }) {
+    const isConflict = Boolean(wtIntegration.conflict);
+    const preserved = wtIntegration.preserved === true;
+    const preservationBranch = wtIntegration.preservationBranch || null;
+    const preservationSha = wtIntegration.preparedCommitSha || wtIntegration.headSha || null;
+    const preservedFiles = Array.isArray(wtIntegration.changedFiles) && wtIntegration.changedFiles.length
+      ? wtIntegration.changedFiles.slice(0, 50)
+      : null;
+
+    const recoveryMeta = {
+      ...(preservationBranch ? { lastPreservationBranch: preservationBranch } : {}),
+      ...(preservationSha ? { lastPreservationSha: preservationSha } : {}),
+      ...(preservedFiles ? { lastPreservedFiles: preservedFiles } : {}),
+      mergeConflict: isConflict,
+    };
+
+    const suffix = contextLabel ? ` ${contextLabel}` : '';
+    const logPayload = {
+      projectId,
+      taskId,
+      subtaskId: subtask.id,
+      agentId,
+      error: wtIntegration.error,
+      headSha: preservationSha,
+      ...(wtIntegration.actualBranch ? { actualBranch: wtIntegration.actualBranch } : {}),
+      ...(wtIntegration.expectedBranch ? { expectedBranch: wtIntegration.expectedBranch } : {}),
+      conflict: isConflict,
+      branchDrift: Boolean(wtIntegration.branchDrift),
+      preserved,
+      preservationBranch,
+    };
+
+    if (isConflict) {
+      log.warn(preserved
+        ? `Merge conflict during worktree integration${suffix} — commits preserved, requeueing non-punitively`
+        : `Merge conflict during worktree integration${suffix} — preservation pin failed (preserved: false), retaining worktree`,
+        logPayload);
+    } else {
+      log.error(preserved
+        ? `Worktree branch drift${suffix} — commits preserved, integration skipped`
+        : `Worktree branch drift${suffix} — preservation pin failed (preserved: false), integration skipped`,
+        logPayload);
+    }
+
+    addMessage(projectId, channelId, 'System',
+      `Subtask blocked${suffix}: ${wtIntegration.error}`, 'system');
+    executionContract.finishAttempt(attemptId, isConflict ? 'merge_conflict' : 'branch_drift');
+    try {
+      // Persist preservation metadata before requeueInterruptedSubtask,
+      // which only merges its own resume* keys onto prevMeta.
+      taskManager.updateSubtask(projectId, taskId, subtask.id, {
+        meta: recoveryMeta,
+        error: wtIntegration.error,
+      }, 'system');
+    } catch { /* non-blocking metadata persistence */ }
+    applyNonPunitiveSubtaskRequeue(projectId, taskId, subtask.id, subtask, recoveryMeta);
+    return {
+      retainWorktree: !preserved,
+      retainSubtaskBranch: !preserved,
+    };
+  }
+
   function checkGitDedup(task, projectId) {
     if (config.recovery.mode !== 'safe') return null;
     if (task.gitBaseline == null) return null;
 
-    const projectDir = stateManager.getProject(projectId)?.projectDir;
+    const project = stateManager.getProject(projectId);
+    const projectDir = project?.projectDir;
     if (!projectDir) return null;
+
+    // Isolated git worktrees leave the base checkout clean while work lives on
+    // subtask branches/worktrees. Disable base-checkout git dedup so unfinished
+    // work is never falsely marked done on restart.
+    const hasIsolatedSubtaskWorktree = (task.subtasks || []).some(st =>
+      Boolean(
+        st?.meta?.worktreePath
+        || st?.meta?.subtaskBranch
+        || st?.meta?.resumeBranch
+        || st?.meta?.resumeHeadSha
+      )
+    );
+    if (
+      hasIsolatedSubtaskWorktree
+      || task?.meta?.worktreePath
+      || task?.meta?.subtaskBranch
+      || isWorktreeIsolationActiveForProject({
+        projectDir,
+        repoConfig: project?.repoConfig || null,
+        worktreesConfig: config.worktrees || null,
+      })
+    ) {
+      return null;
+    }
 
     try {
       const currentStatus = execSync('git status --porcelain', {
@@ -7880,143 +14077,598 @@ export function createLifecycleSystem(deps) {
     }
   }
 
+  function readRestartHandoffData(explicitHandoff) {
+    if (explicitHandoff !== undefined) return explicitHandoff;
+    if (readRestartHandoffDep) {
+      try {
+        const res = readRestartHandoffDep(recoveryBaseDir);
+        if (res !== undefined) return res;
+      } catch (err) {
+        log.warn('Failed to read restart handoff via injected reader', { error: err.message });
+        return null;
+      }
+    }
+    if (!recoveryBaseDir) return null;
+    const handoffPath = join(recoveryBaseDir, '.synapse', 'restart-handoff.json');
+    if (!existsSync(handoffPath)) return null;
+    try {
+      return JSON.parse(readFileSync(handoffPath, 'utf8'));
+    } catch (err) {
+      log.warn('Failed to parse restart-handoff.json (non-fatal)', { path: handoffPath, error: err.message });
+      return null;
+    }
+  }
+
+  function clearRestartHandoffData() {
+    if (clearRestartHandoffDep) {
+      try {
+        clearRestartHandoffDep(recoveryBaseDir);
+        return;
+      } catch (err) {
+        log.warn('Failed to clear restart handoff via injected clearer', { error: err.message });
+      }
+    }
+    if (!recoveryBaseDir) return;
+    const handoffPath = join(recoveryBaseDir, '.synapse', 'restart-handoff.json');
+    try {
+      if (existsSync(handoffPath)) unlinkSync(handoffPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        log.warn('Failed to remove restart-handoff.json (non-fatal)', { path: handoffPath, error: err.message });
+      }
+    }
+  }
+
   /** Startup recovery: requeue any claimed/executing subtasks interrupted by dirty restart.
-   *  In safe mode, uses git-based dedup to detect subtasks whose work was already committed. */
-  function recoverTasks({ mode = 'manual' } = {}) {
+   *  In safe mode, uses git-based dedup to detect subtasks whose work was already committed
+   *  (disabled for isolated worktrees). Consumes .synapse/restart-handoff.json on boot. */
+  function recoverTasks({ mode = 'manual', handoff = undefined } = {}) {
     const projects = stateManager.listProjects();
     let recovered = 0;
     let deduplicated = 0;
     let skippedPlanning = 0;
     let resetCount = 0;
+    let recoveredLoopRuns = 0;
+    let handoffConsumed = false;
     const nowMs = Date.now();
     // In watchdog mode, avoid clobbering legitimate long-running planners.
     // Only reset planning tasks if they are older than the planner timeout + stall threshold.
     const planningStaleMs = (config.tasks.planningTimeoutMs || 300_000) + HEARTBEAT_STALL_MS;
 
+    const handoffData = mode !== 'watchdog' ? readRestartHandoffData(handoff) : null;
+    const handoffSubtasksByKey = new Map();
+    const handoffPlanningKeys = new Set();
+    const handoffLoopRunMap = new Map();
+    if (handoffData && typeof handoffData === 'object') {
+      handoffConsumed = true;
+      const defaultInterruptedAt = handoffData.interruptedAt || handoffData.createdAt || new Date().toISOString();
+      const rawSubtasks = handoffData.subtasks || handoffData.inFlightSubtasks || handoffData.executingSubtasks || [];
+      for (const entry of Array.isArray(rawSubtasks) ? rawSubtasks : []) {
+        if (!entry || typeof entry !== 'object') continue;
+        const tId = entry.taskId || entry.task_id;
+        const sId = entry.subtaskId || entry.subtask_id;
+        const pId = entry.projectId || entry.project_id;
+        if (!tId || !sId) continue;
+        const normalized = { ...entry, interruptedAt: entry.interruptedAt || defaultInterruptedAt };
+        if (pId) handoffSubtasksByKey.set(`${pId}:${tId}:${sId}`, normalized);
+        handoffSubtasksByKey.set(`${tId}:${sId}`, normalized);
+      }
+      const rawPlanning = handoffData.planningTasks || handoffData.tasks || [];
+      for (const entry of Array.isArray(rawPlanning) ? rawPlanning : []) {
+        if (!entry || typeof entry !== 'object') continue;
+        const tId = entry.taskId || entry.id || entry.task_id;
+        const pId = entry.projectId || entry.project_id;
+        if (!tId) continue;
+        if (pId) handoffPlanningKeys.add(`${pId}:${tId}`);
+        handoffPlanningKeys.add(tId);
+      }
+      const rawLoops = handoffData.loopRuns || handoffData.activeLoopRuns || [];
+      for (const entry of Array.isArray(rawLoops) ? rawLoops : []) {
+        const runId = typeof entry === 'string' ? entry : (entry?.runId || entry?.run_id || entry?.id);
+        if (!runId) continue;
+        handoffLoopRunMap.set(runId, typeof entry === 'object' ? { ...entry, interruptedAt: entry.interruptedAt || defaultInterruptedAt } : { runId, interruptedAt: defaultInterruptedAt });
+      }
+    }
+
+    const useSubtaskRequeueHelper = typeof taskManager.requeueInterruptedSubtask === 'function';
+
     for (const proj of projects) {
       if (['completed', 'abandoned', 'archived'].includes(stateManager.projectLifecycle?.get(proj.id)?.state)) continue;
-      const data = taskManager.load(proj.id);
-      let modified = false;
+      const projDir = proj.projectDir || PROJECT_DIR || null;
+      const hasCasSave = typeof taskManager._saveWithRetry === 'function';
+      const hasReadOnlyLoad = typeof taskManager._loadReadOnly === 'function';
+      let peek = null;
+      if (hasCasSave && hasReadOnlyLoad) {
+        peek = taskManager._loadReadOnly(proj.id);
+        if (peek?._loadFailed) continue;
+      }
 
-      for (const task of data.tasks) {
-        if (task.status === 'deferred' && task.nextAttemptAt && nowMs >= new Date(task.nextAttemptAt).getTime()) {
-          task.status = 'queued';
-          task.deferReason = null;
-          task.nextAttemptAt = null;
-          task.updatedAt = new Date().toISOString();
-          task.completedAt = null;
-          modified = true;
-          recovered++;
-          log.info('Task recovery: resumed deferred task', { taskId: task.id, projectId: proj.id });
+      // In the !useSubtaskRequeueHelper fallback path, salvage interrupted worktrees
+      // ONCE before entering _saveWithRetry / snapshot writes so git side effects
+      // never repeat across CAS retries and unfinished edits are preserved before
+      // st.status='queued' or clearing attemptId/worktreePath/subtaskBranch (P0-3B).
+      const preSalvagedByKey = new Map();
+      if (!useSubtaskRequeueHelper && projDir) {
+        const peekForSalvage = hasReadOnlyLoad
+          ? (peek ?? taskManager._loadReadOnly(proj.id))
+          : (typeof taskManager.load === 'function' ? taskManager.load(proj.id) : null);
+        if (peekForSalvage && !peekForSalvage._loadFailed && Array.isArray(peekForSalvage.tasks)) {
+          for (const task of peekForSalvage.tasks) {
+            if (task.status !== 'executing' && task.status !== 'planning') continue;
+            if (task.status === 'executing' && checkGitDedup(task, proj.id) === false) continue;
+            for (const st of (task.subtasks || [])) {
+              if (st.meta?.auditTask) continue;
+              if (st.status !== 'claimed' && st.status !== 'executing') continue;
+              const handoffEntry = handoffSubtasksByKey.get(`${proj.id}:${task.id}:${st.id}`)
+                || handoffSubtasksByKey.get(`${task.id}:${st.id}`)
+                || null;
+              if (handoffEntry) continue;
+              const worktreePath = st.meta?.worktreePath || null;
+              const subtaskBranch = st.meta?.subtaskBranch || null;
+              if (!worktreePath && !subtaskBranch) continue;
+              const salvaged = salvageOrRetainWorktree({
+                projectDir: projDir,
+                subtaskId: st.id,
+                attemptId: st.meta?.attemptId || null,
+                worktreePath,
+                subtaskBranch,
+                baseSha: st.meta?.baseSha || null,
+                dirName: st.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+                retainReason: 'crash_recovery_salvage_exception',
+                logLabel: 'crash-recovery',
+              });
+              preSalvagedByKey.set(`${task.id}:${st.id}`, salvaged);
+            }
+          }
+        }
+      }
+
+      // Apply all recovery mutations onto the supplied snapshot so CAS retries
+      // recompute cleanly against freshly loaded state without overwriting or
+      // deleting concurrently inserted tasks (P0-1).
+      const applyProjectRecovery = (targetData) => {
+        let projModified = false;
+        let projRecovered = 0;
+        let projDeduplicated = 0;
+        let projSkippedPlanning = 0;
+        let projResetCount = 0;
+        const projDelegatedRequeues = [];
+        const projLogs = [];
+        const tasks = targetData?.tasks || [];
+
+        for (const task of tasks) {
+          if (task.status === 'deferred' && task.nextAttemptAt && nowMs >= new Date(task.nextAttemptAt).getTime()) {
+            task.status = 'queued';
+            task.deferReason = null;
+            task.nextAttemptAt = null;
+            task.updatedAt = new Date().toISOString();
+            task.completedAt = null;
+            projModified = true;
+            projRecovered++;
+            projLogs.push(['info', 'Task recovery: resumed deferred task', { taskId: task.id, projectId: proj.id }]);
+          }
+
+          // Boot recovery for reviewing tasks with interrupted executing/claimed
+          // auditTask rows: safely requeue them to queued without promoting the
+          // task or clearing subtasks so hasPendingAuditWork stays intact and the
+          // task does not deadlock in reviewing across restarts.
+          if (task.status === 'reviewing') {
+            if (mode !== 'watchdog' && !auditTasksInFlight.has(task.id)) {
+              for (const st of (task.subtasks || [])) {
+                if (!st?.meta?.auditTask) continue;
+                if (st.status !== 'claimed' && st.status !== 'executing') continue;
+                if (st.meta?.attemptId && executionContract.isAttemptLive(st.meta.attemptId)) continue;
+                const handoffEntry = handoffSubtasksByKey.get(`${proj.id}:${task.id}:${st.id}`)
+                  || handoffSubtasksByKey.get(`${task.id}:${st.id}`)
+                  || null;
+                const resumeMeta = {
+                  ...(handoffEntry?.resumeBranch !== undefined ? { resumeBranch: handoffEntry.resumeBranch } : {}),
+                  ...(handoffEntry?.resumeHeadSha !== undefined ? { resumeHeadSha: handoffEntry.resumeHeadSha } : {}),
+                  ...(Array.isArray(handoffEntry?.resumeChangedFiles) ? { resumeChangedFiles: handoffEntry.resumeChangedFiles } : {}),
+                  ...(handoffEntry?.resumeSessionId !== undefined ? { resumeSessionId: handoffEntry.resumeSessionId } : {}),
+                  interruptedAt: handoffEntry?.interruptedAt || st.meta?.interruptedAt || new Date().toISOString(),
+                  interruptedByShutdown: Boolean(handoffEntry || st.meta?.interruptedByShutdown),
+                  attemptId: null,
+                  fenceToken: null,
+                  worktreePath: null,
+                  subtaskBranch: null,
+                };
+                if (useSubtaskRequeueHelper) {
+                  projDelegatedRequeues.push({ projectId: proj.id, taskId: task.id, subtaskId: st.id, subtask: st, resumeMeta });
+                } else {
+                  st.status = 'queued';
+                  st.assignee = null;
+                  st.claimedUntil = null;
+                  st.meta = { ...(st.meta || {}), ...resumeMeta };
+                  st.updatedAt = new Date().toISOString();
+                  projModified = true;
+                }
+                projRecovered++;
+                projLogs.push(['info', 'Task recovery: requeued interrupted auditTask row on boot', {
+                  taskId: task.id, subtaskId: st.id, projectId: proj.id,
+                }]);
+              }
+            }
+            continue;
+          }
+
+          if (task.status !== 'executing' && task.status !== 'planning') continue;
+
+          // Fresh-lease check removed: after restart, sandbox._cleanupOrphans() kills all
+          // agent processes. A fresh claimedUntil lease has no process behind it — the subtask
+          // is an orphan regardless. Git dedup below handles committed-before-crash cases.
+
+          // Git-based dedup: check if subtask work was already committed (safe mode only;
+          // disabled automatically for isolated worktrees).
+          const hasNewChanges = task.status === 'executing' ? checkGitDedup(task, proj.id) : null;
+
+          for (const st of task.subtasks) {
+            // On executing/planning tasks, preserve existing startup skip for audit rows
+            // (sibling claimed/executing rows still recover). Reviewing auditTask rows
+            // are handled explicitly above.
+            if (st.meta?.auditTask) continue;
+            if (st.status === 'claimed' || st.status === 'executing') {
+              const oldAssignee = st.assignee;
+
+              if (hasNewChanges === false) {
+                // No new dirty files beyond baseline — subtask's work was committed before crash
+                st.status = 'done';
+                st.result = 'Recovered: changes already committed (git dedup)';
+                st.updatedAt = new Date().toISOString();
+                projModified = true;
+                projDeduplicated++;
+                projLogs.push(['info', 'Task recovery: dedup — subtask already committed', {
+                  subtaskId: st.id, previousAssignee: oldAssignee,
+                  projectId: proj.id, mode: 'safe',
+                }]);
+              } else {
+                const handoffEntry = handoffSubtasksByKey.get(`${proj.id}:${task.id}:${st.id}`)
+                  || handoffSubtasksByKey.get(`${task.id}:${st.id}`)
+                  || null;
+                const resumeMeta = handoffEntry
+                  ? {
+                      resumeBranch: handoffEntry.resumeBranch ?? st.meta?.resumeBranch ?? null,
+                      resumeHeadSha: handoffEntry.resumeHeadSha ?? st.meta?.resumeHeadSha ?? null,
+                      resumeChangedFiles: Array.isArray(handoffEntry.resumeChangedFiles)
+                        ? handoffEntry.resumeChangedFiles
+                        : (st.meta?.resumeChangedFiles || []),
+                      resumeSessionId: handoffEntry.resumeSessionId ?? st.meta?.resumeSessionId ?? st.meta?.sessionId ?? null,
+                      interruptedAt: handoffEntry.interruptedAt || st.meta?.interruptedAt || new Date().toISOString(),
+                      interruptedByShutdown: true,
+                      attemptId: null,
+                      fenceToken: null,
+                      worktreePath: handoffEntry.worktreePath ?? st.meta?.worktreePath ?? null,
+                      worktreeDirName: handoffEntry.worktreeDirName ?? st.meta?.worktreeDirName ?? null,
+                      subtaskBranch: handoffEntry.subtaskBranch ?? st.meta?.subtaskBranch ?? null,
+                    }
+                  : null;
+                const worktreePath = st.meta?.worktreePath || null;
+                const worktreeDirName = st.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees';
+                const subtaskBranch = st.meta?.subtaskBranch || null;
+                const needsCrashSalvage = !handoffEntry && Boolean(worktreePath || subtaskBranch);
+                const subtaskKey = `${task.id}:${st.id}`;
+                if (useSubtaskRequeueHelper) {
+                  projDelegatedRequeues.push({
+                    projectId: proj.id,
+                    projectDir: projDir,
+                    taskId: task.id,
+                    subtaskId: st.id,
+                    subtask: st,
+                    needsCrashSalvage,
+                    worktreePath,
+                    worktreeDirName,
+                    subtaskBranch,
+                    baseSha: st.meta?.baseSha || null,
+                    resumeMeta: resumeMeta || {
+                      interruptedAt: st.meta?.interruptedAt || new Date().toISOString(),
+                      interruptedByShutdown: Boolean(st.meta?.interruptedByShutdown),
+                      attemptId: null,
+                      fenceToken: null,
+                    },
+                  });
+                } else if (needsCrashSalvage && !preSalvagedByKey.has(subtaskKey)) {
+                  // Subtask appeared after the pre-save salvage scan; defer requeue
+                  // until after the snapshot write so salvage still runs before requeue.
+                  projDelegatedRequeues.push({
+                    projectId: proj.id,
+                    projectDir: projDir,
+                    taskId: task.id,
+                    subtaskId: st.id,
+                    subtask: st,
+                    needsCrashSalvage: true,
+                    worktreePath,
+                    worktreeDirName,
+                    subtaskBranch,
+                    baseSha: st.meta?.baseSha || null,
+                    resumeMeta: {
+                      interruptedAt: st.meta?.interruptedAt || new Date().toISOString(),
+                      interruptedByShutdown: Boolean(st.meta?.interruptedByShutdown),
+                      attemptId: null,
+                      fenceToken: null,
+                    },
+                  });
+                } else {
+                  // Non-punitive requeue: keep retryCount unchanged, never fail verbatim subtasks.
+                  st.status = 'queued';
+                  st.assignee = null;
+                  st.claimedUntil = null;
+                  if (resumeMeta) {
+                    st.meta = { ...(st.meta || {}), ...resumeMeta };
+                  } else if (needsCrashSalvage) {
+                    const pre = preSalvagedByKey.get(subtaskKey);
+                    const crashMeta = buildSalvageResumeMeta(st, pre?.salvage || null, {
+                      interruptedAt: st.meta?.interruptedAt || new Date().toISOString(),
+                      interruptedByShutdown: Boolean(st.meta?.interruptedByShutdown),
+                    });
+                    st.meta = { ...(st.meta || {}), ...crashMeta };
+                  }
+                  st.updatedAt = new Date().toISOString();
+                  projModified = true;
+                }
+                projRecovered++;
+                const reason = handoffEntry
+                  ? 'restart handoff recovery (non-punitive)'
+                  : config.recovery.mode === 'fast'
+                    ? 'fast mode — skipped git dedup'
+                    : hasNewChanges === true
+                      ? 'uncommitted changes detected'
+                      : 'no git baseline available';
+                projLogs.push(['info', 'Task recovery: requeued subtask', {
+                  subtaskId: st.id, previousAssignee: oldAssignee,
+                  projectId: proj.id, reason,
+                }]);
+              }
+            }
+          }
+
+          // Planning reset clears subtasks wholesale. Pending/in-flight audit
+          // work must survive that clear; sibling rows were already requeued above.
+          if (task.status === 'planning') {
+            if (hasPendingAuditWork(task, auditTasksInFlight)) continue;
+            if (task.metadata?.hardStop) continue;
+            const markedInterrupted = task.metadata?.interruptedByShutdown === true
+              || handoffPlanningKeys.has(`${proj.id}:${task.id}`)
+              || handoffPlanningKeys.has(task.id);
+            const updatedAtMs = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
+            const planningAgeMs = updatedAtMs > 0 ? (nowMs - updatedAtMs) : Infinity;
+            const isFreshPlanning = mode === 'watchdog' && !markedInterrupted && Number.isFinite(planningAgeMs) && planningAgeMs < planningStaleMs;
+            if (isFreshPlanning) {
+              projSkippedPlanning++;
+              projLogs.push(['info', 'Task recovery: keeping in-flight planning task', {
+                taskId: task.id,
+                projectId: proj.id,
+                planningAgeMs,
+                planningStaleMs,
+              }]);
+              continue;
+            }
+            task.status = 'queued';
+            task.subtasks = []; // Clear partial plan
+            if (markedInterrupted || handoffData) {
+              task.metadata = {
+                ...(task.metadata && typeof task.metadata === 'object' ? task.metadata : {}),
+                interruptedByShutdown: Boolean(markedInterrupted || task.metadata?.interruptedByShutdown),
+                recoveredAt: new Date().toISOString(),
+              };
+            }
+            task.updatedAt = new Date().toISOString();
+            projModified = true;
+            projRecovered++;
+            projLogs.push(['info', 'Task recovery: reset planning task', {
+              title: task.title, projectId: proj.id, planningAgeMs, markedInterrupted,
+            }]);
+          }
         }
 
-        // Reviewing recovery is handled in the heartbeat tick (line ~3122) — not here.
-        // This recoverTasks() function only runs at startup; heartbeatTick runs every 30s.
-
-        if (task.status !== 'executing' && task.status !== 'planning') continue;
-
-        // Fresh-lease check removed: after restart, sandbox._cleanupOrphans() kills all
-        // agent processes. A fresh claimedUntil lease has no process behind it — the subtask
-        // is an orphan regardless. Git dedup below handles committed-before-crash cases.
-
-        // Git-based dedup: check if subtask work was already committed (safe mode only)
-        // Returns false when no new uncommitted changes exist beyond baseline → work was committed.
-        const hasNewChanges = task.status === 'executing' ? checkGitDedup(task, proj.id) : null;
-
-        for (const st of task.subtasks) {
-          if (st.status === 'claimed' || st.status === 'executing') {
-            const oldAssignee = st.assignee;
-
-            if (hasNewChanges === false) {
-              // No new dirty files beyond baseline — subtask's work was committed before crash
-              st.status = 'done';
-              st.result = 'Recovered: changes already committed (git dedup)';
+        // Reset subtasks stuck unroutable due stale provider exclusions.
+        // Restart is a natural clean-slate event — cleared conditions warrant a fresh attempt.
+        for (const task of tasks) {
+          if (hasPendingAuditWork(task, auditTasksInFlight)) continue;
+          for (const st of (task.subtasks || [])) {
+            if (shouldClearFailedProvidersExclusion(st, proj.id)) {
+              if (task.status === 'awaiting_operator' || task.metadata?.hardStop) continue;
+              const gate = planningEligibilityGate({ ...task, project: proj.id });
+              if (gate.action === 'hard_stop') {
+                task.status = 'awaiting_operator';
+                task.metadata = {
+                  ...(task.metadata && typeof task.metadata === 'object' ? task.metadata : {}),
+                  hardStop: gate.hardStop,
+                };
+                task.updatedAt = new Date().toISOString();
+                projModified = true;
+                continue;
+              }
+              st.failedProviders = [];
+              st.error = null;
               st.updatedAt = new Date().toISOString();
-              modified = true;
-              deduplicated++;
-              log.info('Task recovery: dedup — subtask already committed', {
-                subtaskId: st.id, previousAssignee: oldAssignee,
-                projectId: proj.id, mode: 'safe',
-              });
-            } else {
-              // New changes present, baseline unavailable, or fast mode — standard requeue
-              st.status = 'queued';
-              st.assignee = null;
-              st.claimedUntil = null;
-              st.updatedAt = new Date().toISOString();
-              modified = true;
-              recovered++;
-              const reason = config.recovery.mode === 'fast'
-                ? 'fast mode — skipped git dedup'
-                : hasNewChanges === true
-                  ? 'uncommitted changes detected'
-                  : 'no git baseline available';
-              log.info('Task recovery: requeued subtask', {
-                subtaskId: st.id, previousAssignee: oldAssignee,
-                projectId: proj.id, reason,
-              });
+              projModified = true;
+              projResetCount++;
             }
           }
         }
 
-        // If task was in planning state, reset to queued to re-trigger planning
-        if (task.status === 'planning') {
-          const updatedAtMs = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
-          const planningAgeMs = updatedAtMs > 0 ? (nowMs - updatedAtMs) : Infinity;
-          const isFreshPlanning = mode === 'watchdog' && Number.isFinite(planningAgeMs) && planningAgeMs < planningStaleMs;
-          if (isFreshPlanning) {
-            skippedPlanning++;
-            log.info('Task recovery: keeping in-flight planning task', {
-              taskId: task.id,
-              projectId: proj.id,
-              planningAgeMs,
-              planningStaleMs,
-            });
-            continue;
+        return {
+          modified: projModified,
+          recovered: projRecovered,
+          deduplicated: projDeduplicated,
+          skippedPlanning: projSkippedPlanning,
+          resetCount: projResetCount,
+          delegatedRequeues: projDelegatedRequeues,
+          logs: projLogs,
+        };
+      };
+
+      // Persist through the REAL store. The old direct tasks.json write was
+      // a dead path after the SQLite migration: recovery counted, logged
+      // success, and persisted NOTHING — orphaned claimed/executing subtasks
+      // stayed claimed across every restart (#104). Reapplying recovery
+      // mutations onto `fresh` inside _saveWithRetry makes both startup and
+      // watchdog recovery safe against concurrent CAS writers without
+      // deleting concurrently inserted tasks (P0-1).
+      // A fixture store that only exposes _tasksPath still has to observe
+      // the clear. Never dual-write when the CAS store is present.
+      let outcome = null;
+      let finalData = null;
+      if (hasCasSave) {
+        // Gate RW _saveWithRetry behind a read-only dry run so idle/no-op
+        // recovery scans never dirty SQLite handles or contend with writers
+        // (P2-2). When mutations are needed, recompute applyProjectRecovery
+        // against `fresh` inside _saveWithRetry to preserve P0-1 CAS safety.
+        if (hasReadOnlyLoad && peek) {
+          const preOutcome = applyProjectRecovery(structuredClone(peek));
+          if (!preOutcome.modified) {
+            outcome = preOutcome;
+            finalData = peek;
           }
-          task.status = 'queued';
-          task.subtasks = []; // Clear partial plan
-          task.updatedAt = new Date().toISOString();
-          modified = true;
-          recovered++;
-          log.info('Task recovery: reset planning task', {
-            title: task.title, projectId: proj.id, planningAgeMs,
+        }
+        if (!outcome) {
+          let lastFresh = null;
+          const saved = taskManager._saveWithRetry(proj.id, (fresh) => {
+            lastFresh = fresh;
+            outcome = applyProjectRecovery(fresh);
+            return fresh;
+          });
+          finalData = saved ?? lastFresh ?? { tasks: [] };
+        }
+      } else {
+        const data = taskManager.load(proj.id);
+        outcome = applyProjectRecovery(data);
+        if (outcome.modified && typeof taskManager._tasksPath === 'function') {
+          data.version = (data.version || 0) + 1;
+          const fpath = taskManager._tasksPath(proj.id);
+          const tmp = `${fpath}.tmp.${process.pid}`;
+          writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n');
+          renameSync(tmp, fpath);
+        }
+        finalData = data;
+      }
+
+      if (outcome) {
+        recovered += outcome.recovered;
+        deduplicated += outcome.deduplicated;
+        skippedPlanning += outcome.skippedPlanning;
+        resetCount += outcome.resetCount;
+        for (const [level, msg, meta] of outcome.logs) {
+          log[level](msg, meta);
+        }
+      }
+
+      // Invoke taskManager.requeueInterruptedSubtask AFTER any snapshot write so
+      // delegated atomic requeues (including resume-loop caps) are never clobbered.
+      // For crash recovery without handoff, salvage or durably retain any interrupted
+      // worktree BEFORE requeueing (P0-3B).
+      for (const req of (outcome?.delegatedRequeues || [])) {
+        try {
+          let finalResumeMeta = req.resumeMeta;
+          if (req.needsCrashSalvage && req.projectDir) {
+            const { salvage } = salvageOrRetainWorktree({
+              projectDir: req.projectDir,
+              subtaskId: req.subtaskId,
+              attemptId: req.subtask?.meta?.attemptId || null,
+              worktreePath: req.worktreePath,
+              subtaskBranch: req.subtaskBranch,
+              baseSha: req.baseSha,
+              dirName: req.worktreeDirName || req.subtask?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
+              retainReason: 'crash_recovery_salvage_exception',
+              logLabel: 'crash-recovery',
+            });
+            finalResumeMeta = buildSalvageResumeMeta(req.subtask, salvage, req.resumeMeta);
+          }
+          applyNonPunitiveSubtaskRequeue(req.projectId, req.taskId, req.subtaskId, req.subtask, finalResumeMeta);
+        } catch (err) {
+          log.warn('Task recovery: requeueInterruptedSubtask failed', {
+            projectId: req.projectId, taskId: req.taskId, subtaskId: req.subtaskId, error: err.message,
           });
         }
       }
 
-      // Reset subtasks stuck unroutable due stale provider exclusions.
-      // Restart is a natural clean-slate event — cleared conditions warrant a fresh attempt.
-      for (const task of data.tasks) {
-        for (const st of (task.subtasks || [])) {
-          if (shouldClearFailedProvidersExclusion(st, proj.id)) {
-            st.failedProviders = [];
-            st.error = null;
-            st.updatedAt = new Date().toISOString();
-            modified = true;
-            resetCount++;
+      // Bug #23: a shell-reviewer park whose reviewer or architect is eligible
+      // again resumes at startup instead of waiting for the first heartbeat.
+      // After the snapshot write above, so that write cannot clobber the resume.
+      for (const task of (finalData?.tasks || [])) unparkIfShellReviewerRecovered(proj.id, task, task.channel);
+    }
+
+    // Boot recovery for active loop runs interrupted mid-phase ('running'):
+    // reset immediately back to 'queued' and release dead/stale execution owners
+    // so the scheduler/engine resumes them without failing them.
+    if (mode !== 'watchdog' && loopStore) {
+      try {
+        const runningOwners = typeof loopStore.listRunningRunOwners === 'function'
+          ? loopStore.listRunningRunOwners()
+          : (typeof loopStore.listRuns === 'function'
+            ? loopStore.listRuns().filter(r => r?.phase === 'running').map(run => ({ runId: run.runId, executionOwner: null, run }))
+            : []);
+        const candidateRunIds = new Set(handoffLoopRunMap.keys());
+        for (const entry of runningOwners) {
+          if (!entry?.runId) continue;
+          const inHandoff = handoffLoopRunMap.has(entry.runId);
+          const ownerAlive = entry.executionOwner
+            ? (typeof loopStore.isExecutionOwnerAlive === 'function'
+              ? loopStore.isExecutionOwnerAlive(entry.executionOwner)
+              : false)
+            : false;
+          if (inHandoff || !ownerAlive) {
+            candidateRunIds.add(entry.runId);
           }
         }
+        const ownerByRunId = new Map(runningOwners.map(e => [e.runId, e.executionOwner]));
+        for (const runId of candidateRunIds) {
+          try {
+            const handoffLoop = handoffLoopRunMap.get(runId) || null;
+            const interruptedAt = handoffLoop?.interruptedAt || new Date().toISOString();
+            let transitioned = false;
+            const mutate = (run) => {
+              if (!run || run.phase !== 'running') return run;
+              run.phase = 'queued';
+              run.provenance = {
+                ...(run.provenance && typeof run.provenance === 'object' ? run.provenance : {}),
+                interruptedByShutdown: true,
+                interruptedAt,
+                recoveredAt: new Date().toISOString(),
+              };
+              transitioned = true;
+              return run;
+            };
+            if (typeof loopStore.updateRunAtomic === 'function') {
+              loopStore.updateRunAtomic(runId, mutate);
+            } else if (typeof loopStore.getRun === 'function' && typeof loopStore.saveRun === 'function') {
+              const existing = loopStore.getRun(runId);
+              if (existing && existing.phase === 'running') {
+                loopStore.saveRun(mutate(existing));
+              }
+            }
+            if (transitioned) {
+              const prevOwner = ownerByRunId.get(runId);
+              if (prevOwner && typeof loopStore.releaseRunExecution === 'function') {
+                loopStore.releaseRunExecution(runId, prevOwner);
+              } else if (loopStore.db && typeof loopStore.db.prepare === 'function') {
+                try {
+                  loopStore.db.prepare('UPDATE loop_runs SET execution_owner = NULL WHERE run_id = ?').run(runId);
+                } catch { /* ignore if schema differs in test double */ }
+              }
+              recoveredLoopRuns++;
+              log.info('Task recovery: requeued interrupted loop run', { runId, interruptedAt });
+            }
+          } catch (runErr) {
+            log.warn('Task recovery: failed to recover loop run', { runId, error: runErr.message });
+          }
+        }
+      } catch (loopErr) {
+        log.warn('Task recovery: loop run recovery scan failed', { error: loopErr.message });
       }
+    }
 
-      if (modified) {
-        // Persist through the REAL store. The old direct tasks.json write was
-        // a dead path after the SQLite migration: recovery counted, logged
-        // success, and persisted NOTHING — orphaned claimed/executing subtasks
-        // stayed claimed across every restart (#104). _saveWithRetry also
-        // makes the watchdog-mode invocation safe against concurrent CAS
-        // writers, which the direct write silently clobbered.
-        taskManager._saveWithRetry(proj.id, () => data);
-      }
+    if (handoffConsumed && mode !== 'watchdog') {
+      clearRestartHandoffData();
     }
 
     if (resetCount > 0) {
       log.info(`Reset ${resetCount} unroutable subtasks — failedProviders cleared for restart`);
     }
-    if (recovered > 0 || deduplicated > 0 || skippedPlanning > 0) {
-      log.info('Task recovery complete', { recovered, deduplicated, skippedPlanning, mode });
+    if (recovered > 0 || deduplicated > 0 || skippedPlanning > 0 || recoveredLoopRuns > 0) {
+      log.info('Task recovery complete', { recovered, deduplicated, skippedPlanning, recoveredLoopRuns, handoffConsumed, mode });
     }
-    return { recovered, deduplicated, skippedPlanning, resetCount, mode };
+    return { recovered, deduplicated, skippedPlanning, resetCount, recoveredLoopRuns, handoffConsumed, mode };
   }
 
   /**
@@ -8037,47 +14689,300 @@ export function createLifecycleSystem(deps) {
    * heartbeat start: a fresh install (0 agents at boot) created no loops,
    * so wizard-created agents never pulled work until a service restart.
    */
-  function ensureAgentIdleLoop(agentId, initialDelayMs = 1000) {
-    if (!idleLoopsActive) return;
-    if (idleLoopTimers.has(agentId)) return;
+  function runAgentIdlePoll(agentId, { reschedule = idleLoopsActive } = {}) {
+    if (isDraining() || !agents[agentId]) {
+      idleLoopTimers.delete(agentId);
+      agentWakeTimers.delete(agentId);
+      pendingWake.delete(agentId);
+      return;
+    }
+    if (inFlightIdlePolls.has(agentId)) {
+      pendingWake.add(agentId);
+      return;
+    }
+    const existingIdleTimer = idleLoopTimers.get(agentId);
+    if (existingIdleTimer) {
+      clearTimeout(existingIdleTimer);
+      idleLoopTimers.delete(agentId);
+    }
+    const existingWakeTimer = agentWakeTimers.get(agentId);
+    if (existingWakeTimer) {
+      clearTimeout(existingWakeTimer);
+      agentWakeTimers.delete(agentId);
+    }
     const IDLE_POLL_MS = config.tasks.agentIdlePollMs || 10_000;
+    const gen = lifecycleGeneration;
+    inFlightIdlePolls.add(agentId);
+    // Schedule the next poll only after this one settles. The busy-agent
+    // guard is useful defence-in-depth, but it should not be exercised by
+    // dozens of overlapping timers during a long-running seek.
+    Promise.resolve()
+      .then(() => seekAndExecute(agentId))
+      .catch(pollErr => {
+        log.warn('Agent idle poll failed — will retry', { agentId, error: pollErr.message });
+      })
+      .finally(() => {
+        inFlightIdlePolls.delete(agentId);
+        if (gen !== lifecycleGeneration || isDraining() || !agents[agentId]) {
+          idleLoopTimers.delete(agentId);
+          agentWakeTimers.delete(agentId);
+          pendingWake.delete(agentId);
+          return;
+        }
+        if (pendingWake.has(agentId)) {
+          pendingWake.delete(agentId);
+          const now = Date.now();
+          const paceRemaining = Math.max(0, (paceWakeAt.get(agentId) ?? 0) - now);
+          if (paceRemaining > 0) {
+            if (idleLoopsActive && !idleLoopTimers.has(agentId)) {
+              const delay = Math.max(IDLE_POLL_MS, paceRemaining);
+              idleLoopTimers.set(agentId, setTimeout(() => runAgentIdlePoll(agentId, { reschedule: true }), Math.min(delay, 2_147_483_647)));
+            }
+            return;
+          }
+          const cooldownRemaining = Math.max(0, WAKE_AGENT_COOLDOWN_MS - (now - (lastAgentWakeAt.get(agentId) ?? 0)));
+          const followUpDelay = Math.max(computeWakeDelayMs(), cooldownRemaining);
+          const t = setTimeout(() => {
+            agentWakeTimers.delete(agentId);
+            if (gen !== lifecycleGeneration || isDraining() || !agents[agentId]) return;
+            const paceNow = paceWakeAt.get(agentId) ?? 0;
+            if (paceNow > Date.now()) {
+              if (idleLoopsActive && !idleLoopTimers.has(agentId)) {
+                idleLoopTimers.set(agentId, setTimeout(() => runAgentIdlePoll(agentId, { reschedule: true }), Math.min(Math.max(IDLE_POLL_MS, paceNow - Date.now()), 2_147_483_647)));
+              }
+              return;
+            }
+            lastAgentWakeAt.set(agentId, Date.now());
+            runAgentIdlePoll(agentId, { reschedule: idleLoopsActive });
+          }, Math.min(followUpDelay, 2_147_483_647));
+          if (typeof t?.unref === 'function') t.unref();
+          agentWakeTimers.set(agentId, t);
+          return;
+        }
+        if (reschedule && idleLoopsActive && !idleLoopTimers.has(agentId) && !agentWakeTimers.has(agentId)) {
+          const delay = Math.max(IDLE_POLL_MS, (paceWakeAt.get(agentId) ?? 0) - Date.now());
+          idleLoopTimers.set(agentId, setTimeout(() => runAgentIdlePoll(agentId, { reschedule: true }), Math.min(delay, 2_147_483_647)));
+        }
+      });
+  }
 
+  function ensureAgentIdleLoop(agentId, initialDelayMs = 1000) {
+    if (!idleLoopsActive || isDraining()) return;
+    if (idleLoopTimers.has(agentId) || agentWakeTimers.has(agentId) || inFlightIdlePolls.has(agentId)) return;
     // Every reschedule replaces this agent's Map entry, so stopHeartbeat can
     // always cancel the pending timer. The old push-once array only tracked the
     // INITIAL timer — a restart inside the poll window left the previous chain
     // alive and doubled every agent's poll rate.
-    const poll = () => {
-      if (!idleLoopsActive) return;
-      if (!agents[agentId]) {
-        // Agent deleted — retire its loop instead of polling a ghost.
-        idleLoopTimers.delete(agentId);
+    idleLoopTimers.set(agentId, setTimeout(() => runAgentIdlePoll(agentId, { reschedule: true }), initialDelayMs));
+  }
+
+  /**
+   * Event-driven wake for idle agents on positive state transitions only
+   * (plan:completed, subtask:completed, review:queued, agent:unpaused, slot:released).
+   * Always asynchronous via debounced setTimeout (150ms coalesce + 0-250ms jitter),
+   * enforces 1000ms per-agent cooldown, honors paceWakeAt, suppresses during drain,
+   * and tracks inFlightIdlePolls + pendingWake to prevent poll-chain doubling.
+   */
+  function wakeIdleAgents({ agentIds = null, roles = null, projectId = null } = {}) {
+    if (isDraining()) {
+      return {
+        scheduled: false,
+        reason: 'draining',
+        scheduledAgentIds: [],
+        pendingAgentIds: [],
+        cooldownDeferredAgentIds: [],
+        skippedPaceBlocked: [],
+      };
+    }
+    const IDLE_POLL_MS = config.tasks.agentIdlePollMs || 10_000;
+    const now = Date.now();
+    const roleList = roles
+      ? (typeof roles === 'string' ? [roles] : [...roles])
+          .map(r => (typeof r === 'string' ? r.trim() : ''))
+          .filter(Boolean)
+      : [];
+    const candidateIds = agentIds
+      ? [...new Set([...agentIds].filter(id => id && agents[id]))]
+      : Object.keys(agents);
+    const rosterSpec = projectId ? effectiveProjectRoster(stateManager, projectId) : null;
+
+    const scheduledAgentIds = [];
+    const pendingAgentIds = [];
+    const cooldownDeferredAgentIds = [];
+    const skippedPaceBlocked = [];
+
+    for (const id of candidateIds) {
+      const agent = agents[id];
+      if (!agent || agent.role === 'governor') continue;
+      if (!isAgentEligibleNow(agents, id, { isAgentCoolingDown, circuitBreaker, busyAgents: null })) continue;
+      if (projectId && rosterSpec) {
+        const rosterOk = roleList.length > 0
+          ? roleList.some(r => rosterAllowsAgent(rosterSpec, id, agent, r))
+          : rosterAllowsAgentAnyRole(rosterSpec, id, agent);
+        if (!rosterOk) continue;
+      }
+      if (roleList.length > 0) {
+        const roleOk = roleList.some(r => (
+          projectId ? _canAgentHandleRoleForProject(id, r, projectId) : _canAgentHandleRole(id, r)
+        ));
+        if (!roleOk) continue;
+      }
+      const paceUntil = paceWakeAt.get(id) ?? 0;
+      if (paceUntil > now) {
+        skippedPaceBlocked.push(id);
+        continue;
+      }
+      if (inFlightIdlePolls.has(id)) {
+        pendingWake.add(id);
+        pendingAgentIds.push(id);
+        continue;
+      }
+      if (busyAgents.has(id)) continue;
+      if (agentWakeTimers.has(id)) continue;
+
+      const existingIdle = idleLoopTimers.get(id);
+      if (existingIdle) {
+        clearTimeout(existingIdle);
+        idleLoopTimers.delete(id);
+      }
+
+      const debounceDelay = computeWakeDelayMs();
+      const cooldownRemaining = Math.max(0, WAKE_AGENT_COOLDOWN_MS - (now - (lastAgentWakeAt.get(id) ?? 0)));
+      const delayMs = Math.max(debounceDelay, cooldownRemaining);
+      if (cooldownRemaining > 0) cooldownDeferredAgentIds.push(id);
+
+      const gen = lifecycleGeneration;
+      const timer = setTimeout(() => {
+        agentWakeTimers.delete(id);
+        if (gen !== lifecycleGeneration || isDraining() || !agents[id]) return;
+        const paceNow = paceWakeAt.get(id) ?? 0;
+        if (paceNow > Date.now()) {
+          if (idleLoopsActive && !idleLoopTimers.has(id)) {
+            idleLoopTimers.set(id, setTimeout(() => runAgentIdlePoll(id, { reschedule: true }), Math.min(Math.max(IDLE_POLL_MS, paceNow - Date.now()), 2_147_483_647)));
+          }
+          return;
+        }
+        lastAgentWakeAt.set(id, Date.now());
+        runAgentIdlePoll(id, { reschedule: idleLoopsActive });
+      }, Math.min(delayMs, 2_147_483_647));
+      if (typeof timer?.unref === 'function') timer.unref();
+      agentWakeTimers.set(id, timer);
+      scheduledAgentIds.push(id);
+    }
+
+    return {
+      scheduled: scheduledAgentIds.length > 0 || pendingAgentIds.length > 0,
+      scheduledAgentIds,
+      pendingAgentIds,
+      cooldownDeferredAgentIds,
+      skippedPaceBlocked,
+    };
+  }
+
+  function wakeAgentsForQueuedWork(projectId) {
+    if (isDraining() || !projectId) return { scheduled: false, reason: isDraining() ? 'draining' : 'no-project' };
+    let tasks = [];
+    try {
+      tasks = (typeof taskManager?.listTasksReadOnly === 'function'
+        ? taskManager.listTasksReadOnly(projectId)
+        : taskManager.listTasks(projectId)) || [];
+    } catch {
+      return wakeIdleAgents({ projectId });
+    }
+    const roles = new Set();
+    let hasQueued = false;
+    let hasUnscopedRole = false;
+    for (const task of tasks) {
+      if (!task || (task.status !== 'executing' && task.status !== 'reviewing')) continue;
+      for (const st of (task.subtasks || [])) {
+        if (!st || st.status !== 'queued') continue;
+        if (isSubtaskBlockedByIntraTaskWork(task, st)) continue;
+        hasQueued = true;
+        const role = st.suggestedRole || st.role || null;
+        if (!role) {
+          hasUnscopedRole = true;
+        } else {
+          roles.add(role);
+        }
+      }
+    }
+    if (!hasQueued) return { scheduled: false, reason: 'no-queued-work', scheduledAgentIds: [] };
+    if (hasUnscopedRole) return wakeIdleAgents({ projectId });
+    return wakeIdleAgents({ projectId, roles: [...roles] });
+  }
+
+  function schedulePlanningWakeTimer() {
+    if (isDraining() || planningWakeTimer) return;
+    const gen = lifecycleGeneration;
+    const delayMs = computeWakeDelayMs();
+    planningWakeTimer = setTimeout(() => {
+      planningWakeTimer = null;
+      if (gen !== lifecycleGeneration || isDraining()) {
+        planningWakePending = false;
+        planningWakeAll = false;
+        planningWakeProjectIds.clear();
         return;
       }
-      // Schedule the next poll only after this one settles. The busy-agent
-      // guard is useful defence-in-depth, but it should not be exercised by
-      // dozens of overlapping timers during a long-running seek.
-      Promise.resolve()
-        .then(() => seekAndExecute(agentId))
-        .catch(pollErr => {
-          log.warn('Agent idle poll failed — will retry', { agentId, error: pollErr.message });
-        })
-        .finally(() => {
-          const delay = Math.max(IDLE_POLL_MS, (paceWakeAt.get(agentId) ?? 0) - Date.now());
-          if (idleLoopsActive) idleLoopTimers.set(agentId, setTimeout(poll, Math.min(delay, 2_147_483_647)));
-        });
-    };
-    idleLoopTimers.set(agentId, setTimeout(poll, initialDelayMs));
+      if (heartbeatRunning) {
+        planningWakePending = true;
+        return;
+      }
+      planningWakeAll = false;
+      planningWakeProjectIds.clear();
+      heartbeatTick().catch(err => {
+        log.warn('Event-driven planning pass failed', { error: err?.message || String(err) });
+      });
+    }, Math.min(delayMs, 2_147_483_647));
+    if (typeof planningWakeTimer?.unref === 'function') planningWakeTimer.unref();
+  }
+
+  /**
+   * Event-driven planning trigger for positive transitions (task:created,
+   * task:requeued, agent:unpaused, WIP slot freed). Debounced with 150ms
+   * coalesce + 0-250ms jitter, single-flight via heartbeatRunning, and
+   * suppressed during drain/shutdown.
+   */
+  function triggerPlanningPass(projectId = null) {
+    if (isDraining()) {
+      return { scheduled: false, reason: 'draining' };
+    }
+    if (projectId) planningWakeProjectIds.add(projectId);
+    else planningWakeAll = true;
+    if (heartbeatRunning) {
+      planningWakePending = true;
+      return { scheduled: true, coalesced: true, pending: true };
+    }
+    if (planningWakeTimer) {
+      return { scheduled: true, coalesced: true, pending: false };
+    }
+    schedulePlanningWakeTimer();
+    return { scheduled: true, coalesced: false, pending: false };
   }
 
   function wakePacedAgents(bucket = null) {
+    const unblockedIds = [];
     for (const [id, until] of paceWakeAt) {
       if (until <= Date.now() || (bucket && quotaKeyForAgent(agents[id]) !== bucket)) continue;
       const timer = idleLoopTimers.get(id);
-      if (!timer) continue;
-      clearTimeout(timer);
-      idleLoopTimers.delete(id);
+      if (timer) {
+        clearTimeout(timer);
+        idleLoopTimers.delete(id);
+      }
+      const wakeTimer = agentWakeTimers.get(id);
+      if (wakeTimer) {
+        clearTimeout(wakeTimer);
+        agentWakeTimers.delete(id);
+      }
       paceWakeAt.delete(id);
-      ensureAgentIdleLoop(id, 25);
+      lastAgentWakeAt.delete(id);
+      unblockedIds.push(id);
+    }
+    if (unblockedIds.length > 0 && !isDraining()) {
+      wakeIdleAgents({ agentIds: unblockedIds });
+    }
+    // Never leave an agent without an idle loop timer if wakeIdleAgents skipped it.
+    if (idleLoopsActive && !isDraining()) {
+      for (const id of unblockedIds) ensureAgentIdleLoop(id, config.tasks.agentIdlePollMs || 10_000);
     }
   }
 
@@ -8114,8 +15019,10 @@ export function createLifecycleSystem(deps) {
       heartbeatInterval = null;
     }
     idleLoopsActive = false;
+    lifecycleGeneration++;
     for (const t of idleLoopTimers.values()) clearTimeout(t);
     idleLoopTimers.clear();
+    clearWakeTimers();
   }
 
   // Epoch ms (not ISO string) so health-subsystems can do Date.now() - recovery.
@@ -8123,17 +15030,66 @@ export function createLifecycleSystem(deps) {
   let lastWatchdogRecovery = null;
   let lastStallReleaseAt = 0;
   let watchdogInterval = null;
+  let deletedWorktreeSweepInFlight = false;
+  let lastDeletedWorktreeSweepAt = 0;
+  const DELETED_WORKTREE_SWEEP_INTERVAL_MS = config.containment?.watchdogSweepIntervalMs ?? 30_000;
+  const DELETED_WORKTREE_SWEEP_MAX_SCAN = config.containment?.watchdogMaxScan ?? 2048;
+
+  /**
+   * Bounded, single-flight sweep reaping same-UID processes whose /proc/<pid>/cwd
+   * points to a '(deleted)' .synapse-worktrees/ path for provably dead attempts.
+   * Excludes all live attemptIds from executionContract, loopStore, agentCookies,
+   * and sandbox. Strictly fail-soft and never blocks callers.
+   */
+  function runDeletedWorktreeSweep({ force = false } = {}) {
+    const now = Date.now();
+    if (deletedWorktreeSweepInFlight) return Promise.resolve({ skipped: 'in_flight', reaped: 0 });
+    if (!force && lastDeletedWorktreeSweepAt > 0 && (now - lastDeletedWorktreeSweepAt) < DELETED_WORKTREE_SWEEP_INTERVAL_MS) {
+      return Promise.resolve({ skipped: 'cooldown', reaped: 0 });
+    }
+    deletedWorktreeSweepInFlight = true;
+    lastDeletedWorktreeSweepAt = now;
+    const activeAttemptIds = collectLiveAttemptIds();
+    return Promise.resolve()
+      .then(() => reapEscaped({
+        reapDeletedWorktrees: true,
+        activeAttemptIds,
+        maxScan: DELETED_WORKTREE_SWEEP_MAX_SCAN,
+        graceMs: 250,
+      }))
+      .then((res) => {
+        const reaped = Number(res?.reaped || 0);
+        if (reaped > 0) {
+          log.info('Watchdog reaped escaped processes on deleted worktrees', { reaped });
+        }
+        return res || { reaped: 0 };
+      })
+      .catch((err) => {
+        log.warn('Watchdog deleted-worktree process sweep failed (fail-soft)', {
+          error: err?.code || err?.message || String(err),
+        });
+        return { reaped: 0, error: true };
+      })
+      .finally(() => {
+        deletedWorktreeSweepInFlight = false;
+      });
+  }
 
   /**
    * Detect a stalled heartbeat and force-release the single-flight lock so the
    * next interval can tick. Without release, a hung tick permanently blocks
    * all future heartbeats (dead scheduler until process restart).
    *
+   * Also kicks off the non-blocking, bounded deleted-worktree process sweep.
+   *
    * Concurrency risk: the hung tick may still be running and complete later.
    * That is accepted — two overlapping ticks is better than zero forever.
    * Cooldown (HEARTBEAT_STALL_MS) prevents thrash if both keep hanging.
    */
   function watchdogCheck() {
+    // Always schedule the bounded, non-blocking deleted-worktree orphan sweep.
+    runDeletedWorktreeSweep();
+
     const now = Date.now();
     const elapsed = now - lastHeartbeatCompleted;
     if (!heartbeatRunning || elapsed <= HEARTBEAT_STALL_MS) return;
@@ -8300,7 +15256,10 @@ export function createLifecycleSystem(deps) {
     if (flight?.pending) return true;
     if (!attemptId || !projectId || !taskId || !subtaskId) return false;
     try {
-      const fresh = taskManager.getTask(projectId, taskId)?.subtasks?.find(item => item.id === subtaskId);
+      const task = typeof taskManager?.getTaskReadOnly === 'function'
+        ? taskManager.getTaskReadOnly(projectId, taskId)
+        : taskManager.getTask(projectId, taskId);
+      const fresh = task?.subtasks?.find(item => item.id === subtaskId);
       const redisp = fresh?.meta?.steeringRedispatch;
       return Boolean(redisp && redisp.interruptedAttemptId === attemptId);
     } catch {
@@ -8374,7 +15333,8 @@ export function createLifecycleSystem(deps) {
 
   function commitSteeringRedispatch({
     projectId, projectDir, directive, store, task, subtask, attemptId = null,
-    aborted = false, worktreePath, subtaskBranch, baseSha, baseBranch, agentId,
+    aborted = false, worktreePath, worktreeDirName = null, subtaskBranch, baseSha, baseBranch, agentId,
+    cookieToken = null,
   }) {
     const liveTask = taskManager.getTask?.(projectId, task.id) || task;
     const liveSubtask = liveTask?.subtasks?.find(s => s.id === subtask.id) || subtask;
@@ -8392,12 +15352,20 @@ export function createLifecycleSystem(deps) {
 
     let salvage = null;
     if (canRequeue && worktreePath && existsSync(worktreePath)) {
+      triggerAttemptProcessReap({
+        attemptId,
+        worktreePath,
+        phase: 'steering_interrupt_preserve',
+        excludeAttemptId: attemptId,
+      });
+      const effectiveWtDirName = worktreeDirName || subtask?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees';
       salvage = preserveTimeoutWorktree({
         projectDir,
         worktreePath,
         subtaskBranch,
         baseSha,
         subtaskId: subtask.id,
+        dirName: effectiveWtDirName,
       });
     }
     const block = canRequeue ? store.resolveSteeringBlock({
@@ -8422,6 +15390,7 @@ export function createLifecycleSystem(deps) {
           error: `Steering interrupt rev #${directive.rev}`,
           meta: {
             worktreePath,
+            worktreeDirName: worktreeDirName || subtask?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
             subtaskBranch,
             baseSha,
             baseBranch,
@@ -8430,6 +15399,7 @@ export function createLifecycleSystem(deps) {
               interruptedAttemptId: attemptId,
               branch: subtaskBranch,
               worktreePath,
+              worktreeDirName: worktreeDirName || subtask?.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees',
               baseSha,
               baseBranch,
               at: new Date().toISOString(),
@@ -8488,7 +15458,7 @@ export function createLifecycleSystem(deps) {
     if (agentId) {
       const cookie = agentCookies.get?.(agentId);
       if (!cookie || (cookie.projectId === projectId && cookie.taskId === task.id && cookie.subtaskId === subtask.id)) {
-        try { agentCookies.checkin(agentId); } catch { /* cookie may already be clear */ }
+        try { agentCookies.checkin(agentId, cookieToken ?? cookie?.token ?? null); } catch { /* cookie may already be clear */ }
       }
     }
     return {
@@ -8506,19 +15476,23 @@ export function createLifecycleSystem(deps) {
   function completeSteeringHandover(flight, { schedule = false } = {}) {
     if (!flight || flight.committed) return flight?.result || null;
     flight.committed = true;
-    const result = commitSteeringRedispatch(flight.pending);
-    flight.result = result;
-    flight.settled = true;
-    if (flight.attemptId) seekFlights.delete(flight.attemptId);
-    if (schedule && flight.pending?.agentId) {
-      const pickupAgentId = flight.pending.agentId;
-      setImmediate(() => {
-        seekAndExecute(pickupAgentId).catch(err =>
-          log.warn('Steering interrupt redispatch pickup failed', { agentId: pickupAgentId, error: err.message })
-        );
-      });
+    let result = null;
+    try {
+      result = commitSteeringRedispatch(flight.pending);
+      flight.result = result;
+      return result;
+    } finally {
+      flight.settled = true;
+      if (flight.attemptId) seekFlights.delete(flight.attemptId);
+      if (schedule && flight.pending?.agentId) {
+        const pickupAgentId = flight.pending.agentId;
+        setImmediate(() => {
+          seekAndExecute(pickupAgentId).catch(err =>
+            log.warn('Steering interrupt redispatch pickup failed', { agentId: pickupAgentId, error: err.message })
+          );
+        });
+      }
     }
-    return result;
   }
 
   /**
@@ -8626,6 +15600,7 @@ export function createLifecycleSystem(deps) {
       }) || null;
       const attemptId = attempt?.attemptId || subtask.meta?.attemptId || null;
       const worktreePath = attempt?.worktreePath || subtask.meta?.worktreePath || null;
+      const worktreeDirName = attempt?.worktreeDirName || subtask.meta?.worktreeDirName || config.worktrees?.dirName || '.synapse-worktrees';
       const subtaskBranch = attempt?.branchName || subtask.meta?.subtaskBranch || null;
       const agentId = subtask.assignee || attempt?.agentId || null;
       const baseSha = subtask.meta?.baseSha || null;
@@ -8651,10 +15626,12 @@ export function createLifecycleSystem(deps) {
         attemptId,
         aborted,
         worktreePath,
+        worktreeDirName,
         subtaskBranch,
         baseSha,
         baseBranch,
         agentId,
+        cookieToken: flight?.cookieToken ?? agentCookies.get?.(agentId)?.token ?? null,
       };
       // Own the commit so seek's finally does not discard the worktree or
       // check the agent in before this wait finishes.
@@ -8708,14 +15685,22 @@ export function createLifecycleSystem(deps) {
   return {
     planTask,
     seekAndExecute,
+    beginShutdown,
+    isShuttingDown,
     applySteeringDelivery,
     reviewTask,
     heartbeatTick,
     recoverTasks,
     selectCircuitBreakerFallback, // exported for the fallback-rule tests (#103)
+    canAgentClaimSubtaskNow, // exported for rankGraceMs contender filter tests (OPT3)
+    subtaskClaimableByLocalAgent, // exported for provider-attempt & slot-demand tests (P1-1)
+    slotDemandAgentEligible, // exported for provider-keyed circuit-breaker tests (P1-7)
+    projectHasEligibleNonLocalPlanner, // exported for provider-keyed circuit-breaker tests (P1-7)
+    countIdleEligiblePlanners, // exported for planner eligibility gate tests (OPT3)
     startHeartbeat,
     stopHeartbeat,
     watchdogCheck,
+    runDeletedWorktreeSweep,
     startWatchdog,
     stopWatchdog,
     resetHeartbeatRunning: () => { heartbeatRunning = false; lastHeartbeatCompleted = Date.now(); },
@@ -8724,10 +15709,29 @@ export function createLifecycleSystem(deps) {
       heartbeatRunning = true;
       lastHeartbeatCompleted = Date.now() - HEARTBEAT_STALL_MS - 1;
     },
+    /**
+     * Test-only: arm the same auditTasksInFlight set the heartbeat reviewing
+     * sweep consults. Production adds ids only inside reviewTask.
+     */
+    _setAuditInFlightForTest: (taskId, inFlight = true) => {
+      if (!taskId) return;
+      if (inFlight) auditTasksInFlight.add(taskId);
+      else auditTasksInFlight.delete(taskId);
+    },
+    /** Test-only: inspect/seed the taskSpans side-table Map. */
+    _getTaskSpanForTest: (taskId) => taskSpans.get(taskId) ?? null,
+    _setTaskSpanForTest: (taskId, span) => {
+      if (!taskId) return;
+      if (span) taskSpans.set(taskId, span);
+      else taskSpans.delete(taskId);
+    },
+    _taskSpanCountForTest: () => taskSpans.size,
     resetPatternScan: () => { lastPatternScanAt = 0; },
     setStrategistEvaluate,
     getHealthState,
     getPaceGateStatus,
+    wakeIdleAgents,
+    triggerPlanningPass,
     wakePacedAgents,
     setPaceOverride,
     isPaceAllowed,

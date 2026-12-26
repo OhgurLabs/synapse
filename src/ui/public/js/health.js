@@ -82,19 +82,54 @@
   }
 
   // --- Health Panel ---
-  var _lastHealthFetch = 0;
-  function renderHealthPanel(force) {
-    var now = Date.now();
-    if (!force && (now - _lastHealthFetch) < 2000) return;
-    _lastHealthFetch = now;
+  const HEALTH_TTL_MS = 2000;
+  let _healthCacheData = null;
+  let _healthCacheAt = 0;
+  let _healthInflight = null;
 
+  function isDocHidden() {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  }
+
+  function fetchHealth(force) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch) return Promise.resolve(null);
+    const now = Date.now();
+    const bypassCache = Boolean(force || _healthCacheData?.drain?.draining === true);
+    if (!bypassCache && _healthCacheData !== null && (now - _healthCacheAt) < HEALTH_TTL_MS) {
+      return Promise.resolve(_healthCacheData);
+    }
+    if (!bypassCache && _healthInflight) {
+      return _healthInflight;
+    }
+    const promise = Promise.resolve()
+      .then(function () { return authFetch('/api/health'); })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error(res ? ('HTTP ' + res.status) : 'Health fetch failed');
+        return res.json();
+      })
+      .then(function (data) {
+        _healthCacheData = data;
+        _healthCacheAt = Date.now();
+        window.SynapseUiUpdateBanner?.checkUiBundleHash?.(data?.build?.uiBundleHash);
+        return data;
+      })
+      .finally(function () {
+        if (_healthInflight === promise) _healthInflight = null;
+      });
+    _healthInflight = promise;
+    return promise;
+  }
+
+  function renderHealthPanel(force) {
     const panel = healthPanel || document.getElementById('health-panel');
     if (!panel) return;
 
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
     if (!authFetch) return;
 
-    authFetch('/api/health').then(function (r) { return r.json(); }).then(function (data) {
+    fetchHealth(force).then(function (data) {
+      if (!data) return;
       const agents = data.agents || {};
       const cb = data.circuitBreaker || {};
       const mem = data.memory || {};
@@ -162,6 +197,11 @@
         html += '</div>';
       }
 
+      // Shared Pools section (rendered when backend includes sharedPools snapshot)
+      if (data.sharedPools && typeof data.sharedPools === 'object') {
+        html += buildSharedPoolsSectionHtml(data.sharedPools);
+      }
+
       // Routing weights section (rendered inline when data is available)
       if (routingWeightsData && routingWeightsData.length > 0) {
         html += '<div class="health-section" id="routing-weights-section">';
@@ -171,6 +211,7 @@
       }
 
       panel.innerHTML = html;
+      wireSharedPoolActions(panel);
       wireRoutingWeightsSorting(panel);
     }).catch(function (e) {
       console.warn('[health] renderHealthPanel failed:', e.message);
@@ -185,6 +226,149 @@
       '<div class="metric-label">' + escapeHtml(label) + '</div>' +
       '<div class="metric-value' + (cls ? ' ' + cls : '') + '">' + escapeHtml(String(value)) + '</div>' +
       '</div>';
+  }
+
+  // --- Shared Pools ---
+  const UNSAFE_POOL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+  function normalizeSharedPoolEntries(sharedPools) {
+    const out = [];
+    if (!sharedPools || typeof sharedPools !== 'object') return out;
+    const raw = sharedPools.pools;
+    const fallbackLimit = Number.isFinite(Number(sharedPools.defaultLimit)) ? Number(sharedPools.defaultLimit) : 0;
+    const pushEntry = function (key, info) {
+      const poolKey = String(key || '');
+      if (!poolKey || UNSAFE_POOL_KEYS.has(poolKey)) return;
+      const obj = info && typeof info === 'object' ? info : {};
+      const used = Number.isFinite(Number(obj.used)) ? Number(obj.used) : 0;
+      const limit = Number.isFinite(Number(obj.limit)) ? Number(obj.limit) : fallbackLimit;
+      const drainingToLimit = Boolean(obj.drainingToLimit) || (limit > 0 && used > limit);
+      const evicted = Boolean(obj.evicted);
+      const cooldownUntil = obj.cooldownUntil != null ? obj.cooldownUntil : null;
+      const reason = obj.reason != null ? String(obj.reason) : '';
+      out.push({ poolKey: poolKey, used: used, limit: limit, drainingToLimit: drainingToLimit, evicted: evicted, cooldownUntil: cooldownUntil, reason: reason });
+    };
+    if (Array.isArray(raw)) {
+      for (let i = 0; i < raw.length; i++) {
+        const item = raw[i];
+        if (!item || typeof item !== 'object') continue;
+        pushEntry(item.poolKey || item.key || '', item);
+      }
+    } else if (raw && typeof raw === 'object') {
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(raw, keys[i])) continue;
+        pushEntry(keys[i], raw[keys[i]]);
+      }
+    }
+    return out;
+  }
+
+  function buildSharedPoolsSectionHtml(sharedPools) {
+    const entries = normalizeSharedPoolEntries(sharedPools);
+    const defaultLimit = Number.isFinite(Number(sharedPools.defaultLimit)) ? Number(sharedPools.defaultLimit) : null;
+    let html = '<div class="health-section" id="shared-pools-section">';
+    html += '<div class="health-section-title"><span class="section-icon">\u2699\uFE0F</span>Shared Pools';
+    if (defaultLimit !== null) {
+      html += ' <span class="provider-agent-count">(default ' + escapeHtml(String(defaultLimit)) + ')</span>';
+    }
+    html += '</div>';
+    html += '<div class="shared-pools-list">';
+    if (entries.length === 0) {
+      html += '<div class="health-empty">No active pools</div>';
+    } else {
+      for (let i = 0; i < entries.length; i++) {
+        const p = entries[i];
+        const safeKey = escapeHtml(p.poolKey);
+        const untilLabel = (p.evicted && p.cooldownUntil) ? formatTimeUntil(p.cooldownUntil) : '';
+        html += '<div class="shared-pool-row' + (p.evicted ? ' is-evicted' : '') + (p.drainingToLimit ? ' is-draining' : '') + '" data-pool-key="' + safeKey + '">';
+        html += '<div class="shared-pool-main">';
+        html += '<span class="shared-pool-key" title="' + safeKey + '">' + safeKey + '</span>';
+        html += '<span class="shared-pool-usage">' + escapeHtml(String(p.used)) + '/' + escapeHtml(String(p.limit)) + '</span>';
+        if (p.drainingToLimit) {
+          html += '<span class="shared-pool-badge draining" data-draining-to-limit="true" title="Active sessions exceed the configured limit">draining to limit</span>';
+        }
+        if (p.evicted) {
+          html += '<span class="shared-pool-badge evicted">Cooldown' + (untilLabel ? ' ' + escapeHtml(untilLabel) : '') + '</span>';
+        } else {
+          html += '<span class="shared-pool-badge ok">OK</span>';
+        }
+        html += '</div>';
+        if (p.evicted) {
+          html += '<div class="shared-pool-actions">';
+          if (p.reason) {
+            html += '<span class="shared-pool-reason" title="' + escapeHtml(p.reason) + '">' + escapeHtml(p.reason) + '</span>';
+          }
+          html += '<button type="button" class="shared-pool-clear-btn" data-pool-key="' + safeKey + '" aria-label="Clear cooldown for ' + safeKey + '">Clear Cooldown</button>';
+          html += '</div>';
+        }
+        html += '</div>';
+      }
+    }
+    html += '<div class="shared-pool-error" role="alert" hidden></div>';
+    html += '</div></div>';
+    return html;
+  }
+
+  function showSharedPoolError(panel, message) {
+    const errEl = panel && typeof panel.querySelector === 'function' ? panel.querySelector('.shared-pool-error') : null;
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.hidden = false;
+    }
+    if (window.SynapseMessages && window.SynapseMessages.showToast) {
+      window.SynapseMessages.showToast(message, 'error');
+    }
+  }
+
+  function wireSharedPoolActions(panel, onCleared) {
+    if (!panel || typeof panel.querySelectorAll !== 'function') return;
+    const buttons = panel.querySelectorAll('.shared-pool-clear-btn');
+    for (let i = 0; i < buttons.length; i++) {
+      (function (btn) {
+        btn.addEventListener('click', function (e) {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          const poolKey = (btn.dataset && btn.dataset.poolKey) || (typeof btn.getAttribute === 'function' ? btn.getAttribute('data-pool-key') : '');
+          if (!poolKey || UNSAFE_POOL_KEYS.has(poolKey)) return;
+          const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+          if (!authFetch) return;
+          const errEl = typeof panel.querySelector === 'function' ? panel.querySelector('.shared-pool-error') : null;
+          if (errEl) {
+            errEl.textContent = '';
+            errEl.hidden = true;
+          }
+          btn.disabled = true;
+          Promise.resolve()
+            .then(function () {
+              return authFetch('/api/pools/' + encodeURIComponent(poolKey) + '/clear-eviction', { method: 'POST' });
+            })
+            .then(function (res) {
+              if (!res || !res.ok) {
+                const statusLabel = res ? ('HTTP ' + res.status) : 'Request failed';
+                const parseErr = res && typeof res.json === 'function'
+                  ? res.json().catch(function () { return {}; })
+                  : Promise.resolve({});
+                return parseErr.then(function (body) {
+                  const detail = (body && (body.error || body.message)) || statusLabel;
+                  throw new Error(detail);
+                });
+              }
+              if (window.SynapseMessages && window.SynapseMessages.showToast) {
+                window.SynapseMessages.showToast('Cleared cooldown for ' + poolKey, 'success');
+              }
+              if (typeof onCleared === 'function') {
+                onCleared(poolKey);
+              } else {
+                renderHealthPanel(true);
+              }
+            })
+            .catch(function (err) {
+              btn.disabled = false;
+              showSharedPoolError(panel, 'Failed to clear cooldown: ' + (err && err.message ? err.message : 'Unknown error'));
+            });
+        });
+      })(buttons[i]);
+    }
   }
 
   // --- Routing Weights ---
@@ -293,7 +477,10 @@
   function startRoutingWeightsPolling() {
     if (routingWeightsPollTimer) return;
     fetchRoutingWeights();
-    routingWeightsPollTimer = setInterval(fetchRoutingWeights, 10000);
+    routingWeightsPollTimer = setInterval(function () {
+      if (isDocHidden()) return;
+      fetchRoutingWeights();
+    }, 10000);
   }
 
   function stopRoutingWeightsPolling() {
@@ -454,7 +641,10 @@
 
   // --- Public API ---
   window.SynapseHealth = {
+    fetchHealth,
     renderHealthPanel,
+    buildSharedPoolsSectionHtml,
+    wireSharedPoolActions,
     refreshAlerts,
     renderAlerts,
     fetchRoutingWeights,

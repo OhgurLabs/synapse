@@ -23,6 +23,7 @@ import { createLogger } from '../logger.js';
 import config from '../config.js';
 import { quotaBucketKey } from './agent-interaction.js';
 import { classifyExitSignal } from './execution-exit.js';
+import { reapEscapedDescendants } from '../containment.js';
 
 export { classifyExitSignal };
 
@@ -30,6 +31,37 @@ const log = createLogger('execution-contract');
 
 const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
 const ACTIVE_SUBTASK_STATUSES = new Set(['claimed', 'executing']);
+const FORBIDDEN_POOL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertSafePoolKey(poolKey) {
+  if (typeof poolKey !== 'string' || !poolKey.trim() || FORBIDDEN_POOL_KEYS.has(poolKey)) {
+    const err = new Error(`Invalid or forbidden pool key '${String(poolKey)}'`);
+    err.code = 'invalid_pool_key';
+    err.statusCode = 400;
+    throw err;
+  }
+  return poolKey;
+}
+
+function assertPositiveIntLimit(value, label) {
+  if (!Number.isInteger(value) || value < 1) {
+    const err = new Error(`${label} must be a positive integer`);
+    err.code = 'invalid_pool_limit';
+    err.statusCode = 400;
+    throw err;
+  }
+  return value;
+}
+
+function sanitizePoolLimits(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (FORBIDDEN_POOL_KEYS.has(k)) continue;
+    if (Number.isInteger(v) && v > 0) out[k] = v;
+  }
+  return out;
+}
 
 /**
  * Resolve the shared credential/concurrency pool key for an agent or provider+model.
@@ -96,7 +128,7 @@ export class SharedPoolArbiter {
     this.defaultLimit = opts.maxConcurrentPoolSessions
       ?? config.executionContract?.maxConcurrentPoolSessions
       ?? 4;
-    this.poolLimits = { ...(opts.poolLimits || {}) };
+    this.poolLimits = sanitizePoolLimits(opts.poolLimits);
     this.evictionCooldownMs = opts.evictionCooldownMs
       ?? config.executionContract?.evictionCooldownMs
       ?? 10 * 60 * 1000;
@@ -109,10 +141,41 @@ export class SharedPoolArbiter {
     this._attemptsByPool = new Map();
     /** @type {Map<string, { cooldownUntil: number, reason: string, trippedAt: number }>} */
     this._evictions = new Map();
+    this.isShuttingDown = false;
+  }
+
+  /**
+   * Mark graceful shutdown in progress and abort active dispatch signals so
+   * shutdown-induced exit 143 never trips a persisted pool eviction cooldown.
+   */
+  beginShutdown(reason = 'shutdown') {
+    if (this.isShuttingDown) return { aborted: 0 };
+    this.isShuttingDown = true;
+    const cancelMsg = `pool_shutdown:${String(reason || 'shutdown')}`;
+    let aborted = 0;
+    for (const res of Array.from(this._reservationsByAttempt.values())) {
+      if (typeof res?.onAbort === 'function') {
+        try {
+          res.onAbort(cancelMsg);
+          aborted += 1;
+        } catch { /* ignore abort errors during shutdown */ }
+      }
+    }
+    log.info('Pool arbiter entering shutdown — aborted active dispatch signals and suppressed exit-143 eviction', {
+      reason: String(reason || 'shutdown'),
+      aborted,
+    });
+    return { aborted };
   }
 
   getPoolLimit(poolKey) {
-    if (poolKey && typeof this.poolLimits[poolKey] === 'number' && this.poolLimits[poolKey] > 0) {
+    if (
+      poolKey
+      && !FORBIDDEN_POOL_KEYS.has(poolKey)
+      && Object.prototype.hasOwnProperty.call(this.poolLimits, poolKey)
+      && typeof this.poolLimits[poolKey] === 'number'
+      && this.poolLimits[poolKey] > 0
+    ) {
       return this.poolLimits[poolKey];
     }
     return this.defaultLimit;
@@ -169,6 +232,19 @@ export class SharedPoolArbiter {
         });
       }
     }
+  }
+
+  /**
+   * Side-effect-free check whether `slots` can currently be reserved on `poolKey`.
+   * Checks pool eviction status and slot capacity without creating a reservation
+   * or triggering lazy eviction expiry / state persistence.
+   */
+  canReserve(poolKey, slots = 1) {
+    const key = String(poolKey || 'default');
+    const requested = Math.max(1, Number(slots) || 1);
+    const ev = this._evictions.get(key);
+    if (ev && Date.now() < ev.cooldownUntil) return false;
+    return (this.getUsedSlots(key) + requested) <= this.getPoolLimit(key);
   }
 
   /**
@@ -277,6 +353,18 @@ export class SharedPoolArbiter {
    */
   tripPoolEviction(poolKey, { cooldownMs = null, reason = 'exit 143', exitCode = undefined, error = null } = {}) {
     const key = String(poolKey || 'default');
+    if (this.isShuttingDown) {
+      log.info('Skipping pool eviction tripwire during graceful shutdown', {
+        poolKey: key, reason: String(reason || ''),
+      });
+      return {
+        tripped: false,
+        reason: 'shutdown_in_progress',
+        poolKey: key,
+        cooldownUntil: null,
+        cancelledAttempts: [],
+      };
+    }
     const classified = error
       ? classifyExitSignal(error)
       : classifyExitSignal(exitCode !== undefined ? { exitCode, message: reason } : { message: reason });
@@ -368,6 +456,134 @@ export class SharedPoolArbiter {
       activeAttempts: Array.from(this._attemptsByPool.get(key) || []),
     };
   }
+
+  /**
+   * Return an immutable snapshot of pool defaults, per-pool limit overrides,
+   * and live per-pool usage/eviction state (flagging `drainingToLimit` when
+   * active usage exceeds the newly configured limit).
+   */
+  getSnapshot(now = Date.now()) {
+    const keys = new Set();
+    for (const k of Object.keys(this.poolLimits)) {
+      if (!FORBIDDEN_POOL_KEYS.has(k)) keys.add(k);
+    }
+    for (const k of this._attemptsByPool.keys()) {
+      if (!FORBIDDEN_POOL_KEYS.has(k)) keys.add(k);
+    }
+    for (const k of Array.from(this._evictions.keys())) {
+      if (FORBIDDEN_POOL_KEYS.has(k)) continue;
+      if (this.isEvicted(k, now)) keys.add(k);
+    }
+    const pools = {};
+    for (const key of Array.from(keys).sort()) {
+      const ev = this.isEvicted(key, now);
+      const used = this.getUsedSlots(key);
+      const limit = this.getPoolLimit(key);
+      pools[key] = {
+        poolKey: key,
+        used,
+        limit,
+        evicted: Boolean(ev),
+        cooldownUntil: ev ? ev.cooldownUntil : null,
+        reason: ev ? ev.reason : null,
+        activeAttempts: Array.from(this._attemptsByPool.get(key) || []),
+        drainingToLimit: used > limit,
+      };
+    }
+    const poolLimitsCopy = {};
+    for (const [k, v] of Object.entries(this.poolLimits)) {
+      if (!FORBIDDEN_POOL_KEYS.has(k)) poolLimitsCopy[k] = v;
+    }
+    return {
+      defaultLimit: this.defaultLimit,
+      poolLimits: poolLimitsCopy,
+      pools,
+    };
+  }
+
+  /**
+   * Update default and/or per-pool concurrency limits live.
+   * Lowering a limit below current usage never aborts active attempts; the
+   * returned snapshot flags `drainingToLimit: true` until active slots drain.
+   */
+  setLimits(opts = {}) {
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
+      const err = new Error('Pool limits payload must be a JSON object');
+      err.code = 'invalid_pool_limit';
+      err.statusCode = 400;
+      throw err;
+    }
+    for (const key of Object.keys(opts)) {
+      if (FORBIDDEN_POOL_KEYS.has(key)) {
+        const err = new Error(`Forbidden key '${key}' in pool limits payload`);
+        err.code = 'invalid_pool_key';
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    let nextDefault = this.defaultLimit;
+    let hasDefault = false;
+    if (Object.prototype.hasOwnProperty.call(opts, 'maxConcurrentPoolSessions') && opts.maxConcurrentPoolSessions !== undefined) {
+      nextDefault = assertPositiveIntLimit(opts.maxConcurrentPoolSessions, 'maxConcurrentPoolSessions');
+      hasDefault = true;
+    }
+
+    const validatedPoolLimits = {};
+    let hasPoolLimits = false;
+    if (Object.prototype.hasOwnProperty.call(opts, 'poolLimits') && opts.poolLimits !== undefined) {
+      if (!opts.poolLimits || typeof opts.poolLimits !== 'object' || Array.isArray(opts.poolLimits)) {
+        const err = new Error('poolLimits must be an object mapping pool keys to positive integers');
+        err.code = 'invalid_pool_limit';
+        err.statusCode = 400;
+        throw err;
+      }
+      for (const [k, v] of Object.entries(opts.poolLimits)) {
+        const safeKey = assertSafePoolKey(k);
+        validatedPoolLimits[safeKey] = assertPositiveIntLimit(v, `poolLimits.${safeKey}`);
+      }
+      hasPoolLimits = true;
+    }
+
+    if (hasDefault) {
+      this.defaultLimit = nextDefault;
+    }
+    if (hasPoolLimits) {
+      for (const [k, v] of Object.entries(validatedPoolLimits)) {
+        this.poolLimits[k] = v;
+      }
+    }
+    return this.getSnapshot();
+  }
+
+  /**
+   * Manually clear an active eviction cooldown for `poolKey` and notify state
+   * persistence hooks.
+   */
+  clearEviction(poolKey) {
+    const key = assertSafePoolKey(poolKey);
+    const prev = this.isEvicted(key, Date.now());
+    if (!prev) {
+      return {
+        cleared: false,
+        poolKey: key,
+        previousCooldownUntil: null,
+        pool: this.getSnapshot().pools[key] || null,
+      };
+    }
+    this._evictions.delete(key);
+    this._onStateChange?.();
+    log.info('Pool eviction cooldown cleared', {
+      poolKey: key,
+      previousCooldownUntil: new Date(prev.cooldownUntil).toISOString(),
+    });
+    return {
+      cleared: true,
+      poolKey: key,
+      previousCooldownUntil: prev.cooldownUntil,
+      pool: this.getSnapshot().pools[key] || null,
+    };
+  }
 }
 
 /**
@@ -386,7 +602,7 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
 
   const rawSend = agent.send.__rawSend || agent.send.bind(agent);
 
-  const wrappedSend = async function poolGatedSend(message, workingDir = null, options = {}) {
+  const wrappedSend = function poolGatedSend(message, workingDir = null, options = {}) {
     const opts = options && typeof options === 'object' ? { ...options } : {};
     const poolKey = opts.poolKey || resolveAgentPoolKey(agent);
     const callerAttemptId = opts.attemptId || null;
@@ -399,7 +615,7 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
       err.code = 'pool_eviction_tripped';
       err.poolKey = poolKey;
       err.cooldownUntil = activeEviction.cooldownUntil;
-      throw err;
+      return Promise.reject(err);
     }
 
     if (callerOwnsReservation) {
@@ -410,7 +626,9 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
     const dispatchAttemptId = callerAttemptId || `disp_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const dispatchAbort = new AbortController();
     const externalSignal = opts.signal || null;
+    let innerPromise = null;
     const onExternalAbort = () => {
+      try { innerPromise?.abort?.('abort'); } catch { /* ignore */ }
       if (!dispatchAbort.signal.aborted) {
         dispatchAbort.abort(externalSignal?.reason || new Error('caller_aborted'));
       }
@@ -422,6 +640,7 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
 
     const res = poolArbiter.reserve(poolKey, opts.slots || 1, dispatchAttemptId, {
       onAbort: (reason) => {
+        try { innerPromise?.abort?.(reason || 'abort'); } catch { /* ignore */ }
         if (!dispatchAbort.signal.aborted) {
           dispatchAbort.abort(new Error(reason));
         }
@@ -441,19 +660,29 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
       err.used = res.used;
       err.limit = res.limit;
       err.cooldownUntil = res.cooldownUntil;
-      throw err;
+      return Promise.reject(err);
     }
 
     try {
-      return await rawSend(message, workingDir, {
+      innerPromise = rawSend(message, workingDir, {
         ...opts,
         signal: dispatchAbort.signal,
         attemptId: dispatchAttemptId,
       });
-    } catch (err) {
-      // Only trip eviction if this dispatch is still the active holder and error is structured exit 143
+    } catch (syncErr) {
+      innerPromise = Promise.reject(syncErr);
+    }
+
+    const out = Promise.resolve(innerPromise).catch((err) => {
+      // Only trip eviction if this dispatch is still the active holder, not shutting down,
+      // and error is structured exit 143.
       const exitInfo = classifyExitSignal(err);
-      if (exitInfo.isExit143 && !dispatchAbort.signal.aborted && poolArbiter.hasReservation(dispatchAttemptId)) {
+      if (
+        exitInfo.isExit143
+        && !poolArbiter.isShuttingDown
+        && !dispatchAbort.signal.aborted
+        && poolArbiter.hasReservation(dispatchAttemptId)
+      ) {
         poolArbiter.tripPoolEviction(poolKey, {
           reason: err?.message || 'exit 143',
           exitCode: 143,
@@ -461,7 +690,7 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
         });
       }
       throw err;
-    } finally {
+    }).finally(() => {
       if (externalSignal) {
         try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
       }
@@ -469,7 +698,14 @@ export function wrapAgentWithPoolArbiter(agent, poolArbiter, { executionContract
       if (executionContract && !callerAttemptId) {
         // non-contract dispatch; nothing to deregister
       }
-    }
+    });
+    out.abort = (reason = 'abort') => {
+      try { innerPromise?.abort?.(reason); } catch { /* ignore */ }
+      if (!dispatchAbort.signal.aborted) {
+        dispatchAbort.abort(reason instanceof Error ? reason : new Error(String(reason)));
+      }
+    };
+    return out;
   };
 
   wrappedSend.__poolArbiterWrapped = true;
@@ -566,6 +802,7 @@ export class ExecutionContract {
     slots = 1,
     worktreePath = null,
     branchName = null,
+    worktreeDirName = null,
     reservePool = false,
   } = {}) {
     const key = subKey || normalizeSubtaskKey({ projectId, taskId, subtaskId });
@@ -654,6 +891,7 @@ export class ExecutionContract {
       slots: requestedSlots,
       worktreePath: worktreePath || null,
       branchName: branchName || null,
+      worktreeDirName: worktreeDirName || null,
       startedAt: Date.now(),
       endedAt: null,
       status: 'active',
@@ -674,11 +912,12 @@ export class ExecutionContract {
   /**
    * Update worktree metadata on an active attempt.
    */
-  updateAttemptWorktree(attemptId, { worktreePath = null, branchName = null } = {}) {
+  updateAttemptWorktree(attemptId, { worktreePath = null, branchName = null, worktreeDirName = null } = {}) {
     const attempt = this._attemptsById.get(attemptId);
     if (!attempt) return null;
     if (worktreePath !== null) attempt.worktreePath = worktreePath;
     if (branchName !== null) attempt.branchName = branchName;
+    if (worktreeDirName !== null) attempt.worktreeDirName = worktreeDirName;
     return attempt;
   }
 
@@ -718,7 +957,10 @@ export class ExecutionContract {
     let st = persistedSubtaskOrCtx;
 
     if (persistedSubtaskOrCtx.taskManager && persistedSubtaskOrCtx.projectId && persistedSubtaskOrCtx.taskId && persistedSubtaskOrCtx.subtaskId) {
-      task = persistedSubtaskOrCtx.taskManager.getTask(persistedSubtaskOrCtx.projectId, persistedSubtaskOrCtx.taskId);
+      const tm = persistedSubtaskOrCtx.taskManager;
+      task = typeof tm.getTaskReadOnly === 'function'
+        ? tm.getTaskReadOnly(persistedSubtaskOrCtx.projectId, persistedSubtaskOrCtx.taskId)
+        : tm.getTask(persistedSubtaskOrCtx.projectId, persistedSubtaskOrCtx.taskId);
       if (!task) return false;
       st = (task.subtasks || []).find(s => s.id === persistedSubtaskOrCtx.subtaskId) || null;
     } else if (persistedSubtaskOrCtx.subtask !== undefined || persistedSubtaskOrCtx.task !== undefined) {
@@ -900,13 +1142,39 @@ export async function reconcileOrphanedAttempts({
   isAttemptLive = null,
   leaseMs = null,
   now = Date.now(),
+  activeAttemptIds = null,
+  onReapProcesses = null,
   onReapWorktree = null,
   onReconcileSubtask = null,
 } = {}) {
   let scannedTasks = 0;
   let skippedDaemonTasks = 0;
+  let totalReapedProcesses = 0;
   const reconciled = [];
   const reapedWorktrees = [];
+  const reapedProcesses = [];
+  const reapProcessesFn = typeof onReapProcesses === 'function'
+    ? onReapProcesses
+    : (onReapProcesses === false ? null : reapEscapedDescendants);
+
+  const buildLiveAttemptIds = (deadAttemptId) => {
+    const ids = new Set();
+    if (activeAttemptIds && typeof activeAttemptIds[Symbol.iterator] === 'function') {
+      for (const id of activeAttemptIds) {
+        if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+      }
+    }
+    const contractIds = executionContract?.getActiveAttemptIds?.();
+    if (contractIds && typeof contractIds[Symbol.iterator] === 'function') {
+      for (const id of contractIds) {
+        if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+      }
+    }
+    if (deadAttemptId && (!activeAttemptIds || !new Set(activeAttemptIds).has(deadAttemptId))) {
+      ids.delete(deadAttemptId);
+    }
+    return ids;
+  };
 
   for (const task of tasks) {
     if (!task) continue;
@@ -941,9 +1209,9 @@ export async function reconcileOrphanedAttempts({
         executionContract.cancelAttempt(attemptId, 'orphaned_attempt_reconciled');
       }
 
-      if ((worktreePath || subtaskBranch) && typeof onReapWorktree === 'function') {
+      if ((attemptId || worktreePath) && typeof reapProcessesFn === 'function') {
         try {
-          await onReapWorktree({
+          const reapResult = await reapProcessesFn({
             projectId: projId,
             projectDir,
             taskId: task.id,
@@ -951,8 +1219,66 @@ export async function reconcileOrphanedAttempts({
             attemptId,
             worktreePath,
             subtaskBranch,
+            activeAttemptIds: buildLiveAttemptIds(attemptId),
           });
-          reapedWorktrees.push({ taskId: task.id, subtaskId: st.id, attemptId, worktreePath, subtaskBranch });
+          const reapedCount = Number(
+            reapResult?.reaped ?? (typeof reapResult === 'number' ? reapResult : 0),
+          ) || 0;
+          totalReapedProcesses += reapedCount;
+          reapedProcesses.push({
+            taskId: task.id,
+            subtaskId: st.id,
+            attemptId,
+            worktreePath,
+            reaped: reapedCount,
+          });
+          if (reapedCount > 0) {
+            log.info('Reaped escaped descendant processes for orphaned attempt', {
+              projectId: projId,
+              taskId: task.id,
+              subtaskId: st.id,
+              attemptId,
+              reaped: reapedCount,
+            });
+          } else {
+            log.debug('No escaped descendant processes found for orphaned attempt', {
+              projectId: projId,
+              taskId: task.id,
+              subtaskId: st.id,
+              attemptId,
+              reaped: 0,
+            });
+          }
+        } catch (err) {
+          log.warn('Failed to reap escaped descendant processes during reconciliation', {
+            taskId: task.id, subtaskId: st.id, attemptId, worktreePath, error: err?.message || String(err),
+          });
+        }
+      }
+
+      let reapWorktreeResult = null;
+      if ((worktreePath || subtaskBranch) && typeof onReapWorktree === 'function') {
+        try {
+          reapWorktreeResult = await onReapWorktree({
+            projectId: projId,
+            projectDir,
+            taskId: task.id,
+            subtaskId: st.id,
+            attemptId,
+            worktreePath,
+            subtaskBranch,
+            baseSha: st.meta?.baseSha || null,
+            subtask: st,
+            task,
+          });
+          reapedWorktrees.push({
+            taskId: task.id,
+            subtaskId: st.id,
+            attemptId,
+            worktreePath,
+            subtaskBranch,
+            ...(reapWorktreeResult && typeof reapWorktreeResult === 'object' ? { salvage: reapWorktreeResult } : {}),
+          });
         } catch (err) {
           log.warn('Failed to reap orphaned subtask worktree during reconciliation', {
             taskId: task.id, subtaskId: st.id, worktreePath, error: err.message,
@@ -968,6 +1294,7 @@ export async function reconcileOrphanedAttempts({
           attemptId,
           subtask: st,
           task,
+          salvage: reapWorktreeResult,
         });
       }
 
@@ -987,5 +1314,7 @@ export async function reconcileOrphanedAttempts({
     skippedDaemonTasks,
     reconciled,
     reapedWorktrees,
+    reapedProcesses,
+    totalReapedProcesses,
   };
 }

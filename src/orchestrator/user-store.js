@@ -5,14 +5,16 @@
  * onto a null-prototype object so a crafted file cannot smuggle inherited keys.
  * passwordHash is never copied into list/get responses.
  */
-import { randomBytes, scryptSync, timingSafeEqual } from 'crypto';
-import { readFileSync, writeFileSync, renameSync, chmodSync, mkdirSync, existsSync } from 'fs';
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'crypto';
+import { readFileSync, writeFileSync, renameSync, chmodSync, mkdirSync, existsSync, statSync } from 'fs';
+import { promisify } from 'util';
 import { join, dirname } from 'path';
 import { createLogger } from '../logger.js';
 import { assertSafeProjectId } from '../safe-id.js';
 import { isKnownGrantAction, isAdminOnlyAction, knownActionIds } from './policy.js';
 
 const log = createLogger('users');
+const scryptAsync = promisify(scrypt);
 
 export const PASSWORD_MIN = 12;
 export const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
@@ -36,9 +38,23 @@ export class UserStoreError extends Error {
 }
 
 let dummyHash = null;
+let dummyHashPromise = null;
 function dummyPasswordHash() {
   if (!dummyHash) dummyHash = hashPassword('dummy-password-not-a-secret');
   return dummyHash;
+}
+
+async function dummyPasswordHashAsync() {
+  if (dummyHash) return dummyHash;
+  if (!dummyHashPromise) {
+    dummyHashPromise = hashPasswordAsync('dummy-password-not-a-secret')
+      .then(hash => {
+        if (!dummyHash) dummyHash = hash;
+        return dummyHash;
+      })
+      .finally(() => { dummyHashPromise = null; });
+  }
+  return dummyHashPromise;
 }
 
 function hashPassword(password) {
@@ -47,26 +63,50 @@ function hashPassword(password) {
   return `scrypt:${SCRYPT_N}:${SCRYPT_R}:${SCRYPT_P}:${salt.toString('hex')}:${hash.toString('hex')}`;
 }
 
-function verifyPassword(password, stored) {
-  if (typeof stored !== 'string' || typeof password !== 'string') return false;
+async function hashPasswordAsync(password) {
+  const salt = randomBytes(16);
+  const hash = await scryptAsync(password, salt, HASH_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return `scrypt:${SCRYPT_N}:${SCRYPT_R}:${SCRYPT_P}:${salt.toString('hex')}:${hash.toString('hex')}`;
+}
+
+function parseStoredHash(stored) {
+  if (typeof stored !== 'string') return null;
   const parts = stored.split(':');
-  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return null;
   const N = Number(parts[1]);
   const r = Number(parts[2]);
   const p = Number(parts[3]);
-  if (![SCRYPT_N].includes(N) || r !== SCRYPT_R || p !== SCRYPT_P) return false;
+  if (![SCRYPT_N].includes(N) || r !== SCRYPT_R || p !== SCRYPT_P) return null;
   const salt = Buffer.from(parts[4], 'hex');
   const expected = Buffer.from(parts[5], 'hex');
-  if (salt.length !== 16 || expected.length !== HASH_LEN) return false;
-  const actual = scryptSync(password, salt, expected.length, { N, r, p });
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  if (salt.length !== 16 || expected.length !== HASH_LEN) return null;
+  return { N, r, p, salt, expected };
+}
+
+function verifyPassword(password, stored) {
+  if (typeof password !== 'string') return false;
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  const actual = scryptSync(password, parsed.salt, parsed.expected.length, { N: parsed.N, r: parsed.r, p: parsed.p });
+  return actual.length === parsed.expected.length && timingSafeEqual(actual, parsed.expected);
+}
+
+async function verifyPasswordAsync(password, stored) {
+  if (typeof password !== 'string') return false;
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  const actual = await scryptAsync(password, parsed.salt, parsed.expected.length, { N: parsed.N, r: parsed.r, p: parsed.p });
+  return actual.length === parsed.expected.length && timingSafeEqual(actual, parsed.expected);
 }
 
 function copyAllowlisted(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = Object.create(null);
   for (const key of FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(raw, key)) rec[key] = raw[key];
+    if (Object.prototype.hasOwnProperty.call(raw, key)) {
+      const value = raw[key];
+      rec[key] = Array.isArray(value) ? [...value] : value;
+    }
   }
   return rec;
 }
@@ -156,13 +196,46 @@ function assertDisplayName(displayName, username) {
 
 export function createUserStore(dataDir) {
   const path = join(dataDir, FILE);
+  let cachedUsers = null;
+  let cachedKey = null;
+
+  function fileKey() {
+    try {
+      const st = statSync(path);
+      return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function invalidateCache() {
+    cachedUsers = null;
+    cachedKey = null;
+  }
 
   function load() {
+    const key = fileKey();
+    if (!key) {
+      invalidateCache();
+      return [];
+    }
+    if (cachedKey === key && cachedUsers !== null) {
+      return cachedUsers.map(copyAllowlisted);
+    }
     try {
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
-      if (!Array.isArray(parsed)) return [];
-      return parsed.map(copyAllowlisted).filter(user => user && typeof user.id === 'string' && typeof user.username === 'string');
+      if (!Array.isArray(parsed)) {
+        invalidateCache();
+        return [];
+      }
+      const normalized = parsed
+        .map(copyAllowlisted)
+        .filter(user => user && typeof user.id === 'string' && typeof user.username === 'string');
+      cachedUsers = normalized;
+      cachedKey = key;
+      return normalized.map(copyAllowlisted);
     } catch {
+      invalidateCache();
       return [];
     }
   }
@@ -180,6 +253,15 @@ export function createUserStore(dataDir) {
     writeFileSync(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
     renameSync(tmp, path);
     try { chmodSync(path, 0o600); } catch { /* non-POSIX */ }
+    const key = fileKey();
+    if (key) {
+      cachedUsers = users
+        .map(copyAllowlisted)
+        .filter(user => user && typeof user.id === 'string' && typeof user.username === 'string');
+      cachedKey = key;
+    } else {
+      invalidateCache();
+    }
   }
 
   function indexByUsername(users) {
@@ -188,7 +270,7 @@ export function createUserStore(dataDir) {
     return index;
   }
 
-  function createUser(input = {}) {
+  function validateCreateInput(input = {}) {
     assertUsername(input.username);
     assertPassword(input.password);
     const role = input.role || 'viewer';
@@ -198,28 +280,55 @@ export function createUserStore(dataDir) {
     assertGrantEscalation(role, allowActions);
     const allowedProjects = assertProjects(input.allowedProjects === undefined ? null : input.allowedProjects);
     const displayName = assertDisplayName(input.displayName, input.username);
-    const users = load();
-    if (indexByUsername(users)[input.username]) {
-      throw new UserStoreError(`username "${input.username}" already exists`, 409);
-    }
+    return { username: input.username, password: input.password, role, allowActions, denyActions, allowedProjects, displayName };
+  }
+
+  function buildUserRecord(validated, passwordHash) {
     const now = new Date().toISOString();
     const record = Object.create(null);
     record.id = `usr_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
-    record.username = input.username;
-    record.displayName = displayName;
-    record.role = role;
-    record.allowedProjects = allowedProjects;
-    record.allowActions = allowActions;
-    record.denyActions = denyActions;
-    record.passwordHash = hashPassword(input.password);
+    record.username = validated.username;
+    record.displayName = validated.displayName;
+    record.role = validated.role;
+    record.allowedProjects = validated.allowedProjects;
+    record.allowActions = validated.allowActions;
+    record.denyActions = validated.denyActions;
+    record.passwordHash = passwordHash;
     record.tokenVersion = 1;
     record.disabled = false;
     record.createdAt = now;
     record.updatedAt = now;
     record.lastLoginAt = null;
+    return record;
+  }
+
+  function createUser(input = {}) {
+    const validated = validateCreateInput(input);
+    const users = load();
+    if (indexByUsername(users)[validated.username]) {
+      throw new UserStoreError(`username "${validated.username}" already exists`, 409);
+    }
+    const record = buildUserRecord(validated, hashPassword(validated.password));
     users.push(record);
     save(users);
-    log.info('User created', { id: record.id, username: record.username, role });
+    log.info('User created', { id: record.id, username: record.username, role: validated.role });
+    return publicUser(record);
+  }
+
+  async function createUserAsync(input = {}) {
+    const validated = validateCreateInput(input);
+    if (indexByUsername(load())[validated.username]) {
+      throw new UserStoreError(`username "${validated.username}" already exists`, 409);
+    }
+    const passwordHash = await hashPasswordAsync(validated.password);
+    const users = load();
+    if (indexByUsername(users)[validated.username]) {
+      throw new UserStoreError(`username "${validated.username}" already exists`, 409);
+    }
+    const record = buildUserRecord(validated, passwordHash);
+    users.push(record);
+    save(users);
+    log.info('User created', { id: record.id, username: record.username, role: validated.role });
     return publicUser(record);
   }
 
@@ -308,6 +417,21 @@ export function createUserStore(dataDir) {
     return publicUser(user);
   }
 
+  async function resetPasswordAsync(id, password) {
+    assertPassword(password);
+    if (!load().find(item => item.id === id)) throw new UserStoreError('user not found', 404);
+    const passwordHash = await hashPasswordAsync(password);
+    const users = load();
+    const user = users.find(item => item.id === id);
+    if (!user) throw new UserStoreError('user not found', 404);
+    user.passwordHash = passwordHash;
+    user.tokenVersion = (user.tokenVersion || 1) + 1;
+    user.updatedAt = new Date().toISOString();
+    save(users);
+    log.info('User password reset', { id, tokenVersion: user.tokenVersion });
+    return publicUser(user);
+  }
+
   function deleteUser(id) {
     const users = load();
     const index = users.findIndex(item => item.id === id);
@@ -331,15 +455,34 @@ export function createUserStore(dataDir) {
     return publicUser(user);
   }
 
+  async function verifyCredentialsAsync(username, password) {
+    const users = load();
+    const user = (typeof username === 'string' && indexByUsername(users)[username]) || null;
+    const stored = user?.passwordHash || await dummyPasswordHashAsync();
+    const matches = await verifyPasswordAsync(typeof password === 'string' ? password : '', stored);
+    if (!user || !matches || user.disabled === true) return null;
+    const latest = load();
+    const current = indexByUsername(latest)[username] || null;
+    if (!current || current.disabled === true || current.passwordHash !== stored) return null;
+    current.lastLoginAt = new Date().toISOString();
+    try { save(latest); } catch (err) {
+      log.warn('Failed to record lastLoginAt', { id: current.id, error: err.message });
+    }
+    return publicUser(current);
+  }
+
   return {
     createUser,
+    createUserAsync,
     listUsers,
     getUser,
     getUserByUsername,
     updateUser,
     resetPassword,
+    resetPasswordAsync,
     deleteUser,
     verifyCredentials,
+    verifyCredentialsAsync,
     PASSWORD_MIN,
     _path: path,
     _exists: () => existsSync(path),

@@ -113,14 +113,39 @@
     agentsList = agentList || [];
     const inferProviderFromAgent = getInferProvider();
 
-    const BADGE_ORDER = ['ollama', 'claude', 'codex', 'gemini'];
-    const badgeRank = a => {
-      const provider = (a.provider || inferProviderFromAgent(a.id, a.model)).toLowerCase();
-      const i = BADGE_ORDER.indexOf(provider);
-      return i === -1 ? 99 : i;
+    const LOCAL_FALLBACK_PROVIDERS = new Set(['llama', 'ollama', 'llama-cpp', 'llamacpp', 'local', 'vllm', 'lmstudio']);
+    const PREFERRED_CLOUD_ORDER = ['claude', 'codex', 'antigravity', 'gemini', 'grok', 'glm'];
+    const badgeProvider = a => String(a.provider || inferProviderFromAgent?.(a.id, a.model) || '').trim().toLowerCase();
+    const badgeHarness = a => String(a.harness || '').trim().toLowerCase();
+    const cmpStr = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+
+    const badgeSortMeta = (a, index) => {
+      const provider = badgeProvider(a);
+      const harness = badgeHarness(a);
+      const hasBackend = Boolean(typeof a.backend === 'string' ? a.backend.trim() : a.backend);
+      const isLocal = a.isLocal === true || hasBackend || LOCAL_FALLBACK_PROVIDERS.has(provider);
+      const preferredIdx = PREFERRED_CLOUD_ORDER.indexOf(provider);
+      return {
+        agent: a,
+        index,
+        provider,
+        harness,
+        bucket: isLocal ? 0 : 1,
+        preferredRank: isLocal ? 0 : (preferredIdx === -1 ? PREFERRED_CLOUD_ORDER.length : preferredIdx),
+      };
     };
 
-    agentList = [...agentList].filter(a => !(a.id || '').toLowerCase().startsWith('governor') && a.role !== 'governor').sort((a, b) => badgeRank(a) - badgeRank(b));
+    agentList = [...agentList]
+      .filter(a => !(a.id || '').toLowerCase().startsWith('governor') && a.role !== 'governor')
+      .map(badgeSortMeta)
+      .sort((a, b) => (
+        a.bucket - b.bucket
+        || a.preferredRank - b.preferredRank
+        || cmpStr(a.provider, b.provider)
+        || cmpStr(a.harness, b.harness)
+        || a.index - b.index
+      ))
+      .map(entry => entry.agent);
 
     // Strip scaling tiers (Block #17). The strip stays a constant header
     // height; layout adapts to count via these classes (see layout.css):
@@ -141,7 +166,7 @@
     badgesEl.replaceChildren();
 
     for (const a of agentList) {
-      const provider = (a.provider || inferProviderFromAgent(a.id, a.model)).toLowerCase();
+      const provider = badgeProvider(a);
       const badge = document.createElement('button');
       badge.type = 'button';
       badge.className = `agent-badge ${PROVIDER_COLORS[provider] || ''}`.trim();
@@ -401,7 +426,12 @@
     for (const badge of liveBadges()) badge._pillShowTask = false;
   }
 
+  function isDocHidden() {
+    return typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  }
+
   function onPillTick() {
+    if (isDocHidden()) return;
     if (prefersReducedMotion()) {
       stopPillTimer();
       for (const badge of liveBadges()) paintPill(badge);
@@ -599,14 +629,24 @@
     menu.firstElementChild?.focus();
   }
 
-  async function refreshAgentHealth() {
-    const authFetch = getAuthFetch();
-    if (!authFetch) return;
-
+  async function refreshAgentHealth(force) {
+    let health = null;
     try {
-      const res = await authFetch('/api/health');
-      if (!res.ok) return;
-      const health = await res.json();
+      if (window.SynapseHealth?.fetchHealth) {
+        const isDraining = Boolean(
+          document.getElementById('drain-banner') ||
+          document.documentElement?.classList?.contains?.('synapse-draining')
+        );
+        health = await window.SynapseHealth.fetchHealth(Boolean(force || isDraining));
+      } else {
+        const authFetch = getAuthFetch();
+        if (!authFetch) return;
+        const res = await authFetch('/api/health');
+        if (!res.ok) return;
+        health = await res.json();
+        window.SynapseUiUpdateBanner?.checkUiBundleHash?.(health?.build?.uiBundleHash);
+      }
+      if (!health) return;
       window.SynapseWebSocket?.renderDrainBanner?.(health.drain || { draining: false });
       if (!health.agents) return;
 
@@ -618,9 +658,6 @@
         window.SynapseSettings.updateAllPauseButton(agentEntries.every(a => a.status === 'paused'));
       }
       updateAgentsSummaryPill(agentEntries, health.circuitBreaker);
-      // Alerts panel piggybacks on the same refresh cadence — its
-      // refreshAlerts() previously had zero callers and rendered empty forever.
-      window.SynapseHealth?.refreshAlerts?.();
 
       for (const [id, info] of Object.entries(health.agents)) {
         const badge = document.getElementById(`badge-${id}`);
@@ -1174,7 +1211,7 @@
     // Timeouts & Limits
     const timeoutField = document.getElementById('agent-field-timeout');
     const sandboxLimitsField = document.getElementById('agent-field-sandboxlimits');
-    if (timeoutField) timeoutField.value = config.timeout || 30000;
+    if (timeoutField) timeoutField.value = config.timeout != null ? config.timeout : '';
     if (sandboxLimitsField) {
       sandboxLimitsField.value = config.sandboxLimits ? JSON.stringify(config.sandboxLimits, null, 2) : '';
     }
@@ -1353,7 +1390,12 @@
       skills: updateSkillsFromTags(),
       persona: document.getElementById('agent-field-persona')?.value.trim() || null,
       personaFile: document.getElementById('agent-field-personafile')?.value.trim() || null,
-      timeout: parseInt(document.getElementById('agent-field-timeout')?.value, 10) || 30000,
+      timeout: (() => {
+        const raw = document.getElementById('agent-field-timeout')?.value;
+        const trimmed = raw == null ? '' : String(raw).trim();
+        if (trimmed === '') return null;
+        return parseInt(trimmed, 10);
+      })(),
       sandboxLimits,
       bypassCodeExecutionCheck: document.getElementById('agent-bypass-checkbox')?.checked || false,
       cliPath: document.getElementById('agent-field-clipath')?.value.trim() || null,
@@ -1561,6 +1603,9 @@
   }
 
   function validateTimeout(timeout) {
+    if (timeout === null || timeout === undefined || String(timeout).trim() === '') {
+      return null;
+    }
     const num = parseInt(timeout, 10);
     if (isNaN(num) || num < 1000) {
       return 'Timeout must be at least 1000ms';
@@ -1829,7 +1874,10 @@
     initHeaderMenu();
 
     // Start health polling
-    setInterval(refreshAgentHealth, 15000);
+    setInterval(() => {
+      if (isDocHidden()) return;
+      refreshAgentHealth();
+    }, 15000);
 
     // Wire up agent settings panel buttons
     const closeBtn = document.getElementById('agent-settings-close-btn');

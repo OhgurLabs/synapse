@@ -1,6 +1,6 @@
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
-import Database from '../persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { randomUUID } from 'crypto';
 import { createLogger } from '../logger.js';
 
@@ -29,9 +29,9 @@ const log = createLogger('tool-registry');
  *  - idx_tool_registry_approval_state ON approval_state (filtering)
  *  - idx_tool_registry_operation_category ON operation_category (fallback lookup)
  *
- * Crash recovery: WAL journal mode + FULL synchronous ensures committed
- * writes survive process crashes. Uncommitted transactions are rolled
- * back automatically by SQLite on next open.
+ * Crash recovery: WAL journal mode + NORMAL synchronous (via applyStandardPragmas)
+ * preserves durability across process crashes under WAL. Uncommitted transactions
+ * are rolled back automatically by SQLite on next open.
  */
 class ToolRegistry {
   /**
@@ -48,7 +48,7 @@ class ToolRegistry {
     this._ensureParentDir();
     this.db = new Database(this.dbPath);
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
+    applyStandardPragmas(this.db);
 
     this._initializeSchema();
     this._prepareStatements();

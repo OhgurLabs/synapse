@@ -690,6 +690,12 @@ export async function approveLoopRun({
           try { prStore.invalidateApprovalOnShaChange(projectId, source.prId, liveHead); } catch {}
         }
         loopStore.updateRunAtomic(runId, (r) => {
+          if (r._promotionClaimed) {
+            throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes`, { statusCode: 409 });
+          }
+          if (r.phase !== 'awaiting_approval' && r.phase !== 'finalizing') {
+            throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be transitioned on drift from phase "${r.phase}"`, { statusCode: 409 });
+          }
           r.phase = 'terminal';
           r.verdict = 'flagged';
           r.reasonCode = 'SOURCE_SHA_CHANGED';
@@ -719,6 +725,9 @@ export async function approveLoopRun({
     // Atomically claim 'finalizing' BEFORE writing approval/PR events so a concurrent cancelRun fails closed.
     //   A replay keeps the durable audit untouched.
     loopStore.updateRunAtomic(runId, (r) => {
+      if (r._promotionClaimed) {
+        throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be approved/finalized`, { statusCode: 409 });
+      }
       if (r.phase !== 'awaiting_approval' && r.phase !== 'finalizing') {
         throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be approved/finalized from phase "${r.phase}"`, { statusCode: 409 });
       }
@@ -763,6 +772,12 @@ export async function approveLoopRun({
           try { prStore.invalidateApprovalOnShaChange(projectId, source.prId, recheckHead); } catch {}
         }
         loopStore.updateRunAtomic(runId, (r) => {
+          if (r._promotionClaimed) {
+            throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes`, { statusCode: 409 });
+          }
+          if (r.phase !== 'finalizing') {
+            throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be transitioned on drift from phase "${r.phase}"`, { statusCode: 409 });
+          }
           r.phase = 'terminal';
           r.verdict = 'flagged';
           r.reasonCode = 'SOURCE_SHA_CHANGED';
@@ -819,6 +834,9 @@ export async function approveLoopRun({
           status: 'completed',
         });
         const finalRun = loopStore.updateRunAtomic(runId, (r) => {
+          if (r._promotionClaimed) {
+            throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be finalized`, { statusCode: 409 });
+          }
           if (r.phase !== 'finalizing') {
             throw new LoopError('RUN_CANCELLED', `Run "${runId}" cannot be finalized from phase "${r.phase}"`, { statusCode: 409 });
           }
@@ -896,6 +914,9 @@ export async function approveLoopRun({
     });
 
     const finalRun = loopStore.updateRunAtomic(runId, (r) => {
+      if (r._promotionClaimed) {
+        throw new LoopError('PROMOTION_IN_PROGRESS', `Run "${runId}" is actively promoting Git changes and cannot be finalized`, { statusCode: 409 });
+      }
       // PR2 durable fence: ONLY the 'finalizing' phase this transaction owns may be finalized — a cancel
       // recorded by any process (cancelling), an already terminal run, or any other phase fails closed.
       if (r.phase !== 'finalizing') {

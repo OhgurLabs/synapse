@@ -5,6 +5,8 @@
  * Manages step navigation, progress persistence, and API integration.
  */
 
+import { escapeHtml } from './markdown-sanitize.js';
+
 (function () {
   'use strict';
 
@@ -315,7 +317,7 @@
 
     // Update error display
     if (hasError && errorEl) {
-      errorEl.innerHTML = `<strong>Error:</strong> ${result.error || result.message || 'Validation failed'}`;
+      errorEl.innerHTML = `<strong>Error:</strong> ${escapeHtml(result.error || result.message || 'Validation failed')}`;
       errorEl.style.display = 'block';
     } else if (errorEl) {
       errorEl.style.display = 'none';
@@ -323,7 +325,7 @@
 
     // Update fix instruction
     if (hasError && result.fixInstruction && fixEl) {
-      fixEl.innerHTML = `<strong>Fix:</strong> ${result.fixInstruction}`;
+      fixEl.innerHTML = `<strong>Fix:</strong> ${escapeHtml(result.fixInstruction)}`;
       fixEl.style.display = 'block';
     } else if (fixEl) {
       fixEl.style.display = 'none';
@@ -435,16 +437,6 @@
       testResult: null
     };
     localStorage.removeItem(STORAGE_KEY);
-  }
-
-  /**
-   * Escape HTML to prevent XSS
-   */
-  function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
   }
 
   /**
@@ -665,33 +657,33 @@
         const isRetrying = currentState.inFlightValidations[agent.id];
 
         return `
-          <div class="onboarding-validation-card" data-agent-id="${agent.id}">
+          <div class="onboarding-validation-card" data-agent-id="${escapeHtml(agent.id)}">
             <div class="onboarding-validation-card-header">
               <div class="onboarding-validation-card-icon ${iconClass}">
                 <span>${iconChar}</span>
               </div>
               <div>
-                <div class="onboarding-validation-card-title">${agent.name || agent.id}</div>
-                <div class="onboarding-validation-card-status">${result.status || (isRetrying ? 'Retrying...' : 'pending')}</div>
+                <div class="onboarding-validation-card-title">${escapeHtml(agent.name || agent.id)}</div>
+                <div class="onboarding-validation-card-status">${escapeHtml(result.status || (isRetrying ? 'Retrying...' : 'pending'))}</div>
               </div>
             </div>
             <div class="onboarding-validation-card-details">
-              <div>Provider: ${agent.provider || 'unknown'}</div>
-              <div>Model: ${agent.model || 'default'}</div>
+              <div>Provider: ${escapeHtml(agent.provider || 'unknown')}</div>
+              <div>Model: ${escapeHtml(agent.model || 'default')}</div>
             </div>
             ${hasError ? `
               <div class="onboarding-validation-card-error">
-                <strong>Error:</strong> ${result.error || result.message || 'Validation failed'}
+                <strong>Error:</strong> ${escapeHtml(result.error || result.message || 'Validation failed')}
               </div>
             ` : ''}
             ${hasError && result.fixInstruction ? `
               <div class="onboarding-validation-card-fix">
-                <strong>Fix:</strong> ${result.fixInstruction}
+                <strong>Fix:</strong> ${escapeHtml(result.fixInstruction)}
               </div>
             ` : ''}
             ${canRetry && !isRetrying ? `
               <div class="onboarding-validation-card-actions">
-                <button class="onboarding-btn onboarding-btn-secondary onboarding-btn-sm" data-onb-action="retry-validation" data-arg="${agent.id}">
+                <button class="onboarding-btn onboarding-btn-secondary onboarding-btn-sm" data-onb-action="retry-validation" data-arg="${escapeHtml(agent.id)}">
                   Retry Validation
                 </button>
               </div>
@@ -821,16 +813,16 @@ Test Dispatch
           <div class="onboarding-audit-field">
             <div class="audit-label">Selected Agent:</div>
             <div class="audit-value">
-              <strong>${agent.name || agent.id}</strong>
-              ${agent.provider ? `<span class="agent-provider-badge">${agent.provider}</span>` : ''}
-              ${agent.model ? `<span class="audit-model">(${agent.model})</span>` : ''}
+              <strong>${escapeHtml(agent.name || agent.id)}</strong>
+              ${agent.provider ? `<span class="agent-provider-badge">${escapeHtml(agent.provider)}</span>` : ''}
+              ${agent.model ? `<span class="audit-model">(${escapeHtml(agent.model)})</span>` : ''}
             </div>
           </div>
 
           ${routing.reason ? `
             <div class="onboarding-audit-field">
               <div class="audit-label">Selection Reason:</div>
-              <div class="audit-value">${routing.reason}</div>
+              <div class="audit-value">${escapeHtml(routing.reason)}</div>
             </div>
           ` : ''}
 
@@ -840,8 +832,8 @@ Test Dispatch
               <div class="audit-value audit-weights">
                 ${Object.entries(routing.weights).map(([agentId, weight]) => `
                   <div class="weight-item">
-                    <span class="weight-agent">${agentId}:</span>
-                    <span class="weight-value">${typeof weight === 'number' ? weight.toFixed(3) : weight}</span>
+                    <span class="weight-agent">${escapeHtml(agentId)}:</span>
+                    <span class="weight-value">${escapeHtml(typeof weight === 'number' ? weight.toFixed(3) : weight)}</span>
                   </div>
                 `).join('')}
               </div>
@@ -853,7 +845,7 @@ Test Dispatch
               <div class="audit-label">Constraints Applied:</div>
               <div class="audit-value">
                 <ul class="audit-constraints-list">
-                  ${routing.constraints.map(c => `<li>${c}</li>`).join('')}
+                  ${routing.constraints.map(c => `<li>${escapeHtml(c)}</li>`).join('')}
                 </ul>
               </div>
             </div>
@@ -862,7 +854,7 @@ Test Dispatch
           ${testResult.dispatchId ? `
             <div class="onboarding-audit-field">
               <div class="audit-label">Dispatch ID:</div>
-              <div class="audit-value"><code>${testResult.dispatchId}</code></div>
+              <div class="audit-value"><code>${escapeHtml(testResult.dispatchId)}</code></div>
             </div>
           ` : ''}
         </div>
@@ -881,14 +873,14 @@ Test Dispatch
           <div class="onboarding-error-header">
             <span class="error-icon">!</span>
 <div>
-              <div class="error-category">${err.category || 'error'}</div>
-              <div class="error-message">${err.message || testResult.error}</div>
+              <div class="error-category">${escapeHtml(err.category || 'error')}</div>
+              <div class="error-message">${escapeHtml(err.message || testResult.error)}</div>
             </div>
           </div>
           ${err.suggestedFix ? `
             <div class="onboarding-error-fix">
               <div class="fix-label">Suggested Fix:</div>
-              <div class="fix-content">${err.suggestedFix}</div>
+              <div class="fix-content">${escapeHtml(err.suggestedFix)}</div>
             </div>
           ` : ''}
           ` : ''}
@@ -932,7 +924,7 @@ Test Dispatch Result
               ` : ''}
               ${testResult.duration ? `
                 <div class="result-detail" style="margin-top: 8px;">
-                  <strong>Duration:</strong> ${testResult.duration}ms
+                  <strong>Duration:</strong> ${escapeHtml(testResult.duration)}ms
                 </div>
               ` : ''}
             </div>
@@ -940,7 +932,7 @@ Test Dispatch Result
           ` : `
             <div class="onboarding-test-result ${statusClass}">
               <div class="result-title ${statusClass}">
-                ❌ ${testResult.error || 'Test failed'}
+                ❌ ${escapeHtml(testResult.error || 'Test failed')}
               </div>
             </div>
             ${errorDetailsHtml}

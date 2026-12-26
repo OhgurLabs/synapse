@@ -6,6 +6,7 @@ import { execFile, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { STATES } from './circuit-breaker.js';
+import { rateLimitBreakerKey } from './agent-interaction.js';
 import { ragConfigured } from '../rag/embedding.js';
 
 /**
@@ -39,10 +40,23 @@ export async function computeSubsystemStatuses(deps) {
   return { subsystems, status };
 }
 
+function isAgentCircuitOpen(circuitBreaker, id, agent) {
+  const provider = agent?.provider || null;
+  if (provider && typeof circuitBreaker.getStateProvider === 'function') {
+    if (circuitBreaker.getStateProvider(provider) === STATES.OPEN) return true;
+    const bucketKey = rateLimitBreakerKey(provider, agent?.model || null);
+    if (bucketKey && bucketKey !== String(provider).toLowerCase() && circuitBreaker.getStateProvider(bucketKey) === STATES.OPEN) {
+      return true;
+    }
+    return false;
+  }
+  return typeof circuitBreaker.getState === 'function' && circuitBreaker.getState(id) === STATES.OPEN;
+}
+
 /**
  * Agents: green = all available; yellow = some cooling/circuit-broken; red = all unavailable.
  */
-function computeAgentStatus({ agents, isAgentCoolingDown, circuitBreaker }) {
+export function computeAgentStatus({ agents, isAgentCoolingDown, circuitBreaker }) {
   const ids = Object.keys(agents || {});
   if (ids.length === 0) {
     return { status: 'red', detail: 'No agents registered' };
@@ -54,7 +68,7 @@ function computeAgentStatus({ agents, isAgentCoolingDown, circuitBreaker }) {
   for (const id of ids) {
     const coolingDown = isAgentCoolingDown(id);
     const cbOpen = circuitBreaker
-      ? circuitBreaker.getState(id) === STATES.OPEN
+      ? isAgentCircuitOpen(circuitBreaker, id, agents[id])
       : false;
 
     if (coolingDown && cbOpen) {

@@ -25,6 +25,9 @@ export class ProviderError extends Error {
     if (Object.prototype.hasOwnProperty.call(options, 'signal')) {
       this.signal = options.signal;
     }
+    if (Object.prototype.hasOwnProperty.call(options, 'killReason')) {
+      this.killReason = options.killReason;
+    }
   }
 
   /**
@@ -156,6 +159,7 @@ export function toProviderError(error, options = {}) {
     provider,
     ...(Object.prototype.hasOwnProperty.call(options, 'exitCode') ? { exitCode: options.exitCode } : {}),
     ...(Object.prototype.hasOwnProperty.call(options, 'signal') ? { signal: options.signal } : {}),
+    ...(Object.prototype.hasOwnProperty.call(options, 'killReason') ? { killReason: options.killReason } : {}),
     cause: error instanceof Error ? error : undefined,
   });
 }

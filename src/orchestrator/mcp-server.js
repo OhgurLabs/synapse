@@ -3,7 +3,102 @@ import { vaultSearch, vaultRead, vaultPropose } from './vault-tools.js';
 import { createLogger } from '../logger.js';
 import { parseConversationOptions } from './chat-protocol.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
-import { createPolicyEngine } from './policy.js';
+import { createPolicyEngine, principalAllowsProject, evaluateAccess } from './policy.js';
+
+const ALLOWED_MCP_FETCH_SITES = new Set(['same-origin', 'same-site', 'none']);
+const MCP_BODY_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH']);
+
+const TOOL_POLICY_ACTIONS = Object.freeze({
+  'campaign.list': 'campaign_read',
+  'campaign.approve': 'campaign_merge',
+  'campaign.reject': 'campaign_reject',
+  'campaign.rollback': 'campaign_rollback',
+  'task.create': 'task_create',
+  'loop.publish': 'loop_publish',
+  'loop.run': 'loop_run',
+  'loop.schedule': 'loop_schedule',
+  'loop.cancel': 'loop_cancel',
+  'loop.approve': 'loop_approve',
+  'subproject.create': 'subproject_create',
+  'council.start': 'council_start',
+  'council.verdict': 'council_verdict',
+});
+
+const GLOBAL_OR_MULTI_PROJECT_TOOLS = new Set([
+  'agent.list',
+  'loop.list',
+  'loop.get',
+  'loop.runs',
+  'loop.run_get',
+  'loop.evidence',
+  'loop.publish',
+  'loop.run',
+  'loop.schedule',
+  'loop.cancel',
+  'loop.approve',
+]);
+
+/**
+ * Shared Origin / Sec-Fetch-Site / Content-Type guard for /mcp and /mcp/swarm.
+ * Enforces strict host+port Origin matching (no localhost port-blind bypass).
+ */
+export function checkMcpCsrf(req, { isCookieAuth = false } = {}) {
+  const headers = req?.headers || {};
+  const method = String(req?.method || '').toUpperCase();
+
+  const hasOrigin = Object.prototype.hasOwnProperty.call(headers, 'origin') && headers.origin !== undefined;
+  if (hasOrigin) {
+    const rawOrigin = Array.isArray(headers.origin) ? '' : String(headers.origin).trim();
+    const rawHost = Array.isArray(headers.host) ? '' : String(headers.host || '').trim().toLowerCase();
+    if (!rawOrigin || !rawHost) {
+      return { ok: false, status: 403, reason: 'Invalid or missing Origin/Host header' };
+    }
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(rawOrigin);
+    } catch {
+      return { ok: false, status: 403, reason: 'Malformed Origin header' };
+    }
+    if (
+      (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')
+      || parsedOrigin.username
+      || parsedOrigin.password
+      || parsedOrigin.origin.toLowerCase() !== rawOrigin.toLowerCase()
+    ) {
+      return { ok: false, status: 403, reason: 'Disallowed Origin header' };
+    }
+    if (parsedOrigin.host.toLowerCase() !== rawHost) {
+      return { ok: false, status: 403, reason: 'Origin host does not match Host header' };
+    }
+  }
+
+  const rawFetchSite = Array.isArray(headers['sec-fetch-site']) ? headers['sec-fetch-site'][0] : headers['sec-fetch-site'];
+  const secFetchSite = typeof rawFetchSite === 'string' ? rawFetchSite.trim().toLowerCase() : '';
+  if (secFetchSite && !ALLOWED_MCP_FETCH_SITES.has(secFetchSite)) {
+    return { ok: false, status: 403, reason: `Disallowed Sec-Fetch-Site: ${secFetchSite}` };
+  }
+
+  if (isCookieAuth && MCP_BODY_MUTATION_METHODS.has(method)) {
+    const rawContentType = Array.isArray(headers['content-type']) ? headers['content-type'][0] : headers['content-type'];
+    const contentType = typeof rawContentType === 'string'
+      ? rawContentType.split(';', 1)[0].trim().toLowerCase()
+      : '';
+    if (contentType !== 'application/json') {
+      return { ok: false, status: 415, reason: 'Content-Type must be application/json' };
+    }
+  }
+
+  return { ok: true };
+}
+
+function sameList(a, b) {
+  if (a == null && b == null) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
+}
 
 const log = createLogger('mcp-server');
 
@@ -35,7 +130,12 @@ sessionSweep.unref?.();
 function createSession(identity) {
   const sessionId = randomUUID();
   sessions.set(sessionId, {
-    identity: Object.freeze({ ...identity }),
+    identity: Object.freeze({
+      ...identity,
+      allowedProjects: Array.isArray(identity?.allowedProjects) ? Object.freeze([...identity.allowedProjects]) : null,
+      allowActions: Array.isArray(identity?.allowActions) ? Object.freeze([...identity.allowActions]) : Object.freeze([]),
+      denyActions: Array.isArray(identity?.denyActions) ? Object.freeze([...identity.denyActions]) : Object.freeze([]),
+    }),
     lastActivity: Date.now(),
   });
   return sessionId;
@@ -47,7 +147,12 @@ function checkSession(sessionId, identity) {
     sessions.delete(sessionId);
     return 404;
   }
-  if (['credentialId', 'name', 'role', 'scopedProjectId'].some(key => session.identity[key] !== identity[key])) {
+  if (
+    ['credentialId', 'name', 'role', 'scopedProjectId'].some(key => session.identity[key] !== identity[key])
+    || !sameList(session.identity.allowedProjects ?? null, identity.allowedProjects ?? null)
+    || !sameList(session.identity.allowActions ?? [], identity.allowActions ?? [])
+    || !sameList(session.identity.denyActions ?? [], identity.denyActions ?? [])
+  ) {
     return 403;
   }
   session.lastActivity = Date.now();
@@ -469,6 +574,53 @@ export function createMcpServer(deps) {
     },
   };
 
+  const AGENT_TOKEN_CACHE_MAX = 256;
+  const AGENT_TOKEN_CACHE_TTL_MS = 60_000;
+  const agentTokenCache = new Map(); // Map<sha256Hex, { tokenDigest, identity, credName, projectId, updatedAt, vaultVersion, expiresAt }>
+
+  function deleteCachedAgentToken(tokenHash) {
+    const prev = agentTokenCache.get(tokenHash);
+    if (prev) {
+      if (Buffer.isBuffer(prev.tokenDigest)) prev.tokenDigest.fill(0);
+      agentTokenCache.delete(tokenHash);
+    }
+  }
+
+  function cacheAgentToken(tokenHash, tokenDigest, identity, credMeta, vaultVersion) {
+    deleteCachedAgentToken(tokenHash);
+    while (agentTokenCache.size >= AGENT_TOKEN_CACHE_MAX) {
+      const oldestKey = agentTokenCache.keys().next().value;
+      deleteCachedAgentToken(oldestKey);
+    }
+    agentTokenCache.set(tokenHash, {
+      tokenDigest: Buffer.from(tokenDigest),
+      identity: { ...identity },
+      credName: credMeta.name,
+      projectId: credMeta.projectId,
+      updatedAt: credMeta.updatedAt ?? null,
+      vaultVersion,
+      expiresAt: Date.now() + AGENT_TOKEN_CACHE_TTL_MS,
+    });
+  }
+
+  function isCachedAgentTokenStillValid(entry, vaultVersion) {
+    if (!entry || Date.now() >= entry.expiresAt) return false;
+    if (entry.vaultVersion !== vaultVersion) return false;
+    if (entry.projectId === null) {
+      if (typeof credentialVault.listGlobalAgentTokens !== 'function') return false;
+      const list = credentialVault.listGlobalAgentTokens();
+      if (!Array.isArray(list)) return false;
+      const match = list.find(c => c.name === entry.credName);
+      return Boolean(match && (match.updatedAt ?? null) === entry.updatedAt);
+    }
+    const projects = stateManager?.listProjects?.() || [];
+    if (!projects.some(p => (p.id || p) === entry.projectId)) return false;
+    const list = credentialVault.list(entry.projectId);
+    if (!Array.isArray(list)) return false;
+    const match = list.find(c => c.name === entry.credName);
+    return Boolean(match && (match.updatedAt ?? null) === entry.updatedAt);
+  }
+
   function constantTimeTokenMatch(expected, candidate) {
     if (typeof expected !== 'string' || typeof candidate !== 'string' || !expected || !candidate) return false;
     const hA = createHash('sha256').update(expected).digest();
@@ -480,8 +632,29 @@ export function createMcpServer(deps) {
   }
 
   function resolveAgentBearer(bearer) {
-    if (!bearer || !credentialVault) return null;
+    if (!bearer || typeof bearer !== 'string' || !credentialVault) return null;
     try {
+      const incomingDigest = createHash('sha256').update(bearer).digest();
+      const tokenHash = incomingDigest.toString('hex');
+      const vaultVersion = typeof credentialVault.getMutationVersion === 'function'
+        ? credentialVault.getMutationVersion()
+        : null;
+
+      const cached = agentTokenCache.get(tokenHash);
+      if (cached) {
+        if (
+          Buffer.isBuffer(cached.tokenDigest)
+          && cached.tokenDigest.length === incomingDigest.length
+          && timingSafeEqual(cached.tokenDigest, incomingDigest)
+          && isCachedAgentTokenStillValid(cached, vaultVersion)
+        ) {
+          agentTokenCache.delete(tokenHash);
+          agentTokenCache.set(tokenHash, cached);
+          return { ...cached.identity };
+        }
+        deleteCachedAgentToken(tokenHash);
+      }
+
       // 1. Check global agent tokens first (no project scan)
       if (typeof credentialVault.listGlobalAgentTokens === 'function') {
         for (const cred of credentialVault.listGlobalAgentTokens()) {
@@ -489,12 +662,14 @@ export function createMcpServer(deps) {
           const val = credentialVault.resolveGlobalAgentToken(cred.name);
           if (constantTimeTokenMatch(val, bearer)) {
             const agentName = cred.name.replace(/^agent-token-/, '');
-            return {
+            const identity = {
               name: agentName,
               role: 'agent_operator',
               agentId: agentName,
               scopedProjectId: null,
             };
+            cacheAgentToken(tokenHash, incomingDigest, identity, { name: cred.name, projectId: null, updatedAt: cred.updatedAt }, vaultVersion);
+            return identity;
           }
         }
       }
@@ -508,12 +683,14 @@ export function createMcpServer(deps) {
           const val = credentialVault.resolve(pId, cred.name);
           if (constantTimeTokenMatch(val, bearer)) {
             const agentName = cred.name.replace(/^agent-token-/, '');
-            return {
+            const identity = {
               name: agentName,
               role: 'agent_operator',
               agentId: agentName,
               scopedProjectId: pId,
             };
+            cacheAgentToken(tokenHash, incomingDigest, identity, { name: cred.name, projectId: pId, updatedAt: cred.updatedAt }, vaultVersion);
+            return identity;
           }
         }
       }
@@ -522,7 +699,21 @@ export function createMcpServer(deps) {
   }
 
   function authenticate(req) {
-    if (!auth) return { authenticated: true, identity: { credentialId: 'local', name: operatorName, role: 'operator', scopedProjectId: null } };
+    if (!auth) {
+      return {
+        authenticated: true,
+        credentialType: null,
+        identity: {
+          credentialId: 'local',
+          name: operatorName,
+          role: 'operator',
+          scopedProjectId: null,
+          allowedProjects: null,
+          allowActions: [],
+          denyActions: [],
+        },
+      };
+    }
 
     const authHeader = req.headers?.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -539,6 +730,7 @@ export function createMcpServer(deps) {
         : authResult.credentialType || 'local');
       return {
         authenticated: true,
+        credentialType: authResult.credentialType || null,
         identity: {
           credentialId, name,
           role: policyEngine.resolveRole(name, authResult.role),
@@ -556,11 +748,11 @@ export function createMcpServer(deps) {
       const agentIdentity = resolveAgentBearer(bearer);
       if (agentIdentity) {
         const credentialId = createHash('sha256').update(bearer).digest('hex');
-        return { authenticated: true, identity: { ...agentIdentity, credentialId } };
+        return { authenticated: true, credentialType: 'agentBearer', identity: { ...agentIdentity, credentialId } };
       }
     }
 
-    return { authenticated: false, identity: null };
+    return { authenticated: false, credentialType: null, identity: null };
   }
 
   async function handleToolCall(name, args, identity) {
@@ -570,14 +762,63 @@ export function createMcpServer(deps) {
       return { content: [{ type: 'text', text: `Permission denied: role '${identity.role}' cannot call ${name}` }], isError: true };
     }
 
-    const requestedProject = args?.project ?? null;
-    if (identity?.scopedProjectId && requestedProject !== null && requestedProject !== identity.scopedProjectId) {
+    const denyProjectMsg = (p) => (identity?.scopedProjectId && !Array.isArray(identity?.allowedProjects)
+      ? `Permission denied: agent token is scoped to project '${identity.scopedProjectId}', cannot access '${p}'`
+      : `Permission denied: principal is not allowed to access project '${p}'`);
+
+    const explicitProjects = [args?.project, args?.projectId].filter(p => p != null && p !== '');
+    for (const p of explicitProjects) {
+      if (!principalAllowsProject(identity, p)) {
+        return {
+          content: [{ type: 'text', text: denyProjectMsg(p) }],
+          isError: true,
+        };
+      }
+    }
+    const requestedProject = explicitProjects[0] ?? null;
+    const projectId = requestedProject
+      ?? identity?.scopedProjectId
+      ?? (Array.isArray(identity?.allowedProjects) && identity.allowedProjects.length === 1 ? identity.allowedProjects[0] : 'synapse');
+    if (!GLOBAL_OR_MULTI_PROJECT_TOOLS.has(name) && !principalAllowsProject(identity, projectId)) {
       return {
-        content: [{ type: 'text', text: `Permission denied: agent token is scoped to project '${identity.scopedProjectId}', cannot access '${requestedProject}'` }],
+        content: [{ type: 'text', text: denyProjectMsg(projectId) }],
         isError: true,
       };
     }
-    const projectId = requestedProject ?? identity?.scopedProjectId ?? 'synapse';
+
+    const denyActions = Array.isArray(identity?.denyActions) ? identity.denyActions : [];
+    const allowActions = Array.isArray(identity?.allowActions) ? identity.allowActions : [];
+    const allowedProjects = Array.isArray(identity?.allowedProjects) ? identity.allowedProjects : null;
+    const toolAction = TOOL_POLICY_ACTIONS[name] || null;
+    if (denyActions.includes(name)) {
+      const denied = evaluateAccess({ role: identity.role, action: name, projectId: requestedProject, allowActions, denyActions, allowedProjects, scopedProjectId: identity?.scopedProjectId || null });
+      if (!denied.allowed) {
+        return { content: [{ type: 'text', text: `Permission denied: action '${name}' is denied (${denied.reason})` }], isError: true };
+      }
+    }
+    if (toolAction) {
+      const decision = evaluateAccess({
+        role: identity.role,
+        action: toolAction,
+        projectId: GLOBAL_OR_MULTI_PROJECT_TOOLS.has(name) ? requestedProject : projectId,
+        allowActions,
+        denyActions,
+        allowedProjects,
+        scopedProjectId: identity?.scopedProjectId || null,
+      });
+      // agent_operator roleDefaults only contain swarm_peer_action, so preserve
+      // allowsTool() for MCP tools while still enforcing explicit denies/scope/worker-denied.
+      const blocked = !decision.allowed && (
+        identity.role !== 'agent_operator'
+        || decision.reason === 'deny'
+        || decision.reason === 'worker-denied'
+        || decision.reason === 'project'
+        || decision.reason === 'scoped-global'
+      );
+      if (blocked) {
+        return { content: [{ type: 'text', text: `Permission denied: action '${toolAction}' is not permitted (${decision.reason})` }], isError: true };
+      }
+    }
     const channelId = args?.channel ?? 'general';
     if (name === 'chat.read' || name === 'chat.send') {
       assertSafeProjectId(projectId);
@@ -650,7 +891,7 @@ export function createMcpServer(deps) {
         const projectDir = stateManager.getProject(projectId)?.projectDir;
         if (!projectDir) return { content: [{ type: 'text', text: 'Project directory not found' }], isError: true };
         const repoConfig = stateManager.getProjectRepoConfig?.(projectId);
-        const result = mergeCampaignBranch(projectDir, args.campaign, campaign.title, repoConfig);
+        const result = await mergeCampaignBranch(projectDir, args.campaign, campaign.title, repoConfig);
         if (!result.success) return { content: [{ type: 'text', text: `Merge failed: ${result.error}` }], isError: true };
         campaignManager.updateCampaignStatus(projectId, args.campaign, 'completed', 'Merged via MCP');
         return { content: [{ type: 'text', text: `Campaign "${campaign.title}" merged and completed` }] };
@@ -784,6 +1025,9 @@ export function createMcpServer(deps) {
           principalId: identity.name,
           role: identity.role,
           scopedProjectId: identity.scopedProjectId || null,
+          allowedProjects: Array.isArray(identity.allowedProjects) ? identity.allowedProjects : null,
+          allowActions: Array.isArray(identity.allowActions) ? identity.allowActions : [],
+          denyActions: Array.isArray(identity.denyActions) ? identity.denyActions : [],
         };
         try {
           let out;
@@ -866,6 +1110,9 @@ export function createMcpServer(deps) {
           principalId: identity.name,
           role: identity.role,
           scopedProjectId: identity.scopedProjectId || null,
+          allowedProjects: Array.isArray(identity.allowedProjects) ? identity.allowedProjects : null,
+          allowActions: Array.isArray(identity.allowActions) ? identity.allowActions : [],
+          denyActions: Array.isArray(identity.denyActions) ? identity.denyActions : [],
         };
         try {
           let out;
@@ -900,11 +1147,28 @@ export function createMcpServer(deps) {
   }
 
   async function handleRequest(req, res) {
+    const preCsrf = checkMcpCsrf(req, { isCookieAuth: false });
+    if (!preCsrf.ok) {
+      res.writeHead(preCsrf.status || 403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(jsonRpcError(null, -32003, preCsrf.reason || 'Forbidden')));
+      return;
+    }
+
     const authResult = authenticate(req);
     if (!authResult.authenticated) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(jsonRpcError(null, -32001, 'Unauthorized')));
       return;
+    }
+
+    const isCookieAuth = authResult.credentialType === 'cookie' || authResult.credentialType === 'user';
+    if (isCookieAuth) {
+      const cookieCsrf = checkMcpCsrf(req, { isCookieAuth: true });
+      if (!cookieCsrf.ok) {
+        res.writeHead(cookieCsrf.status || 403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(jsonRpcError(null, cookieCsrf.status === 415 ? -32600 : -32003, cookieCsrf.reason || 'Forbidden')));
+        return;
+      }
     }
 
     const identity = authResult.identity;

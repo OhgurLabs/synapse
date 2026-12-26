@@ -117,6 +117,33 @@ import { countLabel } from './workspace-model.js';
     });
   }
 
+  const lastChannelByProject = new Map();
+
+  function channelIds(proj) {
+    return (Array.isArray(proj?.channels) ? proj.channels : [])
+      .map(ch => (typeof ch === 'string' ? ch : ch?.id))
+      .filter(id => typeof id === 'string' && id.length > 0);
+  }
+
+  // The row lands on the channel already open for that project, else its
+  // defaultChannel, else #general. The caret stays the only expand/collapse.
+  function channelForProject(proj) {
+    const ids = channelIds(proj);
+    const known = id => ids.length === 0 || ids.includes(id);
+    const current = lastChannelByProject.get(proj.id);
+    if (typeof current === 'string' && known(current)) return current;
+    if (proj.id === activeProject && typeof activeChannel === 'string' && known(activeChannel)) return activeChannel;
+    if (typeof proj.defaultChannel === 'string' && known(proj.defaultChannel)) return proj.defaultChannel;
+    if (ids.includes('general')) return 'general';
+    return ids[0] || 'general';
+  }
+
+  function selectProject(proj) {
+    const channelId = channelForProject(proj);
+    if (proj.id === activeProject && channelId === activeChannel) return;
+    switchChannel(proj.id, channelId);
+  }
+
   function projectSpec(proj) {
     const node = nodes.get(proj.id);
     const status = projectState(proj);
@@ -144,7 +171,7 @@ import { countLabel } from './workspace-model.js';
           attentionPill(attention)),
         element('span', { class: 'tree-summary', text: summary }));
       },
-      activate: sealed ? null : () => openWork({ project: proj.id, campaign: '' }),
+      activate: () => selectProject(proj),
       actions: () => [
         ...(sealed ? [] : [{ label: 'Show in Work', run: () => openWork({ project: proj.id, campaign: '' }) }]),
         ...(revivable ? [{ label: 'Revive project', run: () => reviveProject(proj.id) }] : []),
@@ -328,6 +355,7 @@ import { countLabel } from './workspace-model.js';
     }
     activeProject = projectId;
     activeChannel = channelId;
+    if (projectId && channelId) lastChannelByProject.set(projectId, channelId);
     if (locate) locateTreeProject(projectId);
     // Persist for next page load — restored from websocket.js init handler.
     try {

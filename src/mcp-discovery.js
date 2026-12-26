@@ -258,14 +258,19 @@ export async function discoverAndRegister(mcpClient, toolRegistry, serverName, r
   try {
     // Fetch tools from MCP server with timeout
     const listToolsPromise = mcpClient.listTools();
+    let timeoutId;
     const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => reject(new TimeoutError(
+      timeoutId = setTimeout(() => reject(new TimeoutError(
         `tools/list request timed out after ${timeoutMs}ms`,
         { timeoutMs, serverName }
       )), timeoutMs);
     });
 
-    tools = await Promise.race([listToolsPromise, timeoutPromise]);
+    try {
+      tools = await Promise.race([listToolsPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     // Validate response structure
     const validation = validateToolsListResponse(tools, { strict: false });

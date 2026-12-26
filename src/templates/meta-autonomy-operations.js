@@ -8,10 +8,18 @@
  * list and digest reads throw rather than emit an empty success.
  */
 
+import { collectSelfAuditSnapshot } from '../orchestrator/self-audit-harvester.js';
+
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const NUDGEABLE_PR_STATUSES = new Set(['open', 'changes-requested', 'approved']);
 const DONE_TASK_STATUSES = new Set(['done', 'completed']);
 const MAX_CAMPAIGNS = 100;
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._~^/@:+-]+$/;
+const MAX_GIT_REF_LENGTH = 256;
+const MIN_MAX_FINDINGS = 1;
+const MAX_MAX_FINDINGS = 50;
+const MIN_TIMEOUT_MS = 1000;
+const MAX_TIMEOUT_MS = 120_000;
 
 function refuse(code) {
   const error = new Error(code);
@@ -24,6 +32,95 @@ export function projectAllowsOperation(project, operationId) {
   const verified = Array.isArray(project.verifiedOperations) ? project.verifiedOperations : [];
   const registered = Array.isArray(project.operationIds) ? project.operationIds : [];
   return verified.includes(operationId) || registered.includes(operationId);
+}
+
+/**
+ * Build live, read-only telemetry accessor functions for `createMetaAutonomyOperations`.
+ * Absent sources remain `undefined` so `self-audit-snapshot@1` reports explicit `unavailable`
+ * status rather than fabricating zeros.
+ *
+ * @param {{
+ *   agentCooldowns?: Map<string, object> | Array<object> | Record<string, object> | Function | null,
+ *   timelineStore?: { query?: Function } | null,
+ *   telemetryStore?: { getRecent?: Function } | null,
+ *   getLogs?: Function | Array<string | object> | string | null,
+ *   eventLimit?: number,
+ *   logLimit?: number,
+ * }} [deps]
+ */
+export function createLiveSelfAuditSources({
+  agentCooldowns = null,
+  timelineStore = null,
+  telemetryStore = null,
+  getLogs = null,
+  eventLimit = 100,
+  logLimit = 200,
+} = {}) {
+  const safeEventLimit = Number.isInteger(eventLimit) && eventLimit > 0 ? Math.min(eventLimit, 500) : 100;
+  const safeLogLimit = Number.isInteger(logLimit) && logLimit > 0 ? Math.min(logLimit, 1000) : 200;
+
+  const cooldowns = agentCooldowns
+    ? () => {
+        if (typeof agentCooldowns === 'function') return agentCooldowns();
+        if (agentCooldowns instanceof Map) {
+          return Array.from(agentCooldowns.entries()).map(([agentId, entry]) => (
+            entry && typeof entry === 'object' && !Array.isArray(entry)
+              ? { agentId, ...entry }
+              : { agentId, value: entry }
+          ));
+        }
+        return agentCooldowns;
+      }
+    : undefined;
+
+  const hasTimeline = typeof timelineStore?.query === 'function';
+  const hasTelemetry = typeof telemetryStore?.getRecent === 'function';
+  const events = (hasTimeline || hasTelemetry)
+    ? (ctx) => {
+        const projectId = ctx?.projectId || null;
+        const out = [];
+        let attempted = 0;
+        let succeeded = 0;
+        let lastError = null;
+        if (hasTimeline) {
+          attempted += 1;
+          try {
+            const res = timelineStore.query({ limit: safeEventLimit });
+            const rows = Array.isArray(res) ? res : (Array.isArray(res?.events) ? res.events : null);
+            if (rows) {
+              out.push(...rows);
+              succeeded += 1;
+            }
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        if (projectId && hasTelemetry) {
+          attempted += 1;
+          try {
+            const rows = telemetryStore.getRecent(projectId, safeEventLimit);
+            if (Array.isArray(rows)) {
+              out.push(...rows);
+              succeeded += 1;
+            }
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        if (attempted > 0 && succeeded === 0 && lastError) throw lastError;
+        return out;
+      }
+    : undefined;
+
+  const logs = typeof getLogs === 'function'
+    ? (ctx) => getLogs({ ...(ctx || {}), limit: safeLogLimit })
+    : (Array.isArray(getLogs) || typeof getLogs === 'string' ? () => getLogs : undefined);
+
+  return {
+    ...(cooldowns !== undefined ? { cooldowns } : {}),
+    ...(events !== undefined ? { events } : {}),
+    ...(logs !== undefined ? { logs } : {}),
+  };
 }
 
 function clockIso(now) {
@@ -61,8 +158,35 @@ function boundedInteger(value, minimum, maximum) {
   return Number.isInteger(value) && value >= minimum && value <= maximum;
 }
 
+function isSafeGitRef(ref) {
+  if (typeof ref !== 'string') return false;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.length > MAX_GIT_REF_LENGTH || trimmed.startsWith('-')) return false;
+  if (trimmed.includes('..') || trimmed.includes('\0') || trimmed.includes('\n') || trimmed.includes('\r')) {
+    return false;
+  }
+  return SAFE_GIT_REF_RE.test(trimmed);
+}
+
 /**
- * @param {{ stateManager?: object, prStore?: object, campaignManager?: object, taskManager?: object, loopStore?: object, now?: () => Date }} deps
+ * @param {{
+ *   stateManager?: object,
+ *   prStore?: object,
+ *   campaignManager?: object,
+ *   taskManager?: object,
+ *   loopStore?: object,
+ *   getProjectDir?: (projectId: string, project: object) => string | null | undefined,
+ *   anomalyDetector?: object,
+ *   anomalyHistoryStore?: object,
+ *   executionContract?: object,
+ *   collectSelfAuditSnapshot?: (options?: object) => Promise<object>,
+ *   env?: Record<string, unknown>,
+ *   knownSecrets?: string[],
+ *   logs?: string | Array<string | object> | (() => string | Array<string | object>),
+ *   events?: Array<string | object> | (() => Array<string | object>),
+ *   cooldowns?: Array<object> | Map<string, object> | Record<string, object> | (() => unknown),
+ *   now?: () => Date,
+ * }} deps
  * @returns {Record<string, Function>} operation adapters keyed by operationId
  */
 export function createMetaAutonomyOperations({
@@ -71,12 +195,48 @@ export function createMetaAutonomyOperations({
   campaignManager,
   taskManager,
   loopStore,
+  getProjectDir,
+  anomalyDetector,
+  anomalyHistoryStore,
+  executionContract,
+  collectSelfAuditSnapshot: collectSnapshot = collectSelfAuditSnapshot,
+  env,
+  knownSecrets,
+  logs,
+  events,
+  cooldowns,
   now = () => new Date(),
 } = {}) {
   const projectFor = (scope) => {
     const projectId = scope?.projectId;
     if (!projectId || typeof stateManager?.getProject !== 'function') return null;
     return stateManager.getProject(projectId) || null;
+  };
+
+  const resolveProjectDir = (project, projectId) => {
+    if (typeof getProjectDir === 'function') {
+      const resolved = getProjectDir(projectId, project);
+      if (typeof resolved === 'string' && resolved.trim()) return resolved.trim();
+    }
+    if (projectId && typeof stateManager?.resolveGitRepoRoot === 'function') {
+      const resolved = stateManager.resolveGitRepoRoot(projectId);
+      if (typeof resolved === 'string' && resolved.trim()) return resolved.trim();
+    }
+    if (typeof project?.projectDir === 'string' && project.projectDir.trim()) {
+      return project.projectDir.trim();
+    }
+    return undefined;
+  };
+
+  const readTasksFor = (projectId) => {
+    if (!projectId) return undefined;
+    if (typeof taskManager?.listTasksReadOnly === 'function') {
+      return () => taskManager.listTasksReadOnly(projectId);
+    }
+    if (typeof taskManager?.listTasks === 'function') {
+      return () => taskManager.listTasks(projectId);
+    }
+    return undefined;
   };
 
   return {
@@ -176,6 +336,53 @@ export function createMetaAutonomyOperations({
       }
       rows.sort((left, right) => left.campaignId < right.campaignId ? -1 : Number(left.campaignId > right.campaignId));
       return { observedAt: clockIso(now), campaigns: rows };
+    },
+
+    'self-audit-snapshot@1': async ({ params, scope } = {}) => {
+      const project = projectFor(scope);
+      requireAllowed(project, params?.operationId);
+      const rawBaseRef = params?.baseRef;
+      let baseBranch;
+      if (rawBaseRef !== undefined) {
+        if (!isSafeGitRef(rawBaseRef)) throw refuse('OPERATION_PARAMS_INVALID');
+        baseBranch = rawBaseRef.trim();
+      }
+      const maxFindings = params?.maxFindings;
+      if (maxFindings !== undefined && !boundedInteger(maxFindings, MIN_MAX_FINDINGS, MAX_MAX_FINDINGS)) {
+        throw refuse('OPERATION_PARAMS_INVALID');
+      }
+      const timeoutMs = params?.timeoutMs;
+      if (timeoutMs !== undefined && !boundedInteger(timeoutMs, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)) {
+        throw refuse('OPERATION_PARAMS_INVALID');
+      }
+      if (typeof collectSnapshot !== 'function') throw refuse('OPERATION_STORE_UNAVAILABLE');
+      const observedNow = clockIso(now);
+      const projectId = scope?.projectId;
+      const projectDir = resolveProjectDir(project, projectId);
+      const tasks = readTasksFor(projectId);
+      const logsSource = typeof logs === 'function' ? () => logs({ projectId }) : logs;
+      const eventsSource = typeof events === 'function' ? () => events({ projectId }) : events;
+      const cooldownsSource = typeof cooldowns === 'function' ? () => cooldowns({ projectId }) : cooldowns;
+      const snapshotOpts = {
+        now: observedNow,
+        ...(projectDir ? { projectDir } : { gitDiff: false, runtimeGuardrails: false }),
+        ...(tasks !== undefined ? { tasks } : {}),
+        ...(anomalyDetector !== undefined ? { anomalyDetector } : {}),
+        ...(anomalyHistoryStore !== undefined ? { anomalyHistoryStore } : {}),
+        ...(executionContract !== undefined ? { executionContract } : {}),
+        ...(env !== undefined ? { env } : {}),
+        ...(knownSecrets !== undefined ? { knownSecrets } : {}),
+        ...(logsSource !== undefined ? { logs: logsSource } : {}),
+        ...(eventsSource !== undefined ? { events: eventsSource } : {}),
+        ...(cooldownsSource !== undefined ? { cooldowns: cooldownsSource } : {}),
+        ...(baseBranch !== undefined ? { baseBranch } : {}),
+        ...(timeoutMs !== undefined ? { gitTimeoutMs: timeoutMs } : {}),
+      };
+      const snapshot = await collectSnapshot(snapshotOpts);
+      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+        throw refuse('OPERATION_RESULT_INVALID');
+      }
+      return snapshot;
     },
   };
 }

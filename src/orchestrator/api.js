@@ -2,15 +2,19 @@ import { controlPlaneError, requireRecord } from './atomic-json-store.js';
 import { providerId } from './execution-windows.js';
 import { quotaWorkDemand } from './provider-quota-store.js';
 import { readChatSettings, validateChatSettings } from './chat-settings.js';
-import { isRepoIntegrationBusy } from './git-worktrees.js';
-import { isLocalInference } from '../provider-capabilities.js';
+import { isRepoIntegrationBusy, withRepoIntegrationLock } from './git-worktrees.js';
+import { ADMIN_RESTART_EXIT_CODE } from './shutdown.js';
+import { withGovernanceWrite } from '../governance.js';
+import { capabilitiesFor, isLocalInference } from '../provider-capabilities.js';
 import { canRoleHandleSuggestedRole } from './lifecycle.js';
 import { summarizeChatLatency } from './chat-latency.js';
 import { detectSandboxCapabilities, validateSandboxLimits } from '../sandbox.js';
 import { createServer } from 'http';
-import { readFileSync, writeFileSync, chmodSync, existsSync, createReadStream, statSync, lstatSync, realpathSync, readdirSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, chmodSync, existsSync, createReadStream, statSync, lstatSync, realpathSync, readdirSync, mkdirSync, renameSync } from 'fs';
+import { readFile as fsReadFile, stat as fsStat, realpath as fsRealpath } from 'fs/promises';
 import { join, dirname, extname, basename, resolve, sep } from 'path';
 import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { createHash as _createHash, randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { formatListenHost, resolveListenArgs } from '../bind-host.js';
@@ -23,7 +27,7 @@ import {
   MERGE_REASONS_ALLOWED_WITHOUT_FORCE,
   MERGE_REASONS_REQUIRING_FORCE,
 } from './pr-merge-dispatcher.js';
-import { registerPersonaHash, setAgentPaused, isAgentPaused, loadAgentsConfig as _loadAgentsConfig, getEffectiveRoles } from './agents.js';
+import { registerPersonaHash, setAgentPaused, isAgentPaused, loadAgentsConfig as _loadAgentsConfig, invalidateAgentsConfigCache, getEffectiveRoles } from './agents.js';
 import { resolveActiveTaskLabel } from './agent-task-label.js';
 // BYOH Phase 1+: descriptor registry for create-flow exposure.
 import { DESCRIPTORS, getDescriptor, detectAllHarnesses, HARNESSES } from '../harnesses/registry.js';
@@ -39,8 +43,8 @@ import { listProjectRecoveryAttempts } from '../snapshot-manager.js';
 import { createResumeQualificationStore, qualifyHarnessResume } from './resume-qualification.js';
 import { collectSnapshot, listSnapshots } from '../snapshots.js';
 import { mergeCampaignBranch, rollbackLastMerge, commitPaths, promoteToOrigin } from './git-branches.js';
-import { prepareRepoConfigPatch, GitRemoteError } from './git-remotes.js';
-import { createMcpServer } from './mcp-server.js';
+import { prepareRepoConfigPatch, GitRemoteError, isSafeBranchRef } from './git-remotes.js';
+import { createMcpServer, checkMcpCsrf } from './mcp-server.js';
 import { parseConversationOptions } from './chat-protocol.js';
 import { createLoopService, projectAttemptLineage } from '../loop-service.js';
 import { explainWait } from './wait-explainer.js';
@@ -60,14 +64,18 @@ import {
   resolvePolicy,
   tierForAgent,
   EscalationPolicyError,
+  validateEscalationPolicy,
 } from './escalation-policy.js';
 import { ProjectPreviewError } from './project-preview.js';
+import { PREVIEW_CODES, mintPreviewToken, tryHandleProjectPreview } from './project-preview-static.js';
+import { createPreviewServer } from './preview-server.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
 import { GitHubBridgeError, readGitHubWebhookBody } from './github-bridge.js';
 import { listLoopTemplates, instantiateLoopFromTemplate, createMemoryTemplateIdempotencyStore, createFileTemplateIdempotencyStore, createSqliteTemplateIdempotencyStore, createTemplateRegistries, readLoopArtifact } from '../templates/loop-templates.js';
-import { createMetaAutonomyOperations } from '../templates/meta-autonomy-operations.js';
+import { createMetaAutonomyOperations, createLiveSelfAuditSources } from '../templates/meta-autonomy-operations.js';
 import { captureEvidencePacketSnapshot, resolveEvidencePrivatePaths, verifyEvidencePacketSnapshot } from '../loop-evidence.js';
 import { execFileSync as _execFileSync } from 'child_process';
+const execFileAsync = promisify(execFile);
 import { LoopError, validateLoopDAG } from '../loops.js';
 import { createCouncilService, CouncilError } from './council.js';
 import { createSwarmService, SwarmError } from './swarm-service.js';
@@ -76,6 +84,29 @@ import { createCouncilStore } from './council-store.js';
 import { aggregateHealthData, setWss } from './health-aggregator.js';
 import { TRANSIENT_CATEGORIES, PERSISTENT_CATEGORIES, classifyError } from './error-classifier.js';
 import { saveSettingsOverride, loadSettingsOverrides, resolveSettingsStateDir } from './settings-overrides-store.js';
+import {
+  DEFAULT_SELF_HEAL_CONFIG,
+  SELF_HEAL_CONFIG_LIMITS,
+  SelfHealEngineError,
+  VALID_REMEDIATION_STATES,
+  approveAndCloseFinding,
+  countFindingsWithRemediation,
+  dismissFinding,
+  getDailyBudgetStatus,
+  getRemediation,
+  haltSelfHealsForPauseAll,
+  healFinding,
+  isTargetAutoMergePaused,
+  listFindingsWithRemediation,
+  loadSelfHealConfig,
+  openSelfHealEngineDb,
+  resumeTargetAutoMerge,
+  runSelfHealCycle,
+  saveSelfHealConfig,
+  validateSelfHealConfig,
+} from './self-heal-engine.js';
+import { VALID_SEVERITIES, VALID_STATUSES } from './self-heal-findings-store.js';
+import { redactAuditValue, scrubEnvAndSecrets } from './self-audit-harvester.js';
 import { runValidation } from './agent-validator.js';
 import { loadOpenApiSpec } from './openapi-spec.js';
 import { VALID_EVENT_TYPES, extractCorrelationKeys } from './timeline-schema.js';
@@ -84,7 +115,7 @@ import { buildCausalSubgraph } from './causal-graph-traversal.js';
 import { computeProviderDeltas, generateRecommendations } from './routing-analytics.js';
 import { generateMetricsText } from './metrics.js';
 import { recordIntent, getPending } from './mock-control.js';
-import { createPolicyEngine, principalAllowsProject, principalIsUnscoped, projectScopeOf } from './policy.js';
+import { createPolicyEngine, evaluateAccess, principalAllowsProject, principalIsUnscoped, projectScopeOf, roleDefaultIds } from './policy.js';
 import { tryHandleAccessRoutes, buildAuthMeBody } from './access-routes.js';
 import { AnalyticsSignalsStore } from './analytics-signals-store.js';
 import ssrfConfigStore from '../ssrf-config-store.js';
@@ -100,7 +131,7 @@ import {
   previewProjectRetirement,
 } from './retirement.js';
 import { computeAgentMetricsForWindow, computeModelMetricsForWindow, computeReviewerAccuracyForWindow } from './analytics-signal-computer.js';
-import { stateDbExists } from './state-db.js';
+import { resolveProjectStateDbPath, stateDbExists } from './state-db.js';
 import {
   mapDispatchEvent,
   mapCbTransitionEvent,
@@ -310,7 +341,72 @@ function transformEventToEnvelope(row) {
 }
 
 
+export const REVIEWER_ACCURACY_CACHE_TTL_MS = 45_000;
+export const REVIEWER_ACCURACY_CACHE_MAX_ENTRIES = 128;
+let reviewerAccuracyAcrossProjectsCaches = new WeakMap();
+let reviewerAccuracyNullStateCache = new Map();
+
+function reviewerAccuracyScopedProjectKey(scopedProjectId) {
+  if (!scopedProjectId) return '*';
+  if (typeof scopedProjectId === 'string') {
+    return `projects:${JSON.stringify([scopedProjectId])}`;
+  }
+  if (typeof scopedProjectId === 'object') {
+    if (Array.isArray(scopedProjectId.allowedProjects)) {
+      const sorted = [...scopedProjectId.allowedProjects].map(String).sort();
+      return `projects:${JSON.stringify(sorted)}`;
+    }
+    if (scopedProjectId.scopedProjectId) {
+      return `projects:${JSON.stringify([String(scopedProjectId.scopedProjectId)])}`;
+    }
+    return '*';
+  }
+  return `other:${String(scopedProjectId)}`;
+}
+
+function getReviewerAccuracyCache(stateManager) {
+  if (!stateManager || (typeof stateManager !== 'object' && typeof stateManager !== 'function')) {
+    return reviewerAccuracyNullStateCache;
+  }
+  let cache = reviewerAccuracyAcrossProjectsCaches.get(stateManager);
+  if (!cache) {
+    cache = new Map();
+    reviewerAccuracyAcrossProjectsCaches.set(stateManager, cache);
+  }
+  return cache;
+}
+
+function cloneReviewerAccuracyResult(result) {
+  return {
+    reviewers: result.reviewers.map((row) => ({ ...row })),
+    teamWideAccuracy: result.teamWideAccuracy,
+  };
+}
+
+export function clearReviewerAccuracyAcrossProjectsCache(stateManager = null) {
+  if (stateManager && (typeof stateManager === 'object' || typeof stateManager === 'function')) {
+    reviewerAccuracyAcrossProjectsCaches.delete(stateManager);
+    return;
+  }
+  reviewerAccuracyAcrossProjectsCaches = new WeakMap();
+  reviewerAccuracyNullStateCache = new Map();
+}
+
 export async function computeReviewerAccuracyAcrossProjects(stateManager, windowStart, windowEnd, reviewerId = null, scopedProjectId = null) {
+  const scopedProjectKey = reviewerAccuracyScopedProjectKey(scopedProjectId);
+  const cacheKey = JSON.stringify([windowStart ?? '', windowEnd ?? '', reviewerId || '', scopedProjectKey]);
+  const cache = getReviewerAccuracyCache(stateManager);
+  const now = Date.now();
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    if (cached.expiresAt > now) {
+      cache.delete(cacheKey);
+      cache.set(cacheKey, cached);
+      return cloneReviewerAccuracyResult(cached.value);
+    }
+    cache.delete(cacheKey);
+  }
+
   let projects = [];
   try {
     projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
@@ -329,12 +425,22 @@ export async function computeReviewerAccuracyAcrossProjects(stateManager, window
     const projectDir = project?.projectDir || (projectId ? stateManager?.getProject?.(projectId)?.projectDir : null);
     if (!projectDir || !stateDbExists(projectDir)) continue;
 
-    const projectAccuracy = await computeReviewerAccuracyForWindow(
-      projectDir,
-      windowStart,
-      windowEnd,
-      reviewerId ? { reviewerId } : {}
-    );
+    let projectAccuracy;
+    try {
+      projectAccuracy = await computeReviewerAccuracyForWindow(
+        projectDir,
+        windowStart,
+        windowEnd,
+        reviewerId ? { reviewerId } : {}
+      );
+    } catch (err) {
+      // One legacy or unreadable project DB must not 500 the cross-project endpoint.
+      log.warn('Skipped reviewer accuracy for project after query failure', {
+        projectId,
+        error: err.message,
+      });
+      continue;
+    }
 
     for (const row of Object.values(projectAccuracy)) {
       const reviewerKey = row.reviewer_id;
@@ -374,7 +480,23 @@ export async function computeReviewerAccuracyAcrossProjects(stateManager, window
     ? +(((totalReviews - totalOverturned) / totalReviews) * 100).toFixed(2)
     : null;
 
-  return { reviewers, teamWideAccuracy };
+  const result = { reviewers, teamWideAccuracy };
+  if (cache.size >= REVIEWER_ACCURACY_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of cache.entries()) {
+      if (entry.expiresAt <= now) cache.delete(k);
+    }
+    while (cache.size >= REVIEWER_ACCURACY_CACHE_MAX_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(cacheKey, {
+    value: cloneReviewerAccuracyResult(result),
+    expiresAt: now + REVIEWER_ACCURACY_CACHE_TTL_MS,
+  });
+
+  return result;
 }
 
 /**
@@ -797,6 +919,7 @@ export class SseConnectionRegistry {
   constructor() {
     this.clients = new Map(); // socket → { id, lastEventId, handlers: Set }
     this.eventIdSequence = 0;
+    this.eventIdTimestamps = new Map(); // eventId → ISO timestamp (bounded)
     this.lock = Symbol('sse-lock');
   }
 
@@ -872,11 +995,23 @@ export class SseConnectionRegistry {
 
   /**
    * Increment and get next event ID
+   * @param {string} [timestamp] - Optional ISO timestamp associated with this event ID
    * @returns {string} Next event ID
    */
-  nextEventId() {
+  nextEventId(timestamp = null) {
     this.eventIdSequence++;
-    return this.eventIdSequence.toString();
+    const eventId = this.eventIdSequence.toString();
+    if (timestamp) {
+      const parsedMs = Date.parse(timestamp);
+      if (Number.isFinite(parsedMs) && parsedMs > 0 && parsedMs <= 8.64e15) {
+        this.eventIdTimestamps.set(eventId, new Date(parsedMs).toISOString());
+        if (this.eventIdTimestamps.size > 1000) {
+          const oldestKey = this.eventIdTimestamps.keys().next().value;
+          this.eventIdTimestamps.delete(oldestKey);
+        }
+      }
+    }
+    return eventId;
   }
 
   /**
@@ -890,15 +1025,64 @@ export class SseConnectionRegistry {
       return [];
     }
     try {
-      const eventIdNum = parseInt(lastEventId, 10) || 0;
-      // Query events with ID greater than the last received event
-      // Timeline store uses timestamp-based IDs, so we query by time window
-      const fromTime = new Date(eventIdNum * 1000).toISOString();
-      const events = timelineStore.query({ 
-        limit: 100,
-        startTime: fromTime,
+      const rawId = typeof lastEventId === 'string' ? lastEventId.trim() : String(lastEventId ?? '');
+      if (!rawId || rawId === '0' || rawId === 'undefined' || rawId === 'null') {
+        return [];
+      }
+
+      let sinceIso = null;
+      let afterMs = null;
+
+      if (this.eventIdTimestamps?.has(rawId)) {
+        const knownTs = this.eventIdTimestamps.get(rawId);
+        const knownMs = Date.parse(knownTs);
+        if (Number.isFinite(knownMs) && knownMs > 0 && knownMs <= 8.64e15) {
+          sinceIso = new Date(knownMs).toISOString();
+          afterMs = knownMs;
+        }
+      } else if (/^\d+$/.test(rawId)) {
+        const eventIdNum = Number(rawId);
+        if (!Number.isSafeInteger(eventIdNum) || eventIdNum <= 0) {
+          return [];
+        }
+        if (eventIdNum >= 1e12) {
+          // Unix epoch timestamp in milliseconds
+          if (eventIdNum > 8.64e15) return [];
+          sinceIso = new Date(eventIdNum).toISOString();
+          afterMs = eventIdNum;
+        } else if (eventIdNum >= 1e9) {
+          // Unix epoch timestamp in seconds
+          const ms = eventIdNum * 1000;
+          if (ms > 8.64e15) return [];
+          sinceIso = new Date(ms).toISOString();
+          afterMs = ms;
+        }
+        // Small numeric sequence IDs unknown to this registry instance cannot be
+        // converted into timestamps — never multiply by 1000 into an epoch-1970 query.
+      } else {
+        const parsedMs = Date.parse(rawId);
+        if (!Number.isFinite(parsedMs) || parsedMs <= 0 || parsedMs > 8.64e15) {
+          return [];
+        }
+        sinceIso = new Date(parsedMs).toISOString();
+        afterMs = parsedMs;
+      }
+
+      const query = { limit: 100 };
+      if (sinceIso) {
+        query.since = sinceIso;
+      }
+      const events = timelineStore.query(query);
+      const list = Array.isArray(events?.events) ? events.events : [];
+      if (afterMs === null) {
+        return list;
+      }
+      return list.filter((evt) => {
+        const evtTs = evt?.event_ts || evt?.timestamp || evt?.created_at;
+        if (!evtTs) return true;
+        const evtMs = Date.parse(evtTs);
+        return !Number.isFinite(evtMs) || evtMs > afterMs;
       });
-      return events?.events || [];
     } catch (err) {
       log.warn('Failed to replay events for SSE client', { lastEventId, error: err.message });
       return [];
@@ -914,8 +1098,8 @@ export class SseConnectionRegistry {
    */
   broadcast(event) {
     const { type, data, userId } = event;
-    const eventId = this.nextEventId();
     const timestamp = new Date().toISOString();
+    const eventId = this.nextEventId(timestamp);
     
     // Format SSE message
     const sseData = {
@@ -926,24 +1110,34 @@ export class SseConnectionRegistry {
     };
 
     const message = `event: ${type}\ndata: ${JSON.stringify(sseData)}\n\n`;
+    const staleSockets = [];
     
     for (const [socket, client] of this.clients) {
       // Filter by userId if specified
       if (userId && client.userId !== userId) {
         continue;
       }
+      if (!socket?.writable || socket.destroyed) {
+        staleSockets.push(socket);
+        continue;
+      }
       
       try {
-        if (socket.writable) {
-          socket.write(message);
-        }
+        socket.write(message);
       } catch (err) {
         log.warn('Failed to write SSE event to client', { 
           clientId: client.id, 
           eventType: type, 
           error: err.message 
         });
+        if (!socket?.writable || socket.destroyed) {
+          staleSockets.push(socket);
+        }
       }
+    }
+
+    for (const socket of staleSockets) {
+      this.unregisterClient(socket);
     }
 
     log.debug('SSE event broadcast', { eventId, type, recipientCount: this.clients.size });
@@ -954,14 +1148,23 @@ export class SseConnectionRegistry {
    */
   sendKeepalive() {
     const keepalive = ': keepalive\n\n';
+    const staleSockets = [];
     for (const [socket] of this.clients) {
+      if (!socket?.writable || socket.destroyed) {
+        staleSockets.push(socket);
+        continue;
+      }
       try {
-        if (socket.writable) {
-          socket.write(keepalive);
-        }
+        socket.write(keepalive);
       } catch (err) {
         log.debug('Keepalive write failed', { error: err.message });
+        if (!socket?.writable || socket.destroyed) {
+          staleSockets.push(socket);
+        }
       }
+    }
+    for (const socket of staleSockets) {
+      this.unregisterClient(socket);
     }
   }
 
@@ -986,18 +1189,21 @@ export class SseConnectionRegistry {
 
 // Global SSE registry instance
 export const sseRegistry = new SseConnectionRegistry();
+export const MAX_SSE_CLIENTS = 64;
 
 /**
  * Format an event for SSE transmission
  * @param {Object} event - Event object
+ * @param {SseConnectionRegistry} [registry=sseRegistry] - Registry providing event IDs
  * @returns {string} Formatted SSE message
  */
-function formatSseEvent(event) {
-  const eventId = sseRegistry.nextEventId();
+function formatSseEvent(event, registry = sseRegistry) {
+  const timestamp = event.timestamp || new Date().toISOString();
+  const eventId = registry.nextEventId(timestamp);
   const sseData = {
     id: eventId,
     type: event.type,
-    timestamp: event.timestamp || new Date().toISOString(),
+    timestamp,
     data: event.data,
   };
   return `event: ${event.type}\ndata: ${JSON.stringify(sseData)}\n\n`;
@@ -1127,16 +1333,23 @@ let activeTaskLabelResolver = () => NULL_ACTIVE_TASK_LABELS;
 
 let activeTaskProjectResolver = () => null;
 
-function createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager } = {}) {
+export function createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager } = {}) {
+  const hasReadTask = typeof taskManager?.getTaskReadOnly === 'function'
+    || typeof taskManager?.getTask === 'function';
+  const readTask = (projectId, taskId) => (
+    typeof taskManager?.getTaskReadOnly === 'function'
+      ? taskManager.getTaskReadOnly(projectId, taskId)
+      : (typeof taskManager?.getTask === 'function' ? taskManager.getTask(projectId, taskId) : null)
+  );
   const resolveCookieProject = (cookie) => {
     if (!cookie?.taskId) return cookie?.projectId || null;
     if (cookie.projectId) return cookie.projectId;
-    if (typeof taskManager?.getTask !== 'function') return null;
+    if (!hasReadTask) return null;
     const projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
     for (const project of projects || []) {
       const pid = project?.id ?? project;
       if (!pid) continue;
-      if (taskManager.getTask(pid, cookie.taskId)) return pid;
+      if (readTask(pid, cookie.taskId)) return pid;
     }
     return null;
   };
@@ -1145,8 +1358,8 @@ function createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager
     const cookie = typeof agentCookies?.get === 'function' ? (agentCookies.get(agentId) ?? null) : null;
     let title = null;
     const resolvedProjectId = resolveCookieProject(cookie);
-    if (cookie?.taskId && resolvedProjectId && typeof taskManager?.getTask === 'function') {
-      const task = taskManager.getTask(resolvedProjectId, cookie.taskId);
+    if (cookie?.taskId && resolvedProjectId && hasReadTask) {
+      const task = readTask(resolvedProjectId, cookie.taskId);
       title = typeof task?.title === 'string' ? task.title : null;
     }
     return { ...resolveActiveTaskLabel({ paused, cookie, title }), projectId: resolvedProjectId };
@@ -1238,7 +1451,14 @@ export function broadcast(msg, options = {}) {
 
 export function broadcastToChannel(projectId, channelId, msg, options = {}) {
   if (!wss) return;
-  const outbound = withActiveTaskLabels(msg);
+  const baseOutbound = withActiveTaskLabels(msg);
+  const outbound = {
+    ...baseOutbound,
+    ...(baseOutbound?.project === undefined && projectId !== undefined ? { project: projectId } : {}),
+    ...(baseOutbound?.channel === undefined && channelId !== undefined ? { channel: channelId } : {}),
+    ...(baseOutbound?.projectId === undefined && projectId !== undefined ? { projectId } : {}),
+    ...(baseOutbound?.channelId === undefined && channelId !== undefined ? { channelId } : {}),
+  };
   const userId = typeof options === 'string' ? options : (options?.userId || null);
   const data = JSON.stringify(outbound);
   for (const client of wss.clients) {
@@ -1387,15 +1607,35 @@ const TASK_HEAVY_FIELDS = ['subtasks', 'gitBaseline', 'plan', 'reviewFindings'];
 // records and the UI still tests for it, so it is treated as finished too.
 const TASK_FINISHED_STATUSES = new Set(['done', 'completed', 'cancelled']);
 
-function summarizeTask(task) {
+const ERROR_SUMMARY_MAX = 140;
+
+function formatErrorSummary(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= ERROR_SUMMARY_MAX) return cleaned;
+  return cleaned.slice(0, ERROR_SUMMARY_MAX - 1).trimEnd() + '…';
+}
+
+export function summarizeTask(task) {
   const out = {};
   for (const [k, v] of Object.entries(task)) {
-    if (!TASK_HEAVY_FIELDS.includes(k)) out[k] = v;
+    if (!TASK_HEAVY_FIELDS.includes(k) && k !== 'failureReason') out[k] = v;
   }
   const subs = Array.isArray(task.subtasks) ? task.subtasks : [];
   out.subtaskCount = subs.length;
   out.subtasksDone = subs.filter(s => s && s.status === 'done').length;
   out.reviewFindingCount = Array.isArray(task.reviewFindings) ? task.reviewFindings.length : 0;
+  const failedSubs = subs.filter(s => s && s.status === 'failed' && typeof s.error === 'string' && s.error.trim());
+  const fallbackSubError = (
+    failedSubs.find(s => !s.error.startsWith('Auto-terminalized: parent task marked '))
+    || failedSubs[0]
+  )?.error || '';
+  const rawErr = (typeof task.failureReason === 'string' && task.failureReason.trim())
+    ? task.failureReason
+    : (task.status === 'failed' ? fallbackSubError : '');
+  const summary = formatErrorSummary(rawErr);
+  if (summary) out.errorSummary = summary;
   return out;
 }
 
@@ -1411,10 +1651,36 @@ function getAuditContext(req, payload) {
 }
 
 // Cap request bodies so an unauthenticated client can't stream an unbounded
-// payload into process memory (OOM DoS). On overflow the socket is destroyed
-// and the promise resolves to '' — callers' existing JSON.parse try/catch
-// turns that into a 400.
+// payload into process memory (OOM DoS). On overflow buffered chunks are
+// dropped, the stream is paused, and the promise rejects with
+// PayloadTooLargeError (HTTP 413) so callers fail closed without executing
+// route handlers.
 export const MAX_BODY_BYTES = 1024 * 1024;
+
+export class PayloadTooLargeError extends Error {
+  constructor(message = 'Payload too large') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+    this.statusCode = 413;
+  }
+}
+
+function sendPayloadTooLarge(req, res) {
+  if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+    res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ error: 'Payload too large' }));
+  }
+  const closeReq = () => {
+    if (typeof req?.destroy === 'function' && !req.destroyed) req.destroy();
+  };
+  if (res.writableFinished) {
+    setImmediate(closeReq);
+  } else if (typeof res.once === 'function') {
+    res.once('finish', () => setImmediate(closeReq));
+  } else {
+    setImmediate(closeReq);
+  }
+}
 
 // Auth tokens are accepted as ?token= query params (dashboard bootstrap, WS,
 // health) — any log line containing a raw URL would persist the master token
@@ -1444,8 +1710,9 @@ export function readBody(req) {
     const onData = c => {
       received += Buffer.byteLength(c);
       if (received > MAX_BODY_BYTES) {
-        finish(resolve, '');
-        req.destroy();
+        chunks.length = 0;
+        if (typeof req.pause === 'function') req.pause();
+        finish(reject, new PayloadTooLargeError());
         return;
       }
       chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
@@ -1512,6 +1779,10 @@ function readDrainBody(req, res) {
 
 function handleBody(req, res, handler) {
   return readBody(req).then(handler).catch(err => {
+    if (err instanceof PayloadTooLargeError || err?.statusCode === 413) {
+      sendPayloadTooLarge(req, res);
+      return;
+    }
     log.error('HTTP request handler failed', {
       method: req.method,
       url: redactUrlForLog(req.url),
@@ -1552,6 +1823,16 @@ function broadcastAgents(agents) {
   }
 }
 
+function agentIsLocal(v, cfg) {
+  return Boolean(isLocalInference({
+    provider: v.provider || cfg?.provider,
+    model: v.model || cfg?.model,
+    backend: v.backend ?? cfg?.backend,
+    baseUrl: v.baseUrl ?? cfg?.baseUrl,
+    endpoint: v.endpoint ?? cfg?.endpoint,
+  }));
+}
+
 function broadcastAgentsUnsafe(agents) {
   // Module-scope helper — uses the module-level import alias since the
   // destructured `loadAgentsConfig` from deps lives only inside
@@ -1562,16 +1843,21 @@ function broadcastAgentsUnsafe(agents) {
   // `status` mirrors /api/health: paused-flag overlays the underlying
   // lifecycle `_status`. The client uses this to render strip badges
   // and must agree with the next /api/health tick to avoid flicker.
-  broadcast({ type: 'agents_updated', agents: Object.entries(agents).map(([k, v]) => ({
-    id: k, name: v.name, color: v.color, model: v.model,
-    displayModel: configMap[k]?.displayModel || null,
-    role: v.role || null,
-    status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
-    paused: isAgentPaused(k) === true,
-    provider: v.provider,
-    timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
-    ...activeTaskLabelsFor(k),
-  })) });
+  broadcast({ type: 'agents_updated', agents: Object.entries(agents).map(([k, v]) => {
+    const cfg = configMap[k];
+    return {
+      id: k, name: v.name, color: v.color, model: v.model,
+      displayModel: cfg?.displayModel || null,
+      harness: v.harness || cfg?.harness || null,
+      role: v.role || null,
+      status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
+      paused: isAgentPaused(k) === true,
+      provider: v.provider,
+      isLocal: agentIsLocal(v, cfg),
+      timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
+      ...activeTaskLabelsFor(k),
+    };
+  }) });
 }
 
 /**
@@ -1852,11 +2138,68 @@ function queryRoutingOutcomesForWindows(dispatchLog, {
   };
 }
 
+const CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const CSRF_FORM_CONTENT_TYPES = new Set([
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+  'text/plain',
+]);
+const CSRF_DISALLOWED_FETCH_SITES = new Set(['cross-site', 'same-site']);
+
+function checkCookieCsrf(req) {
+  const method = String(req.method || '').toUpperCase();
+  if (CSRF_SAFE_METHODS.has(method)) return { ok: true };
+
+  const headers = req.headers || {};
+  const hasOrigin = Object.prototype.hasOwnProperty.call(headers, 'origin') && headers.origin !== undefined;
+  if (hasOrigin) {
+    const rawOrigin = Array.isArray(headers.origin) ? '' : String(headers.origin).trim();
+    const rawHost = Array.isArray(headers.host) ? '' : String(headers.host || '').trim().toLowerCase();
+    if (!rawOrigin || !rawHost) {
+      return { ok: false, reason: 'Invalid or missing Origin/Host header' };
+    }
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(rawOrigin);
+    } catch {
+      return { ok: false, reason: 'Malformed Origin header' };
+    }
+    if (
+      (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:')
+      || parsedOrigin.username
+      || parsedOrigin.password
+      || parsedOrigin.origin.toLowerCase() !== rawOrigin.toLowerCase()
+    ) {
+      return { ok: false, reason: 'Disallowed Origin header' };
+    }
+    if (parsedOrigin.host.toLowerCase() !== rawHost) {
+      return { ok: false, reason: 'Origin host does not match Host header' };
+    }
+    return { ok: true };
+  }
+
+  // Origin is absent: reject cross-site/same-site fetch metadata and simple
+  // form/text submissions that browsers send without CORS preflight.
+  const rawFetchSite = Array.isArray(headers['sec-fetch-site']) ? headers['sec-fetch-site'][0] : headers['sec-fetch-site'];
+  const secFetchSite = typeof rawFetchSite === 'string' ? rawFetchSite.trim().toLowerCase() : '';
+  if (CSRF_DISALLOWED_FETCH_SITES.has(secFetchSite)) {
+    return { ok: false, reason: `Disallowed Sec-Fetch-Site: ${secFetchSite}` };
+  }
+  const rawContentType = Array.isArray(headers['content-type']) ? headers['content-type'][0] : headers['content-type'];
+  const contentType = typeof rawContentType === 'string'
+    ? rawContentType.split(';', 1)[0].trim().toLowerCase()
+    : '';
+  if (contentType && (CSRF_FORM_CONTENT_TYPES.has(contentType) || contentType.startsWith('text/'))) {
+    return { ok: false, reason: `Disallowed Content-Type without matching Origin: ${contentType}` };
+  }
+  return { ok: true };
+}
+
 export function createHandleApi(deps) {
   const {
     PORT, stateManager, agents, loadAgentsConfig, saveAgentsConfig,
     addAgent, removeAgent, probeAgent, retryIntroduce, resolvePermissions, PROVIDERS,
-    config, fallbackStates, isAgentCoolingDown, agentCooldowns,
+    config, fallbackStates, isAgentCoolingDown, agentCooldowns, persistCooldowns,
     turnQueues, taskManager, campaignManager, checkpointManager,
     handleUserMessage, queueTurn,
     scheduleManager, triggerManager,
@@ -1864,6 +2207,7 @@ export function createHandleApi(deps) {
     strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
     addMessage, SERVER_START_TIME, auth, webhookDispatcher,
     getCloudBudgetStatus, getPaceGateStatus, setPaceOverride, getVectorStore, sandbox, rateLimiter, credentialVault,
+    wakeIdleAgents = null, triggerPlanningPass = null,
     events, telemetryStore, WS_EVENT_MAP,
     circuitBreaker, circuitBreakerHistoryStore, alertMonitor, performanceStore, anomalyDetector, dispatchLog, snapshotManager, timelineStore,
     agentConfigStore, agentConfigSchema, errorRegistry, operatorAuditStore, operatorActionStore,
@@ -1883,17 +2227,674 @@ export function createHandleApi(deps) {
     approvalAuditTrail,
     conversationStore,
     parseMentions,
+    getPreviewInfo = null,
+    getUiBundleHash = null,
+    poolArbiter = null,
+    selfHealConfig = null,
+    getSelfHealDb = null,
+    selfHealTaskManager = null,
+    isSelfHealPauseAllActive = null,
+    setSelfHealPauseAllActive = null,
+    getSelfHealPausedTargets = null,
+    selfHealRedactOptions = undefined,
   } = deps;
 
+  const SELF_HEAL_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+  const SELF_HEAL_IGNORED_IDENTITY_FIELDS = new Set([
+    'actor',
+    'clearedBy',
+    'role',
+    'userId',
+    'operatorId',
+    'provider',
+    'repairProvider',
+    'reviewProvider',
+    'reviewerProvider',
+  ]);
+  // D06/A13/A05: Never allow API action payloads to self-promote, override blast-radius
+  // tiers, supply review verdicts, or bypass independent review / operator approval.
+  const SELF_HEAL_FORBIDDEN_OVERRIDE_KEYS = new Set([
+    'autoPromote',
+    'tier1AutoMergeEnabled',
+    'blastRadiusTier',
+    'verdict',
+    'reviewVerdict',
+    'approval',
+    'approved',
+    'autoApprove',
+    'autoApproved',
+    'selfApprove',
+    'selfApproved',
+    'selfCertify',
+    'selfCertified',
+    'bypassReview',
+    'skipReview',
+    'skipCrossProviderReview',
+    'overrideVerdict',
+    'forceApprove',
+    'forcePass',
+    'operatorApproved',
+    'operatorOverride',
+    'certifiedBy',
+  ]);
+  let localSelfHealPauseAll = false;
+
+  function findSelfHealForbiddenOverrideKey(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const containers = [payload];
+    if (payload.metadata && typeof payload.metadata === 'object' && !Array.isArray(payload.metadata)) {
+      containers.push(payload.metadata);
+    }
+    if (payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta)) {
+      containers.push(payload.meta);
+    }
+    for (const container of containers) {
+      for (const key of Object.getOwnPropertyNames(container)) {
+        if (SELF_HEAL_FORBIDDEN_OVERRIDE_KEYS.has(key) && container[key] !== undefined) {
+          return key;
+        }
+      }
+    }
+    return null;
+  }
+
+  function hasSelfHealReservedKey(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    for (const key of Object.getOwnPropertyNames(payload)) {
+      if (SELF_HEAL_FORBIDDEN_KEYS.has(key)) return key;
+    }
+    return null;
+  }
+
+  function resolveProjectSelfHealDb(projectId, { readonly = false } = {}) {
+    if (!projectId) return { db: null, owned: false, project: null };
+    const project = typeof stateManager?.getProject === 'function'
+      ? stateManager.getProject(projectId)
+      : null;
+    if (typeof getSelfHealDb === 'function') {
+      const injected = getSelfHealDb(projectId, { readonly, project });
+      return { db: injected || null, owned: false, project };
+    }
+    if (!stateManager) return { db: null, owned: false, project };
+    const dbPath = resolveProjectStateDbPath(stateManager, projectId, { project });
+    if (dbPath) {
+      const db = openSelfHealEngineDb(dbPath, { readonly });
+      return { db, owned: true, project };
+    }
+    return { db: null, owned: false, project };
+  }
+
+  function closeOwnedSelfHealDb(handle) {
+    if (handle?.owned && handle.db && typeof handle.db.close === 'function') {
+      try { handle.db.close(); } catch { /* ignore close error */ }
+    }
+  }
+
+  function getSelfHealProjectIds(principal) {
+    const projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
+    const ids = [];
+    for (const proj of projects || []) {
+      const id = proj?.id;
+      if (!id) continue;
+      if (!principalAllowsProject(principal, id)) continue;
+      ids.push(id);
+    }
+    return ids;
+  }
+
+  function resolveSelfHealAgentMap() {
+    if (!agents || typeof agents !== 'object') return { agentMap: null, availableAgentIds: [] };
+    return { agentMap: agents, availableAgentIds: Object.keys(agents) };
+  }
+
+  function getEffectiveSelfHealPauseAll() {
+    if (localSelfHealPauseAll) return true;
+    if (typeof isSelfHealPauseAllActive === 'function') {
+      try { return Boolean(isSelfHealPauseAllActive()); } catch { return true; }
+    }
+    return false;
+  }
+
+  function setEffectiveSelfHealPauseAll(active) {
+    const next = Boolean(active);
+    localSelfHealPauseAll = next;
+    if (typeof setSelfHealPauseAllActive === 'function') {
+      try {
+        setSelfHealPauseAllActive(next);
+      } catch (err) {
+        log.warn('Failed to update external self-heal pause-all state', {
+          active: next,
+          error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+        });
+      }
+    }
+  }
+
+  function hasSelfHealRemediationTable(db) {
+    if (!db || typeof db.prepare !== 'function') return false;
+    try {
+      const row = db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'self_heal_remediations'",
+      ).get();
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveSelfHealSettingsDir() {
+    return resolveSettingsStateDir(stateManager);
+  }
+
+  function readLiveSelfHealConfig() {
+    const dir = resolveSelfHealSettingsDir();
+    if (dir) {
+      return loadSelfHealConfig(dir);
+    }
+    if (selfHealConfig && typeof selfHealConfig === 'object' && !Array.isArray(selfHealConfig)) {
+      try {
+        return validateSelfHealConfig(selfHealConfig, { partial: false });
+      } catch {
+        // Fail closed to default config when startup snapshot is invalid.
+      }
+    }
+    return { ...DEFAULT_SELF_HEAL_CONFIG };
+  }
+
+  function collectSelfHealPausedTargets(principal) {
+    const targets = [];
+    const seen = new Set();
+    const unscoped = principalIsUnscoped(principal);
+
+    if (typeof getSelfHealPausedTargets === 'function') {
+      try {
+        const rawTargets = getSelfHealPausedTargets();
+        if (Array.isArray(rawTargets)) {
+          for (const entry of rawTargets) {
+            const entryProjectId = entry && typeof entry === 'object' && typeof entry.projectId === 'string'
+              ? entry.projectId
+              : null;
+            if (!unscoped && (!entryProjectId || !principalAllowsProject(principal, entryProjectId))) {
+              continue;
+            }
+            const redacted = redactAuditValue(entry, selfHealRedactOptions);
+            const key = typeof redacted === 'string'
+              ? redacted
+              : `${redacted?.projectId || ''}:${redacted?.projectDir || ''}:${redacted?.targetBranch || ''}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              targets.push(redacted);
+            }
+          }
+        }
+      } catch {
+        // Keep config GET resilient without exposing internal errors.
+      }
+    }
+
+    const projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
+    for (const proj of projects || []) {
+      const projectId = proj?.id;
+      const projectDir = proj?.projectDir;
+      if (!projectId || !projectDir) continue;
+      if (!unscoped && !principalAllowsProject(principal, projectId)) continue;
+      const targetBranch = proj?.defaultBranch || proj?.branch || 'main';
+      let handle = null;
+      try {
+        handle = resolveProjectSelfHealDb(projectId, { readonly: true });
+        if (isTargetAutoMergePaused(projectDir, targetBranch, { db: handle?.db || undefined, projectId })) {
+          const key = `${projectId}:${projectDir}:${targetBranch}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            targets.push(redactAuditValue({
+              projectId,
+              targetBranch,
+              paused: true,
+            }, selfHealRedactOptions));
+          }
+        }
+      } catch {
+        const key = `${projectId}:${projectDir}:${targetBranch}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push(redactAuditValue({
+            projectId,
+            targetBranch,
+            paused: true,
+            error: 'pause_state_unavailable',
+          }, selfHealRedactOptions));
+        }
+      } finally {
+        closeOwnedSelfHealDb(handle);
+      }
+    }
+
+    return targets;
+  }
+
+  // Server-resolved HEAD SHA (A10): never trust caller-supplied headSha.
+  function resolveSelfHealFindingHead(remediation, project) {
+    if (!remediation || typeof remediation !== 'object') {
+      return { headSha: null, headSource: null };
+    }
+    const resolveGitHeadAtPath = (cwd) => {
+      if (!cwd || typeof cwd !== 'string' || cwd.includes('\0')) return null;
+      try {
+        if (!statSync(cwd).isDirectory()) return null;
+      } catch {
+        return null;
+      }
+      const gitBase = ['--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+      const gitOpts = { cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] };
+      try {
+        const sha = _execFileSync('/usr/bin/git', [...gitBase, 'rev-parse', '--verify', 'HEAD'], gitOpts).trim().toLowerCase();
+        if (!/^[a-f0-9]{40}$/.test(sha)) return null;
+        const objType = _execFileSync('/usr/bin/git', [...gitBase, 'cat-file', '-t', '--', sha], gitOpts).trim();
+        return objType === 'commit' ? sha : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const projectDir = project?.projectDir || null;
+    if (remediation.worktreePath) {
+      const wtSha = resolveGitHeadAtPath(remediation.worktreePath);
+      if (wtSha) return { headSha: wtSha, headSource: 'worktree' };
+    }
+    if (projectDir && remediation.subtaskBranch) {
+      const brSha = resolveExactBranchHead(projectDir, remediation.subtaskBranch);
+      if (brSha && /^[a-f0-9]{40}$/i.test(brSha)) {
+        return { headSha: brSha.toLowerCase(), headSource: 'subtask_branch' };
+      }
+    }
+    if (projectDir) {
+      const projHead = resolveGitHeadAtPath(projectDir);
+      if (projHead) return { headSha: projHead, headSource: 'project_head' };
+      const fallbackBranch = project?.defaultBranch || project?.branch || null;
+      if (fallbackBranch) {
+        const brSha = resolveExactBranchHead(projectDir, fallbackBranch);
+        if (brSha && /^[a-f0-9]{40}$/i.test(brSha)) {
+          return { headSha: brSha.toLowerCase(), headSource: 'project_branch' };
+        }
+      }
+    }
+    return { headSha: null, headSource: null };
+  }
+
+  function sendSelfHealError(res, err, fallbackStatus = 400) {
+    const code = typeof err?.code === 'string' ? err.code : 'SELF_HEAL_ERROR';
+    let status = fallbackStatus;
+    if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+      if (
+        code === 'FINDING_NOT_FOUND'
+        || code === 'REMEDIATION_NOT_FOUND'
+        || code === 'CAMPAIGN_NOT_FOUND'
+        || code === 'MILESTONE_NOT_FOUND'
+      ) {
+        status = 404;
+      } else if (
+        code === 'OPERATOR_ROLE_REQUIRED'
+        || code === 'OPERATOR_APPROVAL_REQUIRED'
+        || code === 'TIER2_APPROVAL_REQUIRED'
+        || code === 'TIER2_OPERATOR_APPROVAL_REQUIRED'
+        || code === 'TIER1_AUTO_MERGE_DISABLED'
+        || code === 'SELF_CERTIFICATION_REJECTED'
+        || code === 'FORBIDDEN'
+      ) {
+        status = 403;
+      } else if (code === 'DAILY_BUDGET_EXHAUSTED') {
+        status = 429;
+      } else if (
+        code === 'SELF_HEAL_DISABLED'
+        || code === 'COOLDOWN_ACTIVE'
+        || code === 'PAUSE_ALL_ACTIVE'
+        || code === 'AUTO_MERGE_PAUSED'
+        || code === 'TARGET_AUTO_MERGE_PAUSED'
+        || code === 'ALREADY_HEALING'
+        || code === 'ALREADY_RESOLVED'
+        || code === 'FINDING_DISMISSED'
+        || code === 'AWAITING_OPERATOR_APPROVAL'
+        || code === 'NOT_AWAITING_OPERATOR_APPROVAL'
+        || code === 'OPERATOR_APPROVAL_SHA_DRIFT'
+        || code === 'OPERATOR_APPROVAL_EXPIRED'
+        || code === 'MISSING_HEAD_SHA'
+        || code === 'INVALID_STATE_TRANSITION'
+        || code === 'CAMPAIGN_NOT_ACTIVE'
+      ) {
+        status = 409;
+      } else {
+        status = 400;
+      }
+    }
+    const rawMessage = typeof err?.message === 'string' && err.message ? err.message : 'Self-heal request failed';
+    const message = scrubEnvAndSecrets(rawMessage, selfHealRedactOptions);
+    json(res, { error: message, code }, status);
+  }
+
   installActiveTaskLabelResolver(createActiveTaskLabelResolver({ taskManager, agentCookies, stateManager }));
+
+  // Zero-clone read-only helpers with fallback for minimal mock taskManagers in unit tests.
+  const readTasks = (projectId, statusFilter = null) => (
+    typeof taskManager?.listTasksReadOnly === 'function'
+      ? taskManager.listTasksReadOnly(projectId, null, statusFilter)
+      : taskManager.listTasks(projectId, null, statusFilter)
+  );
+  const readTask = (projectId, taskId) => (
+    typeof taskManager?.getTaskReadOnly === 'function'
+      ? taskManager.getTaskReadOnly(projectId, taskId)
+      : taskManager.getTask(projectId, taskId)
+  );
 
   // Keep channel broadcasts injectable so handler tests exercise this real
   // createHandleApi path without requiring a live WebSocket server.
   const channelBroadcast = typeof deps.broadcastToChannel === 'function'
     ? deps.broadcastToChannel
     : broadcastToChannel;
+  const operatorSseRegistry = deps.sseRegistry || sseRegistry;
+  const maxSseClients = Number.isInteger(deps.maxSseClients) && deps.maxSseClients > 0
+    ? deps.maxSseClients
+    : (Number.isInteger(config?.server?.maxSseClients) && config.server.maxSseClients > 0
+      ? config.server.maxSseClients
+      : MAX_SSE_CLIENTS);
+  let activeSseClients = 0;
+
+  function acquireSseSlot(res) {
+    if (activeSseClients >= maxSseClients) {
+      json(res, { error: 'Too many concurrent SSE connections', code: 'SSE_LIMIT_REACHED' }, 503);
+      return null;
+    }
+    activeSseClients += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeSseClients = Math.max(0, activeSseClients - 1);
+    };
+  }
+
+  let operatorStreamWired = false;
+  let operatorKeepaliveTimer = null;
+  let operatorStatsTimer = null;
+  const operatorStreamSubscriptions = [];
+  const operatorStreamClients = new Map(); // res -> cleanup()
+
+  function removeEventListener(emitter, eventName, handler) {
+    if (!emitter) return;
+    if (typeof emitter.off === 'function') emitter.off(eventName, handler);
+    else if (typeof emitter.removeListener === 'function') emitter.removeListener(eventName, handler);
+  }
+
+  function ensureOperatorStreamWiring() {
+    if (operatorStreamWired) return;
+    operatorStreamWired = true;
+
+    const eventSource = events;
+    if (eventSource && typeof eventSource.on === 'function') {
+      const subscribe = (eventName, handler) => {
+        eventSource.on(eventName, handler);
+        operatorStreamSubscriptions.push(() => removeEventListener(eventSource, eventName, handler));
+      };
+
+      subscribe('health:agents_updated', (data) => {
+        const sseEvent = transformHealthDataToSse(data);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      });
+
+      const cbHandler = (data) => {
+        const sseEvent = transformCircuitBreakerEventToSse(data);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      };
+      subscribe('circuit_breaker:open', cbHandler);
+      subscribe('circuit_breaker:half_open', cbHandler);
+      subscribe('circuit_breaker:closed', cbHandler);
+
+      subscribe('rate_limited', (data) => {
+        const sseEvent = transformRateLimitEventToSse(data);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      });
+
+      subscribe('operator:action', (data) => {
+        const sseEvent = transformTimelineEventToSse({ ...data, type: 'operator_action' });
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      });
+
+      subscribe('dispatch:decision', (data) => {
+        const sseEvent = transformDispatchDecisionToSse(data);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      });
+
+      subscribe('task:updated', (data) => {
+        const sseEvent = transformTaskUpdateToSse(data);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      });
+
+      const steeringHandler = (data) => {
+        const sseEvent = transformTimelineEventToSse({ ...data, type: 'operator_action' });
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      };
+      subscribe('steering:replay', steeringHandler);
+      subscribe('steering:weight_override', steeringHandler);
+      subscribe('steering:circuit_breaker_hold', steeringHandler);
+      subscribe('steering:cb_reset', steeringHandler);
+      subscribe('steering:alert_ack', steeringHandler);
+    }
+
+    if (timelineStore && typeof timelineStore.on === 'function') {
+      const timelineHandler = (event) => {
+        const sseEvent = transformTimelineEventToSse(event);
+        if (sseEvent) operatorSseRegistry.broadcast(sseEvent);
+      };
+      timelineStore.on('insert', timelineHandler);
+      operatorStreamSubscriptions.push(() => removeEventListener(timelineStore, 'insert', timelineHandler));
+    }
+
+    // Single shared keepalive and stats timers per server lifecycle
+    operatorKeepaliveTimer = setInterval(() => {
+      operatorSseRegistry.sendKeepalive();
+    }, 15000);
+    operatorKeepaliveTimer.unref?.();
+
+    operatorStatsTimer = setInterval(() => {
+      const stats = operatorSseRegistry.getStats();
+      log.debug('SSE connection stats', stats);
+    }, 60000);
+    operatorStatsTimer.unref?.();
+  }
+
+  function disposeOperatorStream() {
+    if (operatorKeepaliveTimer) {
+      clearInterval(operatorKeepaliveTimer);
+      operatorKeepaliveTimer = null;
+    }
+    if (operatorStatsTimer) {
+      clearInterval(operatorStatsTimer);
+      operatorStatsTimer = null;
+    }
+    while (operatorStreamSubscriptions.length > 0) {
+      const unsubscribe = operatorStreamSubscriptions.pop();
+      try { unsubscribe(); } catch { /* ignore */ }
+    }
+    for (const cleanup of [...operatorStreamClients.values()]) {
+      try { cleanup(); } catch { /* ignore */ }
+    }
+    operatorStreamClients.clear();
+    operatorStreamWired = false;
+  }
   const drainController = deps.drainController || null;
+  const resolveShutdownHandler = () => {
+    if (typeof deps.triggerShutdown === 'function') return deps.triggerShutdown;
+    if (typeof deps.getShutdownHandler === 'function') {
+      const handler = deps.getShutdownHandler();
+      if (typeof handler === 'function') return handler;
+      if (handler && typeof handler.shutdown === 'function') {
+        return (signal, options) => handler.shutdown(signal, options);
+      }
+    }
+    return null;
+  };
+  const restartState = {
+    state: 'idle',
+    mode: null,
+    startedAt: null,
+    reason: null,
+    drainTimeoutMs: null,
+    error: null,
+  };
+  const SELF_RESTART_DISABLED_ERROR =
+    'Self-restart is disabled: requires INVOCATION_ID (systemd unit with Restart=always; Restart=on-failure also restarts via exit 75) or SYNAPSE_ALLOW_SELF_RESTART=1';
+  const SELF_RESTART_POLICY_NOTE =
+    `ADMIN_RESTART exits with code ${ADMIN_RESTART_EXIT_CODE} (EX_TEMPFAIL) after drain so systemd Restart=always and Restart=on-failure both restart the service; Restart=no or unsupervised processes will stay down.`;
+  function isSelfRestartAllowed() {
+    return Boolean(process.env.INVOCATION_ID) || process.env.SYNAPSE_ALLOW_SELF_RESTART === '1';
+  }
+  function cleanRestartReason(reason) {
+    if (typeof reason !== 'string') return null;
+    const trimmed = reason.replace(/[\u0000-\u001f]+/g, ' ').trim();
+    return trimmed ? trimmed.slice(0, 200) : null;
+  }
+  function enrichDrainSnapshot(snapshot) {
+    const base = snapshot && typeof snapshot === 'object' ? snapshot : {
+      draining: false,
+      activeExecutions: 0,
+      activeLoopRuns: 0,
+      degraded: false,
+      readyToRestart: false,
+      startedAt: null,
+    };
+    return {
+      ...base,
+      startedAt: base.startedAt ?? restartState.startedAt ?? null,
+      restartState: restartState.state,
+      restartMode: restartState.mode,
+      restartStartedAt: restartState.startedAt,
+      restartError: restartState.error,
+      restart: {
+        state: restartState.state,
+        mode: restartState.mode,
+        startedAt: restartState.startedAt,
+        error: restartState.error,
+      },
+    };
+  }
+  function requestRestart({ mode = 'drain', drainTimeoutMs, reason = null } = {}) {
+    if (!isSelfRestartAllowed()) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'restart_disabled',
+        error: SELF_RESTART_DISABLED_ERROR,
+        state: restartState.state,
+      };
+    }
+    if (!drainController) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'drain_unavailable',
+        error: 'Drain controller unavailable',
+        state: restartState.state,
+      };
+    }
+    const shutdownFn = resolveShutdownHandler();
+    if (typeof shutdownFn !== 'function') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'shutdown_unavailable',
+        error: 'Shutdown handler unavailable',
+        state: restartState.state,
+      };
+    }
+    if (restartState.state === 'failed') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'restart_failed',
+        error: restartState.error || 'Previous restart attempt failed',
+        state: restartState.state,
+        mode: restartState.mode,
+        startedAt: restartState.startedAt,
+        restartError: restartState.error,
+      };
+    }
+    if (restartState.state !== 'idle') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'restart_in_progress',
+        error: 'Restart already in progress',
+        state: restartState.state,
+        mode: restartState.mode,
+        startedAt: restartState.startedAt,
+      };
+    }
+    const effectiveMode = mode === 'checkpoint' ? 'checkpoint' : 'drain';
+    const effectiveTimeoutMs = effectiveMode === 'checkpoint'
+      ? 0
+      : (drainTimeoutMs !== undefined ? drainTimeoutMs : null);
+    const cleanedReason = cleanRestartReason(reason);
+    const startedAt = new Date().toISOString();
+
+    restartState.state = effectiveMode === 'checkpoint' ? 'restarting' : 'draining';
+    restartState.mode = effectiveMode;
+    restartState.startedAt = startedAt;
+    restartState.reason = cleanedReason;
+    restartState.drainTimeoutMs = effectiveTimeoutMs;
+    restartState.error = null;
+
+    setImmediate(() => {
+      void (async () => {
+        let startedDrain = false;
+        try {
+          if (effectiveMode === 'drain') {
+            const wasDraining = typeof drainController.isDraining === 'function'
+              ? Boolean(drainController.isDraining())
+              : Boolean(drainController.status?.()?.draining);
+            startedDrain = !wasDraining;
+            drainController.start({ reason: cleanedReason || 'admin-restart' });
+            restartState.state = 'restarting';
+          }
+          await shutdownFn('ADMIN_RESTART', {
+            mode: effectiveMode,
+            ...(effectiveTimeoutMs !== null ? { drainTimeoutMs: effectiveTimeoutMs } : {}),
+            reason: cleanedReason,
+          });
+        } catch (err) {
+          const errorMessage = err?.message || String(err);
+          log.error('Admin restart failed', {
+            mode: effectiveMode,
+            error: errorMessage,
+          });
+          if (startedDrain && typeof drainController.cancel === 'function') {
+            try {
+              drainController.cancel();
+            } catch (cancelErr) {
+              log.error('Admin restart failed to cancel drain', {
+                error: cancelErr?.message || String(cancelErr),
+              });
+            }
+          }
+          restartState.state = 'failed';
+          restartState.error = errorMessage;
+        }
+      })();
+    });
+
+    return {
+      ok: true,
+      accepted: true,
+      status: 202,
+      state: restartState.state,
+      mode: effectiveMode,
+      startedAt,
+      reason: cleanedReason,
+      drainTimeoutMs: effectiveTimeoutMs,
+    };
+  }
   const harnessUpdater = deps.harnessUpdater || runHarnessUpdater;
+  // Short TTL cache for /api/health activeTasks counts to avoid scanning every project DB on burst polls.
+  const HEALTH_ACTIVE_TASKS_TTL_MS = 3000;
+  let healthActiveTasksCache = { value: 0, expiresAt: 0 };
 
   const loadConversationAgentsConfig = () => {
     const loader = typeof loadAgentsConfig === 'function' ? loadAgentsConfig : _loadAgentsConfig;
@@ -2043,12 +3044,21 @@ export function createHandleApi(deps) {
       })
     : null);
 
+  const ownsLoopTemplateIdempotency = !templateIdempotencyStore && !deps.loopStore?.db && Boolean(stateManager?.rootDir);
   const loopTemplateIdempotency = templateIdempotencyStore
     || (deps.loopStore?.db
       ? createSqliteTemplateIdempotencyStore(deps.loopStore.db)
       : (stateManager?.rootDir
         ? createFileTemplateIdempotencyStore(join(stateManager.rootDir, '.synapse', 'template-idempotency.sqlite'))
         : createMemoryTemplateIdempotencyStore()));
+  const closeOwnedLoopTemplateIdempotency = () => {
+    if (!ownsLoopTemplateIdempotency || typeof loopTemplateIdempotency?.close !== 'function') {
+      return Promise.resolve();
+    }
+    return Promise.resolve(loopTemplateIdempotency.close()).catch((err) => {
+      log.warn('template idempotency store close failed', { error: err?.message || String(err) });
+    });
+  };
 
   // P1 #1: Literal Git branch ref resolution (check-ref-format + show-ref --verify --hash + cat-file -t === commit)
   const resolveExactBranchHead = (projDir, branch) => {
@@ -2195,7 +3205,20 @@ export function createHandleApi(deps) {
       },
       // Same disarmed reads as orchestrator.js, used only when no registries are injected.
       ...createMetaAutonomyOperations({
-        stateManager, prStore, campaignManager, taskManager, loopStore: deps.loopStore,
+        stateManager,
+        prStore,
+        campaignManager,
+        taskManager,
+        loopStore: deps.loopStore,
+        anomalyDetector,
+        anomalyHistoryStore: deps.anomalyHistoryStore,
+        executionContract: deps.executionContract || deps.lifecycle?.executionContract,
+        ...createLiveSelfAuditSources({
+          agentCooldowns,
+          timelineStore,
+          telemetryStore,
+          getLogs: deps.getLogs ?? deps.logs ?? deps.logBuffer ?? null,
+        }),
       }),
     },
   });
@@ -2383,9 +3406,9 @@ export function createHandleApi(deps) {
     const pool = deps.poolArbiter;
     const evictions = pool?.exportEvictions(now);
     let escalationTask = null;
-    if (projectId && taskManager?.listTasks) {
+    if (projectId && (taskManager?.listTasksReadOnly || taskManager?.listTasks)) {
       try {
-        escalationTask = (taskManager.listTasks(projectId) || [])
+        escalationTask = (readTasks(projectId) || [])
           .find(candidate => candidate?.escalation?.phase && candidate.escalation.phase !== 'resolved') || null;
       } catch { escalationTask = null; }
     }
@@ -2423,7 +3446,7 @@ export function createHandleApi(deps) {
     return record?.manifestHash === run.pin?.manifestHash ? record?.manifest ?? null : null;
   }
 
-  return function handleApi(req, res) {
+  function handleApi(req, res) {
     // Rate limit check (before auth — health exempt inside checkRequest).
     // Authenticated GET/HEAD UI hydration gets its own higher read budget
     // without relaxing mutating, unauthenticated, or login rate limits.
@@ -2471,9 +3494,35 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // Fail closed on query-parameter tokens for admin restart (A08) before auth.
+    if (path === '/api/admin/restart' && url.searchParams.has('token')) {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      json(res, { error: 'Query-parameter tokens are forbidden for /api/admin/restart' }, 400);
+      return true;
+    }
+
     // Auth check (all routes except health and MCP — MCP handles its own auth)
     if (path !== '/mcp' && !auth.checkRequest(req, res)) return true; // consumed — 401 sent
     const authResult = auth.isAuthenticated ? auth.isAuthenticated(req) : { authenticated: false, userId: null };
+    // Global CSRF guard for cookie-authenticated mutating requests (P0-2a).
+    // Preserves /api/webhooks/github (handled above), /mcp (handles its own
+    // auth), safe methods, same-origin UI requests, and non-cookie credentials.
+    if (
+      path !== '/mcp'
+      && (authResult?.credentialType === 'cookie' || authResult?.credentialType === 'user')
+    ) {
+      const csrf = checkCookieCsrf(req);
+      if (!csrf.ok) {
+        log.warn('Blocked cookie-authenticated request failing CSRF origin check', {
+          method: req.method,
+          path,
+          reason: csrf.reason,
+        });
+        json(res, { error: 'Forbidden: cross-origin request rejected', code: 'CSRF_FORBIDDEN' }, 403);
+        return true;
+      }
+    }
     const requestUserId = authResult?.userId || null;
     // Role carried by the credential itself (API keys) — undefined for
     // master-token/session auth, which default to operator downstream.
@@ -2486,7 +3535,7 @@ export function createHandleApi(deps) {
       if (!match) return null;
       try { return decodeURIComponent(match[1]); } catch { return null; }
     }
-    function principalPermits(action, additionalContext = {}) {
+    function principalAuthContext(action, additionalContext = {}) {
       const ctx = { action, roleHint: requestUserRole, ...additionalContext };
       const scoped = authResult && !principalIsUnscoped(authResult);
       const hasGrants = authResult?.granular === true
@@ -2501,7 +3550,28 @@ export function createHandleApi(deps) {
           : (authResult.scopedProjectId ? [authResult.scopedProjectId] : null);
         ctx.scopedProjectId = authResult.scopedProjectId || null;
       }
-      return policyEngine.authorize(req, requestUserId, ctx);
+      return ctx;
+    }
+    function principalPermits(action, additionalContext = {}) {
+      return policyEngine.authorize(req, requestUserId, principalAuthContext(action, additionalContext));
+    }
+    // Same decision as principalPermits, without the denial audit. The project
+    // PATCH gate probes both permissions before choosing a single denial.
+    function principalHolds(action, additionalContext = {}) {
+      const ctx = principalAuthContext(action, additionalContext);
+      const userRole = policyEngine.resolveRole(requestUserId, ctx.roleHint);
+      if (ctx.granular) {
+        return evaluateAccess({
+          role: userRole,
+          action: ctx.action,
+          projectId: ctx.projectId ?? null,
+          allowActions: ctx.allowActions,
+          denyActions: ctx.denyActions,
+          allowedProjects: ctx.allowedProjects,
+          scopedProjectId: ctx.scopedProjectId,
+        }).allowed === true;
+      }
+      return policyEngine.allowsAction(userRole, action) === true;
     }
 
 
@@ -2514,12 +3584,99 @@ export function createHandleApi(deps) {
     function drainAdminPermits(action) {
       if (!authResult?.authenticated || typeof action !== 'string' || !action) return false;
       const unscoped = principalIsUnscoped(authResult);
-      const permitted = principalPermits(action);
       const systemCredential = authResult.credentialType === 'master'
         || authResult.credentialType === 'disabled'
         || (authResult.credentialType === 'cookie' && authResult.userId === 'default');
-      if (!unscoped || !permitted) return false;
-      return systemCredential || requestUserRole === 'admin';
+      if (systemCredential) {
+        if (!unscoped) return false;
+        if (Array.isArray(authResult.denyActions) && authResult.denyActions.includes(action)) return false;
+        return true;
+      }
+      const permitted = principalPermits(action);
+      return unscoped && permitted && requestUserRole === 'admin';
+    }
+
+    if (path === '/api/admin/restart') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (req.method !== 'POST') {
+        json(res, { error: 'Method not allowed' }, 405);
+        return true;
+      }
+      const restartAction = mutationActionForRoute('POST', '/api/admin/restart');
+      if (!drainAdminPermits(restartAction)) {
+        json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      if (!isSelfRestartAllowed()) {
+        json(res, {
+          error: SELF_RESTART_DISABLED_ERROR,
+          code: 'restart_disabled',
+          state: restartState.state,
+        }, 409);
+        return true;
+      }
+      readDrainBody(req, res).then(raw => {
+        if (raw === null) return;
+        let body = {};
+        const text = String(raw || '').trim();
+        if (text) {
+          try { body = JSON.parse(text); }
+          catch {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+        }
+        const mode = body.mode === undefined ? 'drain' : body.mode;
+        if (mode !== 'drain' && mode !== 'checkpoint') {
+          json(res, { error: 'Invalid mode: expected "drain" or "checkpoint"' }, 400);
+          return;
+        }
+        let drainTimeoutMs;
+        if (body.drainTimeoutMs !== undefined) {
+          if (typeof body.drainTimeoutMs !== 'number' || !Number.isFinite(body.drainTimeoutMs) || body.drainTimeoutMs < 0) {
+            json(res, { error: 'Invalid drainTimeoutMs: expected a non-negative finite number' }, 400);
+            return;
+          }
+          drainTimeoutMs = Math.floor(body.drainTimeoutMs);
+        }
+        const outcome = requestRestart({ mode, drainTimeoutMs, reason: body.reason });
+        if (!outcome.ok) {
+          json(res, {
+            error: outcome.error,
+            code: outcome.code,
+            state: outcome.state,
+            ...(outcome.mode !== undefined ? { mode: outcome.mode } : {}),
+            ...(outcome.startedAt !== undefined ? { startedAt: outcome.startedAt } : {}),
+            ...(outcome.restartError !== undefined ? { restartError: outcome.restartError } : {}),
+          }, outcome.status);
+          return;
+        }
+        json(res, {
+          accepted: true,
+          state: outcome.state,
+          mode: outcome.mode,
+          startedAt: outcome.startedAt,
+          reason: outcome.reason,
+          drainTimeoutMs: outcome.drainTimeoutMs,
+          restartExitCode: ADMIN_RESTART_EXIT_CODE,
+          restartNote: SELF_RESTART_POLICY_NOTE,
+        }, 202);
+      }).catch(err => {
+        log.error('HTTP request handler failed', {
+          method: req.method,
+          url: redactUrlForLog(req.url),
+          error: err?.message || String(err),
+        });
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          json(res, { error: 'Internal server error' }, 500);
+        }
+      });
+      return true;
     }
 
     if (path === '/api/admin/drain' || path === '/api/admin/drain-status' || path === '/api/admin/drain/cancel') {
@@ -2569,7 +3726,7 @@ export function createHandleApi(deps) {
         return true;
       }
       if (path === '/api/admin/drain-status' && req.method === 'GET') {
-        json(res, drainController.status(), 200);
+        json(res, enrichDrainSnapshot(drainController.status()), 200);
         return true;
       }
       if (path === '/api/admin/drain/cancel' && req.method === 'POST') {
@@ -2593,7 +3750,9 @@ export function createHandleApi(deps) {
           Promise.resolve(readHarnessPins())
             .then(result => json(res, { exists: result.exists, entries: result.entries }, 200))
             .catch(err => {
-              if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
+              if (err?.code === 'HARNESS_UPDATER_UNAVAILABLE') {
+                json(res, { available: false, exists: false, entries: [], reason: err.message }, 200);
+              } else if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
                 json(res, { error: err.message, code: err.code }, err.statusCode);
               } else {
                 respondApiError(res, err);
@@ -2755,16 +3914,106 @@ export function createHandleApi(deps) {
       return true;
     }
 
-    // Default-deny mutations for scoped credentials. This is intentionally
-    // centralized: endpoint-local checks remain useful for action-specific
-    // policy, but are no longer the only barrier protecting a new route.
+    // Read-only workspace preview. Inspect the raw URL before WHATWG
+    // normalization drops ".." and before the mutation gate can treat a
+    // non-GET as a control-plane write. Same project-scope check as other reads.
+    if (tryHandleProjectPreview(req, res, { stateManager, authResult, json })) return true;
+
+    // Short-lived project-scoped HMAC token mint endpoint for separate-origin
+    // preview server (:8081). Enforces project scope and sealed-chat exclusion;
+    // never embeds or exposes the raw master token.
+    const previewTokenMatch = req.method === 'GET' && /^\/api\/projects\/([^/]+)\/preview-token$/.exec(path);
+    if (previewTokenMatch) {
+      let projectId;
+      try {
+        projectId = assertSafeProjectId(decodeURIComponent(previewTokenMatch[1]));
+      } catch {
+        json(res, { error: 'Invalid project ID', code: PREVIEW_CODES.INVALID_PROJECT_ID }, 400);
+        return true;
+      }
+      if (!principalAllowsProject(authResult, projectId)) {
+        json(res, { error: 'Requested project does not match the authorized project', code: PREVIEW_CODES.FORBIDDEN }, 403);
+        return true;
+      }
+      const project = stateManager?.getProject?.(projectId) || null;
+      if (!project) {
+        json(res, { error: 'Project not found', code: PREVIEW_CODES.PROJECT_NOT_FOUND }, 404);
+        return true;
+      }
+      if (project.sealed === true || !project.projectDir) {
+        json(res, { error: 'This chat has no workspace preview', code: PREVIEW_CODES.PREVIEW_UNAVAILABLE }, 404);
+        return true;
+      }
+      const previewInfo = typeof getPreviewInfo === 'function' ? getPreviewInfo() : null;
+      const sendNoStoreJson = (data, status = 200) => {
+        res.writeHead(status, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'private, no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(JSON.stringify(data));
+      };
+      if (!auth?.isEnabled?.()) {
+        sendNoStoreJson({
+          authRequired: false,
+          projectId,
+          token: null,
+          expiresAt: null,
+          previewPort: previewInfo?.previewPort ?? null,
+          previewOrigin: previewInfo?.previewOrigin ?? null,
+        });
+        return true;
+      }
+      const secret = typeof auth?.getToken === 'function' ? auth.getToken() : null;
+      if (!secret) {
+        sendNoStoreJson({ error: 'Preview token signing unavailable', code: PREVIEW_CODES.PREVIEW_FAILED }, 500);
+        return true;
+      }
+      const minted = mintPreviewToken(projectId, secret);
+      sendNoStoreJson({
+        authRequired: true,
+        projectId,
+        token: minted.token,
+        expiresAt: minted.expiresAt,
+        previewPort: previewInfo?.previewPort ?? null,
+        previewOrigin: previewInfo?.previewOrigin ?? null,
+      });
+      return true;
+    }
+
+    // Default-deny mutations. Endpoint-local checks remain for action-specific
+    // policy, but are not the only barrier. PATCH /api/projects/:id evaluates
+    // the project_patch chain and settings_escalation here, before the body is
+    // read: a principal who holds neither is denied. A principal who holds
+    // either continues so the handler can apply the matching envelope.
+    // mutationAction stays set for PUT /api/escalation-policy so the
+    // scoped-credential fence here and the read-only lifecycle fence below
+    // still run. That route then branches to requireEscalationSettings()
+    // instead of the control_plane_mutation default-deny.
+    const escalationPolicyWrite = path === '/api/escalation-policy' && req.method === 'PUT';
+    const projectSettingsPatch = req.method === 'PATCH' && /^\/api\/projects\/[^/]+$/.test(path);
     const mutationAction = mutationActionForRoute(req.method, path);
     const mutationProjectId = projectIdFromRoute(path);
     if (mutationAction && !principalIsUnscoped(authResult) && (!mutationProjectId || !principalAllowsProject(authResult, mutationProjectId))) {
       json(res, { error: 'Forbidden: operator role required' }, 403);
       return true;
     }
-    if (mutationAction && !principalPermits(mutationAction, mutationProjectId ? { projectId: mutationProjectId } : {})) {
+    if (mutationAction && projectSettingsPatch) {
+      const decision = projectPatchCentralDecision();
+      if (decision.decision === 'operator') {
+        principalPermits(mutationAction, mutationProjectId ? { projectId: mutationProjectId } : {});
+        json(res, { error: 'Forbidden: operator role required' }, 403);
+        return true;
+      }
+      if (decision.decision === 'escalation') {
+        auditEscalationSettingsDenied(
+          decision.role,
+          `Forbidden: settings_escalation required (${decision.reason})`,
+        );
+        json(res, { error: 'forbidden', required: 'settings_escalation' }, 403);
+        return true;
+      }
+    } else if (mutationAction && !escalationPolicyWrite && !principalPermits(mutationAction, mutationProjectId ? { projectId: mutationProjectId } : {})) {
       json(res, { error: 'Forbidden: operator role required' }, 403);
       return true;
     }
@@ -2783,11 +4032,127 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    function auditEscalationSettingsDenied(role, details) {
+      try {
+        const audit = getAuditContext(req, {});
+        operatorAuditStore?.append?.({
+          action: 'rbac_denied',
+          operatorId: requestUserId || 'anonymous',
+          role: role || 'none',
+          path,
+          method: req.method,
+          status: 'failure',
+          decision: 'deny',
+          requestedAction: 'settings_escalation',
+          resource: path,
+          timestamp: new Date().toISOString(),
+          details: details || 'Forbidden: settings_escalation required',
+          source: audit.source,
+          reason: audit.reason,
+          correlationId: audit.correlationId,
+          traceId: audit.traceId,
+          dispatchId: audit.dispatchId,
+        });
+      } catch (err) {
+        log.warn('Escalation settings audit append failed', { error: err?.message });
+      }
+    }
+
+    function knownEscalationRole(role) {
+      if (typeof role !== 'string' || !role) return false;
+      const configured = Object.values(policyEngine?.roles || {}).filter(value => typeof value === 'string' && value);
+      if (configured.includes(role)) return true;
+      return roleDefaultIds(role).size > 0;
+    }
+
+    // 'allow' reaches the handler. 'operator' is the centralized default-deny
+    // for a known role that holds neither permission. 'escalation' is the
+    // fail-closed settings_escalation envelope when the role is missing,
+    // unknown, or the role config cannot be read — still before the body.
+    function projectPatchCentralDecision() {
+      let role = null;
+      try {
+        role = policyEngine.resolveRole(requestUserId, requestUserRole);
+        const projectCtx = mutationProjectId ? { projectId: mutationProjectId } : {};
+        const holdsPatch = principalHolds('control_plane_mutation', projectCtx)
+          && principalHolds('project_patch', projectCtx);
+        const holdsEscalation = principalHolds('settings_escalation');
+        if (holdsPatch || holdsEscalation) return { decision: 'allow', role };
+        if (!role) return { decision: 'escalation', role: null, reason: 'missing_role' };
+        if (!knownEscalationRole(role)) return { decision: 'escalation', role, reason: 'unknown_role' };
+        return { decision: 'operator', role };
+      } catch (err) {
+        log.warn('Role config load failed before project PATCH', { error: err?.message });
+        return { decision: 'escalation', role, reason: 'role_config_load_failed' };
+      }
+    }
+
+    // Write routes resolve the caller role before any policy validation.
+    // Missing role, unknown role, missing settings_escalation, and a
+    // role-config load failure are the same fail-closed 403. An explicit
+    // granular settings_escalation grant is evaluated first so a role-less
+    // or unknown-role token is not rejected before that grant is seen.
+    function requireEscalationSettings() {
+      let role = null;
+      try {
+        role = policyEngine.resolveRole(requestUserId, requestUserRole);
+        if (principalHolds('settings_escalation')) return true;
+        if (!role) {
+          auditEscalationSettingsDenied(null, 'Forbidden: settings_escalation required (missing_role)');
+          json(res, { error: 'forbidden', required: 'settings_escalation' }, 403);
+          return false;
+        }
+        if (!knownEscalationRole(role)) {
+          auditEscalationSettingsDenied(role, 'Forbidden: settings_escalation required (unknown_role)');
+          json(res, { error: 'forbidden', required: 'settings_escalation' }, 403);
+          return false;
+        }
+        if (!principalPermits('settings_escalation')) {
+          json(res, { error: 'forbidden', required: 'settings_escalation' }, 403);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        log.warn('Role config load failed for settings_escalation', { error: err?.message });
+        auditEscalationSettingsDenied(role, 'Forbidden: settings_escalation required (role_config_load_failed)');
+        json(res, { error: 'forbidden', required: 'settings_escalation' }, 403);
+        return false;
+      }
+    }
+
+    function isPlainObject(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function escalationPolicyErrors(err) {
+      if (err && typeof err.errors === 'object' && err.errors && !Array.isArray(err.errors)) return err.errors;
+      return { policy: 'invalid' };
+    }
+
+    // Before canEditLayout, which calls resolveRole. A role-config load
+    // failure must be this route's 403, not an uncaught throw.
+    if (escalationPolicyWrite && !requireEscalationSettings()) return true;
+
     function assertRequestProject(projectId) {
       if (!principalAllowsProject(authResult, projectId)) {
         throw new LoopError('FORBIDDEN', 'Requested project does not match the authorized project', { statusCode: 403 });
       }
       return assertSafeProjectId(projectId);
+    }
+
+    // Shared read-only lifecycle fence. Missing lifecycle storage fails closed
+    // instead of skipping the fence through optional chaining.
+    function enforceProjectWritable(projectId) {
+      if (!projectLifecycle) {
+        log.warn('Project lifecycle unavailable; failing closed on project mutation', { projectId, path });
+        json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
+        return true;
+      }
+      if (projectLifecycle.isReadOnly(projectId)) {
+        json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
+        return true;
+      }
+      return false;
     }
 
     const projectPath = path.match(/^\/api\/projects\/([^/]+)/);
@@ -2801,7 +4166,16 @@ export function createHandleApi(deps) {
 
 
     const scope = principalIsUnscoped(authResult) ? null : (projectScopeOf(authResult) || []);
-    const canEditLayout = principalIsUnscoped(authResult) && principalPermits('project_layout');
+    // project_layout is unrelated to PATCH /api/projects/:id, but evaluating
+    // it calls resolveRole. The central gate already fail-closes a role-config
+    // load failure. This catch covers a later throw so it does not become a 500.
+    let canEditLayout = false;
+    try {
+      canEditLayout = Boolean(authResult?.authenticated) && principalIsUnscoped(authResult) && principalHolds('project_layout');
+    } catch (err) {
+      if (!projectSettingsPatch) throw err;
+      log.warn('Role config load failed before project PATCH', { error: err?.message });
+    }
     function sprintRoute(action, operation, { read = false, scopedRead = false, status = 200, projectId = null, legacy = false } = {}) {
       res.setHeader?.('Cache-Control', 'no-store');
       res.setHeader?.('Vary', 'Authorization, Cookie');
@@ -2936,6 +4310,18 @@ export function createHandleApi(deps) {
         return { ...result, operationId: result.operation?.id ?? null };
       }, { projectId: decodeURIComponent(lifecycleTransitionMatch[1]) });
     }
+
+    // Project-local mutations reach a single lifecycle fence before domain
+    // writers. Lifecycle transitions above retain their own policy so completed
+    // and archived projects can still archive or reopen (D15/D16). Only the
+    // project resource itself is exempt: an unanchored suffix also matched
+    // /campaigns/:id/retire and /revive, so a read-only project could still
+    // change campaign state (D06).
+    if (projectPath && mutationAction && !/^\/api\/projects\/[^/]+\/(?:retire|revive|save-template)$/.test(path)
+        && enforceProjectWritable(decodeURIComponent(projectPath[1]))) {
+      return true;
+    }
+
     const projectWindowMatch = path.match(/^\/api\/projects\/([^/]+)\/window$/);
     if (projectWindowMatch && req.method === 'GET') {
       return sprintRoute('execution_windows', () => readProjectWindow(windowProjectId(projectWindowMatch[1])), { read: true, scopedRead: true });
@@ -3066,19 +4452,11 @@ export function createHandleApi(deps) {
       return true;
     }
     if (path === '/mcp/swarm' && req.method === 'POST') {
-      const origin = req.headers.origin;
-      if (origin) {
-        let allowedOrigin = false;
-        try {
-          const parsedOrigin = new URL(origin);
-          const reqHost = String(req.headers.host || '').toLowerCase();
-          allowedOrigin = parsedOrigin.hostname === 'localhost'
-            || (reqHost && parsedOrigin.host.toLowerCase() === reqHost);
-        } catch {}
-        if (!allowedOrigin) {
-          json(res, { error: 'Forbidden origin' }, 403);
-          return true;
-        }
+      const isCookieAuth = authResult?.credentialType === 'cookie' || authResult?.credentialType === 'user';
+      const csrf = checkMcpCsrf(req, { isCookieAuth });
+      if (!csrf.ok) {
+        json(res, { error: csrf.reason || 'Forbidden origin' }, csrf.status || 403);
+        return true;
       }
       let idt;
       try { idt = getSwarmIdentity(); } catch (err) { sendSwarmErr(err); return true; }
@@ -3218,14 +4596,6 @@ export function createHandleApi(deps) {
         Object.assign(chat, patch);
         return readChatSettings(config);
       });
-    }
-
-    // Project-local mutations reach a single lifecycle fence before domain
-    // writers. Lifecycle and window controls above retain their own policy.
-    if (projectPath && mutationAction && !/\/(?:retire|revive|save-template)$/.test(path) &&
-        projectLifecycle?.isReadOnly(decodeURIComponent(projectPath[1]))) {
-      json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
-      return true;
     }
 
     function getIdempotencyKey(req, payload) {
@@ -3412,23 +4782,27 @@ export function createHandleApi(deps) {
       const agentConfig = loadAgentsConfig();
       const configMap = {};
       for (const a of agentConfig.agents) configMap[a.id] = a;
-      json(res, Object.entries(agents).map(([k, v]) => ({
-        id: k, name: v.name, color: v.color, model: v.model,
-        displayModel: configMap[k]?.displayModel || null,
-        provider: v.provider || configMap[k]?.provider || null,
-        harness: v.harness || configMap[k]?.harness || null,
-        role: v.role || null, status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
-        // Live pause overlay (agents-state.json): the onboarding wizard and
-        // dashboard skip paused agents instead of probing them.
-        paused: isAgentPaused(k) === true,
-        // lastValidationError lets the badge title explain *why* an agent is
-        // failed on first paint, before /api/health refresh fires.
-        lastValidationError: v.lastValidationError || null,
-        permissions: resolvePermissions(k), skills: v.skills || [],
-        personaFile: configMap[k]?.personaFile || null, hasPersona: !!v.persona,
-        timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
-        ...activeTaskLabelsFor(k, authResult),
-      })));
+      json(res, Object.entries(agents).map(([k, v]) => {
+        const cfg = configMap[k];
+        return {
+          id: k, name: v.name, color: v.color, model: v.model,
+          displayModel: cfg?.displayModel || null,
+          provider: v.provider || cfg?.provider || null,
+          harness: v.harness || cfg?.harness || null,
+          isLocal: agentIsLocal(v, cfg),
+          role: v.role || null, status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
+          // Live pause overlay (agents-state.json): the onboarding wizard and
+          // dashboard skip paused agents instead of probing them.
+          paused: isAgentPaused(k) === true,
+          // lastValidationError lets the badge title explain *why* an agent is
+          // failed on first paint, before /api/health refresh fires.
+          lastValidationError: v.lastValidationError || null,
+          permissions: resolvePermissions(k), skills: v.skills || [],
+          personaFile: cfg?.personaFile || null, hasPersona: !!v.persona,
+          timeout: v._timeout || null, sandboxLimits: v._sandboxLimits || null,
+          ...activeTaskLabelsFor(k, authResult),
+        };
+      }));
       return true;
     }
     // ─── GET /api/agent-classes — model-tier classes derived from the live
@@ -3473,8 +4847,8 @@ export function createHandleApi(deps) {
     // push the workspace's protected branch to origin (the live tree, which
     // has receive.denyCurrentBranch=updateInstead). Operator-only, and only
     // for projects marked selfModifying. Refuses non-fast-forward. Optional
-    // { restart: true } schedules `systemctl restart synapse` after the
-    // response is sent so the promoted code actually runs.
+    // { restart: true } routes through the single-flight drain/restart helper
+    // after the response is sent so the promoted code actually runs.
     const projectPromoteMatch = path.match(/^\/api\/projects\/([^/]+)\/promote$/);
     if (projectPromoteMatch && req.method === 'POST') {
       const projId = decodeURIComponent(projectPromoteMatch[1]);
@@ -3496,16 +4870,47 @@ export function createHandleApi(deps) {
           return;
         }
         if (!result.ok) { json(res, result, 409); return; }
-        const scheduledRestart = restart && result.reason === 'pushed';
-        json(res, { ...result, restart: scheduledRestart ? 'scheduled' : 'not_requested' });
-        if (scheduledRestart) {
-          log.warn('Promote: restarting synapse to run promoted code', { projectId: projId, to: result.to });
-          setTimeout(() => {
-            execFile('sudo', ['-n', 'systemctl', 'restart', 'synapse'], (err) => {
-              if (err) log.error('Promote: restart failed', { error: err.message });
-            });
-          }, 1500);
+        const wantsRestart = restart && result.reason === 'pushed';
+        if (!wantsRestart) {
+          json(res, { ...result, restart: 'not_requested' });
+          return;
         }
+        if (!drainAdminPermits('system_restart')) {
+          json(res, {
+            ...result,
+            restart: 'forbidden',
+            restartState: restartState.state,
+            restartError: 'Forbidden: unscoped administrator credential required to restart',
+          });
+          return;
+        }
+        const restartOutcome = requestRestart({
+          mode: 'drain',
+          reason: `promote:${projId}:${result.to || ''}`,
+        });
+        if (restartOutcome.ok) {
+          log.warn('Promote: scheduling graceful drain restart to run promoted code', {
+            projectId: projId,
+            to: result.to,
+            mode: restartOutcome.mode,
+          });
+          json(res, {
+            ...result,
+            restart: 'scheduled',
+            restartState: restartOutcome.state,
+            mode: restartOutcome.mode,
+            startedAt: restartOutcome.startedAt,
+            restartExitCode: ADMIN_RESTART_EXIT_CODE,
+            restartNote: SELF_RESTART_POLICY_NOTE,
+          });
+          return;
+        }
+        json(res, {
+          ...result,
+          restart: restartOutcome.code || 'unavailable',
+          restartState: restartOutcome.state ?? restartState.state,
+          restartError: restartOutcome.error,
+        });
       });
       return true;
     }
@@ -3709,8 +5114,21 @@ export function createHandleApi(deps) {
       saveAgentsConfig();
       probeAgent(agentId).then(result => {
         agents[agentId]._status = result.ok ? 'active' : 'failed';
+        let clearedCooldown = false;
+        if (result.ok && agentCooldowns?.get(agentId)?.confidence === 'soft') {
+          agentCooldowns.delete(agentId);
+          fallbackStates?.delete(agentId);
+          persistCooldowns?.();
+          clearedCooldown = true;
+          log.info('Agent probe succeeded: cleared soft cooldown', { agent: agentId });
+        }
         saveAgentsConfig();
-        json(res, { id: agentId, status: agents[agentId]._status, probeResponse: result.response });
+        json(res, {
+          id: agentId,
+          status: agents[agentId]._status,
+          probeResponse: result.response,
+          ...(clearedCooldown ? { clearedCooldown: true } : {}),
+        });
         broadcastAgents(agents);
       }).catch(err => {
         agents[agentId]._status = 'failed';
@@ -3983,7 +5401,7 @@ export function createHandleApi(deps) {
         for (const proj of stateManager.listProjects()) {
           const pid = proj.id;
           let tasks;
-          try { tasks = taskManager.listTasks(pid); } catch { tasks = []; }
+          try { tasks = readTasks(pid); } catch { tasks = []; }
           for (const task of tasks) {
             for (const st of (task.subtasks || [])) {
               // Only count subtasks within the window that are done
@@ -4135,7 +5553,7 @@ export function createHandleApi(deps) {
         return true;
       }
 
-      handleBody(req, res, body => {
+      handleBody(req, res, async body => {
         try {
           const payload = (body && body.trim()) ? JSON.parse(body) : {};
           const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
@@ -4143,6 +5561,74 @@ export function createHandleApi(deps) {
 
           const reason = auditReason || `Resumed by operator ${operatorId}`;
           setAgentPaused(agentId, false, reason);
+
+          const agent = agents[agentId];
+          // RFC §3.6: unpause does not change lifecycle status, so a resumed
+          // agent can still be `registered`. dispatch.js skips that status.
+          // Kick the same probe path as POST /api/agents/:id/probe and do not
+          // answer until the agent is active. A failed probe is surfaced and
+          // must not leave the agent registered.
+          const needsProbe = agent._status === 'registered';
+          let probeFailure = null;
+          if (needsProbe) {
+            agent._status = 'probing';
+            try {
+              saveAgentsConfig();
+              const probeResult = await probeAgent(agentId);
+              agent._status = probeResult?.ok ? 'active' : 'failed';
+              saveAgentsConfig();
+              broadcastAgents(agents);
+              if (agent._status !== 'active') {
+                probeFailure = {
+                  probeResponse: typeof probeResult?.response === 'string'
+                    ? probeResult.response.slice(0, 500)
+                    : 'Probe did not activate the agent',
+                };
+              }
+            } catch (err) {
+              agent._status = 'failed';
+              try { saveAgentsConfig(); }
+              catch (saveErr) {
+                log.warn('Failed to persist resume probe failure', { agentId, error: saveErr.message });
+              }
+              broadcastAgents(agents);
+              log.error('Agent resume probe failed', { agentId, error: err.message });
+              probeFailure = {
+                probeResponse: typeof err?.message === 'string' ? err.message.slice(0, 500) : 'Probe failed',
+              };
+            }
+          }
+
+          if (probeFailure) {
+            json(res, {
+              ok: false,
+              agentId,
+              paused: false,
+              reason,
+              status: agent._status,
+              error: 'Agent probe failed',
+              probeResponse: probeFailure.probeResponse,
+            }, 502);
+            try {
+              operatorAuditStore.append({
+                action: 'agent_resume',
+                agentId,
+                projectId: null,
+                campaignId: null,
+                operatorId,
+                status: 'failure',
+                decision: 'allow',
+                source,
+                reason,
+                correlationId,
+                dispatchId,
+                traceId,
+              });
+            } catch (auditErr) {
+              log.warn('Agent resume audit append failed', { agentId, error: auditErr.message });
+            }
+            return;
+          }
 
           operatorAuditStore.append({
             action: 'agent_resume',
@@ -4159,9 +5645,16 @@ export function createHandleApi(deps) {
             traceId,
           });
 
-          broadcast({ type: 'agent_state_changed', agentId, paused: false, reason });
+          broadcast({
+            type: 'agent_state_changed',
+            agentId,
+            paused: false,
+            reason,
+            ...(needsProbe ? { status: agent._status } : {}),
+          });
+          if (typeof wakeIdleAgents === 'function') wakeIdleAgents({ agentIds: [agentId] });
+          if (typeof triggerPlanningPass === 'function') triggerPlanningPass();
 
-          const agent = agents[agentId];
           const cooldown = agentCooldowns?.get(agentId);
           const providerWait = circuitBreaker?.peekProviderWait?.(rateLimitBreakerKey(agent.provider, agent.model))
             || circuitBreaker?.peekProviderWait?.(agent.provider);
@@ -4170,10 +5663,24 @@ export function createHandleApi(deps) {
             const expires = typeof until === 'string' ? Date.parse(until) : until;
             return { until: expires, reason: entry?.reason || 'provider cooldown' };
           }).filter(entry => entry.until > Date.now()).sort((a, b) => b.until - a.until)[0];
-          json(res, { ok: true, agentId, paused: false, reason, ...(activeCooldown && { cooldown: activeCooldown }) });
+          json(res, {
+            ok: true,
+            agentId,
+            paused: false,
+            reason,
+            ...(needsProbe ? { status: agent._status } : {}),
+            ...(activeCooldown && { cooldown: activeCooldown }),
+          });
         } catch (err) {
+          const agent = agents[agentId];
+          if (agent && !isAgentPaused(agentId) && (agent._status === 'registered' || agent._status === 'probing')) {
+            agent._status = 'failed';
+            try { saveAgentsConfig(); } catch { /* persist best-effort; do not leave registered */ }
+          }
           log.error('Agent resume failed', { agentId, error: err.message });
-          respondApiError(res, err, { status: 400 });
+          if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+            respondApiError(res, err, { status: 400, response: { agentId, status: agents[agentId]?._status } });
+          }
         }
       });
       return true;
@@ -4215,20 +5722,50 @@ export function createHandleApi(deps) {
     // ─── Escalation policy, consults, and upward ownership ────────
     if (path === '/api/escalation-policy' && req.method === 'GET') {
       const policy = escalationStore.getPolicy();
-      json(res, { ...policy, active: escalationStore.listActive(Date.now(), scope) });
+      // settings.js loadEscalation is the only resolve UI and still reads
+      // data.active. A scoped credential must not receive that cross-project
+      // list; omit the key rather than send []. Project lists stay on
+      // GET /api/projects/:id/escalations.
+      if (!principalIsUnscoped(authResult)) {
+        json(res, { policy });
+        return true;
+      }
+      json(res, { policy, active: escalationStore.listActive() });
       return true;
     }
     if (path === '/api/escalation-policy' && req.method === 'PUT') {
-      if (!requireOperatorRole('settings_escalation')) return true;
+      if (!requireEscalationSettings()) return true;
       handleBody(req, res, body => {
+        let parsed;
         try {
-          const patch = JSON.parse(body);
-          const policy = escalationStore.putPolicy(patch);
-          log.info('Escalation policy updated', { operator: requestUserId, keys: Object.keys(patch || {}) });
-          json(res, policy);
+          parsed = JSON.parse(body);
+        } catch {
+          json(res, { error: 'invalid_policy', errors: { body: 'invalid_json' } }, 400);
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Object.prototype.hasOwnProperty.call(parsed, 'policy')) {
+          json(res, { error: 'invalid_policy', errors: { policy: 'missing' } }, 400);
+          return;
+        }
+        if (!isPlainObject(parsed.policy)) {
+          json(res, { error: 'invalid_policy', errors: { policy: 'invalid_type' } }, 400);
+          return;
+        }
+        let validated;
+        try {
+          validated = validateEscalationPolicy(parsed.policy, { partial: false, allowNull: false });
         } catch (err) {
-          if (err instanceof EscalationPolicyError || err instanceof SyntaxError) {
-            json(res, { error: err instanceof SyntaxError ? 'Invalid JSON body' : err.message, code: err.code || 'INVALID_POLICY' }, 400);
+          if (!(err instanceof EscalationPolicyError)) throw err;
+          json(res, { error: 'invalid_policy', errors: escalationPolicyErrors(err) }, 400);
+          return;
+        }
+        try {
+          const stored = escalationStore.putPolicy(validated);
+          log.info('Escalation policy updated', { operator: requestUserId, keys: Object.keys(validated) });
+          json(res, { policy: stored });
+        } catch (err) {
+          if (err instanceof EscalationPolicyError) {
+            json(res, { error: 'invalid_policy', errors: escalationPolicyErrors(err) }, 400);
             return;
           }
           respondApiError(res, err, { status: 400 });
@@ -4266,6 +5803,8 @@ export function createHandleApi(deps) {
             return;
           }
           assertRequestProject(found.projectId);
+          // Path fence cannot see /api/tasks/:id/*; refuse before consult writes.
+          if (enforceProjectWritable(found.projectId)) return;
           const task = found.task;
           const subject = (task.subtasks || []).find(item => item.status === 'executing' || item.status === 'claimed')
             || (task.subtasks || []).find(item => item.assignee)
@@ -4359,6 +5898,8 @@ export function createHandleApi(deps) {
             return;
           }
           assertRequestProject(found.projectId);
+          // Path fence cannot see /api/tasks/:id/*; refuse before ownership transfer.
+          if (enforceProjectWritable(found.projectId)) return;
           const task = found.task;
           const subject = (task.subtasks || []).find(item => item.status === 'executing' || item.status === 'claimed')
             || (task.subtasks || []).find(item => item.assignee)
@@ -4443,6 +5984,9 @@ export function createHandleApi(deps) {
             json(res, { ok: true, escalation: record, task: { id: record.taskId, status } });
             return;
           }
+          // Replay above is a read. The apply below mutates the task, and this
+          // route resolves the project from the record rather than the path.
+          if (record.projectId && enforceProjectWritable(record.projectId)) return;
           const applied = taskManager?.applyEscalationResolution?.(record.projectId, record.taskId, {
             action: payload?.action,
             note: payload?.note,
@@ -4536,6 +6080,9 @@ export function createHandleApi(deps) {
             task = found.task;
           }
           assertRequestProject(projectId);
+          // Path fence cannot see /api/tasks/:id/complete. A draining retirement
+          // is still state=active, so the task store would persist this reconcile.
+          if (enforceProjectWritable(projectId)) return;
           if (Object.hasOwn(payload, 'commitSha') && payload.commitSha !== null && payload.commitSha !== ''
               && !/^[0-9a-f]{7,40}$/i.test(String(payload.commitSha).trim())) {
             json(res, { error: 'Invalid commitSha: must be 7-40 hexadecimal characters' }, 400);
@@ -4682,10 +6229,7 @@ export function createHandleApi(deps) {
           }
 
           assertRequestProject(projectId);
-          if (projectLifecycle?.isReadOnly(projectId)) {
-            json(res, { error: 'This project is read-only', code: 'PROJECT_READ_ONLY' }, 409);
-            return;
-          }
+          if (enforceProjectWritable(projectId)) return;
           if (TERMINAL_TASK_STATUSES.has(task.status)) {
             json(res, { error: `Task is already in terminal state: ${task.status}` }, 400);
             return;
@@ -4852,12 +6396,22 @@ export function createHandleApi(deps) {
         json(res, { error: `Agent "${agentId}" not found` }, 404);
         return true;
       }
-      handleBody(req, res, body => {
+      handleBody(req, res, async body => {
         let content, commitMessage;
         try {
           const parsed = JSON.parse(body);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            json(res, { error: 'Invalid JSON body' }, 400);
+            return;
+          }
           content = parsed.content;
-          commitMessage = parsed.commitMessage || `autoresearch: update ${agentId} persona`;
+          if (parsed.commitMessage !== undefined && typeof parsed.commitMessage !== 'string') {
+            json(res, { error: 'commitMessage must be a string' }, 400);
+            return;
+          }
+          commitMessage = parsed.commitMessage && parsed.commitMessage.trim()
+            ? parsed.commitMessage
+            : `autoresearch: update ${agentId} persona`;
           if (typeof content !== 'string' || !content.trim()) {
             json(res, { error: 'content must be a non-empty string' }, 400);
             return;
@@ -4866,45 +6420,68 @@ export function createHandleApi(deps) {
           json(res, { error: 'Invalid JSON body' }, 400);
           return;
         }
-        const personaPath = join(process.cwd(), '.synapse', 'agents', agentId, 'persona.md');
+        const cwd = deps.PROJECT_DIR || config?.server?.projectDir || process.cwd();
+        const personaRelPath = join('.synapse', 'agents', agentId, 'persona.md');
+        const personaPath = join(cwd, personaRelPath);
+        const trimmed = content.trim();
+        let committed = true;
         try {
-          // Governance may have locked the file 444 — temporarily unlock for write
-          if (existsSync(personaPath)) chmodSync(personaPath, 0o644);
-          writeFileSync(personaPath, content, 'utf-8');
-        } catch (e) {
-          respondApiError(res, e, { message: 'Failed to write persona file' });
+          committed = await withRepoIntegrationLock(cwd, async () => {
+            try {
+              withGovernanceWrite(personaPath, (tmpPath) => {
+                writeFileSync(tmpPath, content, 'utf-8');
+              });
+              invalidateAgentsConfigCache({ server: { projectDir: cwd } });
+            } catch (writeErr) {
+              const wrapped = new Error('Failed to write persona file', { cause: writeErr });
+              wrapped._stage = 'write';
+              wrapped._original = writeErr;
+              throw wrapped;
+            }
+            try {
+              await execFileAsync('git', ['-C', cwd, 'add', '--', personaRelPath]);
+            } catch (addErr) {
+              const wrapped = new Error('Failed to stage persona file', { cause: addErr });
+              wrapped._stage = 'stage';
+              wrapped._original = addErr;
+              throw wrapped;
+            }
+            try {
+              await execFileAsync('git', ['-C', cwd, 'commit', '-m', commitMessage, '--only', '--', personaRelPath]);
+              return true;
+            } catch (commitErr) {
+              const stdout = typeof commitErr?.stdout === 'string' ? commitErr.stdout : '';
+              const stderr = typeof commitErr?.stderr === 'string' ? commitErr.stderr : '';
+              // Exit code 1 with "nothing to commit" / "no changes added" is not a real error
+              if (stdout.includes('nothing to commit') || stderr.includes('nothing to commit') ||
+                  stdout.includes('nothing added') || stderr.includes('nothing added') ||
+                  stdout.includes('no changes added') || stderr.includes('no changes added')) {
+                return false;
+              }
+              const wrapped = new Error('Failed to commit persona file', { cause: commitErr });
+              wrapped._stage = 'commit';
+              wrapped._original = commitErr;
+              throw wrapped;
+            }
+          });
+        } catch (opErr) {
+          const message = opErr?._stage === 'write'
+            ? 'Failed to write persona file'
+            : opErr?._stage === 'stage'
+              ? 'Failed to stage persona file'
+              : 'Failed to commit persona file';
+          respondApiError(res, opErr?._original || opErr, { message });
           return;
         }
-        // Git add
-        execFile('git', ['-C', process.cwd(), 'add', join('.synapse', 'agents', agentId, 'persona.md')], (addErr) => {
-          if (addErr) {
-            respondApiError(res, addErr, { message: 'Failed to stage persona file' });
-            return;
-          }
-          // Git commit
-          execFile('git', ['-C', process.cwd(), 'commit', '-m', commitMessage], (commitErr, _stdout, _stderr) => {
-            if (commitErr) {
-              // Exit code 1 with "nothing to commit" is not a real error
-              if (_stdout.includes('nothing to commit') || _stderr.includes('nothing to commit') ||
-                  _stdout.includes('nothing added') || _stderr.includes('nothing added')) {
-                // Content unchanged — still update live agent and sync hash
-                agents[agentId].persona = content.trim();
-                registerPersonaHash(agentId, content.trim());
-                json(res, { ok: true, agentId, committed: false, reason: 'no_change' });
-                return;
-              }
-              respondApiError(res, commitErr, { message: 'Failed to commit persona file' });
-              return;
-            }
-            // Update live agent persona and sync integrity hash
-            agents[agentId].persona = content.trim();
-            registerPersonaHash(agentId, content.trim());
-            const hash = _createHash('sha256').update(content.trim()).digest('hex');
-            json(res, { ok: true, agentId, committed: true, hash });
-          });
-        });
-      }).catch(err => {
-        json(res, { error: 'Failed to read request body' }, 400);
+        // Update live agent persona and sync integrity hash
+        agents[agentId].persona = trimmed;
+        registerPersonaHash(agentId, trimmed);
+        if (!committed) {
+          json(res, { ok: true, agentId, committed: false, reason: 'no_change' });
+          return;
+        }
+        const hash = _createHash('sha256').update(trimmed).digest('hex');
+        json(res, { ok: true, agentId, committed: true, hash });
       });
       return true;
     }
@@ -5226,6 +6803,1224 @@ export function createHandleApi(deps) {
       return true;
     }
 
+    // ─── Shared Pool Arbiter Visibility & Controls ─────────────
+    const FORBIDDEN_POOL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+    if (path === '/api/pools' && req.method === 'GET') {
+      if (!poolArbiter || typeof poolArbiter.getSnapshot !== 'function') {
+        json(res, { error: 'Shared pool arbiter unavailable' }, 503);
+        return true;
+      }
+      json(res, poolArbiter.getSnapshot(), 200);
+      return true;
+    }
+    if (path === '/api/pools/config' && req.method === 'PATCH') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!drainAdminPermits('control_plane_mutation')) {
+        json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      if (!poolArbiter || typeof poolArbiter.setLimits !== 'function') {
+        json(res, { error: 'Shared pool arbiter unavailable' }, 503);
+        return true;
+      }
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          for (const key of Object.keys(payload)) {
+            if (FORBIDDEN_POOL_KEYS.has(key)) {
+              json(res, { error: `Forbidden key '${key}' in pool config payload` }, 400);
+              return;
+            }
+          }
+          const hasDefault = Object.prototype.hasOwnProperty.call(payload, 'maxConcurrentPoolSessions')
+            && payload.maxConcurrentPoolSessions !== undefined;
+          const hasPoolLimits = Object.prototype.hasOwnProperty.call(payload, 'poolLimits')
+            && payload.poolLimits !== undefined;
+          if (!hasDefault && !hasPoolLimits) {
+            json(res, { error: 'Provide maxConcurrentPoolSessions and/or poolLimits' }, 400);
+            return;
+          }
+          const patch = {};
+          if (hasDefault) {
+            patch.maxConcurrentPoolSessions = payload.maxConcurrentPoolSessions;
+          }
+          if (hasPoolLimits) {
+            if (!payload.poolLimits || typeof payload.poolLimits !== 'object' || Array.isArray(payload.poolLimits)) {
+              json(res, { error: 'poolLimits must be an object mapping pool keys to positive integers' }, 400);
+              return;
+            }
+            const cleanLimits = {};
+            for (const [poolKey, limitVal] of Object.entries(payload.poolLimits)) {
+              if (FORBIDDEN_POOL_KEYS.has(poolKey)) {
+                json(res, { error: `Forbidden pool key '${poolKey}'` }, 400);
+                return;
+              }
+              cleanLimits[poolKey] = limitVal;
+            }
+            patch.poolLimits = cleanLimits;
+          }
+          const snapshot = poolArbiter.setLimits(patch);
+          let persisted = true;
+          let warning = null;
+          try {
+            const dir = resolveSettingsStateDir(stateManager);
+            if (!dir) throw new Error('settings state directory is not configured');
+            saveSettingsOverride(dir, 'pools', patch);
+          } catch (persistErr) {
+            persisted = false;
+            warning = `Live pool limits updated, but failed to persist override (${persistErr.message}) — change will revert on restart`;
+            log.warn('Failed to persist shared pool override — change is live but will revert on restart', {
+              error: persistErr.message,
+            });
+          }
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          operatorAuditStore?.append?.({
+            action: 'pools_config_update',
+            agentId: null,
+            projectId: null,
+            campaignId: null,
+            operatorId: requestUserId || 'system',
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: auditReason || (persisted ? 'Updated shared pool limits' : 'Updated shared pool limits (not persisted — live only)'),
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: persisted ? patch : { ...patch, persisted: false, warning },
+          });
+          log.info('Shared pool limits updated', { patch, persisted, operator: requestUserId });
+          json(res, persisted ? { ok: true, persisted: true, ...snapshot } : { ok: true, persisted: false, warning, ...snapshot }, 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) { json(res, { error: 'Invalid JSON in request body' }, 400); return; }
+          if (err?.code === 'invalid_pool_key' || err?.code === 'invalid_pool_limit') {
+            json(res, { error: err.message, code: err.code }, 400);
+            return;
+          }
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+    const clearPoolEvictionMatch = path.match(/^\/api\/pools\/([^/]+)\/clear-eviction$/);
+    if (clearPoolEvictionMatch && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!drainAdminPermits('control_plane_mutation')) {
+        json(res, { error: 'Forbidden: unscoped administrator credential required' }, 403);
+        return true;
+      }
+      let poolKey;
+      try {
+        poolKey = decodeURIComponent(clearPoolEvictionMatch[1]);
+      } catch {
+        json(res, { error: 'Invalid pool key' }, 400);
+        return true;
+      }
+      if (!poolKey || !poolKey.trim() || FORBIDDEN_POOL_KEYS.has(poolKey)) {
+        json(res, { error: `Invalid or forbidden pool key '${poolKey}'` }, 400);
+        return true;
+      }
+      if (!poolArbiter || typeof poolArbiter.clearEviction !== 'function') {
+        json(res, { error: 'Shared pool arbiter unavailable' }, 503);
+        return true;
+      }
+      handleBody(req, res, body => {
+        try {
+          const rawBody = typeof body === 'string' ? body.trim() : '';
+          const payload = rawBody ? JSON.parse(rawBody) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const result = poolArbiter.clearEviction(poolKey);
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          operatorAuditStore?.append?.({
+            action: 'pool_eviction_cleared',
+            agentId: null,
+            projectId: null,
+            campaignId: null,
+            operatorId: requestUserId || 'system',
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: auditReason || `Cleared eviction cooldown for pool ${poolKey}`,
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: {
+              poolKey: result.poolKey,
+              cleared: result.cleared,
+              previousCooldownUntil: result.previousCooldownUntil,
+            },
+          });
+          json(res, { ok: true, ...result }, 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) { json(res, { error: 'Invalid JSON in request body' }, 400); return; }
+          if (err?.code === 'invalid_pool_key') {
+            json(res, { error: err.message, code: err.code }, 400);
+            return;
+          }
+          respondApiError(res, err, { status: 400 });
+        }
+      });
+      return true;
+    }
+
+    // ─── Self-Heal Configuration ───────────────────────────────
+    if (path === '/api/self-heal/config' && req.method === 'GET') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      const cfg = readLiveSelfHealConfig();
+      const pauseAllActive = getEffectiveSelfHealPauseAll();
+      const pausedTargets = collectSelfHealPausedTargets(authResult);
+      json(res, redactAuditValue({
+        ...cfg,
+        config: cfg,
+        limits: SELF_HEAL_CONFIG_LIMITS,
+        pauseAllActive,
+        paused: pauseAllActive,
+        pausedTargets,
+      }, selfHealRedactOptions), 200);
+      return true;
+    }
+    if (path === '/api/self-heal/config' && req.method === 'PATCH') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('settings_self_heal')) return true;
+      handleBody(req, res, body => {
+        try {
+          const payload = JSON.parse(body);
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Self-heal config must be a plain object', code: 'INVALID_CONFIG' }, 400);
+            return;
+          }
+          // Reject reserved prototype keys on the raw payload before stripping identity fields.
+          for (const key of Object.getOwnPropertyNames(payload)) {
+            if (SELF_HEAL_FORBIDDEN_KEYS.has(key)) {
+              json(res, { error: `Reserved config key is forbidden: ${key}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+              return;
+            }
+          }
+          // A05: Ignore caller-supplied actor/role/provider attribution fields.
+          const sanitized = {};
+          for (const key of Object.getOwnPropertyNames(payload)) {
+            if (SELF_HEAL_IGNORED_IDENTITY_FIELDS.has(key)) continue;
+            sanitized[key] = payload[key];
+          }
+          if (Object.keys(sanitized).length === 0) {
+            json(res, { error: 'Provide at least one self-heal config field', code: 'EMPTY_CONFIG_PATCH' }, 400);
+            return;
+          }
+          const validatedPatch = validateSelfHealConfig(sanitized, { partial: true });
+          const dir = resolveSelfHealSettingsDir();
+          if (!dir) {
+            json(res, { error: 'Settings state directory is not configured', code: 'SETTINGS_DIR_UNAVAILABLE' }, 503);
+            return;
+          }
+          const saved = saveSelfHealConfig(dir, validatedPatch);
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          const safePatch = redactAuditValue(validatedPatch, selfHealRedactOptions);
+          operatorAuditStore?.append?.({
+            action: 'self_heal_config_update',
+            agentId: null,
+            projectId: null,
+            campaignId: null,
+            operatorId: requestUserId || 'system',
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: auditReason || 'Updated self-heal configuration',
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: safePatch,
+          });
+          log.info('Self-heal config updated', { patch: safePatch, operator: requestUserId });
+          const pauseAllActive = getEffectiveSelfHealPauseAll();
+          const pausedTargets = collectSelfHealPausedTargets(authResult);
+          json(res, redactAuditValue({
+            ok: true,
+            persisted: true,
+            ...saved,
+            config: saved,
+            limits: SELF_HEAL_CONFIG_LIMITS,
+            pauseAllActive,
+            paused: pauseAllActive,
+            pausedTargets,
+          }, selfHealRedactOptions), 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError) {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to update self-heal config', {
+            operator: requestUserId,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, { error: 'Failed to update self-heal config', code: 'SELF_HEAL_CONFIG_ERROR' }, 500);
+        }
+      });
+      return true;
+    }
+
+    // ─── Self-Heal Findings & Remediation Actions ──────────────
+    if (path === '/api/self-heal/findings' && req.method === 'GET') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      const requestedProjectId = url.searchParams.get('projectId');
+      const statusFilter = url.searchParams.get('status') || undefined;
+      const severityFilter = url.searchParams.get('severity') || undefined;
+      const remediationStateFilter = url.searchParams.get('remediationState') || undefined;
+      const rawLimit = url.searchParams.get('limit');
+      const rawOffset = url.searchParams.get('offset');
+      const includeBudget = url.searchParams.get('includeBudget') !== 'false';
+
+      let limit;
+      let offset;
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          json(res, { error: 'limit must be a non-negative integer', code: 'INVALID_LIMIT' }, 400);
+          return true;
+        }
+        limit = Number(rawLimit);
+      }
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          json(res, { error: 'offset must be a non-negative integer', code: 'INVALID_OFFSET' }, 400);
+          return true;
+        }
+        offset = Number(rawOffset);
+      }
+
+      if (requestedProjectId !== null && requestedProjectId !== '') {
+        try {
+          assertSafeProjectId(requestedProjectId);
+        } catch {
+          json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+          return true;
+        }
+        if (!principalAllowsProject(authResult, requestedProjectId)) {
+          json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+          return true;
+        }
+      }
+
+      if (statusFilter !== undefined && !VALID_STATUSES.has(statusFilter)) {
+        sendSelfHealError(res, new SelfHealEngineError(`Invalid status: ${statusFilter}`, 'INVALID_STATUS'), 400);
+        return true;
+      }
+      if (severityFilter !== undefined && !VALID_SEVERITIES.has(severityFilter)) {
+        sendSelfHealError(res, new SelfHealEngineError(`Invalid severity: ${severityFilter} (expected P0, P1, or P2)`, 'INVALID_SEVERITY'), 400);
+        return true;
+      }
+      if (remediationStateFilter !== undefined && !VALID_REMEDIATION_STATES.has(remediationStateFilter)) {
+        sendSelfHealError(res, new SelfHealEngineError(`Invalid remediationState: ${remediationStateFilter}`, 'INVALID_REMEDIATION_STATE'), 400);
+        return true;
+      }
+
+      const cfg = readLiveSelfHealConfig();
+      const targetProjects = requestedProjectId
+        ? [requestedProjectId]
+        : getSelfHealProjectIds(authResult);
+
+      const findings = [];
+      const projectById = new Map();
+      let total = 0;
+      const budgets = {};
+      for (const pid of targetProjects) {
+        let handle = null;
+        try {
+          handle = resolveProjectSelfHealDb(pid, { readonly: true });
+          if (!handle.db) continue;
+          projectById.set(pid, handle.project || null);
+          const baseQuery = {
+            projectId: pid,
+            ...(statusFilter !== undefined ? { status: statusFilter } : {}),
+            ...(severityFilter !== undefined ? { severity: severityFilter } : {}),
+            ...(remediationStateFilter !== undefined ? { remediationState: remediationStateFilter } : {}),
+          };
+          const query = {
+            ...baseQuery,
+            ...(requestedProjectId && limit !== undefined ? { limit } : {}),
+            ...(requestedProjectId && offset !== undefined ? { offset } : {}),
+          };
+          const rows = listFindingsWithRemediation(handle.db, query);
+          findings.push(...rows);
+          total += requestedProjectId
+            ? countFindingsWithRemediation(handle.db, baseQuery)
+            : rows.length;
+          if (includeBudget) {
+            budgets[pid] = getDailyBudgetStatus(handle.db, pid, { config: cfg });
+          }
+        } catch (err) {
+          if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+            sendSelfHealError(res, err, 400);
+            return true;
+          }
+          log.warn('Failed to read self-heal findings for project', {
+            projectId: pid,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          if (requestedProjectId) {
+            json(res, { error: 'Failed to read self-heal findings', code: 'SELF_HEAL_READ_ERROR' }, 500);
+            return true;
+          }
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      }
+
+      let finalFindings = findings;
+      if (!requestedProjectId) {
+        finalFindings.sort((a, b) => {
+          const timeCmp = String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || ''));
+          if (timeCmp !== 0) return timeCmp;
+          return String(a.findingId || '').localeCompare(String(b.findingId || ''));
+        });
+        const start = offset ?? 0;
+        const end = limit !== undefined ? start + limit : undefined;
+        finalFindings = finalFindings.slice(start, end);
+      }
+
+      // Enrich only awaiting_operator_approval rows on the returned page with
+      // server-resolved HEAD SHA & source (A10/U10).
+      const headCache = new Map();
+      finalFindings = finalFindings.map((row) => {
+        const rem = row?.remediation;
+        if (!rem || rem.state !== 'awaiting_operator_approval') return row;
+        const proj = projectById.get(row.projectId) || null;
+        const fallbackBranch = proj?.defaultBranch || proj?.branch || '';
+        const cacheKey = `${rem.worktreePath || ''}\0${rem.subtaskBranch || ''}\0${proj?.projectDir || ''}\0${fallbackBranch}`;
+        let head = headCache.get(cacheKey);
+        if (!head) {
+          head = resolveSelfHealFindingHead(rem, proj);
+          headCache.set(cacheKey, head);
+        }
+        return {
+          ...row,
+          remediation: {
+            ...rem,
+            headSha: head.headSha,
+            headSource: head.headSource,
+          },
+        };
+      });
+
+      const responseBody = {
+        findings: finalFindings,
+        total,
+        ...(requestedProjectId ? { projectId: requestedProjectId } : {}),
+        ...(includeBudget
+          ? (requestedProjectId
+              ? { budget: budgets[requestedProjectId] ?? null }
+              : { budgets })
+          : {}),
+      };
+      json(res, redactAuditValue(responseBody, selfHealRedactOptions), 200);
+      return true;
+    }
+
+    if (path === '/api/self-heal/run-now' && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('control_plane_mutation')) return true;
+      handleBody(req, res, async body => {
+        let handle = null;
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Request body must be a plain object', code: 'INVALID_INPUT' }, 400);
+            return;
+          }
+          const reservedKey = hasSelfHealReservedKey(payload);
+          if (reservedKey) {
+            json(res, { error: `Reserved key is forbidden: ${reservedKey}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+            return;
+          }
+          const overrideKey = findSelfHealForbiddenOverrideKey(payload);
+          if (overrideKey) {
+            json(res, {
+              error: `Forbidden: override flag "${overrideKey}" is not allowed on self-heal run-now (D06/A13)`,
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+          const projectId = typeof payload.projectId === 'string' ? payload.projectId.trim() : '';
+          if (!projectId) {
+            json(res, { error: 'projectId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+            return;
+          }
+          try {
+            assertSafeProjectId(projectId);
+          } catch {
+            json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          if (!principalAllowsProject(authResult, projectId)) {
+            json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          if (enforceProjectWritable(projectId)) return;
+          if (getEffectiveSelfHealPauseAll()) {
+            json(res, {
+              error: 'Pause all kill switch is active; self-heal cycle halted',
+              code: 'PAUSE_ALL_ACTIVE',
+            }, 409);
+            return;
+          }
+
+          handle = resolveProjectSelfHealDb(projectId, { readonly: false });
+          if (!handle.db) {
+            json(res, {
+              error: `No initialized state database found for project ${projectId}`,
+              code: 'SELF_HEAL_DB_NOT_FOUND',
+            }, 404);
+            return;
+          }
+
+          const projectDir = handle.project?.projectDir || null;
+          const targetBranch = handle.project?.defaultBranch || handle.project?.branch || 'main';
+          if (projectDir && isTargetAutoMergePaused(projectDir, targetBranch, { db: handle.db, projectId })) {
+            json(res, {
+              error: scrubEnvAndSecrets(`Auto-merge is paused for target "${targetBranch}" pending operator review`, selfHealRedactOptions),
+              code: 'TARGET_AUTO_MERGE_PAUSED',
+            }, 409);
+            return;
+          }
+
+          const cfg = readLiveSelfHealConfig();
+          const actor = requestUserId || 'operator';
+          const canProvisionWorktree = Boolean(projectDir && existsSync(join(projectDir, '.git')));
+          const { agentMap, availableAgentIds } = resolveSelfHealAgentMap();
+
+          const cycleResult = await runSelfHealCycle(handle.db, {
+            projectId,
+            campaignId: payload.campaignId,
+            milestoneId: payload.milestoneId,
+            ...(payload.maxDispatch !== undefined ? { maxDispatch: payload.maxDispatch } : {}),
+            actor,
+            config: cfg,
+            taskManager: selfHealTaskManager || taskManager,
+            campaignManager,
+            projectDir,
+            provisionWorktree: canProvisionWorktree,
+            isPauseAllActive: () => getEffectiveSelfHealPauseAll(),
+            redactOptions: selfHealRedactOptions,
+            ...(agentMap && availableAgentIds.length > 0 ? { agentMap, availableAgentIds } : {}),
+          });
+
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          operatorAuditStore?.append?.({
+            action: 'self_heal_run_now',
+            agentId: null,
+            projectId,
+            campaignId: typeof payload.campaignId === 'string' ? payload.campaignId : null,
+            operatorId: actor,
+            status: cycleResult.ok ? 'success' : 'failure',
+            decision: 'allow',
+            source,
+            reason: auditReason || 'Triggered self-heal cycle',
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: redactAuditValue({
+              code: cycleResult.code,
+              dispatchedCount: cycleResult.dispatched?.length || 0,
+              skippedCount: cycleResult.skipped?.length || 0,
+              errorCount: cycleResult.errors?.length || 0,
+            }, selfHealRedactOptions),
+          });
+
+          let statusCode = 200;
+          if (!cycleResult.ok) {
+            if (cycleResult.code === 'PAUSE_ALL_ACTIVE' || cycleResult.code === 'SELF_HEAL_DISABLED') {
+              statusCode = 409;
+            } else if (cycleResult.code === 'DAILY_BUDGET_EXHAUSTED') {
+              statusCode = 429;
+            }
+          }
+          if (statusCode !== 200) {
+            const errorMessage = cycleResult.reason
+              || cycleResult.errors?.find((e) => e?.code === cycleResult.code)?.error
+              || cycleResult.errors?.[0]?.error
+              || 'Self-heal cycle blocked';
+            json(res, {
+              error: scrubEnvAndSecrets(errorMessage, selfHealRedactOptions),
+              code: cycleResult.code,
+            }, statusCode);
+            return;
+          }
+          json(res, redactAuditValue(cycleResult, selfHealRedactOptions), statusCode);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to run self-heal cycle', {
+            operator: requestUserId,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, {
+            error: scrubEnvAndSecrets('Failed to execute self-heal cycle', selfHealRedactOptions),
+            code: 'SELF_HEAL_CYCLE_ERROR',
+          }, 500);
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      });
+      return true;
+    }
+
+    const selfHealDismissMatch = path.match(/^\/api\/self-heal\/findings\/([^/]+)\/dismiss$/);
+    if (selfHealDismissMatch && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('control_plane_mutation')) return true;
+      let findingId;
+      try {
+        findingId = decodeURIComponent(selfHealDismissMatch[1]).trim();
+      } catch {
+        json(res, { error: 'Invalid finding id encoding', code: 'INVALID_FINDING_ID' }, 400);
+        return true;
+      }
+      if (!findingId) {
+        json(res, { error: 'findingId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+        return true;
+      }
+      handleBody(req, res, body => {
+        let handle = null;
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Request body must be a plain object', code: 'INVALID_INPUT' }, 400);
+            return;
+          }
+          const reservedKey = hasSelfHealReservedKey(payload);
+          if (reservedKey) {
+            json(res, { error: `Reserved key is forbidden: ${reservedKey}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+            return;
+          }
+          const overrideKey = findSelfHealForbiddenOverrideKey(payload);
+          if (overrideKey) {
+            json(res, {
+              error: `Forbidden: override flag "${overrideKey}" is not allowed on self-heal dismiss (D06/A13)`,
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+
+          const bodyProjectId = typeof payload.projectId === 'string' && payload.projectId.trim()
+            ? payload.projectId.trim()
+            : '';
+          const queryProjectId = (url.searchParams.get('projectId') || '').trim();
+          if (bodyProjectId && queryProjectId && bodyProjectId !== queryProjectId) {
+            json(res, { error: 'projectId mismatch between query and body', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          const rawProjectId = bodyProjectId || queryProjectId;
+          if (!rawProjectId) {
+            json(res, { error: 'projectId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+            return;
+          }
+          try {
+            assertSafeProjectId(rawProjectId);
+          } catch {
+            json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          if (!principalAllowsProject(authResult, rawProjectId)) {
+            json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          if (enforceProjectWritable(rawProjectId)) return;
+
+          handle = resolveProjectSelfHealDb(rawProjectId, { readonly: false });
+          if (!handle.db) {
+            json(res, { error: `Finding not found: ${findingId}`, code: 'FINDING_NOT_FOUND' }, 404);
+            return;
+          }
+
+          const actor = requestUserId || 'operator';
+          const rawReason = typeof payload.reason === 'string' ? payload.reason : undefined;
+          const result = dismissFinding(handle.db, {
+            projectId: rawProjectId,
+            findingId,
+            actor,
+            userId: requestUserId || null,
+            taskManager: selfHealTaskManager || taskManager,
+            ...(rawReason !== undefined ? { reason: rawReason } : {}),
+            ...(payload.cooldownHours !== undefined ? { cooldownHours: payload.cooldownHours } : {}),
+            baseDir: handle.project?.projectDir || undefined,
+            redactOptions: selfHealRedactOptions,
+          });
+
+          const { source, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          operatorAuditStore?.append?.({
+            action: 'self_heal_finding_dismiss',
+            agentId: null,
+            projectId: rawProjectId,
+            campaignId: result.remediation?.campaignId || null,
+            operatorId: actor,
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: result.remediation?.dismissReason || 'Dismissed self-heal finding',
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: redactAuditValue({ findingId }, selfHealRedactOptions),
+          });
+
+          json(res, redactAuditValue({ ok: true, ...result }, selfHealRedactOptions), 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to dismiss self-heal finding', {
+            operator: requestUserId,
+            findingId,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, {
+            error: scrubEnvAndSecrets('Failed to dismiss self-heal finding', selfHealRedactOptions),
+            code: 'SELF_HEAL_DISMISS_ERROR',
+          }, 500);
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      });
+      return true;
+    }
+
+    const selfHealApproveMatch = path.match(/^\/api\/self-heal\/findings\/([^/]+)\/approve$/);
+    if (selfHealApproveMatch && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('control_plane_mutation')) return true;
+      if (authResult?.isAgent === true || authResult?.agentId || authResult?.credentialType === 'agent') {
+        json(res, {
+          error: 'Agents cannot satisfy operator Approve & Close gates (D06/A13)',
+          code: 'OPERATOR_ROLE_REQUIRED',
+        }, 403);
+        return true;
+      }
+      let findingId;
+      try {
+        findingId = decodeURIComponent(selfHealApproveMatch[1]).trim();
+      } catch {
+        json(res, { error: 'Invalid finding id encoding', code: 'INVALID_FINDING_ID' }, 400);
+        return true;
+      }
+      if (!findingId) {
+        json(res, { error: 'findingId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+        return true;
+      }
+      handleBody(req, res, body => {
+        let handle = null;
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Request body must be a plain object', code: 'INVALID_INPUT' }, 400);
+            return;
+          }
+          const reservedKey = hasSelfHealReservedKey(payload);
+          if (reservedKey) {
+            json(res, { error: `Reserved key is forbidden: ${reservedKey}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+            return;
+          }
+          const overrideKey = findSelfHealForbiddenOverrideKey(payload);
+          if (overrideKey) {
+            json(res, {
+              error: `Forbidden: override flag "${overrideKey}" is not allowed on self-heal approve (D06/A13)`,
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+
+          const bodyProjectId = typeof payload.projectId === 'string' && payload.projectId.trim()
+            ? payload.projectId.trim()
+            : '';
+          const queryProjectId = (url.searchParams.get('projectId') || '').trim();
+          if (bodyProjectId && queryProjectId && bodyProjectId !== queryProjectId) {
+            json(res, { error: 'projectId mismatch between query and body', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          const rawProjectId = bodyProjectId || queryProjectId;
+          if (!rawProjectId) {
+            json(res, { error: 'projectId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+            return;
+          }
+          try {
+            assertSafeProjectId(rawProjectId);
+          } catch {
+            json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          if (!principalAllowsProject(authResult, rawProjectId)) {
+            json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          if (enforceProjectWritable(rawProjectId)) return;
+
+          handle = resolveProjectSelfHealDb(rawProjectId, { readonly: false });
+          if (!handle.db) {
+            json(res, { error: `Finding not found: ${findingId}`, code: 'FINDING_NOT_FOUND' }, 404);
+            return;
+          }
+
+          const existingRem = getRemediation(handle.db, rawProjectId, findingId);
+          if (!existingRem) {
+            json(res, { error: `Remediation not found for finding ${findingId}`, code: 'REMEDIATION_NOT_FOUND' }, 404);
+            return;
+          }
+          if (existingRem.state !== 'awaiting_operator_approval') {
+            json(res, {
+              error: `Finding ${findingId} is in state "${existingRem.state}", expected "awaiting_operator_approval"`,
+              code: 'NOT_AWAITING_OPERATOR_APPROVAL',
+            }, 409);
+            return;
+          }
+
+          // Server-resolved HEAD SHA (A10): never trust caller-supplied headSha.
+          const { headSha: resolvedHeadSha, headSource } = resolveSelfHealFindingHead(existingRem, handle.project);
+
+          if (!resolvedHeadSha) {
+            json(res, {
+              error: 'Unable to resolve current 40-hex git HEAD commit SHA for operator approval pin (A10)',
+              code: 'MISSING_HEAD_SHA',
+            }, 409);
+            return;
+          }
+
+          const actor = requestUserId || 'operator';
+          const resolvedRole = policyEngine.resolveRole(requestUserId, requestUserRole);
+          const approvedSha = payload.approvedSha ?? payload.pinnedSha ?? payload.reviewedSha;
+          const rawReason = typeof payload.reason === 'string' ? payload.reason : undefined;
+          const projectDir = handle.project?.projectDir || null;
+          const targetBranch = handle.project?.defaultBranch || handle.project?.branch || 'main';
+
+          const explicitApproved = payload.approved !== false && payload.explicitApproval !== false;
+
+          const result = approveAndCloseFinding(handle.db, {
+            projectId: rawProjectId,
+            findingId,
+            approved: explicitApproved,
+            explicitApproval: explicitApproved,
+            approvedBy: actor,
+            userId: requestUserId || null,
+            role: resolvedRole || '',
+            isAgent: false,
+            action: 'approve_and_close',
+            approvedSha,
+            headSha: resolvedHeadSha,
+            headSource,
+            projectDir,
+            targetBranch,
+            taskManager: selfHealTaskManager || taskManager,
+            ...(rawReason !== undefined ? { reason: rawReason } : {}),
+            redactOptions: selfHealRedactOptions,
+          });
+
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          operatorAuditStore?.append?.({
+            action: 'self_heal_finding_approve',
+            agentId: null,
+            projectId: rawProjectId,
+            campaignId: result.remediation?.campaignId || null,
+            operatorId: actor,
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: (rawReason && rawReason.trim()) || auditReason || `Approved and closed self-heal finding ${findingId}`,
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: redactAuditValue({
+              findingId,
+              approvedSha: result.approval?.approvedSha || null,
+              headSha: result.approval?.headSha || null,
+              headSource,
+              role: result.approval?.role || null,
+              mergeStatus: result.mergeStatus || null,
+              merged: Boolean(result.merged),
+              targetBranch: result.mergeCheck?.targetBranch || targetBranch,
+              taskAction: result.taskAction || 'none',
+              reconciledTaskId: result.reconciledTaskId || null,
+              preservedDaemonTaskId: result.preservedDaemonTaskId || null,
+            }, selfHealRedactOptions),
+          });
+
+          json(res, redactAuditValue({ ok: true, ...result }, selfHealRedactOptions), 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to approve self-heal finding', {
+            operator: requestUserId,
+            findingId,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, {
+            error: scrubEnvAndSecrets('Failed to approve self-heal finding', selfHealRedactOptions),
+            code: 'SELF_HEAL_APPROVE_ERROR',
+          }, 500);
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      });
+      return true;
+    }
+
+    const selfHealHealMatch = path.match(/^\/api\/self-heal\/findings\/([^/]+)\/heal$/);
+    if (selfHealHealMatch && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('control_plane_mutation')) return true;
+      let findingId;
+      try {
+        findingId = decodeURIComponent(selfHealHealMatch[1]).trim();
+      } catch {
+        json(res, { error: 'Invalid finding id encoding', code: 'INVALID_FINDING_ID' }, 400);
+        return true;
+      }
+      if (!findingId) {
+        json(res, { error: 'findingId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+        return true;
+      }
+      handleBody(req, res, async body => {
+        let handle = null;
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Request body must be a plain object', code: 'INVALID_INPUT' }, 400);
+            return;
+          }
+          const reservedKey = hasSelfHealReservedKey(payload);
+          if (reservedKey) {
+            json(res, { error: `Reserved key is forbidden: ${reservedKey}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+            return;
+          }
+          const overrideKey = findSelfHealForbiddenOverrideKey(payload);
+          if (overrideKey) {
+            json(res, {
+              error: `Forbidden: override flag "${overrideKey}" is not allowed on self-heal heal (D06/A13)`,
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+
+          const bodyProjectId = typeof payload.projectId === 'string' && payload.projectId.trim()
+            ? payload.projectId.trim()
+            : '';
+          const queryProjectId = (url.searchParams.get('projectId') || '').trim();
+          if (bodyProjectId && queryProjectId && bodyProjectId !== queryProjectId) {
+            json(res, { error: 'projectId mismatch between query and body', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          const rawProjectId = bodyProjectId || queryProjectId;
+          if (!rawProjectId) {
+            json(res, { error: 'projectId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+            return;
+          }
+          try {
+            assertSafeProjectId(rawProjectId);
+          } catch {
+            json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          if (!principalAllowsProject(authResult, rawProjectId)) {
+            json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          if (enforceProjectWritable(rawProjectId)) return;
+          if (getEffectiveSelfHealPauseAll()) {
+            json(res, {
+              error: 'Pause all kill switch is active; self-heal dispatch blocked',
+              code: 'PAUSE_ALL_ACTIVE',
+            }, 409);
+            return;
+          }
+
+          handle = resolveProjectSelfHealDb(rawProjectId, { readonly: false });
+          if (!handle.db) {
+            json(res, { error: `Finding not found: ${findingId}`, code: 'FINDING_NOT_FOUND' }, 404);
+            return;
+          }
+
+          const projectDir = handle.project?.projectDir || null;
+          const targetBranch = handle.project?.defaultBranch || handle.project?.branch || 'main';
+          if (projectDir && isTargetAutoMergePaused(projectDir, targetBranch, { db: handle.db, projectId: rawProjectId })) {
+            json(res, {
+              error: scrubEnvAndSecrets(`Auto-merge is paused for target "${targetBranch}" pending operator review`, selfHealRedactOptions),
+              code: 'TARGET_AUTO_MERGE_PAUSED',
+            }, 409);
+            return;
+          }
+
+          const cfg = readLiveSelfHealConfig();
+          const actor = requestUserId || 'operator';
+          const canProvisionWorktree = Boolean(projectDir && existsSync(join(projectDir, '.git')));
+          const { agentMap, availableAgentIds } = resolveSelfHealAgentMap();
+
+          const result = await healFinding(handle.db, {
+            projectId: rawProjectId,
+            findingId,
+            campaignId: payload.campaignId,
+            milestoneId: payload.milestoneId,
+            actor,
+            config: cfg,
+            taskManager: selfHealTaskManager || taskManager,
+            campaignManager,
+            projectDir,
+            baseDir: projectDir || undefined,
+            provisionWorktree: canProvisionWorktree,
+            isPauseAllActive: () => getEffectiveSelfHealPauseAll(),
+            redactOptions: selfHealRedactOptions,
+            ...(agentMap && availableAgentIds.length > 0 ? { agentMap, availableAgentIds } : {}),
+          });
+
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          operatorAuditStore?.append?.({
+            action: 'self_heal_finding_heal',
+            agentId: null,
+            projectId: rawProjectId,
+            campaignId: result.remediation?.campaignId || null,
+            operatorId: actor,
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: auditReason || `Dispatched self-heal task for ${findingId}`,
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: redactAuditValue({
+              findingId,
+              taskId: result.task?.id || null,
+              blastRadiusTier: result.blastRadius?.tier ?? null,
+            }, selfHealRedactOptions),
+          });
+
+          json(res, redactAuditValue({ ok: true, ...result }, selfHealRedactOptions), 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError || err?.name === 'SelfHealFindingsStoreError') {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to dispatch self-heal repair task', {
+            operator: requestUserId,
+            findingId,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, {
+            error: scrubEnvAndSecrets('Failed to dispatch self-heal repair task', selfHealRedactOptions),
+            code: 'SELF_HEAL_DISPATCH_ERROR',
+          }, 500);
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      });
+      return true;
+    }
+
+    const selfHealTargetResumeMatch = path.match(/^\/api\/self-heal\/targets\/([^/]+)\/resume$/);
+    if (selfHealTargetResumeMatch && req.method === 'POST') {
+      res.setHeader?.('Cache-Control', 'no-store');
+      res.setHeader?.('Vary', 'Authorization');
+      if (!requireOperatorRole('control_plane_mutation')) return true;
+      if (authResult?.isAgent === true || authResult?.agentId || authResult?.credentialType === 'agent') {
+        json(res, {
+          error: 'Agents cannot clear a fail-closed target auto-merge pause (D06/A13)',
+          code: 'OPERATOR_ROLE_REQUIRED',
+        }, 403);
+        return true;
+      }
+      let targetBranch;
+      try {
+        targetBranch = decodeURIComponent(selfHealTargetResumeMatch[1]).trim();
+      } catch {
+        json(res, { error: 'Invalid target branch encoding', code: 'INVALID_TARGET_BRANCH' }, 400);
+        return true;
+      }
+      if (!isSafeBranchRef(targetBranch)) {
+        json(res, { error: 'Invalid or unsafe target branch ref', code: 'INVALID_TARGET_BRANCH' }, 400);
+        return true;
+      }
+      handleBody(req, res, body => {
+        let handle = null;
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Request body must be a plain object', code: 'INVALID_INPUT' }, 400);
+            return;
+          }
+          const reservedKey = hasSelfHealReservedKey(payload);
+          if (reservedKey) {
+            json(res, { error: `Reserved key is forbidden: ${reservedKey}`, code: 'RESERVED_CONFIG_KEY' }, 400);
+            return;
+          }
+          const overrideKey = findSelfHealForbiddenOverrideKey(payload);
+          if (overrideKey) {
+            json(res, {
+              error: `Forbidden: override flag "${overrideKey}" is not allowed on self-heal target resume (D06/A13)`,
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+          if (Object.prototype.hasOwnProperty.call(payload, 'reEnableSelfHeal') && payload.reEnableSelfHeal !== undefined) {
+            json(res, {
+              error: 'Forbidden: override flag "reEnableSelfHeal" is not allowed on self-heal target resume (D06/A13)',
+              code: 'SELF_CERTIFICATION_REJECTED',
+            }, 403);
+            return;
+          }
+
+          const bodyProjectId = typeof payload.projectId === 'string' && payload.projectId.trim()
+            ? payload.projectId.trim()
+            : '';
+          const queryProjectId = (url.searchParams.get('projectId') || '').trim();
+          if (bodyProjectId && queryProjectId && bodyProjectId !== queryProjectId) {
+            json(res, { error: 'projectId mismatch between query and body', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          const rawProjectId = bodyProjectId || queryProjectId;
+          if (!rawProjectId) {
+            json(res, { error: 'projectId is required', code: 'MISSING_REQUIRED_FIELD' }, 400);
+            return;
+          }
+          try {
+            assertSafeProjectId(rawProjectId);
+          } catch {
+            json(res, { error: 'Invalid projectId', code: 'INVALID_PROJECT_ID' }, 400);
+            return;
+          }
+          if (!principalAllowsProject(authResult, rawProjectId)) {
+            json(res, { error: 'Forbidden: project access denied', code: 'FORBIDDEN' }, 403);
+            return;
+          }
+          if (enforceProjectWritable(rawProjectId)) return;
+
+          handle = resolveProjectSelfHealDb(rawProjectId, { readonly: false });
+          const projectDir = handle.project?.projectDir || null;
+          if (!handle.project || !projectDir) {
+            json(res, { error: `Project not found: ${rawProjectId}`, code: 'PROJECT_NOT_FOUND' }, 404);
+            return;
+          }
+
+          const actor = requestUserId || 'operator';
+          const resolvedRole = policyEngine.resolveRole(requestUserId, requestUserRole);
+          const rawReason = typeof payload.reason === 'string' && payload.reason.trim()
+            ? payload.reason.trim()
+            : '';
+          const reason = rawReason ? scrubEnvAndSecrets(rawReason, selfHealRedactOptions) : '';
+
+          const result = resumeTargetAutoMerge(projectDir, targetBranch, {
+            db: handle.db || undefined,
+            projectId: rawProjectId,
+            clearedBy: actor,
+            role: resolvedRole || undefined,
+            isAgent: false,
+            reEnableSelfHeal: false,
+            redactOptions: selfHealRedactOptions,
+          });
+
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, {});
+          operatorAuditStore?.append?.({
+            action: 'self_heal_target_resume',
+            agentId: null,
+            projectId: rawProjectId,
+            campaignId: null,
+            operatorId: actor,
+            status: 'success',
+            decision: 'allow',
+            source,
+            reason: reason || auditReason || `Cleared auto-merge pause for target ${targetBranch}`,
+            correlationId,
+            dispatchId,
+            traceId,
+            payload: redactAuditValue({
+              projectId: rawProjectId,
+              targetBranch,
+              wasPaused: result.wasPaused,
+              clearedBy: actor,
+              selfHealReEnabled: false,
+            }, selfHealRedactOptions),
+          });
+
+          log.info('Self-heal target auto-merge resumed', {
+            projectId: rawProjectId,
+            targetBranch,
+            wasPaused: result.wasPaused,
+            operator: actor,
+          });
+
+          const pausedTargets = collectSelfHealPausedTargets(authResult);
+          const pauseAllActive = getEffectiveSelfHealPauseAll();
+          json(res, redactAuditValue({
+            ok: true,
+            resumed: result.resumed,
+            wasPaused: result.wasPaused,
+            projectId: rawProjectId,
+            targetBranch: result.targetBranch,
+            clearedBy: result.clearedBy,
+            selfHealReEnabled: false,
+            incident: result.incident,
+            pausedTargets,
+            pauseAllActive,
+            paused: pauseAllActive,
+          }, selfHealRedactOptions), 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body', code: 'INVALID_JSON' }, 400);
+            return;
+          }
+          if (err instanceof SelfHealEngineError) {
+            sendSelfHealError(res, err, 400);
+            return;
+          }
+          log.warn('Failed to resume self-heal target auto-merge', {
+            operator: requestUserId,
+            targetBranch,
+            error: scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions),
+          });
+          json(res, {
+            error: scrubEnvAndSecrets('Failed to resume self-heal target auto-merge', selfHealRedactOptions),
+            code: 'SELF_HEAL_TARGET_RESUME_ERROR',
+          }, 500);
+        } finally {
+          closeOwnedSelfHealDb(handle);
+        }
+      });
+      return true;
+    }
+
     // ─── Settings: Project Mode ─────────────────────────────────
     const projModeMatch = path.match(/^\/api\/projects\/([^/]+)\/mode$/);
     if (projModeMatch && req.method === 'PATCH') {
@@ -5252,7 +8047,15 @@ export function createHandleApi(deps) {
       handleBody(req, res, async body => {
         try {
           const payload = (body && body.trim()) ? JSON.parse(body) : {};
-          const reason = payload.reason || 'Operator initiated all-pause';
+          const rawReason = (payload && typeof payload === 'object' && typeof payload.reason === 'string' && payload.reason.trim())
+            ? payload.reason.trim()
+            : 'Operator initiated all-pause';
+          const reason = scrubEnvAndSecrets(rawReason, selfHealRedactOptions);
+
+          // Engage the live self-heal Pause-all kill switch immediately,
+          // even when zero agents are active.
+          setEffectiveSelfHealPauseAll(true);
+
           const results = [];
           for (const [agentId, agent] of Object.entries(agents)) {
             // Pause is the user's "stop work everywhere" gate. Apply it to
@@ -5271,13 +8074,89 @@ export function createHandleApi(deps) {
               abortChatTurns(agent);
               results.push({ agentId, paused: true });
             } catch (e) {
-              log.warn('Failed to pause agent during all-pause', { agentId, error: e.message });
+              log.warn('Failed to pause agent during all-pause', {
+                agentId,
+                error: scrubEnvAndSecrets(e?.message || String(e), selfHealRedactOptions),
+              });
               results.push({ agentId, paused: false, error: 'Agent pause failed' });
             }
           }
+
+          // Halt active (healing) and queued self-heals across all projects
+          // with initialized self-heal DBs while preserving daemon tasks (A18).
+          const actor = requestUserId || 'operator';
+          const userId = requestUserId || null;
+          const selfHealSummary = {
+            pauseAllActive: true,
+            haltedCount: 0,
+            haltedFindingIds: [],
+            cancelledTaskIds: [],
+            preservedDaemonTaskIds: [],
+            skippedTaskIds: [],
+            failedTasks: [],
+            projects: [],
+            errors: [],
+          };
+          const projects = typeof stateManager?.listProjects === 'function' ? stateManager.listProjects() : [];
+          const haltTaskManager = selfHealTaskManager || taskManager;
+          for (const proj of projects || []) {
+            const projectId = proj?.id;
+            if (!projectId) continue;
+            let probeHandle = null;
+            let handle = null;
+            try {
+              // Probe read-only first so projects without self_heal_remediations
+              // are never mutated by openSelfHealEngineDb -> ensureSelfHealEngineTables.
+              probeHandle = resolveProjectSelfHealDb(projectId, { readonly: true });
+              const hasTable = Boolean(probeHandle?.db && hasSelfHealRemediationTable(probeHandle.db));
+              closeOwnedSelfHealDb(probeHandle);
+              probeHandle = null;
+              if (!hasTable) continue;
+              handle = resolveProjectSelfHealDb(projectId, { readonly: false });
+              if (!handle?.db || !hasSelfHealRemediationTable(handle.db)) continue;
+              const haltRes = haltSelfHealsForPauseAll(handle.db, {
+                projectId,
+                actor,
+                userId,
+                reason,
+                taskManager: haltTaskManager,
+                redactOptions: selfHealRedactOptions,
+              });
+              selfHealSummary.haltedCount += haltRes.haltedCount || 0;
+              selfHealSummary.haltedFindingIds.push(...(haltRes.haltedFindingIds || []));
+              selfHealSummary.cancelledTaskIds.push(...(haltRes.cancelledTaskIds || []));
+              selfHealSummary.preservedDaemonTaskIds.push(...(haltRes.preservedDaemonTaskIds || []));
+              selfHealSummary.skippedTaskIds.push(...(haltRes.skippedTaskIds || []));
+              selfHealSummary.failedTasks.push(...(haltRes.failedTasks || []));
+              selfHealSummary.projects.push({
+                projectId,
+                haltedCount: haltRes.haltedCount || 0,
+                haltedFindingIds: haltRes.haltedFindingIds || [],
+                cancelledTaskIds: haltRes.cancelledTaskIds || [],
+                preservedDaemonTaskIds: haltRes.preservedDaemonTaskIds || [],
+                skippedTaskIds: haltRes.skippedTaskIds || [],
+                failedTasks: haltRes.failedTasks || [],
+              });
+            } catch (err) {
+              const safeErr = scrubEnvAndSecrets(err?.message || String(err), selfHealRedactOptions);
+              log.warn('Failed to halt self-heals during all-pause', { projectId, error: safeErr });
+              selfHealSummary.errors.push({ projectId, error: safeErr });
+            } finally {
+              closeOwnedSelfHealDb(probeHandle);
+              closeOwnedSelfHealDb(handle);
+            }
+          }
+
+          const safeSelfHeal = redactAuditValue(selfHealSummary, selfHealRedactOptions);
           broadcastAgents(agents);
-          log.info('All agents paused', { operator: requestUserId, reason, count: results.filter(r => r.paused).length });
-          json(res, { ok: true, results });
+          log.info('All agents paused', {
+            operator: actor,
+            reason,
+            count: results.filter(r => r.paused).length,
+            selfHealHalted: safeSelfHeal.haltedCount,
+            selfHealErrors: safeSelfHeal.errors.length,
+          });
+          json(res, { ok: true, results, selfHeal: safeSelfHeal });
         } catch (e) { respondApiError(res, e, { status: 400 }); }
       });
       return true;
@@ -5285,7 +8164,11 @@ export function createHandleApi(deps) {
 
     if (path === '/api/agents/all/resume' && req.method === 'POST') {
       if (!requireOperatorRole('agents_all_resume')) return true;
+      // Clear ONLY the pause-all kill switch; never silently re-enable
+      // selfHealEnabled or clear fail-closed target auto-merge pauses.
+      setEffectiveSelfHealPauseAll(false);
       const results = [];
+      const resumedIds = [];
       for (const [agentId, agent] of Object.entries(agents)) {
         if (!isAgentPaused(agentId)) continue;
         try {
@@ -5295,12 +8178,17 @@ export function createHandleApi(deps) {
           // lifecycle state.
           setAgentPaused(agentId, false);
           results.push({ agentId, resumed: true });
+          resumedIds.push(agentId);
         } catch (e) {
           log.warn('Failed to resume agent during all-resume', { agentId, error: e.message });
           results.push({ agentId, resumed: false, error: 'Agent resume failed' });
         }
       }
       broadcastAgents(agents);
+      if (resumedIds.length > 0) {
+        if (typeof wakeIdleAgents === 'function') wakeIdleAgents({ agentIds: resumedIds });
+        if (typeof triggerPlanningPass === 'function') triggerPlanningPass();
+      }
       log.info('All agents resumed', { operator: requestUserId, count: results.filter(r => r.resumed).length });
       json(res, { ok: true, results });
       return true;
@@ -5338,7 +8226,13 @@ export function createHandleApi(deps) {
         .map(p => {
           const desc = getDescriptor(p);
           const d = config.agents.defaults[p] || (desc ? { model: desc.defaultModels?.[0], color: '#888' } : null);
-          return { id: p, defaultModel: d?.model, defaultColor: d?.color, label: PROVIDER_DISPLAY[p] || desc?.label || p };
+          return {
+            id: p,
+            defaultModel: d?.model,
+            defaultColor: d?.color,
+            label: PROVIDER_DISPLAY[p] || desc?.label || p,
+            locality: capabilitiesFor(p).locality,
+          };
         }));
       return true;
     }
@@ -5435,14 +8329,20 @@ export function createHandleApi(deps) {
             traceId,
           });
 
-          broadcast({
-            type: 'provider_status_updated',
-            providerId,
-            status: 'paused',
-            by: operatorId,
-            affectedCampaigns,
-            constraintIds,
-          });
+          const affectedProjectIds = [...new Set(affectedCampaigns.map(c => c?.projectId).filter(Boolean))];
+          const broadcastProjectId = affectedProjectIds.length === 1 ? affectedProjectIds[0] : null;
+          broadcast(
+            {
+              type: 'provider_status_updated',
+              providerId,
+              status: 'paused',
+              by: operatorId,
+              affectedCampaigns,
+              constraintIds,
+              ...(broadcastProjectId ? { projectId: broadcastProjectId } : {}),
+            },
+            broadcastProjectId ? {} : { unscopedOnly: true },
+          );
 
           json(res, { ok: true, providerId, status: 'paused', affectedCampaigns, constraintIds });
         } catch (e) {
@@ -5541,13 +8441,19 @@ export function createHandleApi(deps) {
             traceId,
           });
 
-          broadcast({
-            type: 'provider_status_updated',
-            providerId,
-            status: 'active',
-            by: operatorId,
-            affectedCampaigns,
-          });
+          const affectedProjectIds = [...new Set(affectedCampaigns.map(c => c?.projectId).filter(Boolean))];
+          const broadcastProjectId = affectedProjectIds.length === 1 ? affectedProjectIds[0] : null;
+          broadcast(
+            {
+              type: 'provider_status_updated',
+              providerId,
+              status: 'active',
+              by: operatorId,
+              affectedCampaigns,
+              ...(broadcastProjectId ? { projectId: broadcastProjectId } : {}),
+            },
+            broadcastProjectId ? {} : { unscopedOnly: true },
+          );
 
           json(res, { ok: true, providerId, status: 'active', affectedCampaigns, removedConstraintIds });
         } catch (e) {
@@ -6668,16 +9574,35 @@ export function createHandleApi(deps) {
     const projPatchMatch = path.match(/^\/api\/projects\/([^/]+)$/);
     if (projPatchMatch && req.method === 'PATCH') {
       const projId = projPatchMatch[1];
-      // Gate added for parity with /api/projects/:id/mode — this route sets
-      // allocation, vision, and repoConfig (incl. github push mode), the
-      // highest-privilege project surface.
-      if (!requireOperatorRole('project_patch', { projectId: projId })) return true;
+      // Central default-deny already rejected principals who hold neither the
+      // project_patch chain nor settings_escalation, before this body is read.
+      // Callers who hold exactly one continue here so the envelope matches the
+      // fields: settings_escalation before validation, project_patch otherwise.
       handleBody(req, res, body => {
+        function denyProjectPatch() {
+          if (!principalPermits('control_plane_mutation', { projectId: projId })) {
+            json(res, { error: 'Forbidden: operator role required' }, 403);
+            return true;
+          }
+          return !requireOperatorRole('project_patch', { projectId: projId });
+        }
+        let patch;
         try {
-          const patch = JSON.parse(body);
-          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, preview } = patch;
-          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined && escalationPolicy === undefined && preview === undefined) {
-            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, or preview' }, 400);
+          patch = JSON.parse(body);
+        } catch (err) {
+          if (denyProjectPatch()) return;
+          respondApiError(res, err, { status: 400 });
+          return;
+        }
+        const plainPatch = Boolean(patch) && typeof patch === 'object' && !Array.isArray(patch);
+        const writingEscalation = plainPatch && Object.prototype.hasOwnProperty.call(patch, 'escalationPolicy');
+        const otherFields = plainPatch && Object.keys(patch).some(key => key !== 'escalationPolicy');
+        if (writingEscalation && !requireEscalationSettings()) return;
+        if ((!writingEscalation || otherFields) && denyProjectPatch()) return;
+        try {
+          const { allocation, repoConfig, contextConfig, vision, mode, agents: projectAgents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, preview, verifiedOperations } = patch;
+          if (allocation === undefined && repoConfig === undefined && contextConfig === undefined && vision === undefined && mode === undefined && projectAgents === undefined && systemInstructions === undefined && agentPriority === undefined && reviewDeveloperFallback === undefined && escalationPolicy === undefined && preview === undefined && verifiedOperations === undefined) {
+            json(res, { error: 'patch must include allocation, repoConfig, contextConfig, vision, mode, agents, systemInstructions, agentPriority, reviewDeveloperFallback, escalationPolicy, preview, or verifiedOperations' }, 400);
             return;
           }
           const response = {};
@@ -6862,11 +9787,68 @@ export function createHandleApi(deps) {
               requestUserId ? { userId: requestUserId } : {}
             );
           }
+          let wroteEscalation = false;
           if (escalationPolicy !== undefined) {
-            const updatedPolicy = stateManager.setProjectEscalationPolicy(projId, escalationPolicy);
-            response.escalationPolicy = updatedPolicy;
-            broadcast(
-              { type: 'project_updated', projectId: projId, escalationPolicy: updatedPolicy },
+            if (!stateManager.getProject(projId)) {
+              json(res, { error: `Project "${projId}" not found`, code: 'NOT_FOUND' }, 404);
+              return;
+            }
+            // null inherits the global policy. A partial object merges into
+            // the stored override and is written once. validateEscalationPolicy
+            // checks ranges and cross-field against the resolved policy
+            // before that write.
+            let storedOverride = null;
+            if (escalationPolicy === null) {
+              try {
+                storedOverride = stateManager.setProjectEscalationPolicy(projId, null);
+              } catch (err) {
+                if (err instanceof EscalationPolicyError) {
+                  json(res, { error: 'invalid_policy', errors: escalationPolicyErrors(err) }, 400);
+                  return;
+                }
+                if (typeof err?.message === 'string' && err.message.startsWith('Project not found')) {
+                  json(res, { error: `Project "${projId}" not found`, code: 'NOT_FOUND' }, 404);
+                  return;
+                }
+                throw err;
+              }
+            } else {
+              const stored = stateManager.getProjectEscalationPolicy(projId);
+              let validated;
+              try {
+                validated = validateEscalationPolicy(escalationPolicy, {
+                  partial: true,
+                  allowNull: true,
+                  base: escalationStore.getPolicy(),
+                  stored,
+                });
+              } catch (err) {
+                json(res, { error: 'invalid_policy', errors: escalationPolicyErrors(err) }, 400);
+                return;
+              }
+              const next = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+              for (const [key, value] of Object.entries(validated)) {
+                if (value === null) delete next[key];
+                else next[key] = value;
+              }
+              try {
+                storedOverride = stateManager.setProjectEscalationPolicy(projId, Object.keys(next).length ? next : null);
+              } catch (err) {
+                if (err instanceof EscalationPolicyError) {
+                  json(res, { error: 'invalid_policy', errors: escalationPolicyErrors(err) }, 400);
+                  return;
+                }
+                if (typeof err?.message === 'string' && err.message.startsWith('Project not found')) {
+                  json(res, { error: `Project "${projId}" not found`, code: 'NOT_FOUND' }, 404);
+                  return;
+                }
+                throw err;
+              }
+            }
+            response.escalationPolicy = storedOverride;
+            wroteEscalation = true;
+            sprintNotify(
+              { type: 'project_updated', projectId: projId, escalationPolicy: storedOverride },
               requestUserId ? { userId: requestUserId } : {}
             );
           }
@@ -6875,6 +9857,14 @@ export function createHandleApi(deps) {
             response.preview = updatedPreview;
             broadcast(
               { type: 'project_updated', projectId: projId, preview: updatedPreview },
+              requestUserId ? { userId: requestUserId } : {}
+            );
+          }
+          if (verifiedOperations !== undefined) {
+            const updatedOps = stateManager.setProjectVerifiedOperations(projId, verifiedOperations);
+            response.verifiedOperations = updatedOps;
+            broadcast(
+              { type: 'project_updated', projectId: projId, verifiedOperations: updatedOps },
               requestUserId ? { userId: requestUserId } : {}
             );
           }
@@ -6905,9 +9895,16 @@ export function createHandleApi(deps) {
             );
             kickStrategist(`vision set: ${projId}`);
           }
+          if (wroteEscalation) {
+            const project = stateManager.getProject(projId);
+            const payload = { project: { ...project, escalationPolicy: response.escalationPolicy ?? null } };
+            if (response.agentPriorityWarning) payload.agentPriorityWarning = response.agentPriorityWarning;
+            json(res, payload);
+            return;
+          }
           json(res, response);
         } catch (e) {
-          if (e instanceof EscalationPolicyError || e instanceof ProjectPreviewError) {
+          if (e instanceof EscalationPolicyError || e instanceof ProjectPreviewError || e?.code === 'INVALID_VERIFIED_OPERATIONS') {
             json(res, { error: e.message, code: e.code }, e.statusCode || 400);
             return;
           }
@@ -6967,7 +9964,7 @@ export function createHandleApi(deps) {
         return true;
       }
       const projectId = convCreateMatch[1];
-      readBody(req).then(body => {
+      handleBody(req, res, body => {
         try {
           const { channelId, title, participants } = JSON.parse(body);
           if (!channelId) {
@@ -7111,7 +10108,7 @@ export function createHandleApi(deps) {
       const projectId = convMessagesMatch[1];
       const conversationId = convMessagesMatch[2];
 
-      readBody(req).then(rawBody => {
+      handleBody(req, res, rawBody => {
         try {
           const body = JSON.parse(rawBody);
           const {
@@ -7198,7 +10195,7 @@ export function createHandleApi(deps) {
       }
       const projectId = convStatusMatch[1];
       const conversationId = convStatusMatch[2];
-      readBody(req).then(body => {
+      handleBody(req, res, body => {
         try {
           const { status } = JSON.parse(body);
           if (!status) {
@@ -7374,9 +10371,18 @@ export function createHandleApi(deps) {
 
     // --- SSE Operator Stream ---
     if (path === '/api/operator/stream' && req.method === 'GET') {
+      if (!principalIsUnscoped(authResult)) {
+        json(res, { error: 'Forbidden: unscoped operator credential required' }, 403);
+        return true;
+      }
+      if (!requireOperatorRole('operator_stream')) return true;
+
+      const releaseSseSlot = acquireSseSlot(res);
+      if (!releaseSseSlot) return true;
+
       // Handle Last-Event-ID for replay on reconnect
       const lastEventId = req.headers['last-event-id'] || '0';
-      
+
       // Set SSE headers
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -7384,178 +10390,69 @@ export function createHandleApi(deps) {
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no', // Disable nginx buffering
       });
+      res.flushHeaders?.();
+
+      // Disable timeouts for this long-lived connection
+      res.setTimeout?.(0);
+      req.socket?.setTimeout?.(0);
+
+      // Ensure shared EventBus/timelineStore listeners and keepalive timer are wired once
+      ensureOperatorStreamWiring();
 
       // Register this SSE client
-      const clientId = sseRegistry.registerClient(res, requestUserId);
+      const clientId = operatorSseRegistry.registerClient(res, requestUserId);
       log.info('SSE operator stream connected', { clientId, userId: requestUserId, lastEventId });
 
-      // Handle client disconnect
-      res.on('close', () => {
-        sseRegistry.unregisterClient(res);
+      // Idempotent disconnect cleanup
+      let closed = false;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        operatorStreamClients.delete(res);
+        operatorSseRegistry.unregisterClient(res);
+        releaseSseSlot();
         log.info('SSE operator stream disconnected', { clientId });
-      });
+      };
+      operatorStreamClients.set(res, cleanup);
+      res.on('close', cleanup);
+      req.on('close', cleanup);
+      res.on('error', cleanup);
 
       // Replay missed events if reconnecting
       if (lastEventId !== '0' && lastEventId !== 'undefined') {
-        const replayPromise = sseRegistry.getEventsForReplay(lastEventId, timelineStore)
+        operatorSseRegistry.getEventsForReplay(lastEventId, timelineStore)
           .then(replayEvents => {
+            if (closed || !res.writable || res.destroyed) return;
             for (const event of replayEvents) {
+              if (closed || !res.writable || res.destroyed) break;
               const sseEvent = transformTimelineEventToSse(event);
               if (sseEvent) {
-                res.write(formatSseEvent(sseEvent));
+                try {
+                  res.write(formatSseEvent(sseEvent, operatorSseRegistry));
+                } catch (err) {
+                  log.warn('SSE replay write failed', { clientId, error: err.message });
+                  cleanup();
+                  break;
+                }
               }
             }
-            log.debug('SSE events replayed', { clientId, count: replayEvents.length });
+            if (!closed) {
+              log.debug('SSE events replayed', { clientId, count: replayEvents.length });
+            }
           })
           .catch(err => {
             log.warn('SSE replay failed', { clientId, error: err.message });
           });
       }
 
-      // Subscribe to relevant events
-      const subscriptions = [];
-
-      // Subscribe to health:agents_updated from health-aggregator
-      if (deps.events) {
-        const healthHandler = (data) => {
-          const sseEvent = transformHealthDataToSse(data);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('health:agents_updated', healthHandler);
-        subscriptions.push(() => deps.events.off('health:agents_updated', healthHandler));
-      }
-
-      // Subscribe to circuit breaker state changes
-      if (deps.events) {
-        const cbHandler = (data) => {
-          const sseEvent = transformCircuitBreakerEventToSse(data);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('circuit_breaker:open', cbHandler);
-        deps.events.on('circuit_breaker:half_open', cbHandler);
-        deps.events.on('circuit_breaker:closed', cbHandler);
-        subscriptions.push(() => {
-          deps.events.off('circuit_breaker:open', cbHandler);
-          deps.events.off('circuit_breaker:half_open', cbHandler);
-          deps.events.off('circuit_breaker:closed', cbHandler);
-        });
-      }
-
-      // Subscribe to rate limit events
-      if (deps.events) {
-        const rateLimitHandler = (data) => {
-          const sseEvent = transformRateLimitEventToSse(data);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('rate_limited', rateLimitHandler);
-        subscriptions.push(() => deps.events.off('rate_limited', rateLimitHandler));
-      }
-
-      // Subscribe to operator actions
-      if (deps.events) {
-        const operatorHandler = (data) => {
-          const sseEvent = transformTimelineEventToSse({
-            ...data,
-            type: 'operator_action',
-          });
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('operator:action', operatorHandler);
-        subscriptions.push(() => deps.events.off('operator:action', operatorHandler));
-      }
-
-      // Subscribe to dispatch decisions
-      if (deps.events) {
-        const dispatchHandler = (data) => {
-          const sseEvent = transformDispatchDecisionToSse(data);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('dispatch:decision', dispatchHandler);
-        subscriptions.push(() => deps.events.off('dispatch:decision', dispatchHandler));
-      }
-
-      // Subscribe to task updates
-      if (deps.events) {
-        const taskHandler = (data) => {
-          const sseEvent = transformTaskUpdateToSse(data);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        deps.events.on('task:updated', taskHandler);
-        subscriptions.push(() => deps.events.off('task:updated', taskHandler));
-      }
-
-      // Subscribe to steering events (specific types, not wildcards)
-      if (deps.events) {
-        const steeringHandler = (data) => {
-          const sseEvent = transformTimelineEventToSse({
-            ...data,
-            type: 'operator_action',
-          });
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        // Subscribe to specific steering event types
-        deps.events.on('steering:replay', steeringHandler);
-        deps.events.on('steering:weight_override', steeringHandler);
-        deps.events.on('steering:circuit_breaker_hold', steeringHandler);
-        deps.events.on('steering:cb_reset', steeringHandler);
-        deps.events.on('steering:alert_ack', steeringHandler);
-        subscriptions.push(() => {
-          deps.events.off('steering:replay', steeringHandler);
-          deps.events.off('steering:weight_override', steeringHandler);
-          deps.events.off('steering:circuit_breaker_hold', steeringHandler);
-          deps.events.off('steering:cb_reset', steeringHandler);
-          deps.events.off('steering:alert_ack', steeringHandler);
-        });
-      }
-
-      // Subscribe to timeline insertions for audit events
-      if (timelineStore && typeof timelineStore.on === 'function') {
-        const timelineHandler = (event) => {
-          const sseEvent = transformTimelineEventToSse(event);
-          if (sseEvent) {
-            sseRegistry.broadcast(sseEvent);
-          }
-        };
-        timelineStore.on('insert', timelineHandler);
-        subscriptions.push(() => timelineStore.off('insert', timelineHandler));
-      }
-
       // Send initial connection event
-      res.write(`event: connected\ndata: {"clientId":"${clientId}","timestamp":"${new Date().toISOString()}"}\n\n`);
-
-      // Set up keepalive interval (every 15 seconds to prevent proxy disconnection)
-      const keepaliveInterval = setInterval(() => {
-        sseRegistry.sendKeepalive();
-      }, 15000);
-
-      // Log connection stats periodically
-      const statsInterval = setInterval(() => {
-        const stats = sseRegistry.getStats();
-        log.debug('SSE connection stats', { ...stats, clientId });
-      }, 60000);
-
-      // Cleanup on response close
-      res.on('close', () => {
-        clearInterval(keepaliveInterval);
-        clearInterval(statsInterval);
-        for (const unsubscribe of subscriptions) {
-          try { unsubscribe(); } catch (err) { /* ignore */ }
+      if (!closed && res.writable && !res.destroyed) {
+        try {
+          res.write(`event: connected\ndata: {"clientId":"${clientId}","timestamp":"${new Date().toISOString()}"}\n\n`);
+        } catch {
+          cleanup();
         }
-      });
+      }
 
       log.info('SSE operator stream ready', { clientId, lastEventId });
       return true; // Request handled
@@ -7585,7 +10482,7 @@ export function createHandleApi(deps) {
       for (const p of projects) {
         const pid = p.id || p;
         if (!principalAllowsProject(authResult, pid)) continue;
-        const data = taskManager.load(pid);
+        const data = taskManager.load(pid, { clone: false });
         if (!data?.tasks) continue;
         for (const task of data.tasks) {
           if (!task.subtasks) continue;
@@ -7675,6 +10572,10 @@ export function createHandleApi(deps) {
         healthData.pace = getPaceGateStatus();
       }
 
+      if (authResult?.authenticated && poolArbiter && typeof poolArbiter.getSnapshot === 'function') {
+        healthData.sharedPools = poolArbiter.getSnapshot();
+      }
+
       if (authResult?.authenticated && canEditLayout) healthData.quotas = getQuotas().telemetry;
 
       // Current registry membership, not pause/eligibility, determines which
@@ -7689,11 +10590,18 @@ export function createHandleApi(deps) {
 
       // Add task metrics if available
       if (taskManager && stateManager) {
-        let activeTasks = 0;
-        for (const proj of stateManager.listProjects()) {
-          const pid = proj.id || proj;
-          const tasks = taskManager.listTasks(pid);
-          activeTasks += tasks.filter(t => ['planning', 'executing', 'reviewing'].includes(t.status)).length;
+        const now = Date.now();
+        let activeTasks;
+        if (healthActiveTasksCache.expiresAt > now) {
+          activeTasks = healthActiveTasksCache.value;
+        } else {
+          activeTasks = 0;
+          for (const proj of stateManager.listProjects()) {
+            const pid = proj.id || proj;
+            const tasks = readTasks(pid);
+            activeTasks += tasks.filter(t => ['planning', 'executing', 'reviewing'].includes(t.status)).length;
+          }
+          healthActiveTasksCache = { value: activeTasks, expiresAt: now + HEALTH_ACTIVE_TASKS_TTL_MS };
         }
         healthData.metrics.activeTasks = activeTasks;
         healthData.metrics.queueDepth = [...turnQueues.values()].reduce((sum, q) => sum + (q.length || 0), 0);
@@ -7711,15 +10619,24 @@ export function createHandleApi(deps) {
       healthData.circuitBreaker = healthData.circuitBreakers;
       delete healthData.circuitBreakers;
 
-      healthData.build = { bootCommitSha: drainController?.bootCommitSha ?? null };
-      healthData.drain = typeof drainController?.healthSummary === 'function'
-        ? drainController.healthSummary()
-        : { draining: false, activeExecutions: 0, activeLoopRuns: 0, degraded: false, readyToRestart: false };
+      healthData.build = {
+        bootCommitSha: drainController?.bootCommitSha ?? null,
+        uiBundleHash: typeof getUiBundleHash === 'function' ? (getUiBundleHash() ?? null) : null,
+      };
+      healthData.drain = enrichDrainSnapshot(
+        typeof drainController?.healthSummary === 'function'
+          ? drainController.healthSummary()
+          : null,
+      );
 
       // Non-sensitive discovery for a remote-attach desktop shell.
       healthData.appVersion = APP_VERSION;
       healthData.wsPath = '/ws';
       healthData.desktopReady = true;
+      const previewInfo = typeof getPreviewInfo === 'function' ? getPreviewInfo() : null;
+      healthData.previewPort = previewInfo?.previewPort ?? null;
+      healthData.previewOrigin = previewInfo?.previewOrigin ?? null;
+      healthData.previewAuthRequired = Boolean(auth?.isEnabled?.()) && Boolean(previewInfo?.previewPort);
 
       json(res, healthData);
       return true;
@@ -9231,7 +12148,28 @@ export function createHandleApi(deps) {
 
          circuitBreaker.reset(provider);
          const state = 'closed';
-         log.info('Circuit breaker reset via API', { provider });
+         const clearedCooldowns = [];
+         if (agentCooldowns && agents) {
+           const targetKey = String(provider || '').trim().toLowerCase();
+           for (const [agentId, entry] of [...agentCooldowns.entries()]) {
+             if (entry?.confidence !== 'soft') continue;
+             const agent = agents[agentId];
+             if (!agent) continue;
+             const agentProvider = String(agent.provider || '').trim().toLowerCase();
+             const breakerKey = rateLimitBreakerKey(agent.provider, agent.model)?.toLowerCase() || null;
+             const bucketKey = quotaBucketKey(agent.provider, agent.model)?.toLowerCase() || null;
+             if (targetKey && (targetKey === agentProvider || targetKey === breakerKey || targetKey === bucketKey)) {
+               agentCooldowns.delete(agentId);
+               fallbackStates?.delete(agentId);
+               clearedCooldowns.push(agentId);
+             }
+           }
+           if (clearedCooldowns.length > 0) {
+             persistCooldowns?.();
+             log.info('Circuit breaker reset cleared soft cooldowns', { provider, agents: clearedCooldowns });
+           }
+         }
+         log.info('Circuit breaker reset via API', { provider, clearedCooldowns });
 
          operatorAuditStore.append({
            action: 'cb_reset',
@@ -9276,7 +12214,7 @@ export function createHandleApi(deps) {
            });
          }
 
-         const responseBody = { ok: true, provider, state, actionId: actionId || null, correlationId };
+         const responseBody = { ok: true, provider, state, actionId: actionId || null, correlationId, clearedCooldowns };
          if (actionId) {
            recordIdempotentResult(actionId, 'cb_reset', 200, responseBody, { dispatchId: resolved.dispatchId, traceId: resolved.traceId, payload });
          }
@@ -14377,6 +17315,11 @@ export function createHandleApi(deps) {
         const body = await readBody(req);
         const { recommendations, projectId } = JSON.parse(body);
 
+        if (!principalIsUnscoped(authResult) && (!projectId || projectId === '_global' || !principalAllowsProject(authResult, projectId))) {
+          json(res, { success: false, error: 'Forbidden: project out of scope' }, 403);
+          return;
+        }
+
         if (!recommendations || !Array.isArray(recommendations)) {
           json(res, { success: false, error: 'recommendations array required' }, 400);
           return;
@@ -14427,6 +17370,10 @@ export function createHandleApi(deps) {
           recommendations: persistedRecommendations,
         });
       })().catch(err => {
+        if (err instanceof PayloadTooLargeError || err?.statusCode === 413) {
+          sendPayloadTooLarge(req, res);
+          return;
+        }
         log.error('POST /api/routing-recommendations error:', err);
         respondApiError(res, err, { response: { success: false } });
       });
@@ -14443,6 +17390,20 @@ export function createHandleApi(deps) {
       const projectId = url.searchParams.get('projectId')
         || url.searchParams.get('project')
         || '_global';
+
+      if (projectId === '_global') {
+        if (!principalIsUnscoped(authResult)) {
+          json(res, { error: 'Forbidden: unscoped credential required' }, 403);
+          return true;
+        }
+      } else if (!principalAllowsProject(authResult, projectId)) {
+        json(res, { error: 'Forbidden: project out of scope' }, 403);
+        return true;
+      }
+      if (!principalPermits('routing_recommendation', projectId === '_global' ? {} : { projectId })) {
+        json(res, { error: 'Forbidden: routing_recommendation scope required' }, 403);
+        return true;
+      }
 
       const limitRaw = url.searchParams.get('limit');
       let limit = limitRaw !== null ? parseInt(limitRaw, 10) : 100;
@@ -15615,13 +18576,22 @@ export function createHandleApi(deps) {
       const store = deps.fleetContext || null;
       const tasks = [];
       if (taskManager && stateManager?.listProjects) {
-        for (const proj of stateManager.listProjects()) {
+        const projects = stateManager.listProjects();
+        const deadProjects = new Set();
+        for (const proj of projects) {
           const pid = proj.id || proj;
+          const lifecycleState = projectLifecycle?.get?.(pid)?.state;
+          if (proj.retired || lifecycleState === 'abandoned' || lifecycleState === 'archived') deadProjects.add(pid);
+        }
+        for (const proj of projects) {
+          const pid = proj.id || proj;
+          if (deadProjects.has(pid)) continue;
           if (scoped && !allowProject(pid)) continue;
           try {
             const listed = taskManager.listTasks?.(pid) || [];
             for (const task of listed) {
               const taskProject = task?.project || task?.projectId || pid;
+              if (deadProjects.has(taskProject)) continue;
               if (scoped && !allowProject(taskProject)) continue;
               tasks.push(task);
             }
@@ -15665,8 +18635,8 @@ export function createHandleApi(deps) {
           agents: agentNodes.length,
           running: agentNodes.filter((node) => node.status === 'running' || node.status === 'thinking').length,
           workItems: dag.nodes.filter((node) => node.kind === 'task').length,
-          messages: dag.nodes.reduce((sum, node) => sum + (node.messageCount || 0), 0),
-          tokensInContext: dag.nodes.reduce((sum, node) => sum + (node.tokens || 0), 0),
+          messages: agentNodes.reduce((sum, node) => sum + (node.messageCount || 0), 0),
+          tokensInContext: agentNodes.reduce((sum, node) => sum + (node.tokens || 0), 0),
         };
       }
       json(res, dag);
@@ -15677,6 +18647,10 @@ export function createHandleApi(deps) {
     if (path === '/api/telemetry/recent' && req.method === 'GET') {
       const project = url.searchParams.get('project');
       if (!project) { json(res, { error: 'project query parameter is required' }, 400); return true; }
+      if (!principalAllowsProject(authResult, project)) {
+        json(res, { error: 'Forbidden: project out of scope' }, 403);
+        return true;
+      }
       if (!telemetryStore) { json(res, { error: 'Telemetry store not available' }, 500); return true; }
       const afterParam = url.searchParams.get('after');
       let limit = parseInt(url.searchParams.get('limit'), 10) || 50;
@@ -15699,6 +18673,15 @@ export function createHandleApi(deps) {
     // --- Preferences & agenda ---
     if (path === '/api/preferences' && req.method === 'GET') {
       const projectId = url.searchParams.get('project');
+      if (projectId) {
+        if (!principalAllowsProject(authResult, projectId)) {
+          json(res, { error: 'Forbidden: project out of scope' }, 403);
+          return true;
+        }
+      } else if (!principalIsUnscoped(authResult)) {
+        json(res, { error: 'Forbidden: unscoped credential required' }, 403);
+        return true;
+      }
       json(res, { preferences: prefsManager.getAll(projectId), schema: prefsManager.getSchema() });
       return true;
     }
@@ -15757,7 +18740,7 @@ export function createHandleApi(deps) {
       const byProject = {};
       for (const proj of stateManager.listProjects()) {
         if (!principalAllowsProject(authResult, proj.id)) continue;
-        const completed = taskManager.listTasks(proj.id)
+        const completed = readTasks(proj.id)
           .filter(t => t.status === 'done' || t.status === 'completed')
           .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')));
         const capped = completed.length > limit ? completed.slice(0, limit) : completed;
@@ -15804,16 +18787,16 @@ export function createHandleApi(deps) {
         // 'active' is a UI pseudo-status meaning "not finished" — same
         // treatment as the per-project route, kept identical on purpose.
         const tasks = statusParam === 'active'
-          ? taskManager.listTasks(proj.id).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
+          ? readTasks(proj.id).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
           : statusParam === 'completed'
-            ? taskManager.listTasks(proj.id)
+            ? readTasks(proj.id)
                 .filter(t => t.status === 'done' || t.status === 'completed')
                 .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
             : statusParam === 'finished'
-              ? taskManager.listTasks(proj.id)
+              ? readTasks(proj.id)
                   .filter(t => TASK_FINISHED_STATUSES.has(t.status))
                   .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
-              : taskManager.listTasks(proj.id, null, statusParam);
+              : readTasks(proj.id, statusParam);
         total += tasks.length;
         const capped = tasks.length > limit ? tasks.slice(0, limit) : tasks;
         returned += capped.length;
@@ -15850,16 +18833,16 @@ export function createHandleApi(deps) {
       // literal status would match nothing.
       const statusParam = url.searchParams.get('status');
       const tasks = statusParam === 'active'
-        ? taskManager.listTasks(projId).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
+        ? readTasks(projId).filter(t => !TASK_FINISHED_STATUSES.has(t.status))
         : statusParam === 'completed'
-          ? taskManager.listTasks(projId)
+          ? readTasks(projId)
               .filter(t => t.status === 'done' || t.status === 'completed')
               .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
           : statusParam === 'finished'
-            ? taskManager.listTasks(projId)
+            ? readTasks(projId)
                 .filter(t => TASK_FINISHED_STATUSES.has(t.status))
                 .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
-            : taskManager.listTasks(projId, null, statusParam);
+            : readTasks(projId, statusParam);
       json(res, url.searchParams.get('view') === 'summary' ? tasks.map(summarizeTask) : tasks);
       return true;
     }
@@ -15891,6 +18874,7 @@ export function createHandleApi(deps) {
             title, description, doneCriteria, context, campaignId, milestoneId,
           });
           campaignManager.linkTaskToMilestone(projId, campaignId, milestoneId, task.id);
+          if (typeof triggerPlanningPass === 'function') triggerPlanningPass(projId);
           operatorAuditStore?.append({
             projectId: projId,
             campaignId,
@@ -15913,7 +18897,7 @@ export function createHandleApi(deps) {
     }
     const taskDetailMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)$/);
     if (taskDetailMatch && req.method === 'GET') {
-      const task = taskManager.getTask(decodeURIComponent(taskDetailMatch[1]), decodeURIComponent(taskDetailMatch[2]));
+      const task = readTask(decodeURIComponent(taskDetailMatch[1]), decodeURIComponent(taskDetailMatch[2]));
       json(res, task || { error: 'Task not found' }, task ? 200 : 404);
       return true;
     }
@@ -16050,6 +19034,114 @@ export function createHandleApi(deps) {
       });
       return true;
     }
+    const subtaskRetryMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/subtasks\/([^/]+)\/retry$/);
+    if (subtaskRetryMatch && req.method === 'POST') {
+      const projId = decodeURIComponent(subtaskRetryMatch[1]);
+      const taskId = decodeURIComponent(subtaskRetryMatch[2]);
+      const subtaskId = decodeURIComponent(subtaskRetryMatch[3]);
+      assertRequestProject(projId);
+      if (!requireOperatorRole('task_update', { projectId: projId, taskId, subtaskId })) return true;
+      if (typeof stateManager?.isProjectWorkable === 'function' && !stateManager.isProjectWorkable(projId)) {
+        json(res, {
+          error: `"${projId}" is a chat surface, not a project. Create a named project to run work.`,
+          code: 'PROJECT_NOT_WORKABLE',
+          needsProject: true,
+        }, 409);
+        return true;
+      }
+      handleBody(req, res, body => {
+        try {
+          if (typeof stateManager?.assertProjectWritable === 'function') {
+            stateManager.assertProjectWritable(projId);
+          }
+          const rawBody = typeof body === 'string' ? body.trim() : '';
+          const payload = rawBody ? JSON.parse(rawBody) : {};
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            json(res, { error: 'Expected a JSON object' }, 400);
+            return;
+          }
+          const { source, reason: auditReason, correlationId, dispatchId, traceId } = getAuditContext(req, payload);
+          const operatorId = requestUserId || 'system';
+          const cascadeDependents = payload.cascadeDependents === true;
+          const reason = typeof payload.reason === 'string' && payload.reason.trim()
+            ? payload.reason.trim()
+            : (auditReason || `Operator retried subtask ${subtaskId} via REST`);
+          const beforeTask = taskManager.getTask(projId, taskId);
+          if (!beforeTask) {
+            json(res, { error: 'Task not found', code: 'TASK_NOT_FOUND' }, 404);
+            return;
+          }
+          const result = taskManager.operatorRetrySubtask(projId, taskId, subtaskId, {
+            actor: operatorId,
+            reason,
+            cascadeDependents,
+          });
+          operatorAuditStore?.append({
+            projectId: projId,
+            campaignId: result.task?.campaignId || null,
+            milestoneId: result.task?.milestoneId || null,
+            taskId,
+            subtaskId,
+            target: `${taskId}/${subtaskId}`,
+            timestamp: new Date().toISOString(),
+            actorId: operatorId,
+            operatorId,
+            actionType: 'task_update',
+            action: 'subtask_retry',
+            correlationId: correlationId || null,
+            reason,
+            source: 'rest',
+            status: 'success',
+            decision: 'allow',
+            beforeState: {
+              taskStatus: result.priorTaskStatus,
+              subtaskStatus: beforeTask.subtasks?.find(s => s.id === subtaskId)?.status ?? null,
+            },
+            afterState: {
+              taskStatus: result.taskStatus,
+              retriedSubtaskIds: result.retriedSubtaskIds,
+              hardStopCleared: result.hardStopCleared,
+            },
+            payload: {
+              cascadeDependents,
+              source,
+              dispatchId,
+              traceId,
+            },
+          });
+          broadcast({
+            type: 'task_updated',
+            projectId: projId,
+            taskId,
+            subtaskId,
+            retriedSubtaskIds: result.retriedSubtaskIds,
+            status: result.taskStatus,
+            operatorId,
+          });
+          json(res, result, 200);
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            json(res, { error: 'Invalid JSON in request body' }, 400);
+            return;
+          }
+          const status = err?.statusCode
+            || (err?.code === 'TASK_NOT_FOUND' || err?.code === 'SUBTASK_NOT_FOUND' ? 404
+              : (err?.code === 'TASK_TERMINAL_CONFLICT'
+                || err?.code === 'SUBTASK_STATUS_CONFLICT'
+                || err?.code === 'DOWNSTREAM_SUBTASK_EXECUTING'
+                || err?.code === 'TASK_VERSION_CONFLICT'
+                || err?.code === 'PROJECT_READ_ONLY'
+                || err?.code === 'PROJECT_NOT_WRITABLE') ? 409
+                : 400);
+          json(res, {
+            error: err?.message || 'Subtask retry failed',
+            code: err?.code || 'SUBTASK_RETRY_FAILED',
+            ...(err?.executingDependents ? { executingDependents: err.executingDependents } : {}),
+          }, status);
+        }
+      });
+      return true;
+    }
     const taskPauseMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/pause$/);
     if (taskPauseMatch && req.method === 'POST') {
       if (!requireOperatorRole()) return true;
@@ -16171,8 +19263,13 @@ export function createHandleApi(deps) {
           const reason = auditReason || 'Failure acknowledged by operator';
           const byProject = {};
           let total = 0;
+          // No project id in the path. Fail closed if lifecycle storage is
+          // missing, and skip read-only projects instead of dismissing them.
+          // A mid-loop 409 would leave earlier writable projects already cleared.
+          if (!projectLifecycle && enforceProjectWritable(stateManager.listProjects()[0]?.id)) return;
           for (const proj of stateManager.listProjects()) {
             if (!principalAllowsProject(authResult, proj.id)) continue;
+            if (projectLifecycle.isReadOnly(proj.id)) continue;
             const ids = taskManager.listTasks(proj.id).filter(t => t.status === 'failed' && !isTaskDismissed(t)).map(t => t.id);
             if (!ids.length) continue;
             const result = taskManager.dismissTasks(proj.id, ids, { userId: operatorId, reason });
@@ -16261,14 +19358,40 @@ export function createHandleApi(deps) {
 
     // --- Inbound webhook (external systems → EventBus) ---
     if (path === '/api/webhooks/inbound' && req.method === 'POST') {
+      if (!requireOperatorRole('control_plane_mutation')) return true;
       const { events: eventBus } = deps;
       if (!eventBus) { json(res, { error: 'EventBus not available' }, 500); return true; }
       handleBody(req, res, body => {
         try {
-          const { event, project, data } = JSON.parse(body);
-          if (!event) { json(res, { error: 'event required' }, 400); return; }
+          const parsed = JSON.parse(body);
+          if (!isPlainObject(parsed)) { json(res, { error: 'JSON object body required' }, 400); return; }
+          const { event, project, data } = parsed;
           if (!project) { json(res, { error: 'project required' }, 400); return; }
-          eventBus.emit(event, { projectId: project, ...data }).catch(err =>
+          try {
+            assertSafeProjectId(project);
+            assertRequestProject(project);
+          } catch (err) {
+            json(
+              res,
+              {
+                error: err.statusCode === 403 ? err.message : 'Invalid project ID',
+                code: err.code || 'INVALID_PROJECT_ID',
+              },
+              err.statusCode || 400,
+            );
+            return;
+          }
+          if (!requireOperatorRole('control_plane_mutation', { projectId: project })) return;
+          if (!event) { json(res, { error: 'event required' }, 400); return; }
+          if (typeof event !== 'string' || !/^external:[a-zA-Z0-9._:-]+$/.test(event)) {
+            json(res, { error: 'event must match /^external:[a-zA-Z0-9._:-]+$/' }, 400);
+            return;
+          }
+          if (data !== undefined && !isPlainObject(data)) {
+            json(res, { error: 'data must be a plain object' }, 400);
+            return;
+          }
+          eventBus.emit(event, { ...(data || {}), projectId: project }).catch(err =>
             log.error('Inbound webhook event emission failed', { event, project, error: err.message })
           );
           json(res, { ok: true, event, project }, 202);
@@ -16284,6 +19407,23 @@ export function createHandleApi(deps) {
         json(res, { error: 'project query parameter required' }, 400);
         return true;
       }
+      try {
+        assertSafeProjectId(projectId);
+        assertRequestProject(projectId);
+      } catch (err) {
+        json(
+          res,
+          {
+            error: err.statusCode === 403 ? err.message : 'Invalid project ID',
+            code: err.code || 'INVALID_PROJECT_ID',
+          },
+          err.statusCode || 400,
+        );
+        return true;
+      }
+
+      const releaseSseSlot = acquireSseSlot(res);
+      if (!releaseSseSlot) return true;
 
       // SSE headers
       res.writeHead(200, {
@@ -16294,8 +19434,8 @@ export function createHandleApi(deps) {
       res.flushHeaders(); // Send headers immediately so clients can detect the open connection
 
       // Disable timeouts for this long-lived connection
-      res.setTimeout(0);
-      req.socket.setTimeout(0);
+      res.setTimeout?.(0);
+      req.socket?.setTimeout?.(0);
 
       const taskIdFilter = url.searchParams.get('taskId');
       const agentIdFilter = url.searchParams.get('agentId');
@@ -16307,6 +19447,7 @@ export function createHandleApi(deps) {
         if (!isNaN(afterId)) {
           const missed = telemetryStore.getEventsAfter(projectId, afterId);
           for (const evt of missed) {
+            if (!res.writable || res.destroyed) break;
             if (taskIdFilter && evt.taskId !== taskIdFilter) continue;
             if (agentIdFilter && evt.agentId !== agentIdFilter) continue;
             res.write(`id: ${evt.eventId}\nevent: ${evt.event}\ndata: ${JSON.stringify(evt)}\n\n`);
@@ -16320,7 +19461,7 @@ export function createHandleApi(deps) {
 
       for (const eventName of Object.keys(WS_EVENT_MAP)) {
         const handler = (data) => {
-          if (closed) return;
+          if (closed || !res.writable || res.destroyed) return;
           const evtProjectId = data.projectId || data.project;
           if (evtProjectId !== projectId) return;
           if (taskIdFilter && (data.taskId || null) !== taskIdFilter) return;
@@ -16335,30 +19476,46 @@ export function createHandleApi(deps) {
         handlers.push({ eventName, handler });
       }
 
-      // Keepalive comment every 15s to prevent connection timeout
-      const keepaliveTimer = setInterval(() => {
-        if (closed) return;
-        try {
-          res.write(': keepalive\n\n');
-        } catch { /* connection already closed */ }
-      }, 15000);
-
-      // Cleanup all subscriptions and timer on disconnect
+      // Cleanup all subscriptions, timer, and shared SSE slot on disconnect
+      let keepaliveTimer = null;
       const cleanup = () => {
         if (closed) return;
         closed = true;
-        clearInterval(keepaliveTimer);
+        if (keepaliveTimer) clearInterval(keepaliveTimer);
         for (const { eventName, handler } of handlers) {
-          events.off(eventName, handler);
+          removeEventListener(events, eventName, handler);
         }
+        releaseSseSlot();
       };
+
+      // Keepalive comment every 15s to prevent connection timeout
+      keepaliveTimer = setInterval(() => {
+        if (closed) return;
+        if (!res.writable || res.destroyed) {
+          cleanup();
+          return;
+        }
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          cleanup();
+        }
+      }, 15000);
+      keepaliveTimer.unref?.();
+
       req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
 
       return true;
     }
 
     // --- Steering SSE stream ---
     if (path === '/api/steering/stream' && req.method === 'GET') {
+      if (!principalIsUnscoped(authResult) || !principalPermits('view_telemetry')) {
+        json(res, { error: 'Forbidden: unscoped credential required' }, 403);
+        return true;
+      }
       const { events, timelineStore } = deps;
       if (!events) {
         json(res, { error: 'EventBus not available' }, 500);
@@ -16369,6 +19526,9 @@ export function createHandleApi(deps) {
         return true;
       }
 
+      const releaseSseSlot = acquireSseSlot(res);
+      if (!releaseSseSlot) return true;
+
       // SSE headers
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -16378,8 +19538,8 @@ export function createHandleApi(deps) {
       res.flushHeaders(); // Send headers immediately so clients can detect the open connection
 
       // Disable timeouts for this long-lived connection
-      res.setTimeout(0);
-      req.socket.setTimeout(0);
+      res.setTimeout?.(0);
+      req.socket?.setTimeout?.(0);
 
       // Optional filters
       const actionTypeFilter = url.searchParams.get('actionType');
@@ -16396,6 +19556,7 @@ export function createHandleApi(deps) {
           });
 
           for (const evt of result.events) {
+            if (!res.writable || res.destroyed) break;
             // Skip events at or before the Last-Event-ID timestamp
             const evtTs = evt.event_ts || evt.created_at;
             if (evtTs && evtTs <= lastEventId) continue;
@@ -16438,7 +19599,7 @@ export function createHandleApi(deps) {
       // Subscribe to operator:action events
       let closed = false;
       const handler = (data) => {
-        if (closed) return;
+        if (closed || !res.writable || res.destroyed) return;
 
         // Apply filters
         if (actionTypeFilter && data.actionType !== actionTypeFilter && data.action !== actionTypeFilter) return;
@@ -16477,22 +19638,34 @@ export function createHandleApi(deps) {
 
       events.on('operator:action', handler);
 
-      // Keepalive comment every 15s to prevent connection timeout
-      const keepaliveTimer = setInterval(() => {
-        if (closed) return;
-        try {
-          res.write(': keepalive\n\n');
-        } catch { /* connection already closed */ }
-      }, 15000);
-
-      // Cleanup all subscriptions and timer on disconnect
+      // Cleanup all subscriptions, timer, and shared SSE slot on disconnect
+      let keepaliveTimer = null;
       const cleanup = () => {
         if (closed) return;
         closed = true;
-        clearInterval(keepaliveTimer);
-        events.off('operator:action', handler);
+        if (keepaliveTimer) clearInterval(keepaliveTimer);
+        removeEventListener(events, 'operator:action', handler);
+        releaseSseSlot();
       };
+
+      // Keepalive comment every 15s to prevent connection timeout
+      keepaliveTimer = setInterval(() => {
+        if (closed) return;
+        if (!res.writable || res.destroyed) {
+          cleanup();
+          return;
+        }
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          cleanup();
+        }
+      }, 15000);
+      keepaliveTimer.unref?.();
+
       req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
 
       return true;
     }
@@ -17549,34 +20722,40 @@ export function createHandleApi(deps) {
         const projectDir = stateManager.getProject(projId)?.projectDir;
         if (!projectDir) { json(res, { error: 'Project directory not found' }, 400); return true; }
         const repoConfig = stateManager.getProjectRepoConfig?.(projId);
-        const result = mergeCampaignBranch(projectDir, campId, campaign.title, repoConfig);
-        if (!result.success) { json(res, { error: result.error }, 400); return true; }
-        // Reconcile any tracked open/approved PR for this campaign branch so PrStore never drifts
-        let reconciledPrId = null;
-        if (prStore) {
-          try {
-            const openPr = prStore.findOpenPRForBranch(projId, campaign.branch);
-            if (openPr) {
-              reconciledPrId = openPr.id;
-              if (openPr.status === 'approved') {
-                prStore.markMerged(projId, openPr.id, {
-                  mergeCommit: result.mergeCommit || null,
-                  currentSourceSha: result.currentSourceSha || resolveExactBranchHead(projectDir, campaign.branch) || null,
-                });
-              } else {
-                prStore.closePR(projId, openPr.id, { reason: 'Merged via operator campaign merge endpoint', by: requestUserId || 'operator' });
+        Promise.resolve(mergeCampaignBranch(projectDir, campId, campaign.title, repoConfig))
+          .then((result) => {
+            try {
+              if (!result.success) { json(res, { error: result.error }, 400); return; }
+              // Reconcile any tracked open/approved PR for this campaign branch so PrStore never drifts
+              let reconciledPrId = null;
+              if (prStore) {
+                try {
+                  const openPr = prStore.findOpenPRForBranch(projId, campaign.branch);
+                  if (openPr) {
+                    reconciledPrId = openPr.id;
+                    if (openPr.status === 'approved') {
+                      prStore.markMerged(projId, openPr.id, {
+                        mergeCommit: result.mergeCommit || null,
+                        currentSourceSha: result.currentSourceSha || resolveExactBranchHead(projectDir, campaign.branch) || null,
+                      });
+                    } else {
+                      prStore.closePR(projId, openPr.id, { reason: 'Merged via operator campaign merge endpoint', by: requestUserId || 'operator' });
+                    }
+                  }
+                } catch (prErr) {
+                  log.warn('Campaign merge PR reconciliation warning', { projId, campId, error: prErr.message });
+                }
               }
-            }
-          } catch (prErr) {
-            log.warn('Campaign merge PR reconciliation warning', { projId, campId, error: prErr.message });
-          }
-        }
-        // If pr:merged already completed the campaign via finalizeCampaignCompletion, skip duplicate status update
-        const freshAfterMerge = campaignManager.getCampaign(projId, campId);
-        if (freshAfterMerge && freshAfterMerge.status !== 'completed') {
-          campaignManager.updateCampaignStatus(projId, campId, 'completed', 'Merged via approval gate');
-        }
-        json(res, { ok: true, merged: true, branch: campaign.branch, prId: reconciledPrId });
+              // If pr:merged already completed the campaign via finalizeCampaignCompletion, skip duplicate status update
+              const freshAfterMerge = campaignManager.getCampaign(projId, campId);
+              if (freshAfterMerge && freshAfterMerge.status !== 'completed') {
+                campaignManager.updateCampaignStatus(projId, campId, 'completed', 'Merged via approval gate');
+              }
+              json(res, { ok: true, merged: true, branch: campaign.branch, prId: reconciledPrId });
+            } catch (err) { respondApiError(res, err, { status: 400 }); }
+          })
+          .catch((err) => { respondApiError(res, err, { status: 400 }); });
+        return true;
       } catch (err) { respondApiError(res, err, { status: 400 }); }
       return true;
     }
@@ -19170,38 +22349,69 @@ export function createHandleApi(deps) {
 
       // ─── POST /api/webhooks/approvals ───
       if (path === '/api/webhooks/approvals' && req.method === 'POST') {
-        handleBody(req, res, async body => {
+        const readRawWebhookBody = () => new Promise((resolve, reject) => {
+          const chunks = [];
+          let received = 0;
+          let settled = false;
+          const cleanup = () => {
+            req.removeListener('data', onData);
+            req.removeListener('end', onEnd);
+            req.removeListener('error', onError);
+            req.removeListener('aborted', onAborted);
+          };
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+          };
+          const onData = c => {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            received += buf.length;
+            if (received > MAX_BODY_BYTES) {
+              const err = new Error('Request body too large');
+              err.statusCode = 413;
+              req.destroy();
+              finish(reject, err);
+              return;
+            }
+            chunks.push(buf);
+          };
+          const onEnd = () => finish(resolve, Buffer.concat(chunks, received));
+          const onError = err => finish(reject, err || new Error('request body stream failed'));
+          const onAborted = () => finish(reject, new Error('request body stream aborted'));
+          req.on('data', onData);
+          req.once('end', onEnd);
+          req.once('error', onError);
+          req.once('aborted', onAborted);
+        });
+
+        readRawWebhookBody().then(async rawBody => {
           // Lazy import to avoid top-level await
           const { parseApprovalPayload } = await import('./webhook-approval-handler.js');
-        
+          const requestHeaders = req.headers || {};
+          const userAgentHeader = requestHeaders['user-agent'] || requestHeaders['User-Agent'] || 'webhook';
+
           try {
-            // Parse JSON body
+            // Parse JSON body while preserving exact raw bytes for HMAC verification
             let payload;
             try {
-              payload = JSON.parse(body);
+              payload = JSON.parse(rawBody.toString('utf8'));
             } catch {
               json(res, { error: 'Invalid JSON in request body' }, 400);
               return;
             }
 
-            // Extract headers for signature verification
-            const requestHeaders = {
-              'X-Slack-Signature': req.headers['x-slack-signature'],
-              'X-Slack-Request-Timestamp': req.headers['x-slack-request-timestamp'],
-              'X-Signature': req.headers['x-signature'],
-              'X-Delivery-ID': req.headers['x-delivery-id'],
-              'User-Agent': req.headers['user-agent'],
-            };
-
             // Get secrets from config
             const slackSigningSecret = config?.webhooks?.slackSigningSecret || null;
             const webhookSecret = config?.webhooks?.signingSecret || null;
 
-            // Parse and validate payload using webhook-approval-handler
+            // Parse and validate payload using webhook-approval-handler (rawBody bytes, fail closed, replay check)
             const approvalData = parseApprovalPayload(payload, {
               slackSigningSecret,
               webhookSecret,
               requestHeaders,
+              rawBody,
             });
 
             const { milestoneId, projectId, decision, operatorId, reason, source, webhookProvider, deliveryId } = approvalData;
@@ -19353,39 +22563,50 @@ export function createHandleApi(deps) {
             let statusCode = 400;
             let errorMessage = 'Webhook approval failed';
 
-            if (err.message.includes('signature verification failed')) {
+            if (err?.code === 'WEBHOOK_REPLAY' || err?.statusCode === 409) {
+              statusCode = 409;
+              errorMessage = 'Duplicate webhook delivery rejected';
+            } else if (err?.statusCode === 403 || err?.code === 'FORBIDDEN') {
+              statusCode = 403;
+              errorMessage = 'Webhook approval forbidden';
+            } else if (err?.statusCode === 401 || /signature verification failed/i.test(err?.message || '')) {
               statusCode = 401;
               errorMessage = 'Signature verification failed';
-            } else if (err.message.includes('not found')) {
+            } else if (err?.statusCode === 413) {
+              statusCode = 413;
+              errorMessage = 'Request body too large';
+            } else if (/not found/i.test(err?.message || '')) {
               statusCode = 404;
               errorMessage = 'Requested approval target not found';
-            } else if (err.message.includes('Invalid')) {
+            } else if (/invalid/i.test(err?.message || '')) {
               statusCode = 400;
               errorMessage = 'Invalid webhook approval request';
             }
 
-            log.error('Webhook approval failed', { error: err.message, statusCode });
+            log.error('Webhook approval failed', { error: err?.message || String(err), statusCode });
             
             // Log failed attempt to audit trail
             if (operatorAuditStore) {
               operatorAuditStore.append({
                 timestamp: new Date().toISOString(),
-                actorId: requestHeaders['User-Agent'] || 'webhook',
+                actorId: userAgentHeader,
                 actionType: 'webhook_approval_failed',
                 target: null,
                 correlationId: null,
                 reason: errorMessage,
                 source: 'webhook',
                 status: 'failed',
-                error: err.message,
+                error: err?.message || String(err),
               });
             }
             
             json(res, { error: errorMessage }, statusCode);
           }
         }).catch(err => {
-          log.error('Failed to read webhook approval request body', { error: err.message });
-          json(res, { error: 'Failed to read request body' }, 400);
+          const statusCode = err?.statusCode === 413 ? 413 : 400;
+          const message = statusCode === 413 ? 'Request body too large' : 'Failed to read request body';
+          log.error('Failed to read webhook approval request body', { error: err?.message || String(err), statusCode });
+          json(res, { error: message }, statusCode);
         });
         return true;
       }
@@ -20744,7 +23965,12 @@ export function createHandleApi(deps) {
     }
 
     return false;
+  }
+  handleApi.cleanup = () => {
+    disposeOperatorStream();
+    return closeOwnedLoopTemplateIdempotency();
   };
+  return handleApi;
 }
 
 /**
@@ -20776,7 +24002,194 @@ export function handleApiRequestSafely(handleApi, req, res) {
   }
 }
 
+const UI_BUNDLE_HASH_EXTENSIONS = new Set(['.html', '.js', '.css']);
+const UI_BUNDLE_HASH_EXCLUDED_RE = /\.(test|spec)\.js$/i;
+
+export function computeUiBundleHash(publicRoot) {
+  if (!publicRoot || !existsSync(publicRoot) || !statSync(publicRoot).isDirectory()) {
+    return null;
+  }
+  const relPaths = [];
+  function walk(absDir, relPrefix) {
+    const entries = readdirSync(absDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const absPath = join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(absPath, relPath);
+      } else if (entry.isFile()) {
+        const ext = extname(entry.name).toLowerCase();
+        if (UI_BUNDLE_HASH_EXTENSIONS.has(ext) && !UI_BUNDLE_HASH_EXCLUDED_RE.test(entry.name)) {
+          relPaths.push(relPath);
+        }
+      }
+    }
+  }
+  walk(publicRoot, '');
+  relPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const hash = _createHash('sha256');
+  for (const relPath of relPaths) {
+    const content = readFileSync(join(publicRoot, relPath));
+    hash.update(relPath, 'utf8');
+    hash.update('\0');
+    hash.update(String(content.length));
+    hash.update('\0');
+    hash.update(content);
+    hash.update('\0');
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+const STATIC_ASSET_MIME = Object.freeze({
+  '.css': 'text/css',
+  '.js': 'application/javascript',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+});
+
+export function createStaticAssetCache({
+  publicRoot,
+  htmlPath,
+  uplotDistDir,
+  maxEntries = 256,
+  fsOps = null,
+} = {}) {
+  const ops = fsOps || { readFile: fsReadFile, stat: fsStat, realpath: fsRealpath };
+  const cache = new Map(); // Map<filePath, { content, mime, mtimeMs, size, ino }>
+  let publicRootRealPromise = null;
+
+  function isNotFoundOrAccessError(err) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'EACCES';
+  }
+
+  async function getPublicRootReal() {
+    if (!publicRootRealPromise) {
+      publicRootRealPromise = Promise.resolve()
+        .then(() => ops.realpath(publicRoot))
+        .catch(() => resolve(publicRoot));
+    }
+    return publicRootRealPromise;
+  }
+
+  async function readCachedFile(filePath, { encoding = null, mime = null } = {}) {
+    let st;
+    try {
+      st = await ops.stat(filePath);
+    } catch (err) {
+      if (isNotFoundOrAccessError(err)) {
+        cache.delete(filePath);
+        return null;
+      }
+      throw err;
+    }
+    if (!st.isFile()) {
+      cache.delete(filePath);
+      return null;
+    }
+
+    const cached = cache.get(filePath);
+    if (
+      cached
+      && cached.mtimeMs === st.mtimeMs
+      && cached.size === st.size
+      && cached.ino === st.ino
+      && cached.encoding === encoding
+    ) {
+      cache.delete(filePath);
+      cache.set(filePath, cached);
+      return { content: cached.content, mime: cached.mime, fromCache: true };
+    }
+
+    let content;
+    try {
+      content = encoding ? await ops.readFile(filePath, encoding) : await ops.readFile(filePath);
+    } catch (err) {
+      if (isNotFoundOrAccessError(err)) {
+        cache.delete(filePath);
+        return null;
+      }
+      throw err;
+    }
+
+    const resolvedMime = mime || STATIC_ASSET_MIME[extname(filePath)] || 'application/octet-stream';
+    cache.delete(filePath);
+    while (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      cache.delete(oldestKey);
+    }
+    cache.set(filePath, {
+      content,
+      mime: resolvedMime,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      ino: st.ino,
+      encoding,
+    });
+    return { content, mime: resolvedMime, fromCache: false };
+  }
+
+  async function getAsset(pathname) {
+    const decodedPath = decodeURIComponent(pathname);
+    if (decodedPath.includes('\0') || /\.test\.js$/i.test(decodedPath)) {
+      return null;
+    }
+    const rootReal = await getPublicRootReal();
+    const assetPath = resolve(rootReal, decodedPath.replace(/^\/+/, ''));
+    if (assetPath.startsWith(rootReal + sep)) {
+      let realAssetPath = null;
+      try {
+        realAssetPath = await ops.realpath(assetPath);
+      } catch (err) {
+        if (!isNotFoundOrAccessError(err)) throw err;
+      }
+      if (realAssetPath) {
+        if (!realAssetPath.startsWith(rootReal + sep) || /\.test\.js$/i.test(realAssetPath)) {
+          return null;
+        }
+        const entry = await readCachedFile(realAssetPath);
+        if (entry) {
+          return { ...entry, cacheControl: 'no-cache, no-store, must-revalidate' };
+        }
+      }
+    }
+
+    if (uplotDistDir) {
+      if (pathname === '/css/uPlot.min.css') {
+        const entry = await readCachedFile(join(uplotDistDir, 'uPlot.min.css'), { mime: 'text/css' });
+        if (entry) return { ...entry, cacheControl: null };
+      }
+      if (pathname === '/js/uPlot.iife.min.js') {
+        const entry = await readCachedFile(join(uplotDistDir, 'uPlot.iife.min.js'), { mime: 'application/javascript' });
+        if (entry) return { ...entry, cacheControl: null };
+      }
+    }
+    return null;
+  }
+
+  async function getHtml() {
+    if (!htmlPath) return null;
+    const entry = await readCachedFile(htmlPath, { encoding: 'utf-8', mime: 'text/html' });
+    return entry ? entry.content : null;
+  }
+
+  return { getAsset, getHtml, getPublicRootReal };
+}
+
 export function createApiServer(deps) {
+  const FAVICON_SVG = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+      '<rect width="32" height="32" rx="7" fill="#1D4ED8"/>' +
+      '<path d="M9 10.5L16 16L23 10.5M9 21.5L16 16L23 21.5" stroke="#9CCBFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+      '<circle cx="9" cy="10.5" r="2.75" fill="#FFFFFF"/>' +
+      '<circle cx="23" cy="10.5" r="2.75" fill="#FFFFFF"/>' +
+      '<circle cx="16" cy="16" r="3" fill="#FFFFFF"/>' +
+      '<circle cx="9" cy="21.5" r="2.75" fill="#FFFFFF"/>' +
+      '<circle cx="23" cy="21.5" r="2.75" fill="#FFFFFF"/>' +
+    '</svg>',
+    'utf8',
+  );
   const {
     stateManager, agents, config, PORT, auth,
     rateLimiter,
@@ -20784,12 +24197,24 @@ export function createApiServer(deps) {
     parseMentions, classifyMessage, ROUTING_MATRIX,
     recoverTasks, startHeartbeat, startWatchdog, startStrategist, reindexEmbeddings,
     startRateLimitProbe, startFallbackCleanup, stopFallbackCleanup,
-    checkpointManager, recoveryCheck, mcpConnectionManager,
+    checkpointManager, mcpConnectionManager,
     agentCookies, loadAgentsConfig, drainController = null,
+    skipStartupRecovery = false,
   } = deps;
+
+  let previewServer = null;
+  let markPreviewReady = null;
+  let uiBundleHash = null;
+  const getPreviewInfo = () => ({
+    previewPort: previewServer?.port ?? null,
+    previewOrigin: previewServer?.origin ?? null,
+  });
+  const getUiBundleHash = () => uiBundleHash;
 
   const policyEngine = createPolicyEngine({ config, operatorAuditStore: deps.operatorAuditStore });
   const handleApi = createHandleApi({ ...deps, thinkingAgents, policyEngine,
+    getPreviewInfo,
+    getUiBundleHash,
     recordIntent: recordIntent, // Explicitly use the imported recordIntent
     getPending: getPending,     // Explicitly use the imported getPending
   });
@@ -20798,11 +24223,18 @@ export function createApiServer(deps) {
 
   async function startServer() {
     const htmlPath = join(__dirname, '..', 'ui', 'public', 'index.html');
+    const publicRoot = join(__dirname, '..', 'ui', 'public');
+    const uplotDistDir = join(__dirname, '..', '..', 'node_modules', 'uplot', 'dist');
+    uiBundleHash = computeUiBundleHash(publicRoot);
+    const staticAssets = createStaticAssetCache({ publicRoot, htmlPath, uplotDistDir });
+    await staticAssets.getPublicRootReal();
 
-    server = createServer((req, res) => { console.log('HTTP Request:', req.method, redactUrlForLog(req.url));
-      const cspNonce = randomUUID();
-      applySecurityHeaders(res, cspNonce, !!req.socket?.encrypted);
-      const reqUrl = new URL(req.url, `http://localhost:${PORT}`);
+    server = createServer((req, res) => {
+      try {
+        console.log('HTTP Request:', req.method, redactUrlForLog(req.url));
+        const cspNonce = randomUUID();
+        applySecurityHeaders(res, cspNonce, !!req.socket?.encrypted);
+        const reqUrl = new URL(req.url, `http://localhost:${PORT}`);
 
       // ─── Liveness probe ─────────────────────────────────────────
       if (reqUrl.pathname === '/health/live') {
@@ -20854,16 +24286,26 @@ export function createApiServer(deps) {
           body += c;
         };
         req.on('data', onLoginData);
-        req.on('end', () => {
+        req.on('end', async () => {
           if (received > MAX_BODY_BYTES) return;
+          let parsed;
           try {
-            const parsed = JSON.parse(body);
+            parsed = JSON.parse(body);
+          } catch {
+            json(res, { error: 'Invalid request body' }, 400);
+            return;
+          }
+          try {
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              json(res, { error: 'Invalid request body' }, 400);
+              return;
+            }
             const username = typeof parsed.username === 'string' ? parsed.username.trim() : '';
             const password = typeof parsed.password === 'string' ? parsed.password : '';
             const tokenField = typeof parsed.token === 'string' ? parsed.token : '';
             const credential = typeof parsed.credential === 'string' ? parsed.credential : '';
             if (username) {
-              const user = auth.userStore?.verifyCredentials(username, password);
+              const user = await auth.userStore?.verifyCredentialsAsync(username, password);
               if (!user) {
                 json(res, { error: 'Invalid credential' }, 401);
                 log.warn('Login failed', { ip: req.socket.remoteAddress, username });
@@ -20885,8 +24327,11 @@ export function createApiServer(deps) {
               json(res, { error: 'Invalid credential' }, 401);
               log.warn('Login failed', { ip: req.socket.remoteAddress });
             }
-          } catch {
-            json(res, { error: 'Invalid request body' }, 400);
+          } catch (err) {
+            log.error('Login request failed', { ip: req.socket.remoteAddress, error: err?.message || String(err) });
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+              json(res, { error: 'Internal server error' }, 500);
+            }
           }
         });
         return;
@@ -20894,6 +24339,18 @@ export function createApiServer(deps) {
 
       // ─── Logout ────────────────────────────────────────────────
       if (reqUrl.pathname === '/api/auth/logout' && req.method === 'POST') {
+        if (auth.getSessionCookie?.(req)) {
+          const csrf = checkCookieCsrf(req);
+          if (!csrf.ok) {
+            log.warn('Blocked cookie-authenticated logout request failing CSRF origin check', {
+              method: req.method,
+              path: reqUrl.pathname,
+              reason: csrf.reason,
+            });
+            json(res, { error: 'Forbidden: cross-origin request rejected', code: 'CSRF_FORBIDDEN' }, 403);
+            return;
+          }
+        }
         auth.clearSessionCookie(res);
         json(res, { ok: true });
         return;
@@ -20914,35 +24371,47 @@ export function createApiServer(deps) {
         return;
       }
 
+      // ─── Favicon ───────────────────────────────────────────────
+      if (reqUrl.pathname === '/favicon.ico' && (req.method === 'GET' || req.method === 'HEAD')) {
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Content-Length': FAVICON_SVG.length,
+          'Cache-Control': 'public, max-age=86400',
+        });
+        res.end(req.method === 'HEAD' ? undefined : FAVICON_SVG);
+        return;
+      }
+
       // ─── Static UI assets (css/, js/, img/) ──────────────────
       if (reqUrl.pathname.startsWith('/css/') || reqUrl.pathname.startsWith('/js/') || reqUrl.pathname.startsWith('/img/')) {
-        const MIME = { '.css': 'text/css', '.js': 'application/javascript', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
-        const assetPath = join(__dirname, '..', 'ui', 'public', reqUrl.pathname);
-        if (existsSync(assetPath)) {
-          const mime = MIME[extname(assetPath)] || 'application/octet-stream';
-          res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache, no-store, must-revalidate' });
-          res.end(readFileSync(assetPath));
-          return;
-        }
-        // Also serve uPlot static assets from node_modules
-        if (reqUrl.pathname === '/css/uPlot.min.css') {
-          const uplotCssPath = join(__dirname, '..', '..', 'node_modules', 'uplot', 'dist', 'uPlot.min.css');
-          if (existsSync(uplotCssPath)) {
-            res.writeHead(200, { 'Content-Type': 'text/css' });
-            res.end(readFileSync(uplotCssPath));
-            return;
-          }
-        }
-        if (reqUrl.pathname === '/js/uPlot.iife.min.js') {
-          const uplotJsPath = join(__dirname, '..', '..', 'node_modules', 'uplot', 'dist', 'uPlot.iife.min.js');
-          if (existsSync(uplotJsPath)) {
-            res.writeHead(200, { 'Content-Type': 'application/javascript' });
-            res.end(readFileSync(uplotJsPath));
-            return;
-          }
-        }
-        res.writeHead(404);
-        res.end('Not found');
+        staticAssets.getAsset(reqUrl.pathname)
+          .then(asset => {
+            if (res.headersSent || res.writableEnded || res.destroyed) return;
+            if (!asset) {
+              res.writeHead(404);
+              res.end('Not found');
+              return;
+            }
+            const headers = { 'Content-Type': asset.mime };
+            if (asset.cacheControl) headers['Cache-Control'] = asset.cacheControl;
+            res.writeHead(200, headers);
+            res.end(asset.content);
+          })
+          .catch(err => {
+            const isBadUrl = err?.code === 'ERR_INVALID_URL' || err instanceof URIError;
+            if (!isBadUrl) {
+              log.error('Failed to serve static asset', {
+                path: redactUrlForLog(reqUrl.pathname),
+                error: err?.message || String(err),
+              });
+            }
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(isBadUrl ? 400 : 500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: isBadUrl ? 'Bad Request: invalid URL' : 'Internal server error' }));
+            } else if (!res.writableEnded) {
+              res.destroy?.(err);
+            }
+          });
         return;
       }
 
@@ -20955,24 +24424,65 @@ export function createApiServer(deps) {
           return;
         }
 
-        let html = readFileSync(htmlPath, 'utf-8');
-        html = html.replace('<script type="module">', `<script type="module" nonce="${cspNonce}">`);
-        if (auth.isEnabled()) {
-          res.setHeader('Cache-Control', 'no-store');
-          res.setHeader('Vary', 'Authorization, Cookie');
-          if (auth.validateSession(auth.getSessionCookie(req)).authenticated) {
-            html = html.replace('</head>', `<meta name="synapse-session" content="true">\n</head>`);
-          }
-        }
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(html);
+        staticAssets.getHtml()
+          .then(rawHtml => {
+            if (res.headersSent || res.writableEnded || res.destroyed) return;
+            if (rawHtml === null) {
+              res.writeHead(404);
+              res.end('Not found');
+              return;
+            }
+            let html = rawHtml.replace('<script type="module">', `<script type="module" nonce="${cspNonce}">`);
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            if (uiBundleHash) {
+              html = html.replace('</head>', `<meta name="synapse-ui-hash" content="${uiBundleHash}">\n</head>`);
+            }
+            if (auth.isEnabled()) {
+              res.setHeader('Vary', 'Authorization, Cookie');
+              if (auth.validateSession(auth.getSessionCookie(req)).authenticated) {
+                html = html.replace('</head>', `<meta name="synapse-session" content="true">\n</head>`);
+              }
+            }
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end(html);
+          })
+          .catch(err => {
+            log.error('Failed to serve index.html', { error: err?.message || String(err) });
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Internal server error' }));
+            } else if (!res.writableEnded) {
+              res.destroy?.(err);
+            }
+          });
         return;
       }
       if (req.url.startsWith('/api/') || req.url === '/metrics' || req.url.startsWith('/metrics/') || req.url === '/mcp' || req.url === '/mcp/swarm' || req.url.startsWith('/mcp/swarm?')) {
         if (handleApiRequestSafely(handleApi, req, res)) return;
       }
-      res.writeHead(404);
-      res.end('Not found');
+        res.writeHead(404);
+        res.end('Not found');
+      } catch (err) {
+        const isBadUrl = err?.code === 'ERR_INVALID_URL' || err instanceof URIError;
+        log.error('Unhandled HTTP request error', {
+          method: req.method,
+          url: redactUrlForLog(req.url),
+          error: err?.message || String(err),
+          errorType: err?.constructor?.name,
+          code: err?.code,
+        });
+        if (!res.headersSent && !res.writableEnded) {
+          json(res, {
+            error: isBadUrl ? 'Bad Request: invalid URL' : 'Internal server error',
+          }, isBadUrl ? 400 : 500);
+        } else if (!res.writableEnded) {
+          res.destroy?.(err);
+        }
+      }
+    });
+
+    server.on('close', () => {
+      handleApi.cleanup?.();
     });
 
     // Production hardening: timeouts prevent hung connections and resource leaks
@@ -21094,14 +24604,20 @@ export function createApiServer(deps) {
       ws.send(JSON.stringify({
         type: 'init', projects,
         conversationProtocols: true,
-        agents: Object.entries(agents).map(([k, v]) => ({
-          id: k, name: v.name, color: v.color, model: v.model,
-          displayModel: initConfigMap[k]?.displayModel || null,
-          status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
-          paused: isAgentPaused(k) === true,
-          provider: v.provider,
-          ...activeTaskLabelsFor(k, wsPrincipal),
-        })),
+        uiBundleHash: uiBundleHash || null,
+        agents: Object.entries(agents).map(([k, v]) => {
+          const cfg = initConfigMap[k];
+          return {
+            id: k, name: v.name, color: v.color, model: v.model,
+            displayModel: cfg?.displayModel || null,
+            status: isAgentPaused(k) ? 'paused' : (v._status || 'active'),
+            paused: isAgentPaused(k) === true,
+            provider: v.provider,
+            harness: v.harness || cfg?.harness || null,
+            isLocal: agentIsLocal(v, cfg),
+            ...activeTaskLabelsFor(k, wsPrincipal),
+          };
+        }),
         activeProject: defaultProject || null, activeChannel: defaultChannel,
         userId,
         userRole,
@@ -21113,7 +24629,14 @@ export function createApiServer(deps) {
 
       clientSubs.set(ws, wsSub(defaultProject, defaultChannel));
       if (defaultProject && stateManager.getChannel(defaultProject, defaultChannel)) {
-        ws.send(JSON.stringify({ type: 'channel_history', messages: stateManager.getMessages(defaultProject, defaultChannel, config.orchestrator.defaultMessageLimit) }));
+        ws.send(JSON.stringify({
+          type: 'channel_history',
+          project: defaultProject,
+          channel: defaultChannel,
+          projectId: defaultProject,
+          channelId: defaultChannel,
+          messages: stateManager.getMessages(defaultProject, defaultChannel, config.orchestrator.defaultMessageLimit),
+        }));
         sendThinkingState(ws, defaultProject, defaultChannel);
       }
 
@@ -21142,10 +24665,24 @@ export function createApiServer(deps) {
             }
             clientSubs.set(ws, wsSub(project, channel));
             if (project && channel) {
-              ws.send(JSON.stringify({ type: 'channel_history', messages: stateManager.getMessages(project, channel, config.orchestrator.defaultMessageLimit) }));
+              ws.send(JSON.stringify({
+                type: 'channel_history',
+                project,
+                channel,
+                projectId: project,
+                channelId: channel,
+                messages: stateManager.getMessages(project, channel, config.orchestrator.defaultMessageLimit),
+              }));
               sendThinkingState(ws, project, channel);
             } else {
-              ws.send(JSON.stringify({ type: 'channel_history', messages: [] }));
+              ws.send(JSON.stringify({
+                type: 'channel_history',
+                project: project ?? null,
+                channel: channel ?? null,
+                projectId: project ?? null,
+                channelId: channel ?? null,
+                messages: [],
+              }));
             }
           } else if (parsed.type === 'user_message' && parsed.content) {
             const chatReceivedAt = Date.now();
@@ -21258,49 +24795,181 @@ export function createApiServer(deps) {
         // Map actionType to steering event subtype
         const actionType = data.actionType || data.action_type;
         const subtype = STEERING_EVENT_TYPES[actionType] || `steering:${actionType}`;
+        const projectId = data.projectId || data.project_id || data.data?.projectId || null;
 
-        broadcast({
-          type: 'steering:action',
-          subtype,
-          actionType,
-          correlationId: data.correlationId || data.dispatchId || data.traceId,
-          payloadSummary: {
-            operatorId: data.operatorId || data.operator_id,
-            campaignId: data.campaignId,
-            dispatchId: data.dispatchId,
-            provider: data.provider,
-            agentId: data.agentId,
-            sourceDispatchId: data.sourceDispatchId,
-            targetDispatchId: data.targetDispatchId,
-            status: data.status,
-            ...(data.data || {}),
+        broadcast(
+          {
+            type: 'steering:action',
+            subtype,
+            actionType,
+            ...(projectId ? { projectId } : {}),
+            correlationId: data.correlationId || data.dispatchId || data.traceId,
+            payloadSummary: {
+              operatorId: data.operatorId || data.operator_id,
+              campaignId: data.campaignId,
+              dispatchId: data.dispatchId,
+              provider: data.provider,
+              agentId: data.agentId,
+              sourceDispatchId: data.sourceDispatchId,
+              targetDispatchId: data.targetDispatchId,
+              status: data.status,
+              ...(data.data || {}),
+            },
+            serverTimestamp: data.eventTs || new Date().toISOString(),
           },
-          serverTimestamp: data.eventTs || new Date().toISOString(),
-        });
+          projectId ? {} : { unscopedOnly: true },
+        );
       });
 
       // Bridge cost_updated events to WebSocket broadcasts for real-time dashboard updates
       if (deps.events) {
         deps.events.on('cost_updated', (data) => {
           if (!data) return;
+          const projectId = data.projectId || data.project_id || null;
 
-          broadcast({
-            type: 'cost_updated',
-            agentId: data.agentId,
-            provider: data.provider,
-            costUsd: data.costUsd,
-            inputTokens: data.inputTokens,
-            outputTokens: data.outputTokens,
-            campaignId: data.campaignId,
-            timestamp: data.timestamp || new Date().toISOString(),
-          });
+          broadcast(
+            {
+              type: 'cost_updated',
+              ...(projectId ? { projectId } : {}),
+              agentId: data.agentId,
+              provider: data.provider,
+              costUsd: data.costUsd,
+              inputTokens: data.inputTokens,
+              outputTokens: data.outputTokens,
+              campaignId: data.campaignId,
+              timestamp: data.timestamp || new Date().toISOString(),
+            },
+            projectId ? {} : { unscopedOnly: true },
+          );
         });
       }
     }
 
+    const parsePreviewRequestHostname = (rawHost) => {
+      if (typeof rawHost !== 'string' || !rawHost) return null;
+      if (/[\s/?#\\@,;'"*[\]%]/.test(rawHost)) return null;
+      const colonIdx = rawHost.indexOf(':');
+      let hostPart = rawHost;
+      if (colonIdx !== -1) {
+        if (rawHost.indexOf(':', colonIdx + 1) !== -1) return null;
+        hostPart = rawHost.slice(0, colonIdx);
+        const portPart = rawHost.slice(colonIdx + 1);
+        if (!/^[0-9]{1,5}$/.test(portPart)) return null;
+        const portNum = Number(portPart);
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+      }
+      if (!hostPart) return null;
+      let parsed;
+      try {
+        parsed = new URL(`http://${rawHost}`);
+      } catch {
+        return null;
+      }
+      if (parsed.protocol !== 'http:') return null;
+      if (parsed.username || parsed.password) return null;
+      if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+      const hostname = parsed.hostname;
+      if (!hostname || hostname.startsWith('[') || hostname.includes('*') || hostname === '0.0.0.0') {
+        return null;
+      }
+      if (hostname !== hostPart.toLowerCase()) return null;
+      return hostname;
+    };
+
+    const resolvePreviewFrameAncestors = (port, req) => {
+      const origins = [];
+      const publicOrigin = config?.server?.publicOrigin;
+      if (typeof publicOrigin === 'string' && publicOrigin.trim()) {
+        origins.push(publicOrigin.trim());
+      }
+      if (Array.isArray(config?.server?.previewFrameAncestors)) {
+        origins.push(...config.server.previewFrameAncestors);
+      }
+      const bindHost = config?.server?.bindHost;
+      const resolvedPort = Number.isInteger(port) && port > 0 ? port : null;
+      if (resolvedPort) {
+        const isWildcard = bindHost == null || bindHost === '' || bindHost === '0.0.0.0' || bindHost === '::';
+        const isLoopback = bindHost === '127.0.0.1' || bindHost === 'localhost' || bindHost === '::1';
+        if (!isWildcard) {
+          const listenHost = formatListenHost(bindHost);
+          if (!listenHost.startsWith('[')) {
+            origins.push(`http://${listenHost}:${resolvedPort}`);
+          }
+        }
+        if (isWildcard) {
+          const reqHostname = parsePreviewRequestHostname(req?.headers?.host);
+          if (reqHostname) {
+            origins.push(`http://${reqHostname}:${resolvedPort}`);
+          }
+        }
+        if (isLoopback || isWildcard) {
+          origins.push(`http://localhost:${resolvedPort}`);
+          origins.push(`http://127.0.0.1:${resolvedPort}`);
+        }
+      }
+      return origins;
+    };
+
     const listenArgs = resolveListenArgs(PORT, config?.server?.bindHost);
+    let boundMainPort = PORT;
     const startedUrl = `http://${formatListenHost(config?.server?.bindHost)}:${PORT}`;
+    const configuredPreviewPort = config?.server?.previewPort ?? 0;
+    const activePreview = Number.isInteger(configuredPreviewPort) && configuredPreviewPort > 0
+      ? createPreviewServer({
+        stateManager,
+        config,
+        log,
+        auth,
+        frameAncestors: (req) => resolvePreviewFrameAncestors(boundMainPort, req),
+      })
+      : null;
+    previewServer = activePreview;
+    const previewReady = activePreview
+      ? new Promise((resolve) => { markPreviewReady = resolve; })
+      : null;
+
+    let settleListen = null;
+    const listenReady = new Promise((resolve, reject) => {
+      settleListen = { resolve, reject };
+    });
+    const onStartupError = (err) => {
+      if (previewServer === activePreview) previewServer = null;
+      if (activePreview) {
+        activePreview.close().catch(() => {});
+      }
+      markPreviewReady?.();
+      markPreviewReady = null;
+      settleListen.reject(err);
+    };
+    server.once('error', onStartupError);
+
     server.listen(...listenArgs, async () => {
+      server.removeListener('error', onStartupError);
+      settleListen.resolve();
+      const mainAddr = server.address();
+      if (typeof mainAddr === 'object' && mainAddr?.port) {
+        boundMainPort = mainAddr.port;
+      }
+      if (activePreview) {
+        try {
+          if (previewServer === activePreview) {
+            await activePreview.start();
+          }
+          if (previewServer !== activePreview) {
+            await activePreview.close().catch(() => {});
+          }
+        } catch (err) {
+          if (previewServer === activePreview) previewServer = null;
+          log.error('preview server failed to start', {
+            port: configuredPreviewPort,
+            error: err?.message || String(err),
+          });
+        } finally {
+          markPreviewReady?.();
+          markPreviewReady = null;
+        }
+      }
+
       const projects = stateManager.listProjects();
       if (auth.isEnabled()) {
         log.info('server started', { url: startedUrl, auth: 'enabled', loginPage: '/login', password: auth.hasPassword() });
@@ -21321,32 +24990,9 @@ export function createApiServer(deps) {
         }
       }
 
-      // Run campaign recovery check
-      if (recoveryCheck) {
-        try {
-          const recoveryResults = await recoveryCheck({
-            stateManager,
-            campaignManager: deps.campaignManager,
-            eventBus: deps.events,
-            config: {
-              skipRecovery: config.recovery?.skipCampaignRecovery,
-              campaignStaleMs: config.recovery?.campaignStaleMs,
-              baseDir: stateManager.baseDir,
-            },
-          });
-          log.info('Campaign recovery complete', {
-            scanned: recoveryResults.scanned,
-            recovered: recoveryResults.recovered.length,
-            needsReview: recoveryResults.needsReview.length,
-            skipped: recoveryResults.skipped,
-            clean: recoveryResults.clean,
-          });
-        } catch (err) {
-          log.error('Campaign recovery failed', { error: err.message });
-        }
+      if (!skipStartupRecovery && typeof recoverTasks === 'function') {
+        recoverTasks();
       }
-
-      recoverTasks();
       startHeartbeat();
       startWatchdog();
       startStrategist();
@@ -21413,6 +25059,8 @@ export function createApiServer(deps) {
       subsystemsReady = true;
     });
 
+    await listenReady;
+    if (previewReady) await previewReady;
     return server;
   }
 
@@ -21420,6 +25068,9 @@ export function createApiServer(deps) {
     startServer,
     getServer: () => server,
     close: () => new Promise((resolve) => {
+      const closeCleanup = Promise.resolve(handleApi.cleanup?.()).catch((err) => {
+        log.warn('API handler cleanup failed', { error: err?.message || String(err) });
+      });
       // server.close() only reaps IDLE connections; the four long-lived SSE
       // streams (operator/telemetry, res.setTimeout(0)) kept it waiting
       // forever, stalling shutdown at 'API server close' before stores got
@@ -21429,8 +25080,24 @@ export function createApiServer(deps) {
       // keep an unref'd fallback so shutdown can never wedge here.
       const fallback = setTimeout(() => resolve(), 5000);
       if (typeof fallback.unref === 'function') fallback.unref();
-      server.close(() => { clearTimeout(fallback); resolve(); });
-      server.closeAllConnections?.();
+      const activePreview = previewServer;
+      previewServer = null;
+      markPreviewReady?.();
+      markPreviewReady = null;
+      const closeMain = new Promise((resMain) => {
+        if (!server) { resMain(); return; }
+        server.close(() => resMain());
+        server.closeAllConnections?.();
+      });
+      const closePreview = activePreview
+        ? activePreview.close().catch((err) => {
+          log.warn('preview server close failed', { error: err?.message || String(err) });
+        })
+        : Promise.resolve();
+      Promise.all([closeMain, closePreview, closeCleanup]).finally(() => {
+        clearTimeout(fallback);
+        resolve();
+      });
     })
   };
 }

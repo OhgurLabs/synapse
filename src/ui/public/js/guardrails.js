@@ -15,6 +15,8 @@
  * }
  * @depends window.SynapseMessages
  */
+import { escapeHtml } from './markdown-sanitize.js';
+
 (function () {
   'use strict';
 
@@ -327,22 +329,22 @@
 
     item.innerHTML = `
       <div class="violation-severity ${severityClass}">
-        ${severityIcon} ${violation.severity}
+        ${severityIcon} ${escapeHtml(violation.severity)}
       </div>
       <div class="violation-content">
         <div class="violation-header">
-          <span class="violation-rule">${violation.rule}</span>
+          <span class="violation-rule">${escapeHtml(violation.rule)}</span>
           <span class="violation-agent">
             <span class="agent-icon">🤖</span>
-            ${violation.agent}
+            ${escapeHtml(violation.agent)}
           </span>
         </div>
         <div class="violation-details">
-          <div class="violation-message">${truncateText(violation.message)}</div>
+          <div class="violation-message">${escapeHtml(truncateText(violation.message))}</div>
           <div class="violation-timestamp">
             <span class="timestamp-icon">🕐</span>
-            ${formatTimestamp(violation.timestamp)}
-            ${violation.phase ? `<span style="margin-left:8px;color:var(--text-faint)">${violation.phase}</span>` : ''}
+            ${escapeHtml(formatTimestamp(violation.timestamp))}
+            ${violation.phase ? `<span style="margin-left:8px;color:var(--text-faint)">${escapeHtml(violation.phase)}</span>` : ''}
           </div>
         </div>
         ${violation.payloadExcerpt ? `
@@ -366,12 +368,6 @@
     }
 
     return item;
-  }
-
-  function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
   }
 
   // --- Public API ---

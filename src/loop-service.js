@@ -95,9 +95,11 @@ function normalizeIdentity(raw) {
 
 function computeNextSlotsForManifest(manifest, nowDate = new Date(), count = 3) {
   if (!manifest?.schedule?.cadence) return { cron: null, timezone: null, nextFires: [] };
-  const tz = manifest.schedule.timezone || instanceTimezone();
+  const tz = manifest.schedule.timezone || instanceTimezone() || 'UTC';
   const cron = cadenceToCron(manifest.schedule.cadence);
-  parseCron(cron); // validate syntax
+  if (parseCron(cron) === null) {
+    throw new LoopError('INVALID_SCHEDULE', `Invalid cron expression "${cron}"`, { statusCode: 400 });
+  }
   if (!isValidTimezone(tz)) {
     throw new LoopError('INVALID_TIMEZONE', `Invalid IANA timezone "${tz}"`, { statusCode: 400 });
   }
@@ -514,7 +516,7 @@ export function createLoopService({
     const schedule = loopStore.getLoopSchedule(ptr.loopId);
     // P1 #1: Filter runs by EACH run's persisted execution scope BEFORE building summary/lastRun/runCount!
     const visibleRuns = loopStore.listRuns(ptr.loopId).filter(r => isRunAuthorized(identity, r));
-    const lastRun = visibleRuns.length > 0 ? visibleRuns.at(-1) : null;
+    const lastRun = visibleRuns[0] ?? null;
 
     // P1 #3 & P2 #2: Compute preview from the ARMED PINNED VERSION ONLY if caller is authorized for that version's scope!
     const pinnedSchedManifest = schedule
@@ -859,14 +861,16 @@ export function createLoopService({
     if (scheduleInput) {
       const nextSchedule = {
         cadence: scheduleInput.cadence,
-        timezone: scheduleInput.timezone || instanceTimezone(),
+        timezone: scheduleInput.timezone || instanceTimezone() || 'UTC',
         overlap: scheduleInput.overlap || 'skip',
         missedRun: scheduleInput.missedRun || 'skip',
         ...(scheduleInput.params && typeof scheduleInput.params === 'object' ? { params: scheduleInput.params } : {}),
       };
       // Validate cadence, cron, timezone, overlap, missedRun BEFORE publishing!
       const compiledCron = cadenceToCron(nextSchedule.cadence);
-      parseCron(compiledCron);
+      if (parseCron(compiledCron) === null) {
+        throw new LoopError('INVALID_SCHEDULE', `Invalid cron expression "${compiledCron}"`, { statusCode: 400 });
+      }
       if (!isValidTimezone(nextSchedule.timezone)) {
         throw new LoopError('INVALID_TIMEZONE', `Invalid IANA timezone "${nextSchedule.timezone}"`, { statusCode: 400 });
       }

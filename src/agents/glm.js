@@ -124,7 +124,7 @@ export class GlmAgent {
     } catch (err) {}
   }
 
-  async send(message, workingDir = null, options = {}) {
+  send(message, workingDir = null, options = {}) {
     const dispatchId = options.dispatchId || null;
     const campaignId = options.campaignId || null;
 
@@ -238,14 +238,22 @@ export class GlmAgent {
     return attachProcessAbort(promise, signal);
   }
 
-  async _sendSandboxedOnce(cmd, args, workingDir, options) {
-    const { child, promise, abort } = this.sandbox.spawn(cmd, args, {
-      cwd: workingDir || this.projectDir, env: process.env,
-    }, {
-      agent: this.name, agentId: options.chatAgentId, provider: 'glm',
-      backend: backendKeyFor({ provider: 'glm', model: this.model, backend: this.backend }),
-      taskId: options.taskId, maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
-    });
+  _sendSandboxedOnce(cmd, args, workingDir, options) {
+    let spawned;
+    try {
+      spawned = this.sandbox.spawn(cmd, args, {
+        cwd: workingDir || this.projectDir, env: process.env,
+      }, {
+        agent: this.name, agentId: options.chatAgentId, provider: 'glm',
+        backend: backendKeyFor({ provider: 'glm', model: this.model, backend: this.backend }),
+        taskId: options.taskId, maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
+      });
+    } catch (err) {
+      const rejected = Promise.reject(err);
+      rejected.abort = () => {};
+      return rejected;
+    }
+    const { child, promise, abort } = spawned;
 
     const dispatchId = options.dispatchId || null;
     const campaignId = options.campaignId || null;
@@ -264,8 +272,6 @@ export class GlmAgent {
       const rateLimitLine = extractGlmRateLimitLine(stderr.toString());
       if (rateLimitLine) {
         const errorMessage = `rate limit: ${rateLimitLine}`;
-        this._recordLatency(dispatchId, durationMs, false, campaignId);
-        this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
         throw toProviderError(errorMessage, { provider: 'glm', errorType: 'RATE_LIMIT', httpStatus: 429 });
       }
       const out = glmResponseText(stdout.toString(), stderr.toString());
@@ -301,8 +307,6 @@ export class GlmAgent {
       if (code !== 0) {
         const detail = glmStderrDetail(stderr.toString());
         const errorMessage = detail ? `exit ${code}: ${detail}` : `exit ${code}`;
-        this._recordLatency(dispatchId, durationMs, false, campaignId);
-        this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
         throw toProviderError(errorMessage, { provider: 'glm' });
       }
       this._recordLatency(dispatchId, durationMs, true, campaignId);
@@ -316,6 +320,7 @@ export class GlmAgent {
       throw err;
     });
 
+    resultPromise.abort = abort;
     return attachProcessAbort(resultPromise, options.signal, abort);
   }
 

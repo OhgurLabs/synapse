@@ -43,7 +43,7 @@ ENV NODE_ENV=production \
     SYNAPSE_SERVER_PORT=8080 \
     SYNAPSE_PROJECT_DIR=/data
 
-EXPOSE 8080
+EXPOSE 8080 8081
 
 VOLUME ["/data", "/workspaces"]
 

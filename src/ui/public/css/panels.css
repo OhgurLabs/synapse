@@ -9,7 +9,8 @@
 .work-project { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--text-muted); }
 #work-project-filter { height: 32px; min-width: 0; max-width: 220px; padding: 0 8px; background: var(--surface-2); color: var(--text); border: 1px solid var(--outline); border-radius: 6px; font: inherit; font-size: 13px; }
 .work-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid var(--outline); border-radius: 999px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-.work-chip:hover { background: var(--surface-hover); }
+.work-chip:not(:disabled):hover { background: var(--surface-hover); }
+.work-chip:disabled { opacity: 0.45; cursor: not-allowed; }
 .work-chip[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
 .work-count { font-size: 12px; font-weight: 600; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .work-chip .work-count { color: inherit; }
@@ -26,9 +27,12 @@
 .work-decision { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .work-decision:hover { background: var(--surface-hover); }
 .decision-glyph { flex: 0 0 14px; text-align: center; font-weight: 700; color: var(--warning-text); }
-.decision-what { flex: 0 0 124px; font-weight: 600; color: var(--warning-text); }
+/* Kind column grows past the old "Review recovery" width so the recovery
+   sentence and "Ready to approve · n/n" stay readable. Short kinds keep 124px. */
+.decision-what { flex: 0 0 auto; min-width: 124px; font-weight: 600; color: var(--warning-text); white-space: nowrap; }
 .work-decision:is(.is-failed-campaign, .is-failed-task) :is(.decision-glyph, .decision-what) { color: var(--danger-text); }
 .decision-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.decision-reason { flex: 0 1 280px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-muted); }
 .decision-project { flex: none; font-size: 12px; color: var(--text-muted); }
 .decision-project:empty { display: none; }
 .decision-verb { flex: none; font-weight: 600; color: var(--accent); }
@@ -65,6 +69,35 @@
 .work-col .camp-group-header .camp-group-chevron { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: auto; min-width: 12px; font-size: 10px; line-height: 1; }
 .work-col .camp-group-header .camp-group-title { min-width: 0; line-height: 1.4; }
 .work-col .camp-group-header .camp-group-count { flex: 0 0 auto; flex-shrink: 0; line-height: 1.4; white-space: nowrap; }
+.work-col .camp-group-header .camp-group-preview-btn {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.work-col .camp-group-header .camp-group-preview-btn:hover {
+  border-color: var(--border-focus);
+  color: var(--text-strong);
+}
+.work-col .camp-group-header .camp-group-preview-btn:focus-visible,
+.work-col .camp-preview-btn:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+.work-col :is(.camp-group-preview-btn, .camp-preview-btn)[aria-pressed="true"] {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .task-group-project { flex: none; font-size: 12px; font-weight: 400; color: var(--text-muted); }
 .work-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 8px 16px; padding: 16px; border: 1px dashed var(--border-strong); border-radius: 8px; color: var(--text-muted); font-size: 13px; }
 .work-empty strong { color: var(--text-strong); }
@@ -89,7 +122,9 @@
   .work-decision { flex-wrap: wrap; column-gap: 8px; min-height: 52px; padding: 6px 8px; }
   .decision-what { flex: 1 1 auto; }
   .decision-label { order: 1; flex: 1 0 100%; padding-left: 22px; }
-  .work-queue-more, .work-col :is(.camp-btn, .camp-action-btn) { min-height: 44px; }
+  .work-queue-more,
+  .work-col :is(.camp-btn, .camp-action-btn, .camp-preview-btn),
+  .work-col .camp-group-header .camp-group-preview-btn { min-height: 44px; }
   .work-columns { grid-template-columns: minmax(0, 1fr); }
   .work-columns-resize { display: none; }
   #work-view[data-work-list="campaigns"] [data-work-col="tasks"], #work-view[data-work-list="tasks"] [data-work-col="campaigns"] { display: none; }
@@ -472,3 +507,22 @@
   font-size: 11px;
   color: var(--text-muted);
 }
+
+/* Shared Pools section inside Health panel */
+.shared-pools-list { display: flex; flex-direction: column; gap: 4px; padding: 0 8px 8px; }
+.shared-pool-row { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 6px; background: var(--surface-3); border: 1px solid var(--border); font-size: 11px; }
+.shared-pool-row.is-evicted { border-color: var(--danger-border); background: var(--danger-bg); }
+.shared-pool-row.is-draining { border-color: var(--warning-border); }
+.shared-pool-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.shared-pool-key { font-weight: 600; color: var(--text-soft); font-family: monospace; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-pool-usage { font-family: monospace; font-variant-numeric: tabular-nums; color: var(--text-muted); flex: none; }
+.shared-pool-badge { font-size: 9px; padding: 1px 5px; border-radius: 3px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; flex: none; }
+.shared-pool-badge.ok { background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }
+.shared-pool-badge.draining { background: var(--warning-bg); color: var(--warning); border: 1px solid var(--warning-border); }
+.shared-pool-badge.evicted { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+.shared-pool-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.shared-pool-reason { font-size: 10px; color: var(--text-muted); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-pool-clear-btn { flex: none; font-size: 10px; font-weight: 600; padding: 3px 8px; border-radius: 4px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-strong); cursor: pointer; }
+.shared-pool-clear-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.shared-pool-clear-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.shared-pool-error { font-size: 10px; color: var(--danger-text); padding: 4px 6px; border-radius: 4px; background: var(--danger-bg); border: 1px solid var(--danger-border); }

@@ -15,17 +15,21 @@
 // Self-modifying projects still get reviewed and require an operator merge.
 // This lets the operator control when changes reach the running process.
 //
-// Per-project merge mutex: in-process Map<projectId, Promise>. Concurrent
-// merges on the same project serialize via this — sufficient for the
-// single-process synapse model.
+// Per-repo merge mutex: shared `withRepoIntegrationLock(projectDir)` from
+// git-branches.js serializes PR merges with campaign merges, subtask worktree
+// integrations, and orphan worktree pruning.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { realpathSync } from 'fs';
 import { resolve as pathResolve, sep as pathSep, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
 import { createLogger } from '../logger.js';
+
+const execFileAsync = promisify(execFile);
 import { AUTO_APPROVAL_PRINCIPAL } from '../auto-approval-policy.js';
+import { assertNotRuntimeTree, withRepoIntegrationLock } from './git-branches.js';
 
 const log = createLogger('pr-merge-dispatcher');
 
@@ -228,13 +232,36 @@ function gitCmd(args, cwd, timeoutMs = DEFAULT_MERGE_COMMAND_TIMEOUT_MS) {
   });
 }
 
+export async function gitCmdAsync(args, cwd, timeoutMs = DEFAULT_MERGE_COMMAND_TIMEOUT_MS) {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024 * 4,
+  });
+  return stdout;
+}
+
 export function gitRevParse(projectDir, ref) {
   try { return gitCmd(['rev-parse', '--verify', ref], projectDir).trim(); }
   catch (err) { log.warn('rev-parse failed', { ref, error: err.message }); return null; }
 }
 
+export async function gitRevParseAsync(projectDir, ref) {
+  try { return (await gitCmdAsync(['rev-parse', '--verify', ref], projectDir)).trim(); }
+  catch (err) { log.warn('rev-parse failed', { ref, error: err.message }); return null; }
+}
+
 export function gitCurrentBranch(projectDir) {
   try { return gitCmd(['rev-parse', '--abbrev-ref', 'HEAD'], projectDir).trim(); }
+  catch (err) {
+    log.debug('current branch lookup failed', { projectDir, error: err.message });
+    return null;
+  }
+}
+
+export async function gitCurrentBranchAsync(projectDir) {
+  try { return (await gitCmdAsync(['rev-parse', '--abbrev-ref', 'HEAD'], projectDir)).trim(); }
   catch (err) {
     log.debug('current branch lookup failed', { projectDir, error: err.message });
     return null;
@@ -250,6 +277,7 @@ export function gitCurrentBranch(projectDir) {
  * The caller is responsible for restoring the original branch state if needed.
  */
 export function performGitMerge(projectDir, sourceBranch, targetBranch, prTitle) {
+  assertNotRuntimeTree(projectDir, 'performGitMerge');
   const originalBranch = gitCurrentBranch(projectDir);
 
   // Step 1: checkout target
@@ -289,9 +317,60 @@ export function performGitMerge(projectDir, sourceBranch, targetBranch, prTitle)
   return { ok: true, mergeCommit };
 }
 
+export async function performGitMergeAsync(projectDir, sourceBranch, targetBranch, prTitle) {
+  assertNotRuntimeTree(projectDir, 'performGitMerge');
+  const originalBranch = await gitCurrentBranchAsync(projectDir);
+
+  // Step 1: checkout target
+  try {
+    await gitCmdAsync(['checkout', targetBranch], projectDir);
+  } catch (err) {
+    log.warn('merge: checkout target failed', { targetBranch, error: err.message });
+    return { ok: false, reason: 'checkout_failed', error: err.message };
+  }
+
+  // Step 2: attempt merge
+  const mergeMsg = `Merge PR: ${String(prTitle || '').slice(0, 200)}`;
+  try {
+    await gitCmdAsync(['merge', '--no-ff', '-m', mergeMsg, '--', sourceBranch], projectDir);
+  } catch (err) {
+    // Conflict — abort cleanly
+    try { await gitCmdAsync(['merge', '--abort'], projectDir); }
+    catch (abortErr) { log.debug('merge abort was unnecessary or failed', { error: abortErr.message }); }
+    // Try to restore original branch
+    if (originalBranch && originalBranch !== targetBranch) {
+      try { await gitCmdAsync(['checkout', originalBranch], projectDir); }
+      catch (restoreErr) {
+        log.warn('merge: failed to restore original branch', { originalBranch, error: restoreErr.message });
+      }
+    }
+    log.warn('merge: conflict or merge_failed', { sourceBranch, targetBranch, error: err.message });
+    return { ok: false, reason: 'merge_failed', error: err.message };
+  }
+
+  // Step 3: capture merge commit SHA
+  const mergeCommit = await gitRevParseAsync(projectDir, 'HEAD');
+  if (!mergeCommit) {
+    log.error('merge: cannot read merge commit SHA', { sourceBranch, targetBranch });
+    return { ok: false, reason: 'sha_read_failed' };
+  }
+
+  return { ok: true, mergeCommit };
+}
+
 export function deleteBranch(projectDir, branchName) {
   try {
     gitCmd(['branch', '-d', '--', branchName], projectDir);
+    return true;
+  } catch (err) {
+    log.warn('branch delete failed (non-fatal)', { branchName, error: err.message });
+    return false;
+  }
+}
+
+export async function deleteBranchAsync(projectDir, branchName) {
+  try {
+    await gitCmdAsync(['branch', '-d', '--', branchName], projectDir);
     return true;
   } catch (err) {
     log.warn('branch delete failed (non-fatal)', { branchName, error: err.message });
@@ -305,23 +384,6 @@ export function createPrMergeDispatcher(deps) {
   const {
     prStore, events, stateManager, addMessage, PROJECT_DIR,
   } = deps;
-
-  // Per-project merge mutex. Concurrent merges on the same project serialize.
-  const projectMergeLocks = new Map();
-
-  /**
-   * Acquire the merge lock for a project; runs `fn()` once the previous merge
-   * (if any) settled. Returns whatever fn() returns.
-   */
-  async function withProjectLock(projectId, fn) {
-    const prev = projectMergeLocks.get(projectId) || Promise.resolve();
-    const cur = prev.then(fn, fn);  // run regardless of prev outcome
-    projectMergeLocks.set(projectId, cur.then(
-      () => { if (projectMergeLocks.get(projectId) === cur) projectMergeLocks.delete(projectId); },
-      () => { if (projectMergeLocks.get(projectId) === cur) projectMergeLocks.delete(projectId); },
-    ));
-    return cur;
-  }
 
   /**
    * Core dispatch. Called from the pr:approved subscriber. Exposed for
@@ -375,8 +437,8 @@ export function createPrMergeDispatcher(deps) {
       return { ok: false, reason: decision.reason };
     }
 
-    // Serialize all merges on this project
-    return withProjectLock(projectId, () => doMerge(pr, repoConfig, decision));
+    // Serialize all merges on this repo via the shared integration mutex
+    return withRepoIntegrationLock(projectDir || PROJECT_DIR, () => doMerge(pr, repoConfig, decision));
   }
 
   async function doMerge(pr, repoConfig, decision) {
@@ -386,7 +448,7 @@ export function createPrMergeDispatcher(deps) {
     // Verify source SHA still matches the approved SHA (Codex R2 invariant
     // also enforced by markMerged, but check early so we don't pollute
     // working tree with a doomed checkout).
-    const currentSourceSha = gitRevParse(projectDir, pr.sourceBranch);
+    const currentSourceSha = await gitRevParseAsync(projectDir, pr.sourceBranch);
     if (!currentSourceSha) {
       log.warn('merge: cannot read source SHA', { prId: pr.id, sourceBranch: pr.sourceBranch });
       return { ok: false, reason: 'source_sha_missing' };
@@ -406,7 +468,7 @@ export function createPrMergeDispatcher(deps) {
     }
 
     // Attempt the merge
-    const result = performGitMerge(projectDir, pr.sourceBranch, pr.targetBranch, pr.title);
+    const result = await performGitMergeAsync(projectDir, pr.sourceBranch, pr.targetBranch, pr.title);
     if (!result.ok) {
       log.warn('merge: performGitMerge failed', { prId: pr.id, reason: result.reason });
       try {
@@ -435,7 +497,7 @@ export function createPrMergeDispatcher(deps) {
     // Optionally delete source branch
     let branchDeleted = false;
     if (repoConfig.deleteBranchOnMerge) {
-      branchDeleted = deleteBranch(projectDir, pr.sourceBranch);
+      branchDeleted = await deleteBranchAsync(projectDir, pr.sourceBranch);
     }
 
     log.info('PR auto-merged', {

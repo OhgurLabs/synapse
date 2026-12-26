@@ -32,7 +32,9 @@ const log = createLogger('agent-cookies');
  * @property {string|null} subtaskId
  * @property {number} since - timestamp ms
  * @property {number|null} pid - sandbox process pid (if known)
- * @property {'preparing'|'dispatching'|'running'} phase - dispatch lifecycle phase
+ * @property {'preparing'|'dispatching'|'running'|'consulting'|'finalizing'} phase - dispatch lifecycle phase
+ * @property {number|null} lastLiveAt - timestamp ms when process was last seen alive
+ * @property {string} token - unique checkout token for token-safe checkin
  */
 
 /**
@@ -97,12 +99,73 @@ export function createAgentCookies(deps) {
   function markDispatchStarted(agentId, opts = {}) {
     const cookie = cookies.get(agentId);
     if (!cookie || cookie.type !== 'executing') return false;
+    if (opts?.expectedToken != null && cookie.token !== opts.expectedToken) return false;
     cookie.phase = 'dispatching';
     cookie.since = Date.now();
+    cookie.lastLiveAt = null;
+    delete cookie.consultingTimeoutMs;
+    delete cookie.finalizingGraceMs;
     const timeoutMs = Number(opts?.timeoutMs);
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       cookie.timeoutMs = timeoutMs;
     }
+    return true;
+  }
+
+  /**
+   * Mark an executing cookie as awaiting a read-only consultant response.
+   * Resets cookie.since so Step-1 reconcile honors the consultant timeout
+   * window instead of the short post-exit spawn grace while no child process
+   * is running for the owner agent.
+   */
+  function markConsulting(agentId, opts = {}) {
+    const cookie = cookies.get(agentId);
+    if (!cookie || cookie.type !== 'executing') return false;
+    if (opts?.expectedToken != null && cookie.token !== opts.expectedToken) return false;
+    cookie.phase = 'consulting';
+    cookie.since = Date.now();
+    delete cookie.finalizingGraceMs;
+    const timeoutMs = Number(opts?.timeoutMs ?? opts?.consultingTimeoutMs);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      cookie.consultingTimeoutMs = timeoutMs;
+    } else {
+      delete cookie.consultingTimeoutMs;
+    }
+    return true;
+  }
+
+  /**
+   * Mark an executing cookie as finalizing (post-send worktree merge, PR sync,
+   * checkpoint, vault write, etc.). Resets cookie.since so Step-1 reconcile
+   * honors finalizingGraceMs instead of treating the exited child as dead.
+   */
+  function markFinalizing(agentId, opts = {}) {
+    const cookie = cookies.get(agentId);
+    if (!cookie || cookie.type !== 'executing') return false;
+    if (opts?.expectedToken != null && cookie.token !== opts.expectedToken) return false;
+    cookie.phase = 'finalizing';
+    cookie.since = Date.now();
+    delete cookie.consultingTimeoutMs;
+    const graceMs = Number(opts?.graceMs ?? opts?.finalizingGraceMs);
+    if (Number.isFinite(graceMs) && graceMs > 0) {
+      cookie.finalizingGraceMs = graceMs;
+    } else {
+      delete cookie.finalizingGraceMs;
+    }
+    return true;
+  }
+
+  /**
+   * Refresh the finalizing grace window while post-exit integration/finalization
+   * is still making progress. Only acts when phase is 'finalizing'.
+   *
+   * @returns {boolean} true if the cookie was touched
+   */
+  function touchFinalizing(agentId, opts = {}) {
+    const cookie = cookies.get(agentId);
+    if (!cookie || cookie.type !== 'executing' || cookie.phase !== 'finalizing') return false;
+    if (opts?.expectedToken != null && cookie.token !== opts.expectedToken) return false;
+    cookie.since = Date.now();
     return true;
   }
 
@@ -130,7 +193,7 @@ export function createAgentCookies(deps) {
   function checkin(agentId, expectedToken = null) {
     const cookie = cookies.get(agentId);
     if (!cookie) return false;
-    if (expectedToken && cookie.token !== expectedToken) return false;
+    if (expectedToken != null && cookie.token !== expectedToken) return false;
     const durationMs = Date.now() - cookie.since;
     log.info('Cookie returned', { agentId, type: cookie.type, durationMs, taskId: cookie.taskId, subtaskId: cookie.subtaskId });
     cookies.delete(agentId);
@@ -362,6 +425,8 @@ export function createAgentCookies(deps) {
       }
     }
 
+    const now = Date.now();
+
     // Scan subtask state — the source of truth
     const fresh = new Map();
     const projects = stateManager.listProjects();
@@ -379,6 +444,10 @@ export function createAgentCookies(deps) {
       try {
         tasks = taskManager.listTasks(proj.id);
       } catch {
+        anyProjectScanFailed = true;
+        continue;
+      }
+      if (tasks?._loadFailed === true) {
         anyProjectScanFailed = true;
         continue;
       }
@@ -418,27 +487,53 @@ export function createAgentCookies(deps) {
             ? (config.tasks?.oneshotTimeoutMs ?? 86_400_000)
             : getProviderTimeout(agentId, st, matchingCachedCookie);
 
-          const preProcessPhase = !proc && ['preparing', 'dispatching'].includes(matchingCachedCookie?.phase)
+          const hasPostExitGrace = !proc
+            && matchingCachedCookie?.phase === 'running'
+            && Number.isFinite(matchingCachedCookie?.lastLiveAt);
+          const preProcessPhase = !proc
+            && ['preparing', 'dispatching', 'consulting', 'finalizing'].includes(matchingCachedCookie?.phase)
             ? matchingCachedCookie.phase
-            : null;
-          const noProcessAge = preProcessPhase
-            ? Date.now() - matchingCachedCookie.since
-            : cookieAge;
+            : (hasPostExitGrace ? 'post_exit' : null);
+          const noProcessAge = preProcessPhase === 'post_exit'
+            ? Math.max(0, now - matchingCachedCookie.lastLiveAt)
+            : preProcessPhase
+              ? Math.max(0, now - matchingCachedCookie.since)
+              : cookieAge;
           // preparingGraceMs: config default 180s; never exceed provider timeout.
           const preparingGraceMs = Math.min(
             providerTimeout,
             config.tasks?.preparingGraceMs ?? 180_000,
           );
-          const noProcessGraceMs = preProcessPhase === 'preparing'
-            ? preparingGraceMs
-            : 5_000;
+          const defaultConsultGraceMs = config.tasks?.consultingGraceMs
+            ?? (Number(config.escalation?.consultTimeoutSec) > 0
+              ? Number(config.escalation.consultTimeoutSec) * 1000 + 15_000
+              : 105_000);
+          const consultingGraceMs = Math.min(
+            providerTimeout,
+            Number.isFinite(Number(matchingCachedCookie?.consultingTimeoutMs)) && Number(matchingCachedCookie.consultingTimeoutMs) > 0
+              ? Number(matchingCachedCookie.consultingTimeoutMs)
+              : defaultConsultGraceMs,
+          );
+          const finalizingGraceMs = Number.isFinite(Number(matchingCachedCookie?.finalizingGraceMs)) && Number(matchingCachedCookie.finalizingGraceMs) > 0
+            ? Number(matchingCachedCookie.finalizingGraceMs)
+            : (config.tasks?.finalizingGraceMs ?? 60_000);
+          const postExitGraceMs = config.tasks?.postExitGraceMs ?? 30_000;
+          let noProcessGraceMs = 5_000;
+          if (preProcessPhase === 'preparing') noProcessGraceMs = preparingGraceMs;
+          else if (preProcessPhase === 'consulting') noProcessGraceMs = consultingGraceMs;
+          else if (preProcessPhase === 'finalizing') noProcessGraceMs = finalizingGraceMs;
+          else if (preProcessPhase === 'post_exit') noProcessGraceMs = postExitGraceMs;
           const effectiveCookieAge = preProcessPhase ? noProcessAge : cookieAge;
 
           // Step 1: Is the process behind this cookie alive?
           // Pre-dispatch git/audit setup can legitimately take longer than the
           // normal process-spawn window. Preserve its explicit preparing cookie
-          // for up to two minutes; markDispatchStarted resets to the normal 5s
-          // spawn grace immediately before agent.send().
+          // for up to preparingGraceMs; markDispatchStarted resets to the normal
+          // 5s spawn grace immediately before agent.send(). During read-only
+          // consults ('consulting'), post-exit merge/vault cleanup ('finalizing'),
+          // or brief post-exit settlement ('post_exit' anchored to lastLiveAt),
+          // preserve the cookie within its explicit grace window so completed
+          // runs are not killed or requeued mid-finalization.
           if (!proc && noProcessAge > noProcessGraceMs) {
             const requeueKey = `${task.id}:${st.id}`;
             const priorRequeues = requeueCounts.get(requeueKey) || 0;
@@ -482,7 +577,8 @@ export function createAgentCookies(deps) {
 
           // Step 2: Is the cookie held too long? (stuck process)
           // proc may be undefined here (claim within the 5s spawn grace period) — never deref it directly.
-          if (effectiveCookieAge > providerTimeout) {
+          // Finalizing cookies have no live child and are strictly bounded by finalizingGraceMs in Step 1.
+          if (preProcessPhase !== 'finalizing' && effectiveCookieAge > providerTimeout) {
             log.error('Reconcile: stuck process, killing + failing', {
               agentId, taskId: task.id, subtaskId: st.id,
               projectId: proj.id, cookieAgeMs: effectiveCookieAge, timeoutMs: providerTimeout, pid: proc?.pid ?? null,
@@ -511,7 +607,9 @@ export function createAgentCookies(deps) {
             projectId: proj.id,
             taskId: task.id,
             subtaskId: st.id,
-            since: new Date(st.claimedAt || st.updatedAt || Date.now()).getTime(),
+            token: matchingCachedCookie?.token || randomUUID(),
+            since: new Date(st.claimedAt || st.updatedAt || now).getTime(),
+            lastLiveAt: proc ? now : (matchingCachedCookie?.lastLiveAt ?? null),
             pid: proc?.pid ?? null,
             phase: proc ? 'running' : 'dispatching',
             ...(Number.isFinite(preservedTimeoutMs) && preservedTimeoutMs > 0 ? { timeoutMs: preservedTimeoutMs } : {}),
@@ -529,21 +627,25 @@ export function createAgentCookies(deps) {
       }
     }
 
-    const now = Date.now();
-
     // Check for planning, probe, or reviewing agents (have process but no subtask row in tasks.json)
     for (const [, { canonicalId: agentId, proc }] of liveProcesses) {
       if (!fresh.has(agentId)) {
         const cachedReviewCookie = cookies.get(agentId);
         if (isAgentPlanningNow && isAgentPlanningNow(agentId)) {
-          // Planning — legitimate, give it a cookie
+          // Planning — legitimate, give it a cookie (preserving existing
+          // token/metadata so subsequent exact-token checkin succeeds).
+          const existingPlanning = cachedReviewCookie?.type === 'planning' ? cachedReviewCookie : null;
           fresh.set(agentId, {
+            ...(existingPlanning || {}),
             type: 'planning',
-            projectId: null,
-            taskId: proc.taskId || null,
+            projectId: existingPlanning?.projectId ?? null,
+            taskId: existingPlanning?.taskId ?? proc.taskId ?? null,
             subtaskId: null,
-            since: now - (proc.runningMs || 0),
+            token: existingPlanning?.token || randomUUID(),
+            since: Number.isFinite(existingPlanning?.since) ? existingPlanning.since : (now - (proc.runningMs || 0)),
+            lastLiveAt: now,
             pid: proc.pid,
+            phase: 'running',
           });
         } else if (proc.kind === 'probe') {
           // Probe-class dispatch (validation canary / introduction / test
@@ -574,6 +676,20 @@ export function createAgentCookies(deps) {
               lastLiveAt: now,
             });
           }
+        } else if (anyProjectScanFailed) {
+          // A project task scan failed this pass — absence from fresh is not
+          // evidence that this live process is an orphan. Never kill healthy
+          // live processes during degraded task reads; keep any existing cookie.
+          log.warn('Reconcile: skipping orphan kill because a project task scan failed', {
+            agentId, pid: proc.pid, runningMs: proc.runningMs,
+          });
+          if (cachedReviewCookie) {
+            fresh.set(agentId, {
+              ...cachedReviewCookie,
+              pid: proc.pid ?? cachedReviewCookie.pid ?? null,
+              lastLiveAt: now,
+            });
+          }
         } else {
           // Orphan process — no valid cookie, not planning, not probe
           log.warn('Reconcile: orphan process (no cookie, not planning), killing', {
@@ -588,24 +704,26 @@ export function createAgentCookies(deps) {
     }
 
     // Preserve reviewing cookies during warm-OMP startup / pre-spawn ('preparing') or
-    // brief retry backoff after a process exit ('running' within postExitGraceMs);
+    // brief retry backoff after a process exit ('running' within postExitGraceMs),
+    // and retain pre-spawn planning cookies while isAgentPlanningNow(agentId) is true;
     // dead zombie cookies past grace are left out of fresh and cleared below.
     for (const [agentId, cached] of cookies) {
-      if (cached?.type === 'reviewing' && !fresh.has(agentId)) {
-        const hasLiveProc = liveProcesses.has(agentId.toLowerCase());
-        if (!hasLiveProc) {
-          const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
-          const preparingGraceMs = Math.min(
-            reviewTimeout,
-            config.pr?.reviewPreparingGraceMs ?? config.tasks?.preparingGraceMs ?? 60_000,
-          );
-          const postExitGraceMs = config.pr?.reviewRetryGraceMs ?? 15_000;
-          const inPreparing = cached.phase === 'preparing' && (now - (cached.since || 0)) <= preparingGraceMs;
-          const inRetryGrace = cached.phase === 'running' && (now - (cached.lastLiveAt || cached.since || 0)) <= postExitGraceMs;
-          if (inPreparing || inRetryGrace) {
-            fresh.set(agentId, { ...cached });
-          }
+      if (fresh.has(agentId)) continue;
+      const hasLiveProc = liveProcesses.has(agentId.toLowerCase());
+      if (cached?.type === 'reviewing' && !hasLiveProc) {
+        const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
+        const preparingGraceMs = Math.min(
+          reviewTimeout,
+          config.pr?.reviewPreparingGraceMs ?? config.tasks?.preparingGraceMs ?? 60_000,
+        );
+        const postExitGraceMs = config.pr?.reviewRetryGraceMs ?? 15_000;
+        const inPreparing = cached.phase === 'preparing' && (now - (cached.since || 0)) <= preparingGraceMs;
+        const inRetryGrace = cached.phase === 'running' && (now - (cached.lastLiveAt || cached.since || 0)) <= postExitGraceMs;
+        if (inPreparing || inRetryGrace) {
+          fresh.set(agentId, { ...cached });
         }
+      } else if (cached?.type === 'planning' && !hasLiveProc && isAgentPlanningNow?.(agentId)) {
+        fresh.set(agentId, { ...cached });
       }
     }
 
@@ -653,7 +771,10 @@ export function createAgentCookies(deps) {
     // Inline operations (hot path)
     checkout,
     markDispatchStarted,
+    markConsulting,
+    markFinalizing,
     touchPreparing,
+    touchFinalizing,
     checkin,
     has,
     get,

@@ -1,13 +1,37 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { EventEmitter } from 'events';
-import Database from '../persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { createLogger } from '../logger.js';
 import { invalidateCausalGraphCache } from './causal-graph-traversal.js';
 import { createDatabaseWithRecovery } from './db-recovery.js';
 
 const log = createLogger('timeline-store');
+
+// [table, timestampColumn] — single source of truth for all 13 event tables
+// used by _prune(), _countTotal(), and clear().
+// routing_weight_snapshots keys on snapshot_ts, not event_ts.
+const TIMELINE_EVENT_TABLES = [
+  ['routing_events', 'event_ts'],
+  ['guardrail_events', 'event_ts'],
+  ['circuit_breaker_events', 'event_ts'],
+  ['anomaly_events', 'event_ts'],
+  ['operator_action_events', 'event_ts'],
+  ['review_rejection_events', 'event_ts'],
+  ['routing_proposal_events', 'event_ts'],
+  ['cost_events', 'event_ts'],
+  ['error_propagation_events', 'event_ts'],
+  ['tool_invocations', 'event_ts'],
+  ['context_channel_events', 'event_ts'],
+  ['sla_events', 'event_ts'],
+  ['routing_weight_snapshots', 'snapshot_ts'],
+];
+
+const FTS_MANIFEST_META_KEY = 'fts_manifest_hash';
+// Keep total bound parameters per FTS DELETE statement <= 500 (1 event_type + up to 499 IDs).
+const FTS_DELETE_CHUNK_SIZE = 499;
+const TABLE_DELETE_CHUNK_SIZE = 500;
 
 function toIsoTimestamp(value) {
   if (!value) return new Date().toISOString();
@@ -109,7 +133,7 @@ export class TimelineStore {
     });
 
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma(' synchronous = FULL');
+    applyStandardPragmas(this.db);
     this._initTables();
     this._createFtsTriggers();
     this._backfillFtsIndex();
@@ -420,6 +444,12 @@ export class TimelineStore {
         weight_reason TEXT,
         event_data TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS timeline_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE VIRTUAL TABLE IF NOT EXISTS audit_search_index USING fts5(
@@ -854,26 +884,54 @@ export class TimelineStore {
     ];
   }
 
+  _ftsManifestHash(sources = this._ftsSources()) {
+    return createHash('sha256').update(JSON.stringify(sources)).digest('hex');
+  }
+
   _backfillFtsIndex() {
     const value = column => column || 'NULL';
+    const sources = this._ftsSources();
+    const manifestHash = this._ftsManifestHash(sources);
     const rebuild = this.db.transaction(() => {
+      const metaRow = this.db
+        .prepare('SELECT value FROM timeline_meta WHERE key = ?')
+        .get(FTS_MANIFEST_META_KEY);
+      const storedHash = metaRow?.value ?? null;
+      const ftsRow = this.db.prepare('SELECT COUNT(*) AS count FROM audit_search_index').get();
+      const ftsCount = ftsRow?.count ?? 0;
+      let sourceCount = 0;
+      for (const source of sources) {
+        const row = this.db.prepare(`SELECT COUNT(*) AS count FROM ${source.table}`).get();
+        sourceCount += row?.count ?? 0;
+      }
+      if (storedHash === manifestHash && ftsCount === sourceCount) {
+        return;
+      }
       // FTS5 has no useful UNIQUE constraint for INSERT OR IGNORE. Rebuilding
       // transactionally is deterministic, removes rows for pruned events, and
-      // makes upgrades from databases created before trigger wiring safe.
-      this.db.prepare('DELETE FROM audit_search_index').run();
-      for (const source of this._ftsSources()) {
-        this.db.prepare(`
-          INSERT INTO audit_search_index(
-            id, campaign_id, dispatch_id, trace_id, milestone_id, task_id,
-            subtask_id, agent_id, provider, event_type, event_data, summary, created_at
-          )
-          SELECT id, campaign_id, ${value(source.dispatchId)}, ${value(source.traceId)},
-            ${value(source.milestoneId)}, ${value(source.taskId)}, ${value(source.subtaskId)},
-            ${value(source.agentId)}, ${value(source.provider)}, ?, event_data,
-            ${source.summary}, created_at
-          FROM ${source.table}
-        `).run(source.type);
+      // makes upgrades from databases created before trigger wiring or with a
+      // changed _ftsSources() manifest safe.
+      if (ftsCount > 0 || sourceCount > 0) {
+        this.db.prepare('DELETE FROM audit_search_index').run();
+        for (const source of sources) {
+          this.db.prepare(`
+            INSERT INTO audit_search_index(
+              id, campaign_id, dispatch_id, trace_id, milestone_id, task_id,
+              subtask_id, agent_id, provider, event_type, event_data, summary, created_at
+            )
+            SELECT id, campaign_id, ${value(source.dispatchId)}, ${value(source.traceId)},
+              ${value(source.milestoneId)}, ${value(source.taskId)}, ${value(source.subtaskId)},
+              ${value(source.agentId)}, ${value(source.provider)}, ?, event_data,
+              ${source.summary}, created_at
+            FROM ${source.table}
+          `).run(source.type);
+        }
       }
+      this.db.prepare(`
+        INSERT INTO timeline_meta (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(FTS_MANIFEST_META_KEY, manifestHash, new Date().toISOString());
     });
     rebuild();
   }
@@ -3189,45 +3247,73 @@ getProposalById(proposalId) {
     };
   }
 
+  _deleteFtsRows(eventType, ids) {
+    for (let i = 0; i < ids.length; i += FTS_DELETE_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + FTS_DELETE_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      this.db
+        .prepare(`DELETE FROM audit_search_index WHERE event_type = ? AND id IN (${placeholders})`)
+        .run(eventType, ...chunk);
+    }
+  }
+
+  _deleteTableRowsByIds(table, ids) {
+    for (let i = 0; i < ids.length; i += TABLE_DELETE_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + TABLE_DELETE_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      this.db
+        .prepare(`DELETE FROM ${table} WHERE id IN (${placeholders})`)
+        .run(...chunk);
+    }
+  }
+
 /**
     * Prune events older than retentionMs
     */
   _prune() {
     const cutoff = new Date(Date.now() - this.retentionMs).toISOString();
+    const ftsTypeByTable = new Map(this._ftsSources().map(source => [source.table, source.type]));
 
-    // [table, timestampColumn] — every event table MUST appear here or it grows
-    // without bound. routing_weight_snapshots keys on snapshot_ts, not event_ts.
-    const tables = [
-      ['routing_events', 'event_ts'],
-      ['guardrail_events', 'event_ts'],
-      ['circuit_breaker_events', 'event_ts'],
-      ['anomaly_events', 'event_ts'],
-      ['operator_action_events', 'event_ts'],
-      ['review_rejection_events', 'event_ts'],
-      ['routing_proposal_events', 'event_ts'],
-      ['cost_events', 'event_ts'],
-      ['error_propagation_events', 'event_ts'],
-      ['tool_invocations', 'event_ts'],
-      ['context_channel_events', 'event_ts'],
-      ['routing_weight_snapshots', 'snapshot_ts'],
-    ];
+    const pruneTable = this.db.transaction((table, tsCol, ftsType) => {
+      // Delete old events
+      if (ftsType) {
+        const oldIds = this.db
+          .prepare(`SELECT id FROM ${table} WHERE ${tsCol} < ?`)
+          .all(cutoff)
+          .map(row => row.id);
+        if (oldIds.length > 0) {
+          this.db.prepare(`DELETE FROM ${table} WHERE ${tsCol} < ?`).run(cutoff);
+          this._deleteFtsRows(ftsType, oldIds);
+        }
+      } else {
+        this.db.prepare(`DELETE FROM ${table} WHERE ${tsCol} < ?`).run(cutoff);
+      }
 
-    // Delete old events
-    for (const [table, tsCol] of tables) {
-      this.db.prepare(`DELETE FROM ${table} WHERE ${tsCol} < ?`).run(cutoff);
-    }
-
-    // Enforce maxSize cap
-    for (const [table, tsCol] of tables) {
+      // Enforce maxSize cap
       const count = this.db.prepare(`SELECT COUNT(*) as count FROM ${table}`).get().count;
       if (count > this.maxSize) {
         const deleteCount = count - this.maxSize;
-        this.db.prepare(`
-          DELETE FROM ${table} WHERE id IN (
-            SELECT id FROM ${table} ORDER BY ${tsCol} ASC LIMIT ?
-          )
-        `).run(deleteCount);
+        if (ftsType) {
+          const excessIds = this.db
+            .prepare(`SELECT id FROM ${table} ORDER BY ${tsCol} ASC LIMIT ?`)
+            .all(deleteCount)
+            .map(row => row.id);
+          if (excessIds.length > 0) {
+            this._deleteTableRowsByIds(table, excessIds);
+            this._deleteFtsRows(ftsType, excessIds);
+          }
+        } else {
+          this.db.prepare(`
+            DELETE FROM ${table} WHERE id IN (
+              SELECT id FROM ${table} ORDER BY ${tsCol} ASC LIMIT ?
+            )
+          `).run(deleteCount);
+        }
       }
+    });
+
+    for (const [table, tsCol] of TIMELINE_EVENT_TABLES) {
+      pruneTable(table, tsCol, ftsTypeByTable.get(table) || null);
     }
   }
 
@@ -3263,8 +3349,7 @@ getProposalById(proposalId) {
 
   _countTotal() {
     let total = 0;
-    const tables = ['routing_events', 'guardrail_events', 'circuit_breaker_events', 'anomaly_events', 'operator_action_events', 'review_rejection_events', 'routing_proposal_events', 'cost_events', 'error_propagation_events'];
-    for (const table of tables) {
+    for (const [table] of TIMELINE_EVENT_TABLES) {
       const result = this.db.prepare(`SELECT COUNT(*) as count FROM ${table}`).get();
       total += result.count;
     }
@@ -3273,22 +3358,13 @@ getProposalById(proposalId) {
 
   clear() {
     try {
-      // Clear all event tables
-      const tables = [
-        'routing_events',
-        'guardrail_events',
-        'circuit_breaker_events',
-        'anomaly_events',
-        'operator_action_events',
-        'review_rejection_events',
-        'routing_proposal_events',
-        'cost_events',
-        'error_propagation_events',
-        'context_channel_events',
-      ];
-      for (const table of tables) {
-        this.db.prepare(`DELETE FROM ${table}`).run();
-      }
+      const clearAll = this.db.transaction(() => {
+        for (const [table] of TIMELINE_EVENT_TABLES) {
+          this.db.prepare(`DELETE FROM ${table}`).run();
+        }
+        this.db.prepare('DELETE FROM audit_search_index').run();
+      });
+      clearAll();
       log.info('Cleared timeline store');
     } catch (err) {
       log.error('Failed to clear timeline store', { error: err.message });

@@ -13,7 +13,14 @@ import { StringDecoder } from 'node:string_decoder';
 import { spawn } from 'child_process';
 import { existsSync } from 'fs';
 import { isAbsolute, join } from 'path';
-import { buildPrlimitSpawn } from '../sandbox.js';
+import { buildPrlimitSpawn, createStdinTempFile } from '../sandbox.js';
+import {
+  ATTEMPT_ID_ENV,
+  buildOmpDaemonEnv,
+  extractWorktreeAttemptId,
+  prepareContainedSpawn,
+  reapEscapedDescendants,
+} from '../containment.js';
 import globalConfig from '../config.js';
 import { ResponseObject } from './token-parsing.js';
 import { toProviderError } from '../utils/provider-error.js';
@@ -29,18 +36,141 @@ import { createActivityWatchdog } from '../orchestrator/activity-watchdog.js';
 const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
 const REQUEST_KILL_GRACE_MS = 1500;
 
+export const AGY_MIN_EXEC_TIMEOUT_MS = 60_000;
+export const AGY_COLD_BOOT_BUFFER_MS = 20_000;
+
+/**
+ * True iff dispatch is an execution attempt for Antigravity CLI (`agy`) —
+ * excludes chatOnly and probe dispatches.
+ */
+export function isAntigravityExecutionAttempt(desc, options = {}) {
+  if (!desc || desc.id !== 'antigravity') return false;
+  if (options.probe === true) return false;
+  if (options.chatOnly === true) return false;
+  if (options.kind === 'probe' || options.kind === 'chat') return false;
+  return true;
+}
+
+/**
+ * Enforce >=60s floor plus +20s cold-boot buffer (17.6s measured cold boot) for
+ * Antigravity execution timeouts. Non-positive/unset timeouts (e.g. verbatim)
+ * are returned unchanged.
+ */
+export function applyAntigravityTimeoutBuffer(timeoutMs, { isExecution = false } = {}) {
+  if (!isExecution) return timeoutMs;
+  const num = Number(timeoutMs);
+  if (!Number.isFinite(num) || num <= 0) return timeoutMs;
+  return Math.max(AGY_MIN_EXEC_TIMEOUT_MS, num) + AGY_COLD_BOOT_BUFFER_MS;
+}
+
+const GO_DURATION_UNITS_MS = {
+  ns: 1e-6,
+  us: 1e-3,
+  'µs': 1e-3,
+  'μs': 1e-3,
+  ms: 1,
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+};
+
+const GO_DURATION_RE = /^(?:(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h))+$/i;
+const GO_DURATION_PART_RE = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)/gi;
+
+/**
+ * Parse a timeout value (positive finite number in ms, or Go-duration string
+ * such as "30s", "2m", "1h30m") into milliseconds. Returns null when unset or
+ * invalid.
+ */
+export function parseTimeoutMs(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || !GO_DURATION_RE.test(trimmed)) return null;
+  let totalMs = 0;
+  for (const match of trimmed.matchAll(GO_DURATION_PART_RE)) {
+    const amount = Number(match[1]);
+    const factor = GO_DURATION_UNITS_MS[match[2].toLowerCase()];
+    if (!Number.isFinite(amount) || !factor) return null;
+    totalMs += amount * factor;
+  }
+  const rounded = Math.round(totalMs);
+  return Number.isFinite(rounded) && rounded > 0 ? rounded : null;
+}
+
+export function normalizeAntigravityPrintTimeout(value) {
+  const minSec = AGY_MIN_EXEC_TIMEOUT_MS / 1000;
+  const bufSec = AGY_COLD_BOOT_BUFFER_MS / 1000;
+  const formatBuffered = (secs) => {
+    if (!Number.isFinite(secs) || secs <= 0) return '0s';
+    return `${Math.ceil(Math.max(minSec, secs) + bufSec)}s`;
+  };
+  if (typeof value === 'number') {
+    return formatBuffered(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || /^0(?:\.0+)?(?:ms|s|m|h)?$/i.test(trimmed)) return '0s';
+    const msMatch = /^(\d+(?:\.\d+)?)ms$/i.exec(trimmed);
+    if (msMatch) return formatBuffered(Number(msMatch[1]) / 1000);
+    const secMatch = /^(\d+(?:\.\d+)?)s$/i.exec(trimmed);
+    if (secMatch) return formatBuffered(Number(secMatch[1]));
+    const minMatch = /^(\d+(?:\.\d+)?)m$/i.exec(trimmed);
+    if (minMatch) return formatBuffered(Number(minMatch[1]) * 60);
+    const hrMatch = /^(\d+(?:\.\d+)?)h$/i.exec(trimmed);
+    if (hrMatch) return formatBuffered(Number(hrMatch[1]) * 3600);
+    const bareMatch = /^(\d+(?:\.\d+)?)$/.exec(trimmed);
+    if (bareMatch) return formatBuffered(Number(bareMatch[1]));
+  }
+  return '0s';
+}
+
 /**
  * SIGTERM then SIGKILL one child only. A later sibling, or a child added to
  * the agent during grace, is not in this closure and is never signaled.
  * Idempotent: signal abort and promise.abort share one timer.
  */
-export function cancelOwnedChild(child, { graceMs = REQUEST_KILL_GRACE_MS } = {}) {
+export function cancelOwnedChild(child, { graceMs = REQUEST_KILL_GRACE_MS, containment = null, reason = 'abort' } = {}) {
   if (!child || child._cancelOwned) return child?._cancelOwned || null;
   const pid = child.pid;
   const grace = Number.isFinite(Number(graceMs)) && Number(graceMs) >= 0 ? Number(graceMs) : REQUEST_KILL_GRACE_MS;
-  try { process.kill(-pid, 'SIGTERM'); } catch { try { child.kill?.('SIGTERM'); } catch { /* already dead */ } }
+  const safeGroupKill = (sig) => {
+    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+      try { process.kill(-pid, sig); return true; } catch { /* fall through */ }
+    }
+    try { child.kill?.(sig); return true; } catch { return false; }
+  };
+  if (containment && typeof containment.teardown === 'function') {
+    const teardownPromise = Promise.resolve(
+      containment.teardown({ reason, waitTimeoutMs: Math.max(grace + 500, 1000) }),
+    ).catch(() => {});
+    if (containment.tier === 'subreaper') {
+      safeGroupKill('SIGTERM');
+      const timer = setTimeout(() => {
+        safeGroupKill('SIGKILL');
+      }, Math.max(grace + 250, 500));
+      timer.unref?.();
+      teardownPromise.finally(() => clearTimeout(timer));
+      child._cancelOwned = timer;
+      return timer;
+    }
+    if (containment.tier === 'cgroup-v2') {
+      const timer = setTimeout(() => {
+        safeGroupKill('SIGTERM');
+        const hardTimer = setTimeout(() => { safeGroupKill('SIGKILL'); }, grace);
+        hardTimer.unref?.();
+      }, grace);
+      timer.unref?.();
+      teardownPromise.finally(() => clearTimeout(timer));
+      child._cancelOwned = timer;
+      return timer;
+    }
+  }
+  safeGroupKill('SIGTERM');
   const timer = setTimeout(() => {
-    try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill?.('SIGKILL'); } catch { /* dead */ } }
+    safeGroupKill('SIGKILL');
   }, grace);
   timer.unref?.();
   child._cancelOwned = timer;
@@ -77,6 +207,7 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
   const args = [];
   const cont = desc.continuation;
   const chatOnly = options.chatOnly === true && options.noTools === true && !options.isVerbatim;
+  const isAgyExec = isAntigravityExecutionAttempt(desc, options);
   const scoped = chatOnly && cont?.chat && options.scopedChatSession;
   const resume = scoped && options.resumeSession && options.sessionId;
 
@@ -110,9 +241,15 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
   const hOpts = harnessOptions || {};
   const cliArgs = Array.isArray(extraCliArgs) ? extraCliArgs : [];
   const explicitThinking = cliArgs.some(arg => /^--thinking(?:=|$)/.test(arg));
+  const explicitPrintTimeout = cliArgs.some(arg => /^--print-timeout(?:=|$)/.test(arg));
+  const explicitMaxTime = cliArgs.some(arg => /^--max-time(?:=|$)/.test(arg));
+  let hasPrintTimeoutFlag = explicitPrintTimeout;
+  let hasMaxTimeFlag = explicitMaxTime;
   for (const flagSpec of (desc.optionalFlags || [])) {
     if (chatOnly && flagSpec.sourceKey === 'tools') continue;
     if (chatOnly && flagSpec.sourceKey === 'thinking' && explicitThinking) continue;
+    if (desc.id === 'antigravity' && flagSpec.flag === '--print-timeout' && explicitPrintTimeout) continue;
+    if (desc.id === 'omp' && flagSpec.flag === '--max-time' && explicitMaxTime) continue;
     // Precedence:
     // - chatOnly: per-dispatch option wins (chat sets thinking per local/cloud
     //   policy — the harness default must not override it).
@@ -123,16 +260,50 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
     //   including thinking xhigh (D09 — execution identity/effort unchanged).
     const planningOverride = options.planningDispatch === true
       && (flagSpec.sourceKey === 'thinking' || flagSpec.sourceKey === 'maxTime');
-    const v = chatOnly
+    let v = chatOnly
       ? (flagSpec.sourceKey === 'noTools' ? true : (options[flagSpec.sourceKey] ?? hOpts[flagSpec.sourceKey]))
       : planningOverride
         ? (options[flagSpec.sourceKey] ?? hOpts[flagSpec.sourceKey])
         : (hOpts[flagSpec.sourceKey] ?? options[flagSpec.sourceKey]);
     if (v == null || v === false || v === '') continue;
+    if (isAgyExec && flagSpec.sourceKey === 'timeout') {
+      v = normalizeAntigravityPrintTimeout(v);
+      hasPrintTimeoutFlag = true;
+    }
+    if (desc.id === 'omp' && flagSpec.sourceKey === 'maxTime') {
+      const ceilingMs = Number(options.hardCeilingMs);
+      if (!options.isVerbatim && Number.isFinite(ceilingMs) && ceilingMs > 0) {
+        const trimmed = typeof v === 'string' ? v.trim() : '';
+        const isBareNumeric = typeof v === 'number' || (trimmed !== '' && /^\d+(?:\.\d+)?$/.test(trimmed));
+        const parsedMs = isBareNumeric ? Number(v) * 1000 : parseTimeoutMs(v);
+        const ceilingSec = Math.max(1, Math.ceil(ceilingMs / 1000));
+        if (Number.isFinite(parsedMs) && parsedMs > ceilingMs) v = ceilingSec;
+      }
+      hasMaxTimeFlag = true;
+    }
     args.push(flagSpec.flag);
     if (typeof v === 'string') args.push(v);
     else if (typeof v === 'number') args.push(String(v));
     // booleans contribute the flag alone
+  }
+
+  if (desc.id === 'omp' && !hasMaxTimeFlag && !options.isVerbatim && !options.chatOnly && !options.probe) {
+    const rawBoundMs = (Number.isFinite(Number(options.hardCeilingMs)) && Number(options.hardCeilingMs) > 0)
+      ? Number(options.hardCeilingMs)
+      : Number(options.timeoutMs);
+    if (Number.isFinite(rawBoundMs) && rawBoundMs > 0) {
+      args.push('--max-time', String(Math.max(1, Math.ceil(rawBoundMs / 1000))));
+      hasMaxTimeFlag = true;
+    }
+  }
+
+  if (isAgyExec && !hasPrintTimeoutFlag && !options.isVerbatim) {
+    const rawMs = Number(options.timeoutMs);
+    if (Number.isFinite(rawMs) && rawMs > 0) {
+      const bufferedMs = applyAntigravityTimeoutBuffer(rawMs, { isExecution: true });
+      args.push('--print-timeout', `${Math.ceil(bufferedMs / 1000)}s`);
+      hasPrintTimeoutFlag = true;
+    }
   }
 
   // Bypass permissions flag: explicit false in harnessOptions acts as a hard opt-out
@@ -162,6 +333,10 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
     if (flag) args.push(flag, String(options.sessionId));
   } else if (resume && cont.resumeFlag) {
     args.push(cont.resumeFlag, String(options.sessionId));
+  }
+
+  if (isAgyExec && !cliArgs.includes('--no-server') && !args.includes('--no-server')) {
+    args.push('--no-server');
   }
 
   const conflictingFlags = chatOnly && Object.hasOwn(CHAT_CONFLICTING_FLAGS, desc.id) && CHAT_CONFLICTING_FLAGS[desc.id];
@@ -276,6 +451,9 @@ export class CliAgent {
     this.cliPath = config.cliPath || resolveBinary(this.descriptor.binaries, this.descriptor.knownPaths);
     this.cliArgs = config.cliArgs || [];
     this.harnessOptions = config.harnessOptions || {};
+    this._timeout = parseTimeoutMs(
+      config.timeout != null ? config.timeout : this.harnessOptions?.timeout,
+    );
     this.baseUrl = config.baseUrl || null;
     this.backend = config.backend || null;
     this.apiKeyEnv = config.apiKeyEnv || null;
@@ -284,62 +462,111 @@ export class CliAgent {
     this._defaultCliArgs = [];
     this._defaultHarnessOptions = {};
     this.activeChildren = new Set();
+    this._childMeta = new WeakMap();
+    this._prepareContainedSpawn = config.prepareContainedSpawn || prepareContainedSpawn;
+    this._reapEscapedDescendants = config.reapEscapedDescendants || reapEscapedDescendants;
+    this._spawnImpl = config.spawnImpl || spawn;
+    this._stopGraceMs = Number.isFinite(Number(config.stopGraceMs)) && Number(config.stopGraceMs) >= 0
+      ? Number(config.stopGraceMs)
+      : STOP_GRACE_MS;
     this.sandbox = null; // injected by orchestrator
     this.auditLogger = config.auditLogger || null;
     this.metricsStore = config.metricsStore || null;
   }
 
-  async send(message, workingDir = null, options = {}) {
-    assertGeminiTransport(this, loadRoutingPolicy(globalConfig.server.projectDir));
-    const desc = this.descriptor;
-    const responseSource = options.chatOnly && options.noTools && options.onDelta && !options.isVerbatim
-      ? desc.chatResponseSource || desc.responseSource : desc.responseSource;
-    const responseDescriptor = responseSource === desc.responseSource ? desc : { ...desc, responseSource };
-    const env = buildEnv(process.env, desc, this.baseUrl);
-    const args = buildArgs(desc, message, this.model, this.cliArgs, options, this.harnessOptions);
-    const cliPath = this.cliPath || this._defaultCliPath;
-    const dispatchId = options.dispatchId || null;
-    const campaignId = options.campaignId || null;
-    const useHeredoc = desc.promptMode === 'stdin-heredoc';
+  _resolveFallbackTimeoutMs() {
+    return parseTimeoutMs(this._timeout) ?? parseTimeoutMs(this.harnessOptions?.timeout);
+  }
+
+  send(message, workingDir = null, options = {}) {
+    let setup;
+    try {
+      assertGeminiTransport(this, loadRoutingPolicy(globalConfig.server.projectDir));
+      const desc = this.descriptor;
+      const responseSource = options.chatOnly && options.noTools && options.onDelta && !options.isVerbatim
+        ? desc.chatResponseSource || desc.responseSource : desc.responseSource;
+      const responseDescriptor = responseSource === desc.responseSource ? desc : { ...desc, responseSource };
+      const env = buildEnv(process.env, desc, this.baseUrl);
+      const args = buildArgs(desc, message, this.model, this.cliArgs, options, this.harnessOptions);
+      const cliPath = this.cliPath || this._defaultCliPath;
+      const dispatchId = options.dispatchId || null;
+      const campaignId = options.campaignId || null;
+      const useHeredoc = desc.promptMode === 'stdin-heredoc';
+      setup = { responseDescriptor, env, args, cliPath, dispatchId, campaignId, useHeredoc };
+    } catch (err) {
+      const rejected = Promise.reject(err);
+      rejected.abort = () => {};
+      return rejected;
+    }
+
+    const { responseDescriptor, env, args, cliPath, dispatchId, campaignId, useHeredoc } = setup;
+
+    const dispatch = () => {
+      const sendOnce = () => {
+        if (options.signal?.aborted) {
+          const reason = options.signal.reason ?? Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+          const rejected = Promise.reject(reason);
+          rejected.abort = () => {};
+          return rejected;
+        }
+        return this.sandbox
+          ? this._sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, responseDescriptor)
+          : this._sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options, responseDescriptor);
+      };
+      if (this._warmOmpEligible(options)) {
+        return this._sendWarmOmp(message, workingDir, options, sendOnce);
+      }
+      return options.chatOnly ? sendOnce() : executeWithNetworkResilience(sendOnce, { provider: this.provider });
+    };
 
     // BYOH diagnostic: dump exact prompt + args to a per-dispatch file so we can
     // post-mortem why a descriptor-backed agent fails where bespoke agents succeed.
     // Keyed by descriptor id so multiple harnesses don't collide. Activated only
     // for descriptor-backed agents (CliAgent — bespoke agent classes don't import this).
     if (process.env.SYNAPSE_CLI_TRACE === '1' || process.env.SYNAPSE_CLI_TRACE === 'true') {
-      try {
-        const fs = await import('fs/promises');
-        const path = await import('path');
-        const traceDir = path.join(workingDir || this.projectDir, '..', '.synapse-cli-trace');
-        try { await fs.mkdir(traceDir, { recursive: true }); } catch (_) {}
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const traceFile = path.join(traceDir, `${stamp}_${this.descriptor.id}_${this.name}.txt`);
-        const body = [
-          `=== descriptor: ${this.descriptor.id} | agent: ${this.name} | model: ${this.model} ===`,
-          `cliPath: ${cliPath}`,
-          `cwd: ${workingDir || this.projectDir}`,
-          `args: ${JSON.stringify(args)}`,
-          `useHeredoc: ${useHeredoc}`,
-          `options: ${JSON.stringify(options)}`,
-          `--- MESSAGE (length=${message.length}) ---`,
-          message,
-          `--- END MESSAGE ---`,
-        ].join('\n');
-        await fs.writeFile(traceFile, body);
-        this._lastTracePath = traceFile;
-      } catch (e) { /* never throw from trace */ }
+      let activeAbort = null;
+      let aborted = false;
+      const tracePromise = (async () => {
+        try {
+          const fs = await import('fs/promises');
+          const path = await import('path');
+          const traceDir = path.join(workingDir || this.projectDir, '..', '.synapse-cli-trace');
+          try { await fs.mkdir(traceDir, { recursive: true }); } catch (_) {}
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          const traceFile = path.join(traceDir, `${stamp}_${this.descriptor.id}_${this.name}.txt`);
+          const body = [
+            `=== descriptor: ${this.descriptor.id} | agent: ${this.name} | model: ${this.model} ===`,
+            `cliPath: ${cliPath}`,
+            `cwd: ${workingDir || this.projectDir}`,
+            `args: ${JSON.stringify(args)}`,
+            `useHeredoc: ${useHeredoc}`,
+            `options: ${JSON.stringify(options)}`,
+            `--- MESSAGE (length=${message.length}) ---`,
+            message,
+            `--- END MESSAGE ---`,
+          ].join('\n');
+          await fs.writeFile(traceFile, body);
+          this._lastTracePath = traceFile;
+        } catch (e) { /* never throw from trace */ }
+        if (aborted) {
+          throw toProviderError('operation aborted', { provider: this.provider, errorType: 'NETWORK_ERROR' });
+        }
+        const inner = dispatch();
+        activeAbort = typeof inner?.abort === 'function' ? inner.abort : null;
+        try {
+          return await inner;
+        } finally {
+          activeAbort = null;
+        }
+      })();
+      tracePromise.abort = (reason) => {
+        aborted = true;
+        if (activeAbort) activeAbort(reason);
+      };
+      return tracePromise;
     }
 
-    const sendOnce = () => {
-      options.signal?.throwIfAborted();
-      return this.sandbox
-        ? this._sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, responseDescriptor)
-        : this._sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options, responseDescriptor);
-    };
-    if (this._warmOmpEligible(options)) {
-      return this._sendWarmOmp(message, workingDir, options, sendOnce);
-    }
-    return options.chatOnly ? sendOnce() : executeWithNetworkResilience(sendOnce, { provider: this.provider });
+    return dispatch();
   }
 
   /**
@@ -347,8 +574,18 @@ export class CliAgent {
    * omp descriptor, chatOnly + noTools, non-verbatim, unsealed thread with a
    * chat scope, no operator CLI args to conflict with the RPC mode, and the
    * pool not opted out via config.
+   *
+   * planTask and autonomous review are intentionally excluded from OmpRpcPool:
+   * planning needs repo-reading tools and `omp --mode rpc` has no set_cwd or
+   * tool-disposal, so OmpRpcPool remains strictly `--no-tools` chat-only.
    */
   _warmOmpEligible(options) {
+    if (!options || typeof options !== 'object') return false;
+    // Fail closed: reject planning and review dispatches even if chat flags
+    // are also set — they must take the one-shot CLI path.
+    if (options.purpose === 'plan' || options.purpose === 'review' || options.planningDispatch === true) {
+      return false;
+    }
     return this.descriptor?.id === 'omp' &&
       options.chatOnly === true &&
       options.noTools === true &&
@@ -450,21 +687,12 @@ export class CliAgent {
   _sendDirectOnce(cliPath, args, message, useHeredoc, workingDir, env, dispatchId, campaignId, options = {}, desc = this.descriptor) {
     const startTime = Date.now();
     let ownedChild = null;
+    let ownedContainment = null;
     let ownedGraceMs = REQUEST_KILL_GRACE_MS;
 
     const promise = new Promise((resolve, reject) => {
       let actualCmd = cliPath;
       let actualArgs = args;
-
-      if (useHeredoc) {
-        // opencode-style: spawn /bin/sh and pipe the message via heredoc.
-        const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-        const argString = [cliPath, ...args].map(shellQuote).join(' ');
-        const sentinel = 'SYN_HDOC_' + Math.random().toString(36).slice(2, 12).toUpperCase();
-        const shellCmd = `cat <<'${sentinel}' | ${argString}\n${message}\n${sentinel}\n`;
-        actualCmd = '/bin/sh';
-        actualArgs = ['-c', shellCmd];
-      }
 
       const effectiveLimits = options?.sandboxLimits || this._sandboxLimits || null;
       if (effectiveLimits) {
@@ -477,57 +705,107 @@ export class CliAgent {
         }
       }
 
-      const child = spawn(actualCmd, actualArgs, {
-        cwd: workingDir || this.projectDir,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
-      });
+      const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
+      const execCwd = workingDir || this.projectDir || null;
+      const worktreePath = options?.worktreePath
+        || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
+      const directEnv = {
+        ...env,
+        ...buildOmpDaemonEnv(),
+        ...(attemptId ? { [ATTEMPT_ID_ENV]: attemptId } : {}),
+      };
+      const killGraceMs = Number.isFinite(Number(options?.killGraceMs)) && Number(options.killGraceMs) >= 0
+        ? Number(options.killGraceMs)
+        : REQUEST_KILL_GRACE_MS;
+      ownedGraceMs = killGraceMs;
+
+      // opencode-style `stdin-heredoc`: deliver prompt via a mode-0600 temp file
+      // fd on stdin instead of `/bin/sh -c "cat <<... ${message}"` so large
+      // prompts never hit Linux MAX_ARG_STRLEN (E2BIG), never pass through a
+      // shell (zero injection surface), and avoid bun pipe EBADF issues.
+      let stdinTempFile = null;
+      if (useHeredoc) {
+        try {
+          stdinTempFile = createStdinTempFile(message);
+        } catch (stdinErr) {
+          return reject(toProviderError(`stdin temp file error: ${stdinErr.message}`, { provider: this.provider }));
+        }
+      }
+
+      let containment;
+      try {
+        containment = this._prepareContainedSpawn(actualCmd, actualArgs, {
+          env: directEnv,
+          stdio: stdinTempFile ? [stdinTempFile.fd, 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+          attemptId,
+          worktreePath,
+          graceMs: killGraceMs,
+        });
+      } catch (prepErr) {
+        stdinTempFile?.cleanup();
+        return reject(prepErr);
+      }
+      ownedContainment = containment;
+
+      let child;
+      try {
+        child = this._spawnImpl(containment.cmd, containment.args, {
+          cwd: execCwd,
+          env: containment.env,
+          stdio: containment.stdio,
+          detached: true,
+        });
+      } catch (spawnErr) {
+        stdinTempFile?.cleanup();
+        if (containment && typeof containment.teardown === 'function') {
+          Promise.resolve(containment.teardown({ reason: 'spawn_throw', waitTimeoutMs: 1000 })).catch(() => {});
+        }
+        return reject(toProviderError(`spawn error: ${spawnErr.message}`, { provider: this.provider, errorType: 'NETWORK_ERROR' }));
+      } finally {
+        stdinTempFile?.closeFd();
+      }
+      containment.attachChild?.(child);
       ownedChild = child;
+      this._childMeta.set(child, { containment, attemptId, worktreePath });
       this.activeChildren.add(child);
       observeChatOutput(child, desc, options);
       let onAbort = null;
       let timeoutHandle = null;
       let directWatchdog = null;
       let watchdogTimeoutErr = null;
-      const effectiveTimeoutMs = options?.isVerbatim ? null : (
+      const isAgyExec = isAntigravityExecutionAttempt(desc, options);
+      const rawEffectiveTimeoutMs = options?.isVerbatim ? null : (
         (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
           ? Number(options.timeoutMs)
-          : ((Number.isFinite(Number(this._timeout)) && Number(this._timeout) > 0) ? Number(this._timeout) : null)
+          : this._resolveFallbackTimeoutMs()
       );
+      const effectiveTimeoutMs = applyAntigravityTimeoutBuffer(rawEffectiveTimeoutMs, { isExecution: isAgyExec });
+      const effectiveHardCeilingMs = applyAntigravityTimeoutBuffer(options?.hardCeilingMs || rawEffectiveTimeoutMs, { isExecution: isAgyExec });
       const hasWatchdogConfig = !options?.isVerbatim && (
         (Number.isFinite(Number(options?.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0) ||
         (Number.isFinite(Number(options?.hardCeilingMs)) && Number(options.hardCeilingMs) > 0)
       );
-      const killDirectChild = () => {
-        try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-        const pid = child.pid;
-        setTimeout(() => {
-          try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
-        }, 1500).unref?.();
+      const killDirectChild = (reason = 'timeout') => {
+        cancelOwnedChild(child, { graceMs: killGraceMs, containment, reason });
       };
       if (hasWatchdogConfig) {
         directWatchdog = createActivityWatchdog({
           inactivityTimeoutMs: options?.inactivityTimeoutMs,
-          hardCeilingMs: options?.hardCeilingMs || effectiveTimeoutMs,
+          hardCeilingMs: effectiveHardCeilingMs,
           label: this.name || this.provider || 'agent',
           checkActivity: typeof options?.checkActivity === 'function' ? options.checkActivity : null,
           onProgress: (bytes) => { options?.onActivity?.(bytes); },
           onTimeout: (wdErr) => {
             watchdogTimeoutErr = wdErr;
-            killDirectChild();
+            killDirectChild('timeout');
           },
         });
       } else if (effectiveTimeoutMs) {
-        timeoutHandle = setTimeout(killDirectChild, effectiveTimeoutMs);
+        timeoutHandle = setTimeout(() => killDirectChild('timeout'), effectiveTimeoutMs);
         timeoutHandle.unref?.();
       }
-      const killGraceMs = Number.isFinite(Number(options?.killGraceMs)) && Number(options.killGraceMs) >= 0
-        ? Number(options.killGraceMs)
-        : REQUEST_KILL_GRACE_MS;
-      ownedGraceMs = killGraceMs;
       if (options?.signal) {
-        onAbort = () => { cancelOwnedChild(child, { graceMs: killGraceMs }); };
+        onAbort = () => { cancelOwnedChild(child, { graceMs: killGraceMs, containment, reason: 'abort' }); };
         if (options.signal.aborted) {
           onAbort();
         } else {
@@ -551,11 +829,25 @@ export class CliAgent {
         options?.onActivity?.(d.length);
       });
 
-      child.on('close', (code, signal) => {
+      const runTeardownBounded = async (reason) => {
+        if (!containment || typeof containment.teardown !== 'function') return;
+        const waitTimeoutMs = Math.min(Math.max(killGraceMs + 500, 1000), 5000);
+        await new Promise((done) => {
+          const timer = setTimeout(done, waitTimeoutMs);
+          timer.unref?.();
+          Promise.resolve(containment.teardown({ reason, waitTimeoutMs }))
+            .catch(() => {})
+            .finally(() => { clearTimeout(timer); done(); });
+        });
+      };
+
+      child.on('close', async (code, signal) => {
+        stdinTempFile?.cleanup();
         stdout += stdoutDecoder.end();
         if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
         directWatchdog?.stop();
         if (child._cancelOwned) { clearTimeout(child._cancelOwned); child._cancelOwned = null; }
+        await runTeardownBounded(watchdogTimeoutErr ? 'timeout' : (options.signal?.aborted ? 'abort' : 'exit'));
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
         if (watchdogTimeoutErr) return reject(watchdogTimeoutErr);
@@ -564,7 +856,7 @@ export class CliAgent {
         if (options.signal?.aborted) return reject(options.signal.reason);
         let parsed;
         try {
-          parsed = parseResponse({ stdout, stderr }, desc);
+          parsed = parseResponse({ stdout, stderr, exitCode: code }, desc);
         } catch (e) {
           this._recordLatency(dispatchId, durationMs, false, campaignId);
           this._logDispatchEvent(dispatchId, false, durationMs, `parse error: ${e.message}`, campaignId).catch(() => {});
@@ -581,6 +873,9 @@ export class CliAgent {
           return reject(toProviderError(errorMessage, { provider: this.provider, exitCode: code, signal: signal ?? null }));
         }
 
+        // When code === 0 && parsed.sawEvent === true && !parsed.text, benign stderr
+        // warnings are placed in parsed.stderrWarning (not parsed.error) so lifecycle's
+        // commit-aware empty-response path can inspect the worktree cleanly.
         if (parsed.error && (!parsed.text || options.chatOnly)) {
           this._recordLatency(dispatchId, durationMs, false, campaignId);
           this._logDispatchEvent(dispatchId, false, durationMs, parsed.error, campaignId).catch(() => {});
@@ -614,7 +909,11 @@ export class CliAgent {
         }));
       });
 
-      child.on('error', (err) => {
+      child.on('error', async (err) => {
+        stdinTempFile?.cleanup();
+        if (timeoutHandle) { clearTimeout(timeoutHandle); timeoutHandle = null; }
+        directWatchdog?.stop();
+        await runTeardownBounded('spawn_error');
         this.activeChildren.delete(child);
         if (options?.signal && onAbort) { try { options.signal.removeEventListener('abort', onAbort); } catch {} }
         const durationMs = Date.now() - startTime;
@@ -624,51 +923,70 @@ export class CliAgent {
       });
     });
 
-    promise.abort = () => {
-      if (ownedChild) cancelOwnedChild(ownedChild, { graceMs: ownedGraceMs });
+    promise.abort = (reason = 'abort') => {
+      const effectiveReason = (typeof reason === 'string' && reason.trim()) ? reason.trim() : 'abort';
+      if (ownedChild) cancelOwnedChild(ownedChild, { graceMs: ownedGraceMs, containment: ownedContainment, reason: effectiveReason });
     };
 
     return promise;
   }
 
-  async _sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, desc = this.descriptor) {
-    // The existing sandbox.spawn API doesn't accept stdin/heredoc — for
-    // sandboxed dispatch we fall back to non-heredoc spawn. opencode's
-    // heredoc-via-sh path also works through the sandbox because the
-    // sandbox just sees /bin/sh as the binary. So we re-shape the same way.
-    let actualCmd = cliPath;
-    let actualArgs = args;
-    if (useHeredoc) {
-      const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-      const argString = [cliPath, ...args].map(shellQuote).join(' ');
-      const sentinel = 'SYN_HDOC_' + Math.random().toString(36).slice(2, 12).toUpperCase();
-      const shellCmd = `cat <<'${sentinel}' | ${argString}\n${message}\n${sentinel}\n`;
-      actualCmd = '/bin/sh';
-      actualArgs = ['-c', shellCmd];
-    }
-
+  _sendSandboxedOnce(cliPath, args, message, useHeredoc, workingDir, env, options, desc = this.descriptor) {
+    // opencode-style `stdin-heredoc`: deliver prompt via sandbox.spawn's
+    // `stdinContent` option (mode-0600 temp file fd on stdin) instead of
+    // `/bin/sh -c "cat <<... ${message}"`, avoiding Linux E2BIG and shell
+    // injection while keeping argv free of prompt text.
     const backend = backendKeyFor(this);
+    const execCwd = workingDir || this.projectDir || null;
+    const worktreePath = options?.worktreePath
+      || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
+    const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
+    const isAgyExec = isAntigravityExecutionAttempt(desc, options);
+    const rawSbTimeoutMs = options?.isVerbatim ? null : (
+      (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
+        ? Number(options.timeoutMs)
+        : this._resolveFallbackTimeoutMs()
+    );
+    const sbEffectiveTimeoutMs = applyAntigravityTimeoutBuffer(rawSbTimeoutMs, { isExecution: isAgyExec });
+    const sbHardCeilingMs = options.isVerbatim
+      ? null
+      : (options.hardCeilingMs ? applyAntigravityTimeoutBuffer(options.hardCeilingMs, { isExecution: isAgyExec }) : null);
+    const sbMaxLifetimeFallback = options.isVerbatim
+      ? null
+      : ((sbHardCeilingMs || sbEffectiveTimeoutMs) ? Number(sbHardCeilingMs || sbEffectiveTimeoutMs) + 300_000 : null);
     // Give ProcessSandbox reaper a +60s grace margin over the inner watchdog
     // so createActivityWatchdog classifies clean AGENT_TIMEOUTs first.
     const sandboxInactivityMs = (!options.isVerbatim && Number.isFinite(Number(options.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0)
       ? Number(options.inactivityTimeoutMs) + 60_000
       : null;
-    const { child, promise, abort, stdout: stdoutBuffer, touch: sandboxTouch } = this.sandbox.spawn(actualCmd, actualArgs, {
-      cwd: workingDir || this.projectDir,
-      env,
-    }, {
-      agent: this.name,
-      agentId: options.chatAgentId,
-      provider: this.provider,
-      backend,
-      defaultBackend: backend ? 'local-gpu' : null,
-      taskId: options.taskId,
-      kind: options.probe ? 'probe' : (options.chatAgentId ? 'chat' : null),
-      maxLifetimeMs: options.maxLifetimeMs || (options.isVerbatim ? null : ((options.hardCeilingMs || options.timeoutMs || this._timeout) ? Number(options.hardCeilingMs || options.timeoutMs || this._timeout) + 300_000 : null)),
-      inactivityTimeoutMs: sandboxInactivityMs,
-      hardCeilingMs: options.isVerbatim ? null : (options.hardCeilingMs || null),
-      sandboxLimits: options.sandboxLimits || this._sandboxLimits || null,
-    });
+    let spawned;
+    try {
+      spawned = this.sandbox.spawn(cliPath, args, {
+        cwd: execCwd,
+        env,
+        ...(useHeredoc ? { stdinContent: message } : {}),
+      }, {
+        agent: this.name,
+        agentId: options.chatAgentId,
+        provider: this.provider,
+        backend,
+        defaultBackend: backend ? 'local-gpu' : null,
+        taskId: options.taskId,
+        attemptId,
+        worktreePath,
+        kind: options.probe ? 'probe' : (options.chatAgentId ? 'chat' : null),
+        maxLifetimeMs: options.maxLifetimeMs || sbMaxLifetimeFallback,
+        inactivityTimeoutMs: sandboxInactivityMs,
+        hardCeilingMs: sbHardCeilingMs,
+        sandboxLimits: options.sandboxLimits || this._sandboxLimits || null,
+        apiKeyEnv: this.apiKeyEnv,
+      });
+    } catch (err) {
+      const rejected = Promise.reject(err);
+      rejected.abort = () => {};
+      return rejected;
+    }
+    const { child, promise, abort, stdout: stdoutBuffer, stderr: stderrBuffer, touch: sandboxTouch, containment } = spawned;
 
     const dispatchId = options.dispatchId || null;
     const campaignId = options.campaignId || null;
@@ -679,16 +997,12 @@ export class CliAgent {
       result.abort = () => {};
       return result;
     }
+    this._childMeta.set(child, { containment: containment || null, attemptId, worktreePath });
     this.activeChildren.add(child);
     const chatClose = observeChatOutput(child, desc, options, stdoutBuffer?.maxBytes);
     let sbTimeoutHandle = null;
     let sbWatchdog = null;
     let sbWatchdogErr = null;
-    const sbEffectiveTimeoutMs = options?.isVerbatim ? null : (
-      (Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0)
-        ? Number(options.timeoutMs)
-        : ((Number.isFinite(Number(this._timeout)) && Number(this._timeout) > 0) ? Number(this._timeout) : null)
-    );
     const sbHasWatchdog = !options?.isVerbatim && (
       (Number.isFinite(Number(options?.inactivityTimeoutMs)) && Number(options.inactivityTimeoutMs) > 0) ||
       (Number.isFinite(Number(options?.hardCeilingMs)) && Number(options.hardCeilingMs) > 0)
@@ -696,7 +1010,7 @@ export class CliAgent {
     if (sbHasWatchdog) {
       sbWatchdog = createActivityWatchdog({
         inactivityTimeoutMs: options?.inactivityTimeoutMs,
-        hardCeilingMs: options?.hardCeilingMs || sbEffectiveTimeoutMs,
+        hardCeilingMs: sbHardCeilingMs || sbEffectiveTimeoutMs,
         label: this.name || this.provider || 'agent',
         checkActivity: typeof options?.checkActivity === 'function' ? options.checkActivity : null,
         onProgress: (bytes) => {
@@ -705,25 +1019,41 @@ export class CliAgent {
         },
         onTimeout: (wdErr) => {
           sbWatchdogErr = wdErr;
-          try { abort?.(); } catch { /* ignore */ }
+          try { abort?.('timeout'); } catch { /* ignore */ }
         },
       });
     } else if (sbEffectiveTimeoutMs) {
       sbTimeoutHandle = setTimeout(() => {
-        try { abort?.(); } catch { /* ignore */ }
+        try { abort?.('timeout'); } catch { /* ignore */ }
       }, sbEffectiveTimeoutMs);
       sbTimeoutHandle.unref?.();
     }
+    const sbStdoutMaxBytes = Number(stdoutBuffer?.maxBytes);
+    const sbStdoutActivityCutoffBytes = (Number.isFinite(sbStdoutMaxBytes) && sbStdoutMaxBytes > 0)
+      ? sbStdoutMaxBytes * 10
+      : null;
+    const sbStderrMaxBytes = Number(stderrBuffer?.maxBytes);
+    const sbStderrActivityCutoffBytes = (Number.isFinite(sbStderrMaxBytes) && sbStderrMaxBytes > 0)
+      ? sbStderrMaxBytes * 10
+      : sbStdoutActivityCutoffBytes;
+    let sbStdoutBytes = 0;
+    let sbStderrBytes = 0;
     if (child.stdout) {
       child.stdout.on('data', (chunk) => {
-        sandboxTouch?.();
+        sbStdoutBytes += chunk.length;
+        const total = Number.isFinite(stdoutBuffer?.totalBytes) ? stdoutBuffer.totalBytes : sbStdoutBytes;
+        if (sbStdoutActivityCutoffBytes !== null && total >= sbStdoutActivityCutoffBytes) return;
+        sandboxTouch?.('stdout');
         sbWatchdog?.touch(chunk.length);
         options?.onActivity?.(chunk.length);
       });
     }
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
-        sandboxTouch?.();
+        sbStderrBytes += chunk.length;
+        const total = Number.isFinite(stderrBuffer?.totalBytes) ? stderrBuffer.totalBytes : sbStderrBytes;
+        if (sbStderrActivityCutoffBytes !== null && total >= sbStderrActivityCutoffBytes) return;
+        sandboxTouch?.('stderr');
         sbWatchdog?.touch(chunk.length);
         options?.onActivity?.(chunk.length);
       });
@@ -731,7 +1061,12 @@ export class CliAgent {
     let onAbort = null;
     if (options?.signal) {
       onAbort = () => {
-        try { abort?.(); } catch { /* ignore */ }
+        const sigReason = options.signal.reason;
+        const killReason = (
+          (typeof sigReason === 'string' && /timeout|max_lifetime/i.test(sigReason)) ||
+          (sigReason && typeof sigReason === 'object' && (sigReason.code === 'AGENT_TIMEOUT' || sigReason.name === 'TimeoutError'))
+        ) ? 'timeout' : 'abort';
+        try { abort?.(killReason); } catch { /* ignore */ }
       };
       if (options.signal.aborted) {
         onAbort();
@@ -740,7 +1075,7 @@ export class CliAgent {
       }
     }
 
-    const resultPromise = promise.then(async ({ code, signal = null, stdout, stderr }) => {
+    const resultPromise = promise.then(async ({ code, signal = null, stdout, stderr, killReason = null }) => {
       if (chatClose) await chatClose;
       if (sbTimeoutHandle) { clearTimeout(sbTimeoutHandle); sbTimeoutHandle = null; }
       sbWatchdog?.stop();
@@ -770,12 +1105,28 @@ export class CliAgent {
       }
 
       options.signal?.throwIfAborted();
+      if (killReason) {
+        const killDetail = errStr.trim();
+        const isTimeoutKill = /timeout|max_lifetime/i.test(String(killReason));
+        const baseMsg = isTimeoutKill
+          ? `Sandbox timed out and killed process (${killReason})`
+          : `Sandbox killed process (${killReason})`;
+        const exitMeta = [];
+        if (code !== null && code !== undefined) exitMeta.push(`exit ${code}`);
+        if (signal) exitMeta.push(`signal ${signal}`);
+        const suffix = exitMeta.length ? ` [${exitMeta.join(', ')}]` : '';
+        const errorMessage = killDetail ? `${baseMsg}${suffix}: ${killDetail}` : `${baseMsg}${suffix}`;
+        throw toProviderError(errorMessage, {
+          provider: this.provider,
+          exitCode: code ?? null,
+          signal: signal ?? null,
+          killReason,
+        });
+      }
       let parsed;
       try {
-        parsed = parseResponse({ stdout: outStr, stderr: errStr }, desc);
+        parsed = parseResponse({ stdout: outStr, stderr: errStr, exitCode: code }, desc);
       } catch (e) {
-        this._recordLatency(dispatchId, durationMs, false, campaignId);
-        this._logDispatchEvent(dispatchId, false, durationMs, `parse error: ${e.message}`, campaignId).catch(() => {});
         throw toProviderError(`parse error: ${e.message}`, { provider: this.provider });
       }
 
@@ -783,13 +1134,12 @@ export class CliAgent {
       if (code !== 0 && (!lenient || (!parsed.text && !parsed.error))) {
         const detail = parsed.error || errStr.trim();
         const errorMessage = detail ? `exit ${code}: ${detail}` : `exit ${code}`;
-        this._recordLatency(dispatchId, durationMs, false, campaignId);
-        this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
         throw toProviderError(errorMessage, { provider: this.provider, exitCode: code, signal: signal ?? null });
       }
+      // When code === 0 && parsed.sawEvent === true && !parsed.text, benign stderr
+      // warnings are placed in parsed.stderrWarning (not parsed.error) so lifecycle's
+      // commit-aware empty-response path can inspect the worktree cleanly.
       if (parsed.error && (!parsed.text || options.chatOnly)) {
-        this._recordLatency(dispatchId, durationMs, false, campaignId);
-        this._logDispatchEvent(dispatchId, false, durationMs, parsed.error, campaignId).catch(() => {});
         throw toProviderError(parsed.error, { provider: this.provider });
       }
 
@@ -871,19 +1221,72 @@ export class CliAgent {
     // request and must not receive this stop's SIGKILL.
     const snapshot = [...this.activeChildren];
     if (snapshot.length === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
-    for (const child of snapshot) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already dead */ }
-    }
-    await new Promise((r) => setTimeout(r, STOP_GRACE_MS));
-    let forced = 0;
-    for (const child of snapshot) {
-      try {
-        process.kill(-child.pid, 0);
-        process.kill(-child.pid, 'SIGKILL');
-        forced++;
-      } catch { /* dead */ }
+    const safeGroupKill = (child, sig) => {
+      const pid = child?.pid;
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+        try { process.kill(-pid, sig); return true; } catch { /* fall through */ }
+      }
+      return false;
+    };
+    const isGroupAlive = (child) => {
+      const pid = child?.pid;
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return false;
+      try { process.kill(-pid, 0); return true; } catch { return false; }
+    };
+    const graceMs = this._stopGraceMs;
+    const results = await Promise.allSettled(snapshot.map(async (child) => {
+      const meta = this._childMeta.get(child) || null;
+      const containment = meta?.containment || child?._containment || null;
+      let forced = false;
+      if (containment && typeof containment.teardown === 'function') {
+        const teardownPromise = Promise.resolve(
+          containment.teardown({ reason, waitTimeoutMs: Math.max(graceMs + 500, 1000) }),
+        ).catch(() => null);
+        if (containment.tier === 'subreaper') {
+          safeGroupKill(child, 'SIGTERM');
+          await teardownPromise;
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+        } else if (containment.tier === 'cgroup-v2') {
+          await teardownPromise;
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGTERM');
+            if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+            if (isGroupAlive(child)) {
+              safeGroupKill(child, 'SIGKILL');
+              forced = true;
+            }
+          }
+        } else {
+          safeGroupKill(child, 'SIGTERM');
+          if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+          await teardownPromise;
+        }
+      } else {
+        safeGroupKill(child, 'SIGTERM');
+        if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+        if (isGroupAlive(child)) {
+          safeGroupKill(child, 'SIGKILL');
+          forced = true;
+        }
+        if (meta?.attemptId || meta?.worktreePath) {
+          await Promise.resolve(this._reapEscapedDescendants({
+            attemptId: meta.attemptId || null,
+            worktreePath: meta.worktreePath || null,
+            graceMs: Math.min(graceMs, 250),
+          })).catch(() => {});
+        }
+      }
       this.activeChildren.delete(child);
-    }
+      return forced;
+    }));
+    const forced = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
     return { agent: this.name, reason, cleaned: snapshot.length - forced, forced };
   }
 }

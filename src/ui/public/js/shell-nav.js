@@ -38,8 +38,9 @@
  *       for `synapse:view-changed`
  */
 import {
-  formatScope, isGate, isTaskFailed, isTaskDismissed,
+  formatScope, isGate, isTaskFailed, isTaskAwaitingOperator, isTaskDismissed,
   isCampaignDead, isCampaignFailed, isCampaignFailureAcknowledged, parseKey,
+  campaignSignoffKind, milestoneProgress, decisionKindText,
 } from './workspace-model.js';
 
 (function () {
@@ -56,6 +57,7 @@ import {
 
   let currentView = 'projects';
   const work = { tasks: { total: 0, visible: 0 }, campaigns: { total: 0, visible: 0 } };
+  const workCountsStale = { tasks: true, campaigns: true };
   const workFilter = { project: '', campaign: '', attention: false };
   const model = () => window.SynapseWorkspaceModel.store.model;
   let filterOptionsKey = '';
@@ -91,8 +93,29 @@ import {
       if (el) el.style.display = chat ? '' : 'none';
     }
     document.body.dataset.view = view;
-    if (view === 'work') { refreshProjectFilter(); paintCounters(); }
+    if (view === 'work') {
+      refreshProjectFilter();
+      renderWorkLists();
+      void hydrateWork();
+      flushPaintCounters();
+    }
     window.dispatchEvent(new CustomEvent(VIEW_EVENT, { detail: { view } }));
+  }
+
+  // The Work lists read the shared store synchronously: repaint both from the
+  // model on first render, then hydrate every campaign list the scope needs.
+  function renderWorkLists() {
+    window.SynapseCampaigns?.renderCampaigns?.();
+    window.SynapseTasks?.renderTasks?.();
+  }
+
+  function hydrateWork({ force = false } = {}) {
+    const store = window.SynapseWorkspaceModel?.store;
+    if (!store || !window.SynapseWebSocket?.authFetch) return Promise.resolve();
+    const jobs = [store.hydrateCampaigns({ projectId: workFilter.project || '', force })];
+    const meta = store.model.tasksMeta;
+    if (meta.fetchedAt == null || meta.stale) jobs.push(store.loadTasks());
+    return Promise.all(jobs).catch(() => {});
   }
 
   function initTabs() {
@@ -126,11 +149,49 @@ import {
   // ── Work counters ──────────────────────────────────────────────────────
 
   /** Open work overall, for the Fleet empty state. */
-  const counts = () => ({ tasks: work.tasks.total, campaigns: work.campaigns.total });
+  function counts() {
+    if (!workCountsStale.tasks && !workCountsStale.campaigns) {
+      return { tasks: work.tasks.total, campaigns: work.campaigns.total };
+    }
+    const overall = model().rollup();
+    return {
+      tasks: workCountsStale.tasks ? overall.openTasks : work.tasks.total,
+      campaigns: workCountsStale.campaigns ? overall.openCampaigns : work.campaigns.total,
+    };
+  }
+
+  let countersFramePending = false;
+  let countersFrameId = null;
+
+  function flushPaintCounters() {
+    if (countersFramePending) {
+      if (countersFrameId != null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(countersFrameId);
+      }
+      countersFramePending = false;
+      countersFrameId = null;
+    }
+    paintCounters();
+  }
+
+  function schedulePaintCounters() {
+    if (typeof requestAnimationFrame !== 'function') {
+      paintCounters();
+      return;
+    }
+    if (countersFramePending) return;
+    countersFramePending = true;
+    countersFrameId = requestAnimationFrame(() => {
+      countersFramePending = false;
+      countersFrameId = null;
+      paintCounters();
+    });
+  }
 
   function onCountsChanged({ detail }) {
     Object.assign(work[detail.kind], { visible: detail.visible, total: detail.total });
-    paintCounters();
+    workCountsStale[detail.kind] = false;
+    schedulePaintCounters();
   }
 
   function setText(id, text) {
@@ -139,7 +200,17 @@ import {
   }
 
   function paintCounters() {
-    const overall = model().rollup().attention;
+    const overallRollup = model().rollup();
+    const overall = overallRollup.attention;
+    const unfiltered = !workFilter.project && !workFilter.campaign && !workFilter.attention;
+    if (workCountsStale.tasks) {
+      work.tasks.total = overallRollup.openTasks;
+      if (unfiltered) work.tasks.visible = overallRollup.openTasks;
+    }
+    if (workCountsStale.campaigns) {
+      work.campaigns.total = overallRollup.openCampaigns;
+      if (unfiltered) work.campaigns.visible = overallRollup.openCampaigns;
+    }
     const decisions = decisionsInScope();
     const here = decisions.length;
     const clearable = decisions.filter(d => DISMISSABLE[d.kind]).length;
@@ -165,26 +236,48 @@ import {
 
   // ── Work filters + phone segmented control ─────────────────────────────
 
+  const INACTIVE_PROJECT_STATES = new Set(['archived', 'completed', 'abandoned', 'tabled', 'retired']);
+
+  function projectFilterState(project) {
+    if (!project || !project.id) return 'active';
+    if (project.retired) return 'retired';
+    return String(model().projectState(project.id) || 'active').toLowerCase();
+  }
+
   function refreshProjectFilter() {
     const select = document.getElementById('work-project-filter');
     if (!select) return;
     const projects = window.SynapseInput?.projects || [];
-    const options = projects
+    const entries = projects
       .filter(p => p && p.id && p.sealed !== true)
-      .map(p => [p.id, p.displayName || p.id]);
-    const key = JSON.stringify(options);
+      .map(p => [p.id, p.displayName || p.id, projectFilterState(p)]);
+    const activeEntries = entries.filter(([, , state]) => !INACTIVE_PROJECT_STATES.has(state));
+    const inactiveEntries = entries.filter(([, , state]) => INACTIVE_PROJECT_STATES.has(state));
+    const key = JSON.stringify([activeEntries, inactiveEntries]);
     if (key !== filterOptionsKey) {
       filterOptionsKey = key;
       select.replaceChildren();
-      for (const [id, label] of [['', 'All projects'], ...options]) {
-        const option = document.createElement('option');
-        option.value = id;
-        option.textContent = label;
-        select.append(option);
-      }
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All projects';
+      select.append(allOpt);
+      const appendGroup = (label, list) => {
+        if (!list.length) return;
+        const group = document.createElement('optgroup');
+        group.label = label;
+        for (const [id, text] of list) {
+          const option = document.createElement('option');
+          option.value = id;
+          option.textContent = text;
+          group.append(option);
+        }
+        select.append(group);
+      };
+      appendGroup('Active', activeEntries);
+      appendGroup('Archived & completed', inactiveEntries);
     }
-    select.value = options.some(([id]) => id === workFilter.project) ? workFilter.project : '';
-    if (options.length && workFilter.project !== select.value) Object.assign(workFilter, { project: select.value, campaign: '' });
+    select.value = entries.some(([id]) => id === workFilter.project) ? workFilter.project : '';
+    if (entries.length && workFilter.project !== select.value) Object.assign(workFilter, { project: select.value, campaign: '' });
   }
 
   // Empty state for the Work view lists (built with textContent — no markup
@@ -211,8 +304,8 @@ import {
     panel.appendChild(empty);
   }
 
-  // A gate, an approval, a recovery verdict or a failure is a decision. Paused
-  // work is a choice someone already made, so it stays out.
+  // A gate, an approval, a recovery verdict, a sign-off, or a failure is a
+  // decision. Paused work is a choice someone already made, so it stays out.
   function campaignInScope(projectId, campaign) {
     if (!(!workFilter.project || projectId === workFilter.project)
       || !(!workFilter.campaign || campaign.id === workFilter.campaign)) return false;
@@ -222,14 +315,18 @@ import {
     // terminal, abandoned project) has no live gate to decide.
     if (isCampaignFailed(campaign)) return !isCampaignFailureAcknowledged(campaign);
     const dead = isCampaignDead(campaign, model().projectState(projectId));
-    return ['awaiting_approval', 'needs_review'].includes(campaign.status)
-      || (campaign.recoveryStatus === 'needs_review' && !dead)
+    // campaignSignoffKind ignores dead. A terminal campaign must not re-enter
+    // attention on a stale recoveryStatus just because that helper would say so.
+    const signoffKind = dead ? null : campaignSignoffKind(campaign);
+    return campaign.status === 'awaiting_approval'
+      || signoffKind != null
       || (!dead && (campaign.milestones || []).some(isGate));
   }
   function taskInScope(projectId, task) {
     return (!workFilter.project || projectId === workFilter.project)
       && (!workFilter.campaign || task.campaignId === workFilter.campaign)
-      && (!workFilter.attention || (model().projectState(projectId) === 'active' && isTaskFailed(task) && !isTaskDismissed(task)));
+      && (!workFilter.attention || (model().projectState(projectId) === 'active'
+        && ((isTaskFailed(task) && !isTaskDismissed(task)) || isTaskAwaitingOperator(task))));
   }
 
   /** Scope both lists. A campaign only means something inside its project. */
@@ -240,19 +337,24 @@ import {
     Object.assign(workFilter, next);
     queueOpen = false;
     refreshProjectFilter();
-    window.SynapseTasks?.renderTasks?.();
-    window.SynapseCampaigns?.renderCampaigns?.();
-    paintCounters();
+    renderWorkLists();
+    flushPaintCounters();
+    if (currentView === 'work' || (patch && 'project' in patch)) void hydrateWork();
     window.dispatchEvent(new CustomEvent('synapse:work-scope-changed'));
   }
 
   // ── Decision queue ─────────────────────────────────────────────────────
   // What is waiting on a person, most blocking first. Each row says what kind
   // of decision it is and opens the place where it can be made.
+  // Recovery and sign-off copy come from decisionKindText. Sign-off is not a
+  // recovery: no ↻ glyph and no "Review recovery" wording. paintQueue appends
+  // milestone progress to a sign-off row when the tree has milestones.
   const DECISIONS = {
     gate: ['◆', 'Approve gate', 'Review'],
     awaiting: ['◆', 'Approve campaign', 'Review'],
-    recovery: ['↻', 'Review recovery', 'Review'],
+    'awaiting-operator-task': ['◆', 'Awaiting operator', 'Open'],
+    recovery: ['↻', decisionKindText('recovery'), 'Review'],
+    signoff: ['✓', decisionKindText('signoff'), 'Review'],
     'failed-campaign': ['✕', 'Campaign failed', 'Open'],
     'failed-task': ['✕', 'Task failed', 'Open'],
   };
@@ -274,6 +376,17 @@ import {
       .sort((a, b) => DECISION_ORDER.indexOf(a.kind) - DECISION_ORDER.indexOf(b.kind));
   }
 
+  /** Campaign record on the workspace tree for a decision key, or null. */
+  function campaignOnTree(key) {
+    const { projectId, campaignId } = parseKey(key);
+    if (!projectId || !campaignId) return null;
+    const project = model().tree().projects.find(p => p.id === projectId);
+    if (!project) return null;
+    const node = project.campaigns.find(c => c.id === campaignId)
+      || project.history.find(c => c.id === campaignId);
+    return node?.campaign ?? null;
+  }
+
   function paintQueue(decisions) {
     const queue = document.getElementById('work-queue');
     if (!queue) return;
@@ -285,16 +398,29 @@ import {
     repaint(document.getElementById('work-queue-list'), () => {
       document.getElementById('work-queue-list').replaceChildren(...decisions.slice(0, queueOpen ? undefined : QUEUE_PREVIEW).map(decision => {
         const { projectId, campaignId, taskId } = parseKey(decision.key);
-        const [glyph, what, verb] = DECISIONS[decision.kind];
+        const [glyph, mapped, verb] = DECISIONS[decision.kind];
+        const what = decision.kind === 'signoff'
+          ? decisionKindText('signoff', milestoneProgress(campaignOnTree(decision.key)))
+          : mapped;
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'work-decision is-' + decision.kind;
         row.dataset.focusKey = decision.kind + ':' + decision.key + ':' + (decision.milestoneId || '');
-        for (const [cls, text] of [['glyph', glyph], ['what', what], ['label', decision.label], ['project', workFilter.project ? '' : names.get(projectId) || projectId], ['verb', verb]]) {
+        const reasonText = typeof decision.errorSummary === 'string' ? decision.errorSummary.trim() : '';
+        const parts = [
+          ['glyph', glyph],
+          ['what', what],
+          ['label', decision.label],
+          ...(reasonText ? [['reason', reasonText]] : []),
+          ['project', workFilter.project ? '' : names.get(projectId) || projectId],
+          ['verb', verb],
+        ];
+        for (const [cls, text] of parts) {
           const span = document.createElement('span');
           span.className = 'decision-' + cls;
           span.textContent = text;
           if (cls === 'glyph') span.setAttribute('aria-hidden', 'true');
+          if (cls === 'reason') span.title = text;
           row.append(span, ' ');
         }
         row.addEventListener('click', () => (taskId ? window.SynapseTasks.openTaskDetail(projectId, taskId) : window.SynapseCampaigns.openCampaignDetail(projectId, campaignId)));
@@ -345,14 +471,14 @@ import {
     const list = only ?? decisionsInScope().filter(d => DISMISSABLE[d.kind]);
     if (!list.length) return;
     clearing = true;
-    paintCounters();
+    flushPaintCounters();
     try {
       await dismissDecisions(list);
       window.SynapseMessages?.showToast?.(`${list.length === 1 ? 'Failure' : `${list.length} failures`} dismissed`, 'success');
     } catch (err) {
       window.SynapseMessages?.showToast?.(`Dismiss failed: ${err.message}`, 'error');
     } finally {
-      try { await refreshAfterDismiss(list); } finally { clearing = false; paintCounters(); }
+      try { await refreshAfterDismiss(list); } finally { clearing = false; flushPaintCounters(); }
     }
   }
 
@@ -459,9 +585,17 @@ import {
     }
     document.getElementById('work-queue-more')?.addEventListener('click', () => { queueOpen = !queueOpen; paintQueue(decisionsInScope()); });
     document.getElementById('work-scope-clear')?.addEventListener('click', () => setWorkFilter({ project: '', campaign: '', attention: false }));
-    window.SynapseWorkspaceModel.store.subscribe(() => paintCounters());
+    window.SynapseWorkspaceModel.store.subscribe(() => {
+      if (currentView !== 'work') {
+        workCountsStale.tasks = true;
+        workCountsStale.campaigns = true;
+      } else {
+        refreshProjectFilter();
+      }
+      schedulePaintCounters();
+    });
     setWorkList('campaigns');
-    paintCounters();
+    flushPaintCounters();
     document.body.dataset.view = currentView;
     // Prs keeps its own open/closed bookkeeping: showing its view (desktop tab,
     // phone bottom bar, arrow keys) opens it, leaving the view closes it.
@@ -483,6 +617,7 @@ import {
     repaint,
     workFilter,
     renderWorkEmpty,
+    flushCounters: flushPaintCounters,
     get current() { return currentView; },
   };
 })();

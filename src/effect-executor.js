@@ -9,6 +9,8 @@
  * `effect_receipts` row for the stable sideEffectKey and never calls this adapter for it. Only errors
  * raised before a child existed carry `dispatchProvenAbsent`, and the engine releases a claim ONLY for those.
  */
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { LoopError } from './loops.js';
 import { MAX_OUTPUT_BYTES, MAX_VERIFIED_FILE_BYTES, runVerifiedFile } from './verified-exec.js';
 
@@ -101,10 +103,11 @@ export function createEffectExecutor(operations = {}, { maxTimeoutMs = MAX_EFFEC
 }
 
 /** The staged Synapse hygiene audit, as a read-only Loop effect (pinned bytes, fixed args).
- *  digest is sha256 of ops/scripts/synapse-hygiene-audit.sh; deploy copies that file to executablePath. */
+ *  digest is sha256 of ops/scripts/synapse-hygiene-audit.sh; deploy copies that file to executablePath.
+ *  Defaults to ~/.local/bin/synapse-hygiene-audit.sh; override via SYNAPSE_HYGIENE_AUDIT_PATH. */
 export const HYGIENE_AUDIT_EFFECT = Object.freeze({
   operationId: 'synapse-hygiene-audit.sh',
-  executablePath: '/home/synapse/.local/bin/synapse-hygiene-audit.sh',
+  executablePath: process.env.SYNAPSE_HYGIENE_AUDIT_PATH || join(homedir(), '.local', 'bin', 'synapse-hygiene-audit.sh'),
   digest: '3a92465cd7f298c422b14ac86e30b1f4503cd670da7f0b52fa6ad78985a43041',
   effect: 'read-only',
   fixedArgs: Object.freeze(['--no-timestamp']),

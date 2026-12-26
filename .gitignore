@@ -13,6 +13,8 @@ test-results/
 .tmp/
 *.tmp.md
 synapse-*.tgz
+__pycache__/
+*.pyc
 
 # Agent scratch files generated in workspaces
 subtask-*.md

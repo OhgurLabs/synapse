@@ -32,6 +32,36 @@ import Database from 'better-sqlite3';
 export { Database };
 
 /**
+ * Apply the project's standard SQLite WAL performance and concurrency pragmas
+ * to a writable database connection.
+ *
+ * Defaults are tuned from multi-project RSS benchmarks (14 DBs / 219.7 MB):
+ * keeping mmap disabled avoids pinning full DB files in process RssFile
+ * (226.7 MB -> 8.0 MB), and a 4 MiB cache_size bounds per-handle growth
+ * across many project/store handles (250.1 MB -> 63.5 MB ΔRSS vs -64000/256MB).
+ *
+ * @param {import('better-sqlite3').Database} db - writable better-sqlite3 instance.
+ * @param {Object} [options]
+ * @param {number} [options.timeout=5000] - busy_timeout in ms.
+ * @param {number} [options.cacheSize=-4000] - SQLite cache_size (negative = KiB; -4000 = 4 MiB).
+ * @param {number} [options.mmapSize=0] - SQLite mmap_size in bytes (0 = disabled to keep OS page cache out of process RSS).
+ */
+export function applyStandardPragmas(db, {
+  timeout = 5000,
+  cacheSize = -4000,
+  mmapSize = 0,
+} = {}) {
+  const busyTimeout = Number.isFinite(timeout) ? Math.max(0, Math.trunc(timeout)) : 5000;
+  const parsedCacheSize = Number.isFinite(cacheSize) ? Math.trunc(cacheSize) : -4000;
+  const parsedMmapSize = Number.isFinite(mmapSize) ? Math.max(0, Math.trunc(mmapSize)) : 0;
+  db.pragma('synchronous = NORMAL');
+  db.pragma(`busy_timeout = ${busyTimeout}`);
+  db.pragma('temp_store = MEMORY');
+  db.pragma(`cache_size = ${parsedCacheSize}`);
+  db.pragma(`mmap_size = ${parsedMmapSize}`);
+}
+
+/**
  * Open a SQLite database with this project's standard configuration.
  *
  * @param {string} dbPath - filesystem path to the .sqlite file (will be created
@@ -49,8 +79,16 @@ export { Database };
 export function openDatabase(dbPath, options = {}) {
   const { readonly = false, timeout = 5000, wal = true, verbose } = options;
   const db = new Database(dbPath, { readonly, timeout, verbose });
-  if (!readonly && wal) {
-    db.pragma('journal_mode = WAL');
+  if (!readonly) {
+    try {
+      if (wal) {
+        db.pragma('journal_mode = WAL');
+      }
+      applyStandardPragmas(db, { timeout });
+    } catch (err) {
+      try { db.close(); } catch { /* ignore secondary close error */ }
+      throw err;
+    }
   }
   return db;
 }

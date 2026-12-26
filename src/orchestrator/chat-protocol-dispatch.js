@@ -132,7 +132,8 @@ export function createChatProtocolDispatch({
       if (!project) throw new Error('The conversation project does not exist.');
       const identity = meta.authIdentity;
       const agentPost = identity?.role === 'agent_operator';
-      if (identity?.role !== 'operator' && !agentPost) throw new Error('Conversation chat requires an operator or agent token.');
+      const isOperatorOrAdmin = identity?.role === 'operator' || identity?.role === 'admin';
+      if (!isOperatorOrAdmin && !agentPost) throw new Error('Conversation chat requires an operator, admin, or agent token.');
       if (identity && !principalAllowsProject(identity, projectId)) throw new Error('This token is scoped to another project.');
       if (agentPost && (!canAnswer(identity.agentId || identity.principalId, projectId) || options.mode !== 'discussion')) {
         throw new Error('Agent tokens can join discussions as an eligible project agent.');

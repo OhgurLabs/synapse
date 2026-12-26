@@ -118,41 +118,148 @@ export function buildPrlimitSpawn(cmd, args, sandboxLimits, { caps = detectSandb
     applied: true,
   };
 }
-import { existsSync, readFileSync, readdirSync } from 'fs';
-import { randomUUID } from 'crypto';
+import { existsSync, readFileSync, readdirSync, mkdtempSync, rmSync, lstatSync, openSync, writeSync, closeSync, unlinkSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { randomUUID, randomBytes } from 'crypto';
 import { createLogger } from './logger.js';
+
+/**
+ * Write UTF-8/Buffer content to a mode-0600 temp file and return a read-only
+ * fd suitable for passing as `stdio[0]` to `child_process.spawn`. Keeps large
+ * prompts out of argv (avoiding Linux MAX_ARG_STRLEN E2BIG), avoids shell
+ * invocation/injection, and avoids Node pipe EBADF issues on bun-based CLIs.
+ *
+ * Caller should call `closeFd()` in a `finally` block right after spawn()
+ * returns (the child holds its dup'd fd), and `cleanup()` on close/error/throw.
+ */
+export function createStdinTempFile(content, baseDir = tmpdir()) {
+  const dir = baseDir || tmpdir();
+  const data = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
+  const filePath = join(dir, `synapse-stdin-${process.pid}-${randomBytes(12).toString('hex')}`);
+  const writeFd = openSync(filePath, 'wx', 0o600);
+  try {
+    let offset = 0;
+    while (offset < data.length) {
+      offset += writeSync(writeFd, data, offset, data.length - offset);
+    }
+  } catch (err) {
+    try { closeSync(writeFd); } catch { /* ignore */ }
+    try { unlinkSync(filePath); } catch { /* ignore */ }
+    throw err;
+  }
+  try { closeSync(writeFd); } catch { /* ignore */ }
+
+  let readFd = null;
+  let cleaned = false;
+  try {
+    readFd = openSync(filePath, 'r');
+  } catch (err) {
+    try { unlinkSync(filePath); } catch { /* ignore */ }
+    throw err;
+  }
+
+  const closeFd = () => {
+    if (readFd === null) return;
+    const fd = readFd;
+    readFd = null;
+    try { closeSync(fd); } catch { /* ignore */ }
+  };
+
+  const cleanup = () => {
+    closeFd();
+    if (cleaned) return;
+    cleaned = true;
+    try { unlinkSync(filePath); } catch { /* ignore */ }
+  };
+
+  return { filePath, fd: readFd, closeFd, cleanup };
+}
+
+export const STALE_TMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const STALE_TMP_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const STALE_TMP_PREFIXES = ['synapse-run-', 'visual-check-', 'synapse-stdin-'];
+
+/**
+ * Best-effort sweep of stale (> maxAgeMs) `synapse-run-*` and `visual-check-*`
+ * directories and `synapse-stdin-*` regular files under `tmpRoot`. Never
+ * deletes symlinks, < maxAgeMs entries, non-matching entries, or any path
+ * listed in `activeDirs`.
+ */
+export function sweepStaleTempDirs({
+  tmpRoot = tmpdir(),
+  maxAgeMs = STALE_TMP_MAX_AGE_MS,
+  now = Date.now(),
+  activeDirs = null,
+} = {}) {
+  const removed = [];
+  const skipped = [];
+  if (!tmpRoot || !existsSync(tmpRoot)) return { removed, skipped };
+
+  const activeSet = new Set();
+  if (activeDirs) {
+    for (const d of activeDirs) {
+      if (d) activeSet.add(String(d));
+    }
+  }
+
+  let entries = [];
+  try {
+    entries = readdirSync(tmpRoot);
+  } catch {
+    return { removed, skipped };
+  }
+
+  const cutoff = now - maxAgeMs;
+  for (const name of entries) {
+    if (!STALE_TMP_PREFIXES.some(prefix => name.startsWith(prefix))) continue;
+    const fullPath = join(tmpRoot, name);
+    if (activeSet.has(fullPath)) {
+      skipped.push(fullPath);
+      continue;
+    }
+    try {
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink()) continue;
+      const isStdinFile = name.startsWith('synapse-stdin-');
+      if (isStdinFile ? !st.isFile() : !st.isDirectory()) continue;
+      const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : now;
+      if (mtimeMs >= cutoff) {
+        skipped.push(fullPath);
+        continue;
+      }
+      if (isStdinFile) {
+        unlinkSync(fullPath);
+      } else {
+        rmSync(fullPath, { recursive: true, force: true });
+      }
+      removed.push(fullPath);
+    } catch {
+      skipped.push(fullPath);
+    }
+  }
+  return { removed, skipped };
+}
+import {
+  ATTEMPT_ID_ENV,
+  SANDBOX_OWNER_ENV,
+  buildOmpDaemonEnv,
+  getProcessAncestors,
+  isOwnerAlive,
+  parseProcStat,
+  prepareContainedSpawn,
+  readProcessStartTime as containmentReadProcessStartTime,
+  reapEscapedDescendants,
+} from './containment.js';
 
 const log = createLogger('sandbox');
 
-// Stamped into every child we spawn so a later run can recognise OUR leftovers
-// by provenance instead of by name. Read back from /proc/<pid>/environ, which
-// is the environment captured at exec() and cannot be rewritten afterwards.
-const SANDBOX_OWNER_ENV = 'SYNAPSE_SANDBOX_OWNER';
-
 export function readProcessStartTime(pid, readFile = readFileSync) {
-  const stat = readFile(`/proc/${pid}/stat`, 'utf8');
-  const closeParen = stat.lastIndexOf(')');
-  if (closeParen < 0) throw new Error(`Invalid /proc stat for pid ${pid}`);
-  const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
-  const startTime = fields[19]; // field 22 overall; suffix starts at field 3
-  if (!/^\d+$/.test(startTime || '')) throw new Error(`Missing process start time for pid ${pid}`);
-  return startTime;
+  return containmentReadProcessStartTime(pid, readFile);
 }
 
 export function isSandboxOwnerAlive(owner, options = {}) {
-  const readStartTime = options.readStartTime || readProcessStartTime;
-  const kill = options.kill || process.kill.bind(process);
-  const current = /^(\d+):(\d+):/.exec(String(owner));
-  const legacy = /^(\d+)-/.exec(String(owner));
-  const pid = Number(current?.[1] || legacy?.[1]);
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    kill(pid, 0);
-    if (current) return readStartTime(pid) === current[2];
-    return true; // Legacy owners have no birth marker; prefer a safe leak.
-  } catch {
-    return false;
-  }
+  return isOwnerAlive(owner, { readStartTime: readProcessStartTime, ...options });
 }
 
 // ─── Sensitive env var patterns to strip from child processes ──────────
@@ -168,8 +275,9 @@ const DEFAULT_ENV_DENY = [
   /^MONGO/i,
   /^POSTGRES/i,
   /^MYSQL/i,
-  /^SECRET/i,
-  /^PRIVATE_KEY/i,
+  /SECRET/i,
+  /PRIVATE_KEY/i,
+  /API_KEY$/i,
   /TOKEN$/i,          // but not PATH or HOME which end differently
   /PASSWORD/i,
   /^NPM_TOKEN$/i,
@@ -181,6 +289,7 @@ const DEFAULT_ENV_DENY = [
 const ENV_ALLOW = new Set([
   'CLAUDE_CODE_OAUTH_TOKEN',  // needed for Claude CLI auth
   'GEMINI_API_KEY',           // needed for Gemini CLI auth
+  'OMP_API_KEY',              // needed for OMP CLI / warm RPC worker auth
   'OLLAMA_HOST',              // needed for Ollama endpoint
   'HOME',
   'PATH',
@@ -199,12 +308,22 @@ const ENV_ALLOW = new Set([
  * Filter environment variables — remove sensitive vars, keep allowed ones.
  * @param {Object} env - source environment (default: process.env)
  * @param {RegExp[]} denyPatterns - patterns to match against env var names
+ * @param {Iterable<string>|string|null} extraAllow - additional env var names to keep
  * @returns {Object} filtered environment
  */
-export function filterEnv(env = process.env, denyPatterns = DEFAULT_ENV_DENY) {
+export function filterEnv(env = process.env, denyPatterns = DEFAULT_ENV_DENY, extraAllow = null) {
+  const allowExtra = new Set();
+  if (typeof extraAllow === 'string') {
+    const trimmed = extraAllow.trim();
+    if (trimmed) allowExtra.add(trimmed);
+  } else if (extraAllow && typeof extraAllow[Symbol.iterator] === 'function') {
+    for (const item of extraAllow) {
+      if (typeof item === 'string' && item.trim()) allowExtra.add(item.trim());
+    }
+  }
   const filtered = {};
   for (const [key, value] of Object.entries(env)) {
-    if (ENV_ALLOW.has(key)) {
+    if (ENV_ALLOW.has(key) || allowExtra.has(key)) {
       filtered[key] = value;
       continue;
     }
@@ -218,40 +337,363 @@ export function filterEnv(env = process.env, denyPatterns = DEFAULT_ENV_DENY) {
 
 /**
  * Capped string buffer — accumulates string data up to a byte limit.
- * When the limit is exceeded, further writes are silently dropped and
- * a truncation notice is appended.
+ * By default (preserveTail = false), strictly keeps the head and drops
+ * further writes after truncation. When preserveTail = true, retains both
+ * a head slice and a rolling tail queue so end-of-stream markers (such as
+ * omp NDJSON turn_end/agent_end lines) are preserved within maxBytes.
  */
+function isUtf8Continuation(byte) {
+  return (byte & 0xC0) === 0x80;
+}
+
+function utf8LeadLength(byte) {
+  if (byte < 0x80) return 1;
+  if (byte >= 0xC2 && byte <= 0xDF) return 2;
+  if (byte >= 0xE0 && byte <= 0xEF) return 3;
+  if (byte >= 0xF0 && byte <= 0xF4) return 4;
+  return 0;
+}
+
+function findIncompleteTrailingUtf8(buf) {
+  const len = buf.length;
+  if (len === 0) return 0;
+  const minIdx = Math.max(0, len - 3);
+  for (let i = len - 1; i >= minIdx; i--) {
+    const b = buf[i];
+    if (b < 0x80) return len;
+    if (!isUtf8Continuation(b)) {
+      const expected = utf8LeadLength(b);
+      if (expected > 1 && (len - i) < expected) {
+        return i;
+      }
+      return len;
+    }
+  }
+  return len;
+}
+
 export class CappedBuffer {
-  constructor(maxBytes) {
+  constructor(maxBytes, { preserveTail = false, headRatio = 0.2 } = {}) {
     this._maxBytes = maxBytes;
+    this._preserveTail = Boolean(preserveTail);
     this._data = '';
     this._bytes = 0;
+    this._totalBytes = 0;
     this._truncated = false;
+    this._ended = false;
     this._decoder = new StringDecoder('utf8');
+    this._pending = Buffer.alloc(0);
+
+    const safeHeadRatio = Number.isFinite(headRatio) ? Math.min(1, Math.max(0, headRatio)) : 0.2;
+    if (this._preserveTail && this._maxBytes > 0) {
+      this._headLimit = Math.min(2 * 1024 * 1024, Math.floor(this._maxBytes * safeHeadRatio));
+      this._tailLimit = Math.max(0, this._maxBytes - this._headLimit);
+    } else {
+      this._headLimit = this._maxBytes;
+      this._tailLimit = 0;
+    }
+    this._headChunks = [];
+    this._headBytes = 0;
+    this._tailChunks = [];
+    this._tailHeadIdx = 0;
+    this._tailHeadOffset = 0;
+    this._tailBytes = 0;
+  }
+
+  _copySlice(buf, start, end) {
+    const out = Buffer.allocUnsafe(end - start);
+    buf.copy(out, 0, start, end);
+    return out;
+  }
+
+  _appendTail(bytes, startOffset) {
+    const len = bytes.length - startOffset;
+    if (len <= 0) return;
+
+    if (this._tailLimit <= 0) {
+      this._truncated = true;
+      return;
+    }
+
+    if (this._tailBytes + len > this._tailLimit) {
+      this._truncated = true;
+    }
+
+    if (len >= this._tailLimit) {
+      let sliceStart = bytes.length - this._tailLimit;
+      if (this._truncated) {
+        while (sliceStart < bytes.length && isUtf8Continuation(bytes[sliceStart])) {
+          sliceStart++;
+        }
+      }
+      if (sliceStart >= bytes.length) {
+        this._tailChunks = [];
+        this._tailHeadIdx = 0;
+        this._tailHeadOffset = 0;
+        this._tailBytes = 0;
+      } else {
+        this._tailChunks = [this._copySlice(bytes, sliceStart, bytes.length)];
+        this._tailHeadIdx = 0;
+        this._tailHeadOffset = 0;
+        this._tailBytes = bytes.length - sliceStart;
+      }
+      return;
+    }
+
+    let overflow = this._tailBytes + len - this._tailLimit;
+    while (overflow > 0 && this._tailHeadIdx < this._tailChunks.length) {
+      const front = this._tailChunks[this._tailHeadIdx];
+      const available = front.length - this._tailHeadOffset;
+      if (overflow >= available) {
+        overflow -= available;
+        this._tailBytes -= available;
+        this._tailChunks[this._tailHeadIdx] = null;
+        this._tailHeadIdx++;
+        this._tailHeadOffset = 0;
+      } else {
+        const nextOffset = this._tailHeadOffset + overflow;
+        this._tailBytes -= overflow;
+        overflow = 0;
+        if (nextOffset >= 64 * 1024 || (nextOffset * 2 >= front.length && front.length > 4096)) {
+          this._tailChunks[this._tailHeadIdx] = this._copySlice(front, nextOffset, front.length);
+          this._tailHeadOffset = 0;
+        } else {
+          this._tailHeadOffset = nextOffset;
+        }
+      }
+    }
+
+    this._tailChunks.push(this._copySlice(bytes, startOffset, bytes.length));
+    this._tailBytes += len;
+
+    if (this._truncated) {
+      this._advanceTailPastContinuation();
+    }
+
+    if (this._tailHeadIdx > 64 && this._tailHeadIdx * 2 >= this._tailChunks.length) {
+      this._tailChunks = this._tailChunks.slice(this._tailHeadIdx);
+      this._tailHeadIdx = 0;
+    }
+  }
+
+  _advanceTailPastContinuation() {
+    while (this._tailHeadIdx < this._tailChunks.length) {
+      const front = this._tailChunks[this._tailHeadIdx];
+      if (!front) {
+        this._tailHeadIdx++;
+        this._tailHeadOffset = 0;
+        continue;
+      }
+      if (this._tailHeadOffset >= front.length) {
+        this._tailChunks[this._tailHeadIdx] = null;
+        this._tailHeadIdx++;
+        this._tailHeadOffset = 0;
+        continue;
+      }
+      if (!isUtf8Continuation(front[this._tailHeadOffset])) {
+        break;
+      }
+      this._tailHeadOffset++;
+      this._tailBytes--;
+    }
+    if (this._tailHeadIdx < this._tailChunks.length) {
+      const front = this._tailChunks[this._tailHeadIdx];
+      if (front && this._tailHeadOffset >= front.length) {
+        this._tailChunks[this._tailHeadIdx] = null;
+        this._tailHeadIdx++;
+        this._tailHeadOffset = 0;
+      } else if (front && (this._tailHeadOffset >= 64 * 1024 || (this._tailHeadOffset * 2 >= front.length && front.length > 4096))) {
+        this._tailChunks[this._tailHeadIdx] = this._copySlice(front, this._tailHeadOffset, front.length);
+        this._tailHeadOffset = 0;
+      }
+    }
+  }
+
+  _skipLeadingContinuations(chunks, startIdx, startOffset) {
+    let idx = startIdx;
+    let offset = startOffset;
+    while (idx < chunks.length) {
+      const cur = chunks[idx];
+      if (!cur || offset >= cur.length) {
+        idx++;
+        offset = 0;
+        continue;
+      }
+      if (!isUtf8Continuation(cur[offset])) {
+        break;
+      }
+      offset++;
+    }
+    return { chunkIdx: idx, byteOffset: offset };
+  }
+
+  _decodeChunks(chunks, startIdx = 0, startOffset = 0, flush = false) {
+    const decoder = new StringDecoder('utf8');
+    let out = '';
+    for (let i = startIdx; i < chunks.length; i++) {
+      const c = chunks[i];
+      if (!c) continue;
+      const slice = (i === startIdx && startOffset > 0) ? c.subarray(startOffset) : c;
+      if (slice.length > 0) out += decoder.write(slice);
+    }
+    if (flush) out += decoder.end();
+    return out;
+  }
+
+  _findFirstNewline(chunks, startIdx, startOffset) {
+    for (let i = startIdx; i < chunks.length; i++) {
+      const c = chunks[i];
+      if (!c) continue;
+      const from = (i === startIdx) ? startOffset : 0;
+      const idx = c.indexOf(0x0a, from);
+      if (idx !== -1) return { chunkIdx: i, byteOffset: idx };
+    }
+    return null;
+  }
+
+  _hasBytesAfter(chunkIdx, byteOffset) {
+    const cur = this._tailChunks[chunkIdx];
+    if (cur && byteOffset + 1 < cur.length) return true;
+    for (let i = chunkIdx + 1; i < this._tailChunks.length; i++) {
+      if (this._tailChunks[i] && this._tailChunks[i].length > 0) return true;
+    }
+    return false;
   }
 
   append(chunk) {
-    if (this._truncated) return;
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    const remaining = Math.max(0, this._maxBytes - this._bytes);
-    const accepted = bytes.subarray(0, remaining);
-    this._data += this._decoder.write(accepted);
-    this._bytes += accepted.length;
-    if (accepted.length < bytes.length) {
+    const byteLen = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+    this._totalBytes += byteLen;
+
+    if (!this._preserveTail) {
+      if (this._truncated) return;
+      const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (incoming.length === 0) return;
+
+      const bytes = this._pending.length > 0
+        ? Buffer.concat([this._pending, incoming])
+        : incoming;
+      const remaining = Math.max(0, this._maxBytes - this._bytes);
+
+      if (remaining === 0) {
+        this._pending = Buffer.alloc(0);
+        this._truncated = true;
+        this._data += `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
+        return;
+      }
+
+      const sliceEnd = Math.min(bytes.length, remaining);
+      const slice = bytes.subarray(0, sliceEnd);
+      const incompleteStart = findIncompleteTrailingUtf8(slice);
+
+      if (incompleteStart < slice.length) {
+        const leadLen = utf8LeadLength(slice[incompleteStart]);
+        const completePart = slice.subarray(0, incompleteStart);
+        if (completePart.length > 0) {
+          this._data += this._decoder.write(completePart);
+          this._bytes += completePart.length;
+        }
+        if (bytes.length > remaining || incompleteStart + leadLen > remaining) {
+          this._pending = Buffer.alloc(0);
+          this._truncated = true;
+          this._data += `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
+          return;
+        }
+        this._pending = Buffer.from(slice.subarray(incompleteStart));
+        return;
+      }
+
+      this._data += this._decoder.write(slice);
+      this._bytes += slice.length;
+      this._pending = Buffer.alloc(0);
+      if (slice.length < bytes.length) {
+        this._truncated = true;
+        this._data += `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
+      }
+      return;
+    }
+
+    if (byteLen === 0) return;
+    if (this._maxBytes <= 0) {
       this._truncated = true;
-      this._data += this._decoder.end() + `\n[output truncated at ${(this._maxBytes / 1024 / 1024).toFixed(1)}MB]`;
+      return;
+    }
+
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+    if (this._headBytes < this._headLimit) {
+      const headRoom = this._headLimit - this._headBytes;
+      const take = Math.min(headRoom, bytes.length);
+      this._headChunks.push(this._copySlice(bytes, 0, take));
+      this._headBytes += take;
+      offset = take;
+    }
+    if (offset < bytes.length) {
+      this._appendTail(bytes, offset);
     }
   }
 
   toString() {
-    // Decoding is incremental. A read while the child is live must not flush
-    // the partial character held by the decoder.
-    return this._data;
+    if (!this._preserveTail) {
+      // Decoding is incremental. A read while the child is live must not flush
+      // the partial character held by the decoder.
+      return this._data;
+    }
+
+    if (!this._truncated) {
+      const decoder = new StringDecoder('utf8');
+      let out = '';
+      for (const c of this._headChunks) {
+        if (c.length > 0) out += decoder.write(c);
+      }
+      for (let i = this._tailHeadIdx; i < this._tailChunks.length; i++) {
+        const c = this._tailChunks[i];
+        if (!c) continue;
+        const slice = (i === this._tailHeadIdx && this._tailHeadOffset > 0)
+          ? c.subarray(this._tailHeadOffset)
+          : c;
+        if (slice.length > 0) out += decoder.write(slice);
+      }
+      if (this._ended) out += decoder.end();
+      return out;
+    }
+
+    const head = this._decodeChunks(this._headChunks, 0, 0, false);
+    let tailStartIdx = this._tailHeadIdx;
+    let tailStartOffset = this._tailHeadOffset;
+    const nl = this._findFirstNewline(this._tailChunks, tailStartIdx, tailStartOffset);
+    if (nl && this._hasBytesAfter(nl.chunkIdx, nl.byteOffset)) {
+      tailStartIdx = nl.chunkIdx;
+      tailStartOffset = nl.byteOffset + 1;
+      if (tailStartOffset >= this._tailChunks[tailStartIdx].length) {
+        tailStartIdx++;
+        tailStartOffset = 0;
+      }
+    }
+    const safeTail = this._skipLeadingContinuations(this._tailChunks, tailStartIdx, tailStartOffset);
+    const tail = this._decodeChunks(this._tailChunks, safeTail.chunkIdx, safeTail.byteOffset, false);
+    return `${head}\n[output truncated: middle omitted to preserve tail]\n${tail}`;
   }
-  end() { this._data += this._decoder.end(); }
+
+  end() {
+    if (this._preserveTail) {
+      this._ended = true;
+      return;
+    }
+    if (!this._ended) {
+      this._ended = true;
+      if (this._pending.length > 0) {
+        this._data += this._decoder.write(this._pending);
+        this._bytes += this._pending.length;
+        this._pending = Buffer.alloc(0);
+      }
+      this._data += this._decoder.end();
+    }
+  }
+
   get maxBytes() { return this._maxBytes; }
   get truncated() { return this._truncated; }
-  get bytes() { return this._bytes; }
+  get bytes() { return this._preserveTail ? (this._headBytes + this._tailBytes) : (this._bytes + this._pending.length); }
+  get totalBytes() { return this._totalBytes; }
 }
 
 /**
@@ -274,6 +716,14 @@ export class ProcessSandbox {
     // outlived its own harness's 3s summary, so its result was printed after
     // the pass/fail totals and never counted at all.
     this._reaperIntervalMs = config.reaperIntervalMs || 30000;
+    this._prepareContainedSpawn = config.prepareContainedSpawn || prepareContainedSpawn;
+    this._reapEscapedDescendants = config.reapEscapedDescendants || reapEscapedDescendants;
+    this._containmentDrainTimeoutMs = Number.isFinite(config.containmentDrainTimeoutMs)
+      ? Math.max(0, config.containmentDrainTimeoutMs)
+      : null;
+    this._containmentTier = config.containmentTier || null;
+    this._hasCustomKill = Boolean(config.kill);
+    this._killFn = config.kill || process.kill.bind(process);
 
     // Identity for this sandbox instance. Stamped into every child's env so a
     // LATER run can tell "left over from a previous Synapse" apart from
@@ -281,6 +731,13 @@ export class ProcessSandbox {
     let processStartTime = 'unknown';
     try { processStartTime = readProcessStartTime(process.pid); } catch { /* non-Linux fallback */ }
     this._instanceId = `${process.pid}:${processStartTime}:${randomUUID()}`;
+    this._protectedPgids = new Set();
+    try {
+      const { ancestorPgids } = getProcessAncestors(process.pid);
+      for (const pgid of ancestorPgids) {
+        if (Number.isInteger(pgid) && pgid > 0) this._protectedPgids.add(pgid);
+      }
+    } catch { /* non-Linux fallback */ }
 
     // Global registry: pid → { child, agent, cmd, startedAt, stdout, stderr }
     // Virtual slots (warm RPC workers) are keyed 'vslot:<seq>' and carry no pid.
@@ -288,6 +745,15 @@ export class ProcessSandbox {
     this._vslotSeq = 0;
     // Track last process group ID per agent — reaper backstop kills orphaned groups
     this._lastPgid = new Map(); // agentId (lowercase) → pgid (= root pid for detached processes)
+    this._tmpRoot = config.tmpRoot || tmpdir();
+    this._staleTmpMaxAgeMs = Number.isFinite(config.staleTmpMaxAgeMs) && config.staleTmpMaxAgeMs >= 0
+      ? config.staleTmpMaxAgeMs
+      : STALE_TMP_MAX_AGE_MS;
+    this._staleTmpSweepIntervalMs = Number.isFinite(config.staleTmpSweepIntervalMs) && config.staleTmpSweepIntervalMs >= 0
+      ? config.staleTmpSweepIntervalMs
+      : STALE_TMP_SWEEP_INTERVAL_MS;
+    this._lastTmpSweepAt = 0;
+    this._activeTmpDirs = new Set();
     this._onEvent = null;
     this._reaperInterval = null;
 
@@ -391,6 +857,168 @@ export class ProcessSandbox {
     if (reaped > 0) log.info('Orphan cleanup complete', { scanned, reaped });
   }
 
+  _getDrainTimeoutMs() {
+    if (this._containmentDrainTimeoutMs !== null) return this._containmentDrainTimeoutMs;
+    return Math.min(Math.max(this._stopGraceMs + 1000, 2000), 10000);
+  }
+
+  _getActiveAttemptIds(excludePid = null) {
+    const ids = new Set();
+    for (const [pid, info] of this._processes) {
+      if (excludePid !== null && pid === excludePid) continue;
+      if (info.attemptId) ids.add(info.attemptId);
+    }
+    return ids;
+  }
+
+  _isSafeTargetPgid(pgid) {
+    if (!Number.isInteger(pgid) || pgid <= 1) return false;
+    if (pgid === process.pid || pgid === process.ppid) return false;
+    if (this._protectedPgids?.has(pgid)) return false;
+    return true;
+  }
+
+  _signalGroup(pgid, sig) {
+    if (!this._isSafeTargetPgid(pgid)) return false;
+    try {
+      this._killFn(-pgid, sig);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _isGroupAlive(pgid) {
+    if (!this._isSafeTargetPgid(pgid)) return false;
+    try {
+      this._killFn(-pgid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _runContainmentTeardown(entry, pid, reason = 'exit') {
+    if (!entry) return null;
+    if (entry._teardownPromise) return entry._teardownPromise;
+    const waitTimeoutMs = this._getDrainTimeoutMs();
+    const activeAttemptIds = this._getActiveAttemptIds(pid);
+
+    const runBounded = (workPromise) => new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish({ timedOut: true, reason }), waitTimeoutMs);
+      if (timer.unref) timer.unref();
+      Promise.resolve(workPromise).then(finish, (err) => {
+        log.warn('Containment teardown failed (fail-soft)', {
+          pid,
+          agent: entry.agent,
+          attemptId: entry.attemptId || null,
+          reason,
+          error: err?.code || err?.message || String(err),
+        });
+        finish({ error: true, reason });
+      });
+    });
+
+    const p = (async () => {
+      if (entry.containment && typeof entry.containment.teardown === 'function') {
+        return await runBounded(
+          entry.containment.teardown({ reason, waitTimeoutMs, activeAttemptIds }),
+        );
+      }
+      if (entry.attemptId || entry.worktreePath) {
+        return await runBounded(
+          this._reapEscapedDescendants({
+            attemptId: entry.attemptId || null,
+            worktreePath: entry.worktreePath || null,
+            ownerInstanceId: this._instanceId,
+            activeAttemptIds,
+            graceMs: Math.min(this._stopGraceMs, 250),
+          }),
+        );
+      }
+      return null;
+    })();
+
+    entry._teardownPromise = p;
+    return p;
+  }
+
+  _triggerContainmentKill(entry, pid, reason = 'kill') {
+    if (!entry) return Promise.resolve({ forced: false, teardown: null });
+    if (entry._killPromise) return entry._killPromise;
+
+    const tier = entry.containment?.tier || 'proc-reaper';
+    const pgid = Number.isInteger(pid) ? pid : entry.child?.pid;
+    const waitTimeoutMs = this._getDrainTimeoutMs();
+
+    const p = (async () => {
+      let forced = false;
+      let teardown = null;
+
+      if (tier === 'subreaper') {
+        // Trigger shim shutdown via control-pipe EOF (inside teardown) and
+        // SIGTERM nudge. Do NOT SIGKILL the shim early while it is draining
+        // its start_new_session child tree; only force-kill if still alive
+        // after teardown finishes or hits its bounded timeout.
+        const teardownPromise = this._runContainmentTeardown(entry, pgid, reason);
+        this._signalGroup(pgid, 'SIGTERM');
+        teardown = await teardownPromise;
+        if (this._isGroupAlive(pgid)) {
+          this._signalGroup(pgid, 'SIGKILL');
+          forced = true;
+          log.warn('Force-killed subreaper group after bounded drain', {
+            pid: pgid, agent: entry.agent, reason,
+          });
+        }
+        return { forced, teardown };
+      }
+
+      if (tier === 'cgroup-v2') {
+        teardown = await this._runContainmentTeardown(entry, pgid, reason);
+        if (teardown?.cgroupDrained === false || this._isGroupAlive(pgid)) {
+          this._signalGroup(pgid, 'SIGTERM');
+          const graceMs = Math.min(this._stopGraceMs, waitTimeoutMs);
+          if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+          if (this._isGroupAlive(pgid)) {
+            this._signalGroup(pgid, 'SIGKILL');
+            forced = true;
+            log.warn('Force-killed process group after cgroup drain fallback', {
+              pid: pgid, agent: entry.agent, reason,
+            });
+          }
+        }
+        return { forced, teardown };
+      }
+
+      // Tier 3 / fallback (proc-reaper or no containment handle):
+      // SIGTERM -> grace -> SIGKILL on process group + fail-soft teardown.
+      const signaled = this._signalGroup(pgid, 'SIGTERM');
+      const teardownPromise = this._runContainmentTeardown(entry, pgid, reason);
+      if (signaled && this._stopGraceMs > 0) {
+        await new Promise((r) => setTimeout(r, this._stopGraceMs));
+      }
+      if (this._isGroupAlive(pgid)) {
+        this._signalGroup(pgid, 'SIGKILL');
+        forced = true;
+        log.warn('Force-killed process after grace period', {
+          pid: pgid, agent: entry.agent, reason,
+        });
+      }
+      teardown = await teardownPromise;
+      return { forced, teardown };
+    })();
+
+    entry._killPromise = p;
+    return p;
+  }
+
   /**
    * Periodic reaper — removes stale entries from the process map where the PID has died
    * without emitting a 'close' event, AND kills processes that exceed max lifetime.
@@ -422,8 +1050,16 @@ export class ProcessSandbox {
           alive = false;
         }
         if (!alive) {
-          this._processes.delete(pid);
-          log.warn('Reaped stale process entry', { pid, agent: info.agent });
+          if (info.staleReaping) continue;
+          info.staleReaping = true;
+          this._runContainmentTeardown(info, pid, 'stale_reap').finally(() => {
+            if (info.tmpDir) this._cleanupAttemptTmpDir(info.tmpDir);
+            if (this._processes.get(pid) === info) {
+              this._processes.delete(pid);
+              log.warn('Reaped stale process entry', { pid, agent: info.agent });
+            }
+          });
+          continue;
         }
 
         // Inactivity stall + hard max-lifetime enforcement
@@ -435,24 +1071,21 @@ export class ProcessSandbox {
         const runningMs = now - info.startedAt;
         const hitInactivity = Boolean(info.inactivityTimeoutMs && idleMs > info.inactivityTimeoutMs);
         const hitLifetime = runningMs > lifetimeLimitMs;
-        if (alive && (hitInactivity || hitLifetime)) {
+        if (alive && (hitInactivity || hitLifetime) && !info.killing) {
           const killReason = hitInactivity && !hitLifetime ? 'inactivity_timeout' : 'max_lifetime_exceeded';
+          info.killing = true;
+          info.killReason = killReason;
           log.warn(hitInactivity ? 'Killing stalled process exceeding inactivity timeout' : 'Killing process exceeding max lifetime', {
             pid, agent: info.agent, taskId: info.taskId,
             runningMs, idleMs, maxLifetimeMs: lifetimeLimitMs, inactivityTimeoutMs: info.inactivityTimeoutMs,
           });
 
-          // SIGTERM → grace → SIGKILL (same pattern as killAll/agent.stop)
-          try { process.kill(-pid, 'SIGTERM'); } catch { /* already dead */ }
-          setTimeout(() => {
-            try {
-              process.kill(-pid, 0); // still alive?
-              process.kill(-pid, 'SIGKILL');
-              log.warn('Force-killed process after grace period', { pid, agent: info.agent });
-            } catch { /* already dead */ }
-          }, this._stopGraceMs);
+          // Route through containment teardown (with bounded drain + fallback SIGKILL).
+          // Slot deletion happens in the 'close' handler after teardown completes.
+          this._triggerContainmentKill(info, pid, killReason).catch(() => {});
 
-          if (this._onEvent) {
+          if (this._onEvent && !info.killEventEmitted) {
+            info.killEventEmitted = true;
             this._onEvent('sandbox:process_killed', {
               pid, agent: info.agent, taskId: info.taskId,
               reason: killReason, runningMs, idleMs,
@@ -460,6 +1093,7 @@ export class ProcessSandbox {
           }
         }
       }
+      this._maybeSweepStaleTempDirs();
       // PGID backstop REMOVED — was killing active agent processes.
       // The cookie system + per-agent exclusivity in spawn() handles
       // process lifecycle. The exit handler's group kill (SIGTERM+SIGKILL)
@@ -475,6 +1109,41 @@ export class ProcessSandbox {
 
   setOnEvent(fn) { this._onEvent = fn; }
 
+  _cleanupAttemptTmpDir(dir) {
+    if (!dir) return;
+    this._activeTmpDirs.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      log.debug('Best-effort per-attempt TMPDIR cleanup failed', { dir, error: err.message });
+    }
+  }
+
+  _maybeSweepStaleTempDirs({ force = false, now = Date.now() } = {}) {
+    if (!force && this._lastTmpSweepAt > 0 && (now - this._lastTmpSweepAt) < this._staleTmpSweepIntervalMs) {
+      return { removed: [], skipped: [], throttled: true };
+    }
+    this._lastTmpSweepAt = now;
+    try {
+      const res = sweepStaleTempDirs({
+        tmpRoot: this._tmpRoot,
+        maxAgeMs: this._staleTmpMaxAgeMs,
+        now,
+        activeDirs: this._activeTmpDirs,
+      });
+      if (res.removed.length > 0) {
+        log.info('Swept stale temporary directories', {
+          tmpRoot: this._tmpRoot,
+          removedCount: res.removed.length,
+        });
+      }
+      return { ...res, throttled: false };
+    } catch (err) {
+      log.debug('Best-effort stale TMPDIR sweep failed', { tmpRoot: this._tmpRoot, error: err.message });
+      return { removed: [], skipped: [], throttled: false };
+    }
+  }
+
   /**
    * Spawn a sandboxed child process.
    *
@@ -482,12 +1151,13 @@ export class ProcessSandbox {
    * @param {string[]} args - command arguments
    * @param {Object} spawnOpts - options for child_process.spawn (cwd, env, stdio, detached)
    * @param {Object} meta - process metadata, including an optional defaultBackend pool
-   * @returns {{ child, stdout, stderr, promise, abort }}
+   * @returns {{ child, stdout, stderr, promise, abort, touch, containment }}
    *   - child: the ChildProcess
    *   - stdout: CappedBuffer
    *   - stderr: CappedBuffer
    *   - promise: Promise<{ code, stdout, stderr, stats }>
    *   - abort: Function to kill the process group
+   *   - containment: Containment handle returned by prepareContainedSpawn (or null)
    */
   spawn(cmd, args, spawnOpts = {}, meta = {}) {
     // Per-agent exclusivity: one process per agent at all times.
@@ -600,17 +1270,30 @@ export class ProcessSandbox {
     }
 
     // Environment filtering
+    const extraAllow = meta?.apiKeyEnv
+      ? (Array.isArray(meta.apiKeyEnv) ? meta.apiKeyEnv : [meta.apiKeyEnv])
+      : null;
     const baseEnv = this._envFilterEnabled
-      ? filterEnv(spawnOpts.env || process.env)
+      ? filterEnv(spawnOpts.env || process.env, DEFAULT_ENV_DENY, extraAllow)
       : (spawnOpts.env || process.env);
 
-    // Stamp provenance AFTER filtering so a deny pattern can never strip it.
-    // This is what _cleanupOrphans() reads back from /proc/<pid>/environ on a
-    // later run; without it, a crashed Synapse leaves unreapable agent
-    // processes. Children inherit it, so grandchildren are reapable too.
-    const env = { ...baseEnv, [SANDBOX_OWNER_ENV]: this._instanceId };
+    // Stamp provenance and per-attempt isolation AFTER filtering so a deny
+    // pattern can never strip them. NEVER stamp any '*TOKEN' env var
+    // (DEFAULT_ENV_DENY strips /TOKEN$/i).
+    const attemptId = meta?.attemptId ? String(meta.attemptId).trim() : null;
+    const worktreePath = meta?.worktreePath && String(meta.worktreePath).trim()
+      ? String(meta.worktreePath).trim()
+      : null;
+    const ompDaemonEnv = buildOmpDaemonEnv();
+    const env = {
+      ...baseEnv,
+      [SANDBOX_OWNER_ENV]: this._instanceId,
+      ...ompDaemonEnv,
+      ...(attemptId ? { [ATTEMPT_ID_ENV]: attemptId } : {}),
+    };
 
     // Phase 1B.3: Apply per-child sandboxLimits via prlimit on CHILD PID ONLY (never parent orchestrator!)
+    // Applied BEFORE prepareContainedSpawn so prlimit wraps the target command inside any shim.
     let effectiveCmd = cmd;
     let effectiveArgs = Array.isArray(args) ? [...args] : [];
     const limits = meta?.sandboxLimits && typeof meta.sandboxLimits === 'object' ? meta.sandboxLimits : null;
@@ -630,16 +1313,106 @@ export class ProcessSandbox {
       }
     }
 
-    // Spawn with filtered env
-    const child = spawn(effectiveCmd, effectiveArgs, {
-      ...spawnOpts,
-      env,
-      stdio: spawnOpts.stdio || ['ignore', 'pipe', 'pipe'],
-      detached: spawnOpts.detached !== false, // default true
-    });
+    // Per-attempt TMPDIR hygiene: assign an isolated dir unless explicitly overridden,
+    // and run a throttled best-effort sweep of stale (>24h) temp directories.
+    this._maybeSweepStaleTempDirs();
+    const hasExplicitTmpDir = Boolean(
+      spawnOpts?.env
+      && Object.prototype.hasOwnProperty.call(spawnOpts.env, 'TMPDIR')
+      && spawnOpts.env.TMPDIR
+      && spawnOpts.env.TMPDIR !== process.env.TMPDIR
+    );
+    let attemptTmpDir = null;
+    if (!hasExplicitTmpDir) {
+      const safeAttempt = String(attemptId || meta?.taskId || 'anon')
+        .replace(/[^a-zA-Z0-9._-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 48) || 'anon';
+      try {
+        attemptTmpDir = mkdtempSync(join(this._tmpRoot, `synapse-run-${safeAttempt}-`));
+        this._activeTmpDirs.add(attemptTmpDir);
+        env.TMPDIR = attemptTmpDir;
+      } catch (err) {
+        attemptTmpDir = null;
+        log.warn('Failed to create per-attempt TMPDIR', { tmpRoot: this._tmpRoot, attemptId, error: err.message });
+      }
+    }
 
-    const stdoutBuf = new CappedBuffer(this._maxOutputBytes);
-    const stderrBuf = new CappedBuffer(this._maxOutputBytes);
+    // Strip synthetic stdinContent option before forwarding options to Node spawn.
+    const { stdinContent, ...nodeSpawnOpts } = spawnOpts || {};
+    const baseStdio = Array.isArray(nodeSpawnOpts.stdio)
+      ? [...nodeSpawnOpts.stdio]
+      : (typeof nodeSpawnOpts.stdio === 'string'
+        ? [nodeSpawnOpts.stdio, nodeSpawnOpts.stdio, nodeSpawnOpts.stdio]
+        : ['ignore', 'pipe', 'pipe']);
+    while (baseStdio.length < 3) baseStdio.push('pipe');
+
+    // If stdinContent is provided, deliver it via a mode-0600 temp file fd on
+    // stdin so large prompts never hit Linux 128 KiB MAX_ARG_STRLEN (E2BIG),
+    // never spawn /bin/sh, and never hit bun pipe EBADF issues.
+    let stdinTempFile = null;
+    if (stdinContent !== undefined && stdinContent !== null) {
+      try {
+        stdinTempFile = createStdinTempFile(stdinContent, attemptTmpDir || this._tmpRoot);
+        baseStdio[0] = stdinTempFile.fd;
+      } catch (err) {
+        if (attemptTmpDir) this._cleanupAttemptTmpDir(attemptTmpDir);
+        throw err;
+      }
+    }
+
+    // Wrap child launch with 3-tier containment (cgroup v2 -> subreaper shim -> proc reaper).
+    let containment;
+    try {
+      containment = this._prepareContainedSpawn(effectiveCmd, effectiveArgs, {
+        env,
+        stdio: baseStdio,
+        attemptId,
+        worktreePath,
+        ownerInstanceId: this._instanceId,
+        sandboxLimits: limits,
+        graceMs: this._stopGraceMs,
+        ...(this._containmentTier ? { preferTier: this._containmentTier } : {}),
+      });
+    } catch (err) {
+      if (stdinTempFile) stdinTempFile.cleanup();
+      if (attemptTmpDir) this._cleanupAttemptTmpDir(attemptTmpDir);
+      throw err;
+    }
+
+    // Spawn with filtered, provenance-tagged, contained command/env/stdio
+    let child;
+    try {
+      child = spawn(containment.cmd, containment.args, {
+        ...nodeSpawnOpts,
+        env: containment.env,
+        stdio: containment.stdio,
+        detached: nodeSpawnOpts.detached !== false, // default true
+      });
+    } catch (err) {
+      if (stdinTempFile) stdinTempFile.cleanup();
+      if (attemptTmpDir) this._cleanupAttemptTmpDir(attemptTmpDir);
+      if (containment && typeof containment.teardown === 'function') {
+        Promise.resolve(
+          containment.teardown({
+            reason: 'spawn_throw',
+            waitTimeoutMs: this._getDrainTimeoutMs(),
+            activeAttemptIds: this._getActiveAttemptIds(),
+          }),
+        ).catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (stdinTempFile) stdinTempFile.closeFd();
+    }
+    if (containment && typeof containment.attachChild === 'function') {
+      containment.attachChild(child);
+    }
+
+    const stdoutBuf = new CappedBuffer(this._maxOutputBytes, { preserveTail: true });
+    const stderrBuf = new CappedBuffer(this._maxOutputBytes, { preserveTail: true });
+    const activityCutoffBytes = this._maxOutputBytes * 10;
     const startedAt = Date.now();
 
     // Register in global process map
@@ -650,6 +1423,14 @@ export class ProcessSandbox {
       provider: meta.provider || null,
       backend,
       taskId: meta.taskId || null,
+      attemptId,
+      worktreePath,
+      tmpDir: attemptTmpDir,
+      containment,
+      killing: false,
+      staleReaping: false,
+      killReason: null,
+      killEventEmitted: false,
       kind: meta.kind || null,  // 'probe' = validation/introduction/test dispatch
       // Per-process lifetime override (ms). Verbatim one-shot dispatches run
       // uncapped-by-design; without this the reaper would kill them at the
@@ -674,13 +1455,19 @@ export class ProcessSandbox {
     }
 
     // Pipe stdout/stderr through capped buffers
+    let stdoutTruncLogEmitted = false;
+    let stderrTruncLogEmitted = false;
     if (child.stdout) {
       child.stdout.once('end', () => stdoutBuf.end());
       child.stdout.on('data', (chunk) => {
-        entry.lastActivityAt = Date.now();
-        entry.hadActivity = true;
+        const wasTruncated = stdoutBuf.truncated;
         stdoutBuf.append(chunk);
-        if (stdoutBuf.truncated) {
+        if (stdoutBuf.totalBytes < activityCutoffBytes) {
+          entry.lastActivityAt = Date.now();
+          entry.hadActivity = true;
+        }
+        if (!wasTruncated && stdoutBuf.truncated && !stdoutTruncLogEmitted) {
+          stdoutTruncLogEmitted = true;
           log.warn('Output truncated', {
             pid: child.pid,
             agent: meta.agent,
@@ -693,32 +1480,64 @@ export class ProcessSandbox {
     if (child.stderr) {
       child.stderr.once('end', () => stderrBuf.end());
       child.stderr.on('data', (chunk) => {
-        entry.lastActivityAt = Date.now();
-        entry.hadActivity = true;
+        const wasTruncated = stderrBuf.truncated;
         stderrBuf.append(chunk);
+        if (stderrBuf.totalBytes < activityCutoffBytes) {
+          entry.lastActivityAt = Date.now();
+          entry.hadActivity = true;
+        }
+        if (!wasTruncated && stderrBuf.truncated && !stderrTruncLogEmitted) {
+          stderrTruncLogEmitted = true;
+          log.warn('Output truncated', {
+            pid: child.pid,
+            agent: meta.agent,
+            stream: 'stderr',
+            maxBytes: this._maxOutputBytes,
+          });
+        }
       });
     }
 
-    // Promise that resolves when process exits.
-    // On exit, kill the entire process group to clean up orphaned children
-    // (e.g., opencode's MCP servers, ESLint, language servers). detached:true
-    // means PGID = child.pid. Children retain this PGID even after reparenting
-    // to init, so kill(-pid, SIGTERM) reaches them. Safe no-op for agents
-    // whose children already exited (ESRCH caught by try/catch).
+    // Promise that resolves on 'close' (NOT 'exit') AFTER containment teardown
+    // (cgroup populated 0 / subreaper drain / fail-soft /proc reap) finishes,
+    // ensuring the per-agent and global slots cannot release while escaped
+    // descendants are still alive.
     const promise = new Promise((resolve, reject) => {
       let settled = false;
-      const cleanup = (code, signal = null) => {
+      const cleanup = async (code, signal = null, isError = false, spawnErr = null) => {
         if (settled) return;
         settled = true;
-        // Kill surviving children in the process group before clearing registry.
-        if (child.pid) {
-          try { process.kill(-child.pid, 'SIGTERM'); } catch { /* group already dead */ }
+
+        const reason = isError ? 'spawn_error' : (entry.killReason || 'exit');
+        const teardown = await this._runContainmentTeardown(entry, child.pid, reason);
+
+        // For non-contained fallback (proc-reaper), ensure surviving group members
+        // are signaled before releasing the slot.
+        if (child.pid && (!containment || containment.tier === 'proc-reaper') && this._isGroupAlive(child.pid)) {
+          this._signalGroup(child.pid, 'SIGTERM');
           const pgid = child.pid;
           setTimeout(() => {
-            try { process.kill(-pgid, 'SIGKILL'); } catch { /* already dead */ }
-          }, 2000);
+            if (this._isGroupAlive(pgid)) this._signalGroup(pgid, 'SIGKILL');
+          }, Math.min(this._stopGraceMs, 2000)).unref?.();
         }
-        if (child.pid) this._processes.delete(child.pid);
+
+        if (child.pid && this._processes.get(child.pid) === entry) {
+          this._processes.delete(child.pid);
+        }
+
+        if (stdinTempFile) {
+          stdinTempFile.cleanup();
+        }
+
+        if (attemptTmpDir) {
+          this._cleanupAttemptTmpDir(attemptTmpDir);
+        }
+
+        if (isError) {
+          reject(new Error(`Sandbox spawn error (${meta.agent || cmd}): ${spawnErr?.message || spawnErr}`));
+          return;
+        }
+
         const durationMs = Date.now() - startedAt;
         const stats = {
           pid: child.pid,
@@ -728,6 +1547,8 @@ export class ProcessSandbox {
           stderrBytes: stderrBuf.bytes,
           stdoutTruncated: stdoutBuf.truncated,
           stderrTruncated: stderrBuf.truncated,
+          ...(containment?.tier ? { containmentTier: containment.tier } : {}),
+          ...(teardown && typeof teardown.reaped === 'number' ? { reapedDescendants: teardown.reaped } : {}),
         };
 
         if (this._onEvent) {
@@ -736,69 +1557,53 @@ export class ProcessSandbox {
           });
         }
 
-        resolve({ code, signal: signal ?? null, stdout: stdoutBuf, stderr: stderrBuf, stats });
+        resolve({
+          code,
+          signal: signal ?? null,
+          stdout: stdoutBuf,
+          stderr: stderrBuf,
+          stats,
+          killReason: entry.killReason || null,
+        });
       };
 
-      child.on('exit', (code, signal) => cleanup(code, signal));
-      child.on('close', (code, signal) => cleanup(code, signal));
+      // Intentionally settle on 'close', NOT 'exit'.
+      child.on('close', (code, signal) => { void cleanup(code, signal, false, null); });
 
       child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        if (child.pid) this._processes.delete(child.pid);
-        reject(new Error(`Sandbox spawn error (${meta.agent || cmd}): ${err.message}`));
+        void cleanup(null, null, true, err);
       });
     });
 
-    // Abort function — kills entire process group (SIGTERM → grace → SIGKILL)
-    const abort = () => {
-      // Capture the pgid ONCE, and bail out if there isn't one. detached:true
-      // means PGID === child.pid, but that property is undefined when spawn
-      // failed — and negating a falsy pid is a live footgun:
-      //   -undefined  -> NaN, which process.kill() rejects (harmless)
-      //   -null / -0  -> 0, and POSIX kill(0, sig) signals EVERY PROCESS IN
-      //                  THE CALLER'S OWN PROCESS GROUP
-      // The second form would have this sandbox signal the orchestrator (or, in
-      // tests, the terminal that launched them) instead of a child. Verified
-      // empirically: kill(-null, 0) does not throw.
-      //
-      // The guards here used to be asymmetric — SIGTERM and the liveness probe
-      // were wrapped in `if (child.pid)` but the SIGKILL was not — so the one
-      // call that could construct a bad pid was the one left unchecked.
-      // Returning early makes the whole class unreachable, and matches what
-      // cleanup() above already does correctly.
+    // Abort function — routes through containment handle + fail-soft teardown.
+    const abort = (reason = 'abort') => {
+      // Never negate a falsy pid (kill(-null, sig) === kill(0, sig), which
+      // signals the caller's own process group).
       const pgid = child.pid;
-      if (!pgid) return;
-
-      try {
-        process.kill(-pgid, 'SIGTERM');
-      } catch { return; /* group already gone — nothing to escalate to */ }
-
-      // SIGKILL fallback after grace period. The liveness probe and the kill
-      // share one try block on purpose: the probe throws ESRCH once the group
-      // is gone, which skips the kill.
-      setTimeout(() => {
-        try {
-          process.kill(-pgid, 0); // still alive?
-          process.kill(-pgid, 'SIGKILL');
-          log.warn('Force-killed aborted process', { pid: pgid, agent: meta.agent });
-        } catch { /* already dead */ }
-      }, this._stopGraceMs);
+      if (!pgid && !containment) return;
+      const effectiveReason = (typeof reason === 'string' && reason.trim()) ? reason.trim() : 'abort';
+      entry.killing = true;
+      entry.killReason = entry.killReason || effectiveReason;
+      this._triggerContainmentKill(entry, pgid, entry.killReason).catch(() => {});
     };
 
     log.info('Process spawned', {
       pid: child.pid,
       agent: meta.agent,
       cmd,
+      tier: containment?.tier || 'proc-reaper',
       concurrent: this._processes.size,
     });
 
-    const touch = () => {
+    const touch = (stream) => {
+      if (stream === 'stdout' && stdoutBuf.totalBytes >= activityCutoffBytes) return;
+      if (stream === 'stderr' && stderrBuf.totalBytes >= activityCutoffBytes) return;
+      if (stdoutBuf.totalBytes >= activityCutoffBytes && stderrBuf.totalBytes >= activityCutoffBytes) return;
       entry.lastActivityAt = Date.now();
       entry.hadActivity = true;
     };
 
-    return { child, stdout: stdoutBuf, stderr: stderrBuf, promise, abort, touch };
+    return { child, stdout: stdoutBuf, stderr: stderrBuf, promise, abort, touch, containment };
   }
 
   /**
@@ -917,6 +1722,7 @@ export class ProcessSandbox {
       virtual: entry.virtual === true,
       agent: entry.agent,
       ...(entry.agentId ? { agentId: entry.agentId } : {}),
+      ...(entry.attemptId ? { attemptId: entry.attemptId } : {}),
       taskId: entry.taskId,
       kind: entry.kind || null,
       cmd: entry.cmd,
@@ -937,7 +1743,7 @@ export class ProcessSandbox {
     const info = this._processes.get(pid);
     if (!info) {
       log.debug('killProcess: pid not in registry', { pid, reason });
-      return;
+      return Promise.resolve({ forced: false, teardown: null });
     }
 
     // Virtual slots have no numeric pid — process.kill would throw on the
@@ -945,71 +1751,142 @@ export class ProcessSandbox {
     if (info.virtual || !Number.isInteger(pid)) {
       this._processes.delete(pid);
       log.debug('Unregistered virtual slot', { slotId: pid, agent: info.agent, reason });
-      return;
+      return Promise.resolve({ forced: false, teardown: null });
     }
 
+    info.killing = true;
+    info.killReason = info.killReason || reason;
     log.warn('Killing single process', { pid, agent: info.agent, taskId: info.taskId, reason });
 
-    // SIGTERM the process group
-    try { process.kill(-pid, 'SIGTERM'); } catch { /* already dead */ }
-
-    // SIGKILL fallback after grace period
-    setTimeout(() => {
-      try {
-        process.kill(-pid, 0); // still alive?
-        process.kill(-pid, 'SIGKILL');
-        log.warn('Force-killed process after grace period', { pid, agent: info.agent, reason });
-      } catch { /* already dead */ }
-    }, this._stopGraceMs);
-
-    // Remove from registry
-    this._processes.delete(pid);
-
-    // Emit event so sandbox listeners (error registry, etc.) are notified
-    if (this._onEvent) {
-      this._onEvent('sandbox:process_killed', {
-        pid, agent: info.agent, taskId: info.taskId,
-        reason, runningMs: Date.now() - info.startedAt,
-      });
-    }
+    // Route through containment teardown and await completion before releasing slot.
+    return this._triggerContainmentKill(info, pid, reason).finally(() => {
+      if (this._processes.get(pid) === info) {
+        this._processes.delete(pid);
+      }
+      if (this._onEvent && !info.killEventEmitted) {
+        info.killEventEmitted = true;
+        this._onEvent('sandbox:process_killed', {
+          pid, agent: info.agent, taskId: info.taskId,
+          reason, runningMs: Date.now() - info.startedAt,
+        });
+      }
+    });
   }
 
   /**
-   * Kill all active processes — for graceful shutdown.
+   * Kill all active processes — for graceful shutdown — with bounded liveness
+   * polling so callers know whether every process actually exited or remains
+   * stuck (e.g. D-state).
+   *
+   * Returns { cleaned, forced, settled, stuckPids }.
    */
-  async killAll(reason = 'shutdown') {
+  async killAll(reason = 'shutdown', options = {}) {
     // Stop reaper before cleanup
     if (this._reaperInterval) {
       clearInterval(this._reaperInterval);
       this._reaperInterval = null;
     }
 
-    if (this._processes.size === 0) return { cleaned: 0, forced: 0 };
+    if (this._processes.size === 0) {
+      return { cleaned: 0, forced: 0, settled: true, stuckPids: [] };
+    }
 
-    const count = this._processes.size;
+    const entries = [...this._processes.entries()];
+    const count = entries.length;
     log.info('Killing all processes', { count, reason });
 
-    // Phase 1: SIGTERM all process groups (virtual slots skipped — no real pid)
-    for (const [pid, info] of this._processes) {
-      if (info.virtual) continue;
-      try { process.kill(-pid, 'SIGTERM'); } catch (e) { /* already dead */ }
-    }
+    const realEntries = entries.filter(([, info]) => !info.virtual);
 
-    // Phase 2: Wait grace period
-    await new Promise(r => setTimeout(r, this._stopGraceMs));
+    // Route every real process through containment teardown in parallel
+    // (virtual slots skipped — the pool owns their lifecycle).
+    const results = await Promise.allSettled(
+      realEntries.map(([pid, info]) => {
+        info.killing = true;
+        info.killReason = info.killReason || reason;
+        return this._triggerContainmentKill(info, pid, reason);
+      }),
+    );
 
-    // Phase 3: SIGKILL survivors
     let forced = 0;
-    for (const [pid, info] of this._processes) {
-      if (info.virtual) continue;
-      try {
-        process.kill(-pid, 0); // check alive
-        process.kill(-pid, 'SIGKILL');
-        forced++;
-      } catch (e) { /* already dead */ }
+    const undrainedCgroupPids = new Set();
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.status === 'fulfilled') {
+        if (r.value?.forced) forced++;
+        if (r.value?.teardown?.cgroupDrained === false) {
+          const [pid] = realEntries[i];
+          if (Number.isInteger(pid) && pid > 1) undrainedCgroupPids.add(pid);
+        }
+      }
     }
+
+    const readProcFile = options.readFile || readFileSync;
+    const hasCustomKill = this._hasCustomKill;
+    const pollTimeoutMs = Number.isFinite(options.timeoutMs)
+      ? Math.max(0, options.timeoutMs)
+      : Math.min(Math.max(this._containmentDrainTimeoutMs ?? 500, 100), 2000);
+    const pollMs = Number.isFinite(options.pollMs) && options.pollMs > 0
+      ? options.pollMs
+      : 25;
+    const sleepFn = options.sleep || ((ms) => new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      t.unref?.();
+    }));
+
+    const isPidAlive = (pid) => {
+      if (!this._isSafeTargetPgid(pid)) return false;
+      let groupAlive = false;
+      let procAlive = false;
+      try {
+        this._killFn(-pid, 0);
+        groupAlive = true;
+      } catch (err) {
+        if (err?.code === 'EPERM') groupAlive = true;
+      }
+      try {
+        this._killFn(pid, 0);
+        procAlive = true;
+      } catch (err) {
+        if (err?.code === 'EPERM') procAlive = true;
+      }
+      if (!groupAlive && !procAlive) return false;
+      if (procAlive && (!hasCustomKill || options.readFile)) {
+        try {
+          const stat = readProcFile(`/proc/${pid}/stat`, 'utf8');
+          const parsed = parseProcStat(stat);
+          if (parsed?.state === 'Z') return false;
+        } catch (err) {
+          if (!hasCustomKill && err?.code === 'ENOENT') return false;
+        }
+      }
+      return true;
+    };
+
+    const realPids = realEntries
+      .map(([pid]) => pid)
+      .filter((pid) => Number.isInteger(pid) && pid > 1);
+
+    let alivePids = realPids.filter((pid) => isPidAlive(pid));
+    if (alivePids.length > 0 && pollTimeoutMs > 0) {
+      const deadline = Date.now() + pollTimeoutMs;
+      while (alivePids.length > 0 && Date.now() < deadline) {
+        await sleepFn(pollMs);
+        alivePids = alivePids.filter((pid) => isPidAlive(pid));
+      }
+    }
+
+    const stuckSet = new Set([...alivePids, ...undrainedCgroupPids]);
+    const stuckPids = [...stuckSet];
+    const settled = stuckPids.length === 0;
+    if (!settled) {
+      log.warn('Sandbox processes did not fully settle before shutdown deadline', {
+        reason,
+        stuckPids,
+      });
+    }
+
     this._processes.clear();
-    return { cleaned: count, forced };
+    return { cleaned: count, forced, settled, stuckPids };
   }
 
   /**

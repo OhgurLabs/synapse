@@ -1,7 +1,7 @@
 // Autonomous task system — CAS-protected task lifecycle with event logging.
 // Council-designed v1: deterministic assignment, heartbeat-driven execution.
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync, unlinkSync } from 'fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, renameSync, unlinkSync, statSync } from 'fs';
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { computeBackoffWithJitter } from './utils/backoff.js';
@@ -13,9 +13,14 @@ import {
   getDb,
   withProjectStateReader,
   getTaskStateVersion,
+  taskToRow,
   rowToTask,
+  subtaskToRow,
   rowToSubtask,
+  queryActiveTasks,
   persistTasks,
+  diffTaskState,
+  stripTerminalDispatchPreviews,
 } from './orchestrator/state-db.js';
 import {
   applyConsultCas,
@@ -24,6 +29,13 @@ import {
   applyEscalationResolution,
 } from './orchestrator/consult-protocol.js';
 import { policyWithDefaults, tierForAgent } from './orchestrator/escalation-policy.js';
+import {
+  classifyProviderFailure,
+  normalizeProviderAttempts,
+  providerAttemptScore,
+  recordProviderAttempt,
+  sameProviderRetryDecision,
+} from './orchestrator/provider-attempts.js';
 
 const log = createLogger('tasks');
 
@@ -31,6 +43,16 @@ const NORMAL_RETRY_LIMIT = 3;
 const VERBATIM_RETRY_LIMIT = 1;
 const RETRY_BASE_BACKOFF_MS = 1000;
 const RETRY_MAX_BACKOFF_MS = 30000;
+
+export const CRASH_RESUME_CAP = 2;
+export const RESTART_RESUME_CAP = 5;
+export const RESTART_RESUME_WINDOW_CAP = 3;
+export const RESTART_RESUME_WINDOW_MS = 30 * 60 * 1000;
+const INTERRUPTED_RESUME_HARD_STOP_REASONS = new Set([
+  'crash_resume_cap_exceeded',
+  'restart_resume_cap_exceeded',
+  'restart_resume_window_exceeded',
+]);
 
 /**
  * Shared retry budget for execution failures and owned timeouts.
@@ -40,7 +62,12 @@ export function boundedRetryDecision(st, nowMs = Date.now()) {
   const maxRetries = st?.meta?.verbatim === true ? VERBATIM_RETRY_LIMIT : NORMAL_RETRY_LIMIT;
   const attempts = (st?.retryAttempts || 0) + 1;
   if (attempts > maxRetries) {
-    return { outcome: 'exhausted', maxRetries, attempts: st?.retryAttempts || 0 };
+    return {
+      outcome: 'exhausted',
+      maxRetries,
+      attempts: st?.retryAttempts || 0,
+      reason: 'provider_attempts_exhausted',
+    };
   }
   const backoffMs = computeBackoffWithJitter(attempts - 1, RETRY_BASE_BACKOFF_MS, RETRY_MAX_BACKOFF_MS);
   const lastRetryAt = new Date(nowMs).toISOString();
@@ -54,9 +81,41 @@ export function boundedRetryDecision(st, nowMs = Date.now()) {
   };
 }
 
+const _deepFrozen = new WeakSet();
+
+function deepFreeze(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (_deepFrozen.has(value) || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreeze(value[i], seen);
+    }
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      deepFreeze(value[keys[i]], seen);
+    }
+  }
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  _deepFrozen.add(value);
+  return value;
+}
+
 const MAX_CAS_RETRIES = 3;
 const SUBTASK_COOLDOWN_MS = 300000; // 5 minute cooldown for failed agents
 const SCHEMA_VERSION = '1';
+
+// Sanctioned terminal → done reconcile edges. This is the single source of
+// truth: TASK_TRANSITIONS includes them so the state machine records the edge,
+// while updateTaskStatus refuses them (it has no commitSha) and reconcileTask
+// allows them only for an operator identity with a non-empty commitSha.
+export const OPERATOR_RECONCILE_EDGES = Object.freeze({
+  failed: Object.freeze(['done']),
+  cancelled: Object.freeze(['done']),
+});
 
 // Valid status transitions (state machine)
 const TASK_TRANSITIONS = {
@@ -66,18 +125,142 @@ const TASK_TRANSITIONS = {
   reviewing: ['done', 'executing', 'failed', 'cancelled', 'sleeping'],  // sleeping = daemon cycle complete
   done:      [],
   sleeping:  ['planning', 'executing', 'cancelled', 'failed'],  // daemon: sleep → next cycle
-  failed:    ['queued'],  // manual retry
+  failed:    ['queued', ...OPERATOR_RECONCILE_EDGES.failed],  // queued: manual retry; done: operator reconcile only
   deferred:  ['queued', 'planning', 'cancelled', 'failed'],
-  cancelled: [],
+  cancelled: [...OPERATOR_RECONCILE_EDGES.cancelled],  // operator reconcile only
+  // Lifecycle park (lifecycle.js hard stops), entered by a direct write. Exits only:
+  // the heartbeat resumes shell-reviewer parks itself; the operator owns every other park.
+  awaiting_operator: ['queued', 'planning', 'executing', 'cancelled', 'failed'],
 };
 
+// Non-operator identities are matched case-insensitively so 'SYSTEM', 'Daemon',
+// or 'Agent' cannot pass as an operator. Empty/whitespace strings are refused.
+const NON_OPERATOR_IDENTITIES = new Set(['system', 'daemon', 'agent']);
+
+function isOperatorActor(actor) {
+  if (typeof actor !== 'string') return false;
+  const id = actor.trim().toLowerCase();
+  return id.length > 0 && !NON_OPERATOR_IDENTITIES.has(id);
+}
+
 const SUBTASK_TRANSITIONS = {
-  queued:    ['claimed'],
-  claimed:   ['executing', 'queued'],  // queued = unclaim/timeout
-  executing: ['done', 'failed'],
-  done:      [],
-  failed:    ['queued'],  // requeue once
+  queued:            ['claimed', 'cancelled'],
+  claimed:           ['executing', 'queued', 'cancelled'],  // queued = unclaim/timeout
+  executing:         ['done', 'failed', 'cancelled'],
+  awaiting_operator: ['queued', 'failed', 'cancelled'],     // parked after crash/restart resume cap exceeded
+  done:              [],
+  failed:            ['queued'],  // requeue once
+  cancelled:         [],
 };
+
+/**
+ * A task leaves `awaiting_operator` two ways: the heartbeat resumes a
+ * shell-reviewer park once its cause clears, or an operator moves it. Either
+ * way the park marker goes with the park — the heartbeat planning branch and
+ * recoverTasks still read `metadata.hardStop` as "parked" and would skip a
+ * resumed task forever. Terminal exits keep it as the record of why the task stopped.
+ */
+function clearHardStopOnResume(task, fromStatus, toStatus) {
+  if (fromStatus !== 'awaiting_operator' || TERMINAL_TASK_STATUSES.has(toStatus) || !task.metadata?.hardStop) return;
+  const meta = { ...task.metadata };
+  delete meta.hardStop;
+  task.metadata = meta;
+}
+
+/**
+ * Persist a bounded failureReason on transition to `failed`, preferring an
+ * explicit reason and falling back to the first non-auto-terminalized failed
+ * subtask error.
+ */
+function applyTaskFailureReason(task, reason) {
+  const failedSubs = (task.subtasks || []).filter(
+    st => st && st.status === 'failed' && typeof st.error === 'string' && st.error.trim()
+  );
+  const rootSubError = (
+    failedSubs.find(st => !st.error.startsWith('Auto-terminalized: parent task marked '))
+    || failedSubs[0]
+  )?.error || '';
+  const rawReason = (typeof reason === 'string' && reason.trim())
+    ? reason.trim()
+    : rootSubError.trim();
+  if (rawReason) {
+    task.failureReason = rawReason.slice(0, 500);
+  }
+}
+
+/**
+ * Operator resume of a task parked on exhausted provider attempts reopens
+ * the exhausted subtask(s) with a fresh bounded retry/escalation budget
+ * while keeping providerAttempts history intact for soft preference.
+ */
+function reopenExhaustedSubtasksOnOperatorResume(task, fromStatus, toStatus, actor, hardStopBeforeClear, updatedAt) {
+  if (
+    fromStatus !== 'awaiting_operator'
+    || (toStatus !== 'queued' && toStatus !== 'executing')
+    || !isOperatorActor(actor)
+  ) {
+    return;
+  }
+  const reason = hardStopBeforeClear?.reason || null;
+  if (INTERRUPTED_RESUME_HARD_STOP_REASONS.has(reason)) {
+    const targetSubtaskId = hardStopBeforeClear.subtaskId || null;
+    for (const st of task.subtasks || []) {
+      if (st.status !== 'awaiting_operator') continue;
+      if (targetSubtaskId && st.id !== targetSubtaskId) continue;
+      st.status = 'queued';
+      st.assignee = null;
+      st.claimedUntil = null;
+      st.completedAt = null;
+      delete st.claimedAt;
+      delete st.claimedBy;
+      delete st.claimToken;
+      const nextMeta = {
+        ...(st.meta || {}),
+        attemptId: null,
+        fenceToken: null,
+      };
+      delete nextMeta.parkReason;
+      if (reason === 'crash_resume_cap_exceeded') {
+        nextMeta.crashResumeCount = 0;
+      } else {
+        nextMeta.restartResumeCount = 0;
+        nextMeta.restartResumeTimestamps = [];
+      }
+      st.meta = nextMeta;
+      st.updatedAt = updatedAt;
+    }
+    return;
+  }
+  if (reason !== 'provider_attempts_exhausted') {
+    return;
+  }
+  const targetSubtaskId = hardStopBeforeClear.subtaskId || null;
+  for (const st of task.subtasks || []) {
+    if (st.status !== 'failed') continue;
+    if (targetSubtaskId && st.id !== targetSubtaskId) continue;
+    st.status = 'queued';
+    st.assignee = null;
+    st.claimedUntil = null;
+    st.completedAt = null;
+    delete st.claimedAt;
+    delete st.claimedBy;
+    delete st.failureReason;
+    delete st.lastFailedAgentId;
+    st.retryAttempts = 0;
+    st.retryCount = 0;
+    st.escalationCount = 0;
+    st.nextRetryAt = null;
+    st.backoffMs = 0;
+    st.meta = {
+      ...(st.meta || {}),
+      attemptId: null,
+      fenceToken: null,
+      sameProviderRetries: 0,
+      lastExhaustedError: st.error || hardStopBeforeClear.subtaskError || null,
+    };
+    st.updatedAt = updatedAt;
+  }
+}
 
 // Integrity guard — auto-repairs subtask invariants before persistence.
 // Previously threw on violations, which blocked ALL saves in the project
@@ -93,7 +276,7 @@ function validateTaskIntegrity(task) {
     if (!st.id) throw new Error(`Task integrity check failed: subtask without id in ${task.id}`);
     
     // Auto-repair: invalid subtask statuses (e.g., 'pending') → convert to 'queued'
-    if (!SUBTASK_TRANSITIONS[st.status] && !['done', 'failed'].includes(st.status)) {
+    if (!SUBTASK_TRANSITIONS[st.status] && !['done', 'failed', 'cancelled'].includes(st.status)) {
       console.warn(`Auto-repair: invalid subtask status '${st.status}' → 'queued' on ${task.id}/${st.id}`);
       st.status = 'queued';
       delete st.completedAt;
@@ -102,10 +285,11 @@ function validateTaskIntegrity(task) {
       delete st.claimedAt;
       delete st.claimedBy;
       delete st.claimedUntil;
+      delete st.claimToken;
     }
 
     // Auto-repair: terminal subtasks must have completedAt
-    const isTerminal = st.status === 'done' || st.status === 'failed';
+    const isTerminal = st.status === 'done' || st.status === 'failed' || st.status === 'cancelled';
     if (isTerminal && !st.completedAt) {
       st.completedAt = new Date().toISOString();
     }
@@ -122,6 +306,7 @@ function validateTaskIntegrity(task) {
       delete st.claimedAt;
       delete st.claimedBy;
       delete st.claimedUntil;
+      delete st.claimToken;
     }
   }
 }
@@ -133,7 +318,7 @@ export function isTaskDismissed(task) {
 }
 
 export const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
-const NON_TERMINAL_SUBTASK_STATUSES = new Set(['queued', 'claimed', 'executing']);
+const NON_TERMINAL_SUBTASK_STATUSES = new Set(['queued', 'claimed', 'executing', 'awaiting_operator']);
 export const KNOWN_TASK_CATEGORIES = new Set([
   'general',
   'dev',
@@ -265,6 +450,19 @@ function applyComplexityGate(agentIds, agentMap, complexity, complexityGate) {
 export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subtaskMeta = {}, permissionFilter = null, taskConfig = null, scoreboard = null, contributorAgentIds = [], taskCategory = null, isAgentCoolingDown = null, circuitBreaker = null, busyAgents = null, agentPriority = null) {
   const { complexity = 'medium', suggestedRole = null, failedProviders = [] } = subtaskMeta;
   const normalizedRole = normalizeSuggestedRole(suggestedRole);
+  // Legacy `failedProviders` and structured `meta.providerAttempts` normalize
+  // into one attempt map. Binary hard-exclusion is replaced by soft
+  // deprioritization: fewer capability failures ranks first, but every
+  // eligible provider (including the sole one) stays in the pool.
+  const attemptMap = normalizeProviderAttempts({
+    failedProviders,
+    meta: {
+      providerAttempts: subtaskMeta?.providerAttempts
+        ?? subtaskMeta?.meta?.providerAttempts
+        ?? {},
+    },
+  });
+  const attemptScoreOf = (id) => providerAttemptScore(attemptMap, agentMap[id]?.provider || id);
   // Operator priority is the primary ordering within each role-eligible set.
   // The existing cross-model and cost comparators break ties. A null priority
   // uses the default ordering.
@@ -278,14 +476,6 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     const eligible = permissionFilter(availableAgentIds, 'task:execute', agentMap);
     if (eligible.length > 0) availableAgentIds = eligible;
   }
-
-  // Exclude providers that already failed this subtask (escalation)
-  if (failedProviders && failedProviders.length > 0) {
-    const filtered = availableAgentIds.filter(id => !failedProviders.includes(agentMap[id]?.provider));
-    if (filtered.length > 0) availableAgentIds = filtered;
-    // If all filtered out, fall through with original set (last resort)
-  }
-
   // Tier ladder: a human hold is not dispatchable. A required L1/L2/L3 tier
   // narrows the pool before cost ranking. Absent requiredTier keeps today's route.
   if (subtaskMeta?.humanHold === true || subtaskMeta?.requiredTier === 'human') return null;
@@ -380,6 +570,11 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
       const bCrossModel = contributorModels.has(b.model) ? 0 : 1;
       if (bCrossModel !== aCrossModel) return bCrossModel - aCrossModel;
 
+      // Soft provider-attempt preference: fewer capability failures first.
+      const aScore = attemptScoreOf(aId);
+      const bScore = attemptScoreOf(bId);
+      if (aScore !== bScore) return aScore - bScore;
+
       return aId.localeCompare(bId);
     };
 
@@ -436,6 +631,9 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     const cheapestOf = (ids) => {
       if (!ids.length) return null;
       return ids.sort((a, b) => {
+        // Soft provider-attempt preference: fewer capability failures first.
+        const sc = attemptScoreOf(a) - attemptScoreOf(b);
+        if (sc !== 0) return sc;
         // #105: operator rank first; cost tier is the fallback default.
         const pc = priorityCmp(a, b);
         if (pc !== 0) return pc;
@@ -502,13 +700,16 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
   }
 
   if (scored.length > 0) {
-    // #105: operator rank first, then skill score, then cost tier.
-    scored.sort((a, b) => priorityCmp(a.id, b.id) || (b.score - a.score) || (a.tier - b.tier));
+    // Soft provider-attempt preference first, then #105 operator rank, skill score, cost tier.
+    scored.sort((a, b) => (attemptScoreOf(a.id) - attemptScoreOf(b.id))
+      || priorityCmp(a.id, b.id) || (b.score - a.score) || (a.tier - b.tier));
     return scored[0].id;
   }
 
   // Phase 3: Last resort — operator rank first, then cheapest, scoreboard tiebreak
   const byTier = [...generalPool].sort((a, b) => {
+    const sc = attemptScoreOf(a) - attemptScoreOf(b);
+    if (sc !== 0) return sc;
     const pc = priorityCmp(a, b);
     if (pc !== 0) return pc;
     const ta = getAgentCostTier(a, agentMap[a]?.provider);
@@ -800,6 +1001,8 @@ export class TaskManager {
     this._deliberationProtocol = null;
     // Phase 1A: listeners notified on claim expiry, subtask requeue/cancel, or task cancel
     this._invalidationListeners = new Set();
+    // Version- and DB-mtime-keyed snapshot cache for TaskManager.load()
+    this._loadCache = new Map();
   }
 
   onSubtaskInvalidated(fn) {
@@ -922,34 +1125,245 @@ export class TaskManager {
 
   // --- Persistence (CAS-protected) ---
 
-  load(projectId, { readOnly = false } = {}) {
+  _dbMtimeKey(projectDir) {
+    const dbPath = join(projectDir, 'state.sqlite');
+    const walPath = `${dbPath}-wal`;
+    let dbKey = 'missing';
+    let walKey = 'missing';
+    try {
+      const s = statSync(dbPath);
+      dbKey = `${s.ino}:${s.size}:${s.mtimeMs}`;
+    } catch { /* missing */ }
+    try {
+      const ws = statSync(walPath);
+      walKey = `${ws.ino}:${ws.size}:${ws.mtimeMs}`;
+    } catch { /* missing */ }
+    return `${dbKey}|${walKey}`;
+  }
+
+  _invalidateLoadCache(projectId) {
+    if (projectId) this._loadCache.delete(projectId);
+    else this._loadCache.clear();
+  }
+
+  /**
+   * Update _loadCache after a successful persistTasks without forcing a full
+   * DB reload or cloning untouched tasks/subtasks. Only dirty tasks/subtasks
+   * are normalized through taskToRow/rowToTask and subtaskToRow/rowToSubtask
+   * so cached state matches SQLite (including terminal preview stripping) and
+   * stays isolated from caller mutations to the returned objects.
+   */
+  _updateLoadCacheAfterSave(projectId, nextVersion, mtimeKey, nextTasks, prevCached, diff) {
+    if (!prevCached || !diff || !Array.isArray(nextTasks)) {
+      this._invalidateLoadCache(projectId);
+      return;
+    }
+    const prevTasks = prevCached.snapshot?.tasks || [];
+    const dirtyTaskIds = new Set();
+    for (let i = 0; i < diff.tasksToUpsert.length; i++) {
+      dirtyTaskIds.add(diff.tasksToUpsert[i].id);
+    }
+    const dirtySubtasksByTask = new Map();
+    for (let i = 0; i < diff.subtasksToUpsert.length; i++) {
+      const { taskId, subtask } = diff.subtasksToUpsert[i];
+      let set = dirtySubtasksByTask.get(taskId);
+      if (!set) {
+        set = new Set();
+        dirtySubtasksByTask.set(taskId, set);
+      }
+      set.add(subtask.id);
+    }
+    const deletedSubtasksByTask = new Map();
+    for (let i = 0; i < diff.subtaskKeysToDelete.length; i++) {
+      const [taskId, subtaskId] = diff.subtaskKeysToDelete[i];
+      let set = deletedSubtasksByTask.get(taskId);
+      if (!set) {
+        set = new Set();
+        deletedSubtasksByTask.set(taskId, set);
+      }
+      set.add(subtaskId);
+    }
+
+    const sameTaskOrder = prevTasks.length === nextTasks.length;
+    let prevTaskById = null;
+    if (!sameTaskOrder) {
+      prevTaskById = new Map();
+      for (let i = 0; i < prevTasks.length; i++) {
+        prevTaskById.set(prevTasks[i].id, prevTasks[i]);
+      }
+    }
+
+    const updatedTasks = new Array(nextTasks.length);
+    const byId = new Map();
+    for (let i = 0; i < nextTasks.length; i++) {
+      const task = nextTasks[i];
+      let prevTask;
+      if (sameTaskOrder) {
+        if (prevTasks[i].id === task.id) {
+          prevTask = prevTasks[i];
+        } else {
+          if (!prevTaskById) {
+            prevTaskById = new Map();
+            for (let k = 0; k < prevTasks.length; k++) {
+              prevTaskById.set(prevTasks[k].id, prevTasks[k]);
+            }
+          }
+          prevTask = prevTaskById.get(task.id);
+        }
+      } else {
+        prevTask = prevTaskById.get(task.id);
+      }
+
+      const taskDirty = !prevTask || dirtyTaskIds.has(task.id);
+      const dirtySubs = dirtySubtasksByTask.get(task.id);
+      const deletedSubs = deletedSubtasksByTask.get(task.id);
+      const curSubs = task.subtasks || [];
+      const prevSubs = prevTask ? (prevTask.subtasks || []) : [];
+
+      let subsOrderChanged = false;
+      if (!taskDirty && !dirtySubs && !deletedSubs && prevTask) {
+        if (curSubs.length !== prevSubs.length) {
+          subsOrderChanged = true;
+        } else {
+          for (let j = 0; j < curSubs.length; j++) {
+            if (curSubs[j].id !== prevSubs[j].id) {
+              subsOrderChanged = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!taskDirty && !dirtySubs && !deletedSubs && !subsOrderChanged) {
+        updatedTasks[i] = prevTask;
+        byId.set(prevTask.id, prevTask);
+        continue;
+      }
+
+      let cachedTask;
+      if (taskDirty) {
+        cachedTask = rowToTask(taskToRow(task, projectId));
+        normalizeTaskDeliberation(cachedTask);
+      } else {
+        cachedTask = { ...prevTask };
+      }
+
+      if (curSubs.length === 0) {
+        cachedTask.subtasks = [];
+      } else if (prevTask && !dirtySubs && !deletedSubs && !subsOrderChanged) {
+        cachedTask.subtasks = prevSubs;
+      } else {
+        const sameSubOrder = prevTask && prevSubs.length === curSubs.length;
+        let prevSubById = null;
+        if (prevTask && !sameSubOrder) {
+          prevSubById = new Map();
+          for (let j = 0; j < prevSubs.length; j++) {
+            prevSubById.set(prevSubs[j].id, prevSubs[j]);
+          }
+        }
+        const nextSubs = new Array(curSubs.length);
+        for (let j = 0; j < curSubs.length; j++) {
+          const st = curSubs[j];
+          let prevSub;
+          if (prevTask) {
+            if (sameSubOrder && prevSubs[j].id === st.id) {
+              prevSub = prevSubs[j];
+            } else {
+              if (!prevSubById) {
+                prevSubById = new Map();
+                for (let k = 0; k < prevSubs.length; k++) {
+                  prevSubById.set(prevSubs[k].id, prevSubs[k]);
+                }
+              }
+              prevSub = prevSubById.get(st.id);
+            }
+          }
+          if (!prevSub || (dirtySubs && dirtySubs.has(st.id))) {
+            nextSubs[j] = rowToSubtask(subtaskToRow(st, task.id, projectId));
+          } else {
+            nextSubs[j] = prevSub;
+          }
+        }
+        cachedTask.subtasks = nextSubs;
+      }
+
+      updatedTasks[i] = cachedTask;
+      byId.set(cachedTask.id, cachedTask);
+    }
+
+    this._loadCache.set(projectId, {
+      version: nextVersion,
+      mtimeKey,
+      snapshot: { schemaVersion: SCHEMA_VERSION, version: nextVersion, tasks: updatedTasks },
+      byId,
+    });
+  }
+
+  /**
+   * Zero-clone read path for strictly read-only callers. Returns the cached
+   * snapshot directly without structuredClone(). Callers MUST NOT mutate the
+   * returned object, its tasks array, or any nested task/subtask fields.
+   */
+  _loadReadOnly(projectId) {
+    return this.load(projectId, { clone: false });
+  }
+
+  load(projectId, { readOnly = false, clone = true, touch = true } = {}) {
     try {
       const projectDir = join(this.stateManager.projectsDir, projectId);
       const read = db => {
-        if (!db) return { schemaVersion: SCHEMA_VERSION, version: 0, tasks: [] };
-        const version = getTaskStateVersion(db, projectId);
-        const taskRows = db.prepare('SELECT * FROM tasks WHERE project_id = ?').all(projectId);
-        if (taskRows.length === 0) {
-          return { schemaVersion: SCHEMA_VERSION, version, tasks: [] };
+        if (!db) {
+          this._loadCache.delete(projectId);
+          return { schemaVersion: SCHEMA_VERSION, version: 0, tasks: [] };
         }
-        const tasks = taskRows.map(row => {
-          const task = rowToTask(row);
-          const subtaskRows = db.prepare('SELECT * FROM subtasks WHERE task_id = ?').all(task.id);
-          task.subtasks = subtaskRows.map(rowToSubtask);
-          return task;
-        });
-        tasks.forEach(normalizeTaskDeliberation);
-        return { schemaVersion: SCHEMA_VERSION, version, tasks };
+        const version = getTaskStateVersion(db, projectId);
+        const mtimeKey = this._dbMtimeKey(projectDir);
+        const cached = this._loadCache.get(projectId);
+        if (cached && cached.version === version && cached.mtimeKey === mtimeKey) {
+          return clone ? structuredClone(cached.snapshot) : cached.snapshot;
+        }
+        const taskRows = db.prepare('SELECT * FROM tasks WHERE project_id = ?').all(projectId);
+        let tasks = [];
+        if (taskRows.length > 0) {
+          const subtaskRows = db.prepare('SELECT * FROM subtasks WHERE project_id = ? ORDER BY sort_order ASC, rowid ASC').all(projectId);
+          const subtasksByTask = new Map();
+          for (const srow of subtaskRows) {
+            let list = subtasksByTask.get(srow.task_id);
+            if (!list) {
+              list = [];
+              subtasksByTask.set(srow.task_id, list);
+            }
+            list.push(rowToSubtask(srow));
+          }
+          tasks = taskRows.map(row => {
+            const task = rowToTask(row);
+            task.subtasks = subtasksByTask.get(task.id) || [];
+            return task;
+          });
+          tasks.forEach(normalizeTaskDeliberation);
+        }
+        const snapshot = { schemaVersion: SCHEMA_VERSION, version, tasks };
+        if (!readOnly) {
+          const byId = new Map();
+          for (let i = 0; i < tasks.length; i++) {
+            byId.set(tasks[i].id, tasks[i]);
+          }
+          this._loadCache.set(projectId, { version, mtimeKey, snapshot, byId });
+        }
+        return clone ? structuredClone(snapshot) : snapshot;
       };
-      return readOnly ? withProjectStateReader(projectDir, read) : read(getDb(projectDir));
+      return readOnly ? withProjectStateReader(projectDir, read, { touch }) : read(getDb(projectDir));
     } catch (err) {
       if (readOnly) throw err;
+      this._loadCache.delete(projectId);
       // Fail LOUD, not silent. Readers get an empty snapshot so views degrade
       // gracefully, but _loadFailed marks it poisoned: persistTasks is
       // delete-then-insert, so saving an empty snapshot from a failed load
       // would destroy every task in the project.
       log.error('Task load failed — returning empty read-only snapshot', { projectId, error: err.message });
-      return { schemaVersion: SCHEMA_VERSION, version: 0, tasks: [], _loadFailed: true };
+      const failedTasks = [];
+      Object.defineProperty(failedTasks, '_loadFailed', { value: true });
+      return { schemaVersion: SCHEMA_VERSION, version: 0, tasks: failedTasks, _loadFailed: true };
     }
   }
 
@@ -969,15 +1383,115 @@ export class TaskManager {
       if (data._loadFailed) {
         throw new Error(`Refusing to persist ${projectId}: task state failed to load (saving would wipe existing data)`);
       }
+      // load() caches an unmutated snapshot and hands back a structuredClone,
+      // so the cached tasks array is a clean baseline for dirty-row diffing.
+      const cached = this._loadCache.get(projectId);
+      const previousTasks = (cached && cached.version === data.version)
+        ? cached.snapshot.tasks
+        : undefined;
       const modified = mutator(data);
+      if (
+        modified &&
+        modified !== data &&
+        typeof modified.version === 'number' &&
+        modified.version !== data.version
+      ) {
+        const err = new Error(
+          `Refusing to persist ${projectId}: mutator returned stale snapshot version ${modified.version} (expected ${data.version})`
+        );
+        err.code = 'TASK_STALE_SNAPSHOT';
+        throw err;
+      }
+      const diff = (previousTasks && modified && Array.isArray(modified.tasks))
+        ? diffTaskState(previousTasks, modified.tasks)
+        : null;
+      if (diff && !diff.hasChanges) {
+        modified.version = data.version;
+        return modified;
+      }
       try {
         const projectDir = join(this.stateManager.projectsDir, projectId);
         const db = getDb(projectDir);
-        persistTasks(db, projectId, modified.tasks, { expectedVersion: data.version });
-        modified.version = data.version + 1;
+        persistTasks(db, projectId, modified.tasks, {
+          expectedVersion: data.version,
+          previousTasks,
+          diff,
+        });
+        const nextVersion = data.version + 1;
+        modified.version = nextVersion;
+        const mtimeKey = this._dbMtimeKey(projectDir);
+        this._updateLoadCacheAfterSave(projectId, nextVersion, mtimeKey, modified.tasks, cached, diff);
         if (this._afterSave) this._afterSave(projectId);
         return modified;
       } catch (err) {
+        if (err?.code === 'TASK_VERSION_CONFLICT') {
+          this._invalidateLoadCache(projectId);
+        }
+        const retryable = err?.code === 'TASK_VERSION_CONFLICT' ||
+          err?.code === 'SQLITE_BUSY' || err?.code === 'SQLITE_LOCKED';
+        if (!retryable || i === MAX_CAS_RETRIES - 1) throw err;
+      }
+    }
+  }
+
+  /**
+   * Copy-on-write single-task CAS mutator. Avoids cloning the entire project
+   * snapshot when mutating one task: loads via clone: false, locates the target
+   * task in O(1) via _loadCache.byId, shallow-copies data.tasks, clones only
+   * the target task, and persists only dirty rows with CAS protection.
+   * Passes null as the second argument when taskId is absent so callers keep
+   * their exact error/return semantics.
+   */
+  _mutateTaskWithRetry(projectId, taskId, mutator, { validateIntegrity = false } = {}) {
+    this.stateManager.assertProjectCommittedWritable?.(projectId);
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const data = this.load(projectId, { clone: false });
+      if (data._loadFailed) {
+        throw new Error(`Refusing to persist ${projectId}: task state failed to load (saving would wipe existing data)`);
+      }
+      const cached = this._loadCache.get(projectId);
+      const previousTasks = (cached && cached.version === data.version)
+        ? cached.snapshot.tasks
+        : undefined;
+      const targetTask = (cached && cached.snapshot === data && cached.byId)
+        ? (cached.byId.get(taskId) ?? null)
+        : (data.tasks.find(t => t.id === taskId) ?? null);
+      const targetIdx = targetTask ? data.tasks.indexOf(targetTask) : -1;
+      const taskClone = (targetTask && targetIdx !== -1) ? structuredClone(targetTask) : null;
+      const tasksCopy = data.tasks.slice();
+      if (taskClone) {
+        tasksCopy[targetIdx] = taskClone;
+      }
+      const dataCopy = { ...data, tasks: tasksCopy };
+      const modified = mutator(dataCopy, taskClone);
+      if (validateIntegrity && taskClone) {
+        validateTaskIntegrity(taskClone);
+      }
+      const diff = (previousTasks && modified && Array.isArray(modified.tasks))
+        ? diffTaskState(previousTasks, modified.tasks)
+        : null;
+      if (diff && !diff.hasChanges) {
+        modified.version = data.version;
+        return modified;
+      }
+      try {
+        const projectDir = join(this.stateManager.projectsDir, projectId);
+        const db = getDb(projectDir);
+        persistTasks(db, projectId, modified.tasks, {
+          expectedVersion: data.version,
+          previousTasks,
+          diff,
+        });
+        const nextVersion = data.version + 1;
+        modified.version = nextVersion;
+        const mtimeKey = this._dbMtimeKey(projectDir);
+        this._updateLoadCacheAfterSave(projectId, nextVersion, mtimeKey, modified.tasks, cached, diff);
+        if (this._afterSave) this._afterSave(projectId);
+        return modified;
+      } catch (err) {
+        if (err?.code === 'TASK_VERSION_CONFLICT') {
+          this._invalidateLoadCache(projectId);
+        }
         const retryable = err?.code === 'TASK_VERSION_CONFLICT' ||
           err?.code === 'SQLITE_BUSY' || err?.code === 'SQLITE_LOCKED';
         if (!retryable || i === MAX_CAS_RETRIES - 1) throw err;
@@ -1001,6 +1515,7 @@ export class TaskManager {
     const projectDir = join(this.stateManager.projectsDir, projectId);
     const db = getDb(projectDir);
     persistTasks(db, projectId, data.tasks);
+    this._invalidateLoadCache(projectId);
     if (this._afterSave) this._afterSave(projectId);
     return { restored: data.tasks.length };
   }
@@ -1129,7 +1644,9 @@ export class TaskManager {
       traceContext: null,   // OTel span context for parent-child linkage (under milestone span)
       suggestedTools: suggestedTools || [], // New field
       rationale: rationale || null, // New field
-      metadata: metadata && typeof metadata === 'object' ? metadata : null,
+      metadata: metadata && typeof metadata === 'object'
+        ? (idempotencyKey ? { ...metadata, idempotencyKey } : metadata)
+        : (idempotencyKey ? { idempotencyKey } : null),
       createdAt: now,
       startedAt: null,
       completedAt: null,
@@ -1181,11 +1698,56 @@ export class TaskManager {
   }
 
   getTask(projectId, taskId) {
-    const data = this.load(projectId);
-    return data.tasks.find(t => t.id === taskId) || null;
+    const data = this._loadReadOnly(projectId);
+    const cached = this._loadCache.get(projectId);
+    const task = (cached && cached.snapshot === data && cached.byId)
+      ? cached.byId.get(taskId)
+      : data.tasks.find(t => t.id === taskId);
+    return task ? structuredClone(task) : null;
+  }
+
+  /**
+   * Opt-in zero-clone read-only lookup for pure API/projection callers.
+   * Returns a deeply-frozen task object from cache, or null if not found.
+   */
+  getTaskReadOnly(projectId, taskId) {
+    const data = this._loadReadOnly(projectId);
+    const cached = this._loadCache.get(projectId);
+    const task = (cached && cached.snapshot === data && cached.byId)
+      ? cached.byId.get(taskId)
+      : data.tasks.find(t => t.id === taskId);
+    return task ? deepFreeze(task) : null;
+  }
+
+  /**
+   * Load only active (non-terminal) tasks directly from SQLite, excluding
+   * done/cancelled/failed rows in SQL rather than scanning in memory.
+   */
+  listActiveTasks(projectId, userId = null) {
+    try {
+      const projectDir = join(this.stateManager.projectsDir, projectId);
+      const db = getDb(projectDir);
+      if (!db) return [];
+      let tasks = queryActiveTasks(db, projectId);
+      tasks.forEach(normalizeTaskDeliberation);
+      if (userId) {
+        tasks = tasks.filter(t =>
+          t.owner === userId ||
+          t.owner === 'system' ||
+          (t.sharedWith && t.sharedWith.includes(userId))
+        );
+      }
+      return tasks;
+    } catch (err) {
+      log.error('Active task query failed — returning empty list', { projectId, error: err.message });
+      return [];
+    }
   }
 
   listTasks(projectId, userId = null, statusFilter = null) {
+    if (statusFilter === 'active') {
+      return this.listActiveTasks(projectId, userId);
+    }
     const data = this.load(projectId);
     let tasks = data.tasks;
 
@@ -1200,7 +1762,39 @@ export class TaskManager {
     if (statusFilter) {
       tasks = tasks.filter(t => t.status === statusFilter);
     }
+    if (data?._loadFailed === true && !tasks._loadFailed) {
+      Object.defineProperty(tasks, '_loadFailed', { value: true });
+    }
     return tasks;
+  }
+
+  /**
+   * Opt-in zero-clone read-only listing for pure API/projection callers.
+   * Deep-freezes cached snapshot data (or fresh listActiveTasks() output when
+   * statusFilter === 'active') so accidental mutations fail instead of
+   * corrupting _loadCache.
+   */
+  listTasksReadOnly(projectId, userId = null, statusFilter = null) {
+    if (statusFilter === 'active') {
+      return deepFreeze(this.listActiveTasks(projectId, userId));
+    }
+    const data = this._loadReadOnly(projectId);
+    const tasks = deepFreeze(data.tasks);
+    if (!userId && !statusFilter) {
+      return tasks;
+    }
+    let filtered = tasks;
+    if (userId) {
+      filtered = filtered.filter(t =>
+        t.owner === userId ||
+        t.owner === 'system' ||
+        (t.sharedWith && t.sharedWith.includes(userId))
+      );
+    }
+    if (statusFilter) {
+      filtered = filtered.filter(t => t.status === statusFilter);
+    }
+    return Object.freeze(filtered);
   }
 
   updateTaskStatus(projectId, taskId, newStatus, agent = 'system', reason = '', userId = null) {
@@ -1218,6 +1812,13 @@ export class TaskManager {
       const allowed = TASK_TRANSITIONS[task.status];
       if (!allowed || !allowed.includes(newStatus)) {
         throw new Error(`Invalid transition: ${task.status} → ${newStatus}`);
+      }
+      // Sanctioned terminal → done reconcile edges require commitSha + audit.
+      // This path has no commitSha, so it must not become a back door.
+      if ((OPERATOR_RECONCILE_EDGES[task.status] || []).includes(newStatus)) {
+        const err = new Error(`Invalid transition: ${task.status} → ${newStatus}; operator reconcile with commitSha required`);
+        err.code = 'INVALID_TASK_TRANSITION';
+        throw err;
       }
 
       // Lifecycle invariant: terminal tasks must not contain non-terminal subtasks.
@@ -1240,8 +1841,10 @@ export class TaskManager {
       }
 
       const oldStatus = task.status;
+      const hardStopBeforeClear = task.metadata?.hardStop || null;
       task.status = newStatus;
       task.updatedAt = new Date().toISOString();
+      clearHardStopOnResume(task, oldStatus, newStatus);
 
       if (newStatus === 'planning' && !task.startedAt) {
         task.startedAt = task.updatedAt;
@@ -1254,8 +1857,19 @@ export class TaskManager {
         delete task.requeueExhausted;
         delete task.backlogRetryCount;
       }
+      reopenExhaustedSubtasksOnOperatorResume(
+        task,
+        oldStatus,
+        newStatus,
+        agent,
+        hardStopBeforeClear,
+        task.updatedAt,
+      );
       if (newStatus === 'done' || newStatus === 'failed' || newStatus === 'cancelled') {
         task.completedAt = task.updatedAt;
+        if (newStatus === 'failed') {
+          applyTaskFailureReason(task, reason);
+        }
         if (newStatus === 'cancelled' || newStatus === 'failed') {
           for (const st of (task.subtasks || [])) {
             if (st && st.meta && (st.meta.attemptId || st.meta.fenceToken !== undefined)) {
@@ -1265,6 +1879,9 @@ export class TaskManager {
         }
       } else if (newStatus === 'queued' || newStatus === 'planning' || newStatus === 'executing' || newStatus === 'deferred') {
         task.completedAt = null;
+        if (newStatus === 'queued' || newStatus === 'planning' || newStatus === 'executing') {
+          delete task.failureReason;
+        }
       }
 
       validateTaskIntegrity(task);
@@ -1323,7 +1940,16 @@ export class TaskManager {
    * Unlike updateTaskStatus, which follows the strict state machine, this is
    * the operator/agent reconciliation path: a non-terminal task may be marked
    * `done` directly when its subtasks are terminal (or when `reconcileSubtasks`
-   * explicitly terminalizes them). Terminal tasks cannot be resurrected.
+   * explicitly terminalizes them). Terminal tasks cannot be resurrected, except
+   * a sanctioned operator reconciliation of `cancelled` or `failed` to `done`.
+   * That edge requires opts.actor to be an operator identity (not 'system' or
+   * empty) and a non-empty opts.commitSha. A non-operator is refused with
+   * INVALID_TASK_TRANSITION; a missing commitSha is refused with
+   * COMMIT_SHA_REQUIRED. Both refusals are thrown before any state mutation.
+   * The allowed path records commitSha, reconciledBy, reconciledAt, and
+   * reconciledFrom (the previous terminal status) on task.metadata and
+   * appends a task_reconciled audit event with
+   * previousStatus, newStatus, commitSha, actor, and reason.
    * campaignId/milestoneId can be attached or re-linked, and commitSha/summary
    * are stored on task.metadata.
    *
@@ -1334,9 +1960,11 @@ export class TaskManager {
    *   alias for `done`. Pass null to update metadata/links without a status change.
    * @param {string|null} [opts.campaignId] undefined = leave unchanged; null = clear.
    * @param {string|null} [opts.milestoneId] undefined = leave unchanged; null = clear.
-   * @param {string|null} [opts.commitSha]
+   * @param {string|null} [opts.commitSha] Required (non-empty string) for
+   *   cancelled|failed → done.
    * @param {string|null} [opts.summary]
-   * @param {string} [opts.actor='system']
+   * @param {string} [opts.actor='system'] Operator identity required for
+   *   cancelled|failed → done. 'system' and empty are refused.
    * @param {string} [opts.reason]
    * @param {boolean} [opts.reconcileSubtasks=false]
    * @returns {object} updated task
@@ -1361,10 +1989,15 @@ export class TaskManager {
 
     const agent = actor || 'system';
     const now = new Date().toISOString();
+    const normalizedCommitSha = typeof commitSha === 'string' ? commitSha.trim() : '';
 
     let wasDoneBeforeReconcile = false;
+    let previousStatus = null;
+    let sanctionedTerminalReconcile = false;
     const data = this._saveWithIntegrity(projectId, (d) => {
       wasDoneBeforeReconcile = false;
+      previousStatus = null;
+      sanctionedTerminalReconcile = false;
       const task = d.tasks.find(t => t.id === taskId);
       if (!task) {
         const err = new Error(`Task not found: ${taskId}`);
@@ -1374,7 +2007,23 @@ export class TaskManager {
       wasDoneBeforeReconcile = task.status === 'done';
 
       if (hasStatusChange && normalizedStatus !== task.status) {
-        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+        const operatorTerminalDone = (OPERATOR_RECONCILE_EDGES[task.status] || []).includes(normalizedStatus);
+        if (operatorTerminalDone) {
+          // Refuse before any field write. Operator identity is checked first
+          // so a non-operator is never told the transition is only missing a SHA.
+          if (!isOperatorActor(actor)) {
+            const err = new Error(`Invalid transition: ${task.status} → ${normalizedStatus}`);
+            err.code = 'INVALID_TASK_TRANSITION';
+            throw err;
+          }
+          if (!normalizedCommitSha) {
+            const err = new Error('commitSha is required to reconcile a cancelled or failed task to done');
+            err.code = 'COMMIT_SHA_REQUIRED';
+            throw err;
+          }
+          previousStatus = task.status;
+          sanctionedTerminalReconcile = true;
+        } else if (TERMINAL_TASK_STATUSES.has(task.status) && !(TASK_TRANSITIONS[task.status] || []).includes(normalizedStatus)) {
           const err = new Error(`Invalid transition: ${task.status} → ${normalizedStatus}`);
           err.code = 'INVALID_TASK_TRANSITION';
           throw err;
@@ -1417,13 +2066,30 @@ export class TaskManager {
           }
         }
 
+        const priorStatus = task.status;
+        const hardStopBeforeClear = task.metadata?.hardStop || null;
         task.status = normalizedStatus;
         task.updatedAt = now;
+        clearHardStopOnResume(task, priorStatus, normalizedStatus);
+        reopenExhaustedSubtasksOnOperatorResume(
+          task,
+          priorStatus,
+          normalizedStatus,
+          actor,
+          hardStopBeforeClear,
+          now,
+        );
         if (normalizedStatus === 'planning' && !task.startedAt) task.startedAt = now;
         if (TERMINAL_TASK_STATUSES.has(normalizedStatus)) {
           task.completedAt = now;
+          if (normalizedStatus === 'failed') {
+            applyTaskFailureReason(task, reason);
+          }
         } else {
           task.completedAt = null;
+          if (normalizedStatus === 'queued' || normalizedStatus === 'planning' || normalizedStatus === 'executing') {
+            delete task.failureReason;
+          }
         }
       } else {
         task.updatedAt = now;
@@ -1444,17 +2110,36 @@ export class TaskManager {
         task.metadata = meta;
       }
 
+      if (sanctionedTerminalReconcile) {
+        const meta = task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata)
+          ? { ...task.metadata }
+          : {};
+        meta.commitSha = normalizedCommitSha;
+        meta.reconciledBy = actor.trim();
+        meta.reconciledAt = now;
+        meta.reconciledFrom = previousStatus;
+        task.metadata = meta;
+      }
+
       validateTaskIntegrity(task);
       return d;
     }, 'reconcile_task');
 
     const updatedTask = data.tasks.find(t => t.id === taskId);
-    this._appendEvent(projectId, {
+    const reconcileEvent = {
       action: 'task_reconciled',
       taskId,
       agent,
       reason: reason || `Reconciled task to ${updatedTask?.status}`,
-    });
+    };
+    if (sanctionedTerminalReconcile) {
+      reconcileEvent.previousStatus = previousStatus;
+      reconcileEvent.newStatus = updatedTask?.status;
+      reconcileEvent.commitSha = normalizedCommitSha;
+      reconcileEvent.actor = actor.trim();
+      reconcileEvent.reason = reason || `Reconciled task ${previousStatus} → done`;
+    }
+    this._appendEvent(projectId, reconcileEvent);
     log.info('Task reconciled', { projectId, taskId, status: updatedTask?.status, agent, reason });
     if (this._onEvent) {
       this._onEvent('task:status_changed', { projectId, taskId, status: updatedTask?.status, agent });
@@ -1514,7 +2199,7 @@ export class TaskManager {
   resumeDueDeferredTasks(projectId, nowMs = Date.now(), agent = 'system', reason = 'Deferred retry window reached') {
     // Third arg is statusFilter; 'deferred' was previously passed as userId,
     // which scanned every system-owned task instead of just the deferred ones.
-    const dueTaskIds = this.listTasks(projectId, null, 'deferred')
+    const dueTaskIds = this.listTasksReadOnly(projectId, null, 'deferred')
       .filter(t => t.nextAttemptAt && new Date(t.nextAttemptAt).getTime() <= nowMs)
       .map(t => t.id);
     for (const taskId of dueTaskIds) {
@@ -1604,10 +2289,11 @@ export class TaskManager {
 
   addSubtasks(projectId, taskId, subtasks, agent = 'system') {
     const now = new Date().toISOString();
+    let updatedTask = null;
 
-    const data = this._saveWithRetry(projectId, (d) => {
-      const task = d.tasks.find(t => t.id === taskId);
+    this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
       if (!task) throw new Error(`Task not found: ${taskId}`);
+      updatedTask = task;
       if (TERMINAL_TASK_STATUSES.has(task.status)) {
         throw new Error(`Cannot add subtasks to terminal task (${task.status}): ${taskId}`);
       }
@@ -1718,28 +2404,28 @@ export class TaskManager {
     log.info('Subtasks added', { projectId, taskId, count: subtasks.length, agent });
 
     if (this._onEvent) {
-      const updated = data.tasks.find(t => t.id === taskId);
       this._onEvent('task:status_changed', {
         projectId,
         taskId,
-        status: updated?.status || 'executing',
+        status: updatedTask?.status || 'executing',
         agent,
         action: 'subtasks_added',
-        subtaskCount: Array.isArray(updated?.subtasks) ? updated.subtasks.length : 0,
+        subtaskCount: Array.isArray(updatedTask?.subtasks) ? updatedTask.subtasks.length : 0,
       });
     }
 
     this._renderTodoMd(projectId);
-    return data.tasks.find(t => t.id === taskId);
+    return updatedTask;
   }
 
   claimSubtask(projectId, taskId, subtaskId, agentId, timeoutMs = 300000) {
     if (this.stateManager?.isProjectAdmittedForAutonomousWork?.(projectId) === false) {
       throw new Error('The project is outside its execution window or on hold');
     }
-    const data = this._saveWithRetry(projectId, (d) => {
-      const task = d.tasks.find(t => t.id === taskId);
+    let updatedTask = null;
+    this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
       if (!task) throw new Error(`Task not found: ${taskId}`);
+      updatedTask = task;
 
       const st = task.subtasks.find(s => s.id === subtaskId);
       if (!st) throw new Error(`Subtask not found: ${subtaskId}`);
@@ -1789,13 +2475,14 @@ export class TaskManager {
 
     log.info('Subtask claimed', { projectId, taskId, subtaskId, agentId });
 
-    return data.tasks.find(t => t.id === taskId);
+    return updatedTask;
   }
 
-  updateSubtask(projectId, taskId, subtaskId, { status, result, error, complexity, failedProviders, retryCount, verdict, meta, text, cooldownUntil, retryAttempts, lastRetryAt, nextRetryAt, backoffMs, assignee, toolResults }, agent = 'system') {
-    const data = this._saveWithIntegrity(projectId, (d) => {
-      const task = d.tasks.find(t => t.id === taskId);
+  updateSubtask(projectId, taskId, subtaskId, { status, result, error, failureReason, lastFailedAgentId, complexity, failedProviders, retryCount, verdict, meta, text, cooldownUntil, retryAttempts, lastRetryAt, nextRetryAt, backoffMs, assignee, toolResults }, agent = 'system') {
+    let updatedTask = null;
+    this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
       if (!task) throw new Error(`Task not found: ${taskId}`);
+      updatedTask = task;
       if (TERMINAL_TASK_STATUSES.has(task.status)) {
         throw new Error(`Cannot update subtask of terminal task (${task.status}): ${taskId}`);
       }
@@ -1835,9 +2522,20 @@ export class TaskManager {
           st.claimedUntil = null;
           delete st.claimedAt;
           delete st.claimedBy;
+          delete st.claimToken;
+          delete st.lastFailedAgentId;
         } else if (status === 'failed') {
           st.status = 'failed';
           st.completedAt = new Date().toISOString();
+          // Clear claim lease and attempt fencing so stale expiry/outcome handlers
+          // cannot match a failed subtask while keeping assignee for attribution.
+          st.claimedUntil = null;
+          delete st.claimedAt;
+          delete st.claimedBy;
+          delete st.claimToken;
+          if (st.meta) {
+            st.meta = { ...st.meta, attemptId: null, fenceToken: null };
+          }
         } else if (status === 'queued' || status === 'cancelled') {
           // Requeue or cancel: invalidate persisted attempt ownership
           st.status = status;
@@ -1846,6 +2544,7 @@ export class TaskManager {
           st.completedAt = status === 'cancelled' ? new Date().toISOString() : null;
           delete st.claimedAt;
           delete st.claimedBy;
+          delete st.claimToken;
           if (st.meta) {
             st.meta = { ...st.meta, attemptId: null, fenceToken: null };
           }
@@ -1861,14 +2560,28 @@ export class TaskManager {
         if (hasContent) {
           st.status = 'done';
           st.completedAt = new Date().toISOString();
+          delete st.lastFailedAgentId;
         }
       }
       if (error !== undefined) st.error = error;
+      if (failureReason !== undefined) st.failureReason = failureReason;
+      if (lastFailedAgentId !== undefined) st.lastFailedAgentId = lastFailedAgentId;
       if (complexity !== undefined) st.complexity = complexity;
       if (failedProviders !== undefined) st.failedProviders = failedProviders;
       if (retryCount !== undefined) st.retryCount = retryCount;
       if (verdict !== undefined) st.verdict = verdict;
+      const prevMetaLastDispatch = st.meta?.lastDispatch;
       if (meta !== undefined) st.meta = { ...(st.meta || {}), ...meta };
+      if (st.meta?.lastDispatch) {
+        const cleaned = stripTerminalDispatchPreviews(st.meta.lastDispatch, st.status);
+        if (cleaned !== st.meta.lastDispatch) {
+          st.meta = { ...st.meta, lastDispatch: cleaned };
+          if (st.lastDispatch && st.lastDispatch.at === prevMetaLastDispatch?.at &&
+              st.lastDispatch.sessionId === prevMetaLastDispatch?.sessionId) {
+            st.lastDispatch = cleaned;
+          }
+        }
+      }
       if (text !== undefined) st.text = text;
       if (cooldownUntil !== undefined) st.cooldownUntil = cooldownUntil;
       if (retryAttempts !== undefined) st.retryAttempts = retryAttempts;
@@ -1889,9 +2602,8 @@ export class TaskManager {
       st.updatedAt = new Date().toISOString();
       task.updatedAt = st.updatedAt;
 
-      validateTaskIntegrity(task);
       return d;
-    });
+    }, { validateIntegrity: true });
 
     this._appendEvent(projectId, {
       action: 'subtask_updated',
@@ -1899,7 +2611,7 @@ export class TaskManager {
       subtaskId,
       agent,
       reason: status ? `Status → ${status}` : 'Updated',
-      patch: { status, result: result ? result.substring(0, 500) : undefined, error },
+      patch: { status, result: result ? result.substring(0, 500) : undefined, error, ...(failureReason !== undefined ? { failureReason } : {}) },
     });
 
     if (status === 'done') {
@@ -1917,7 +2629,7 @@ export class TaskManager {
     }
 
     this._renderTodoMd(projectId);
-    return data.tasks.find(t => t.id === taskId);
+    return updatedTask;
   }
 
   /**
@@ -1936,8 +2648,7 @@ export class TaskManager {
     let outcome = false; // true | false | 'stale'
     let logCtx = null;
 
-    this._saveWithRetry(projectId, (d) => {
-      const task = d.tasks.find(t => t.id === taskId);
+    this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
       if (!task) { outcome = false; return d; }
       if (TERMINAL_TASK_STATUSES.has(task.status)) { outcome = false; return d; }
       const st = task.subtasks.find(s => s.id === subtaskId);
@@ -1950,7 +2661,9 @@ export class TaskManager {
       if (failedRun && failedRun.agentId) {
         const ownsIt = st.assignee === failedRun.agentId
           && (st.status === 'claimed' || st.status === 'executing')
-          && (!failedRun.claimedAt || st.claimedAt === failedRun.claimedAt);
+          && (!failedRun.claimedAt || st.claimedAt === failedRun.claimedAt)
+          && (failedRun.claimToken === undefined || (st.claimToken || null) === (failedRun.claimToken || null))
+          && (failedRun.attemptId === undefined || (st.meta?.attemptId || null) === (failedRun.attemptId || null));
         if (!ownsIt) {
           log.info('Stale escalation discarded — run no longer owns subtask', {
             projectId, taskId, subtaskId, failedAgent: failedRun.agentId,
@@ -1966,15 +2679,74 @@ export class TaskManager {
         outcome = 'stale';
         return d;
       }
+
+      const now = new Date().toISOString();
+      // Persist structured provider-attempt history across escalation so soft
+      // deprioritization survives the complexity bump. Legacy failedProviders
+      // stays reset here (escalation intentionally re-opens the pool).
+      if (failedAgentProvider) {
+        const classification = classifyProviderFailure({
+          error: failedRun?.error || failedRun?.reason || null,
+          exitInfo: failedRun?.exitInfo || null,
+          salvaged: failedRun?.salvaged === true,
+          lastPreservationSha: failedRun?.lastPreservationSha || null,
+        });
+        const rec = recordProviderAttempt(st, failedAgentProvider, {
+          capabilityFailure: classification.capabilityFailure,
+          reason: failedRun?.reason || classification.reason,
+          salvaged: failedRun?.salvaged === true || classification.reason === 'salvaged_timeout',
+          at: now,
+          updateFailedProviders: false,
+        });
+        if (rec.changed) {
+          st.meta = { ...(st.meta || {}), providerAttempts: rec.providerAttempts };
+        }
+      }
+
+      const persistExhaustionDetails = () => {
+        let dirty = false;
+        const errText = failedRun?.reason || failedRun?.error?.message || failedRun?.error;
+        if (!st.error && errText) {
+          st.error = String(errText);
+          dirty = true;
+        }
+        const explicitFailureReason = failedRun?.failureReason
+          ? String(failedRun.failureReason).trim()
+          : '';
+        const fallbackFailureReason = String(errText || '').trim();
+        const nextFailureReason = explicitFailureReason || (!st.failureReason ? fallbackFailureReason : '');
+        if (nextFailureReason) {
+          st.failureReason = nextFailureReason.slice(0, 500);
+          dirty = true;
+        }
+        if (dirty) {
+          st.updatedAt = now;
+          task.updatedAt = now;
+        }
+      };
+
       // Verbatim one-shot subtasks obey retry-once-then-flag: never escalate complexity or tier.
       if (st.meta?.verbatim === true) {
+        persistExhaustionDetails();
+        outcome = false;
+        return d;
+      }
+
+      // Caller confirmed no higher-tier or alternate eligible provider remains:
+      // stop cleanly instead of requeuing back onto the same exhausted pool.
+      if (failedRun?.allowEscalation === false) {
+        persistExhaustionDetails();
         outcome = false;
         return d;
       }
 
       const retryCount = (st.retryCount || 0) + 1;
       const escalationCount = (st.escalationCount || 0) + 1;
-      if (escalationCount > MAX_ESCALATIONS) { outcome = false; return d; }
+      if (escalationCount > MAX_ESCALATIONS) {
+        persistExhaustionDetails();
+        outcome = false;
+        return d;
+      }
 
       const ESCALATION = ['low', 'medium', 'high'];
       const currentIdx = ESCALATION.indexOf(st.complexity || 'medium');
@@ -1985,7 +2757,6 @@ export class TaskManager {
 
       // Cooldown handles provider blocking — permanent exclusion list stays empty.
       const failedProviders = [];
-      const now = new Date().toISOString();
 
       // Single write: requeue at escalated complexity (skip intermediate 'failed'
       // that used to be a second non-atomic updateSubtask).
@@ -1996,6 +2767,7 @@ export class TaskManager {
       st.completedAt = null;
       delete st.claimedAt;
       delete st.claimedBy;
+      delete st.claimToken;
       st.complexity = nextComplexity;
       st.failedProviders = failedProviders;
       st.retryCount = retryCount;
@@ -2153,7 +2925,9 @@ export class TaskManager {
       if (failedRun && failedRun.agentId) {
         const ownsIt = st.assignee === failedRun.agentId
           && (st.status === 'claimed' || st.status === 'executing')
-          && (!failedRun.claimedAt || st.claimedAt === failedRun.claimedAt);
+          && (!failedRun.claimedAt || st.claimedAt === failedRun.claimedAt)
+          && (failedRun.claimToken === undefined || (st.claimToken || null) === (failedRun.claimToken || null))
+          && (failedRun.attemptId === undefined || (st.meta?.attemptId || null) === (failedRun.attemptId || null));
         if (!ownsIt) {
           log.info('Stale retry discarded — run no longer owns subtask', {
             projectId, taskId, subtaskId, failedAgent: failedRun.agentId,
@@ -2170,9 +2944,40 @@ export class TaskManager {
       }
 
       const decision = boundedRetryDecision(st);
-      if (decision.outcome === 'exhausted') { outcome = false; return d; }
+      if (decision.outcome === 'exhausted') {
+        if (!st.error && (failedRun?.reason || failedRun?.error)) {
+          st.error = String(failedRun.reason || failedRun.error?.message || failedRun.error);
+          st.updatedAt = new Date().toISOString();
+          task.updatedAt = st.updatedAt;
+        }
+        outcome = false;
+        return d;
+      }
       const { attempts, backoffMs, lastRetryAt, nextRetryAt } = decision;
       const ts = lastRetryAt;
+
+      // Record capability-failure history for soft provider preference. Infra /
+      // capacity / rate-limit / salvaged failures never increment the count or
+      // add a legacy failedProviders exclusion.
+      const failedProvider = failedRun?.provider || failedRun?.failedProvider || null;
+      if (failedProvider) {
+        const classification = classifyProviderFailure({
+          error: failedRun?.error || failedRun?.reason || null,
+          exitInfo: failedRun?.exitInfo || null,
+          salvaged: failedRun?.salvaged === true,
+          lastPreservationSha: failedRun?.lastPreservationSha || null,
+        });
+        const rec = recordProviderAttempt(st, failedProvider, {
+          capabilityFailure: classification.capabilityFailure,
+          reason: failedRun?.reason || classification.reason,
+          salvaged: failedRun?.salvaged === true || classification.reason === 'salvaged_timeout',
+          at: ts,
+        });
+        if (rec.changed) {
+          st.meta = { ...(st.meta || {}), providerAttempts: rec.providerAttempts };
+          st.failedProviders = rec.failedProviders;
+        }
+      }
 
       st.status = 'queued';
       st.assignee = null;
@@ -2181,6 +2986,7 @@ export class TaskManager {
       st.completedAt = null;
       delete st.claimedAt;
       delete st.claimedBy;
+      delete st.claimToken;
       st.retryAttempts = attempts;
       st.lastRetryAt = lastRetryAt;
       st.nextRetryAt = nextRetryAt;
@@ -2217,6 +3023,456 @@ export class TaskManager {
   }
 
   /**
+   * Bounded same-provider retry with backoff (CAS-scoped).
+   * Used when no alternate provider exists on the roster and a subtask fails
+   * with a transient error. Increments `meta.sameProviderRetries`, records
+   * `lastFailedAgentId` for peer rotation, sets `nextRetryAt`, leaves
+   * `complexity` unchanged, and records `meta.providerAttempts` when requeuing
+   * (leaving exhausted-run recording to `escalateSubtask` so callers that chain
+   * `retrySameProviderSubtask` -> `escalateSubtask` never double-count).
+   * Returns true if requeued, false if exhausted, or 'stale' if ownership changed.
+   */
+  retrySameProviderSubtask(projectId, taskId, subtaskId, failedRun = null) {
+    const configuredMax = config.tasks?.sameProviderMaxRetries;
+    const maxRetries = Number.isInteger(failedRun?.maxRetries) && failedRun.maxRetries >= 0
+      ? failedRun.maxRetries
+      : (Number.isInteger(configuredMax) && configuredMax >= 0 ? configuredMax : 2);
+    const backoffMsList = Array.isArray(failedRun?.backoffMsList) && failedRun.backoffMsList.length > 0
+      ? failedRun.backoffMsList
+      : (Array.isArray(config.tasks?.sameProviderBackoffMs) && config.tasks.sameProviderBackoffMs.length > 0
+        ? config.tasks.sameProviderBackoffMs
+        : [30000, 90000]);
+
+    let outcome = false;
+    let logCtx = null;
+
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) { outcome = false; return d; }
+      if (TERMINAL_TASK_STATUSES.has(task.status)) { outcome = false; return d; }
+      const st = task.subtasks.find(s => s.id === subtaskId);
+      if (!st) { outcome = false; return d; }
+
+      if (failedRun && failedRun.agentId) {
+        const ownsIt = st.assignee === failedRun.agentId
+          && (st.status === 'claimed' || st.status === 'executing')
+          && (!failedRun.claimedAt || st.claimedAt === failedRun.claimedAt)
+          && (failedRun.claimToken === undefined || (st.claimToken || null) === (failedRun.claimToken || null))
+          && (failedRun.attemptId === undefined || (st.meta?.attemptId || null) === (failedRun.attemptId || null));
+        if (!ownsIt) {
+          log.info('Stale same-provider retry discarded — run no longer owns subtask', {
+            projectId, taskId, subtaskId, failedAgent: failedRun.agentId,
+            currentAssignee: st.assignee ?? null, currentStatus: st.status,
+          });
+          outcome = 'stale';
+          return d;
+        }
+      }
+
+      if (st.status === 'done') {
+        outcome = 'stale';
+        return d;
+      }
+
+      const nowMs = Number.isFinite(failedRun?.nowMs) ? failedRun.nowMs : Date.now();
+      const ts = new Date(nowMs).toISOString();
+      const priorAssignee = st.assignee ?? null;
+      const failedAgentId = failedRun?.agentId || priorAssignee || null;
+      const errText = failedRun?.error?.message || failedRun?.error || failedRun?.reason || null;
+      const rawFailureReason = failedRun?.failureReason || failedRun?.reason || errText;
+      const failureReason = rawFailureReason ? String(rawFailureReason).trim().slice(0, 500) : null;
+
+      const decision = sameProviderRetryDecision({
+        subtask: st,
+        maxRetries,
+        backoffMsList,
+        now: nowMs,
+      });
+
+      if (!decision.retry) {
+        if (!st.error && errText) st.error = String(errText);
+        if (failureReason) st.failureReason = failureReason;
+        if (failedAgentId) st.lastFailedAgentId = failedAgentId;
+        st.updatedAt = ts;
+        task.updatedAt = ts;
+        outcome = false;
+        return d;
+      }
+
+      // Record structured capability-failure history only when requeuing for
+      // same-provider retry (exhausted runs are recorded by escalateSubtask so
+      // the same failed attempt is never double-counted), while keeping legacy
+      // failedProviders untouched so the sole provider stays eligible for retry.
+      const failedProvider = failedRun?.provider || failedRun?.failedProvider || null;
+      if (failedProvider) {
+        const classification = classifyProviderFailure({
+          error: failedRun?.error || failedRun?.reason || null,
+          exitInfo: failedRun?.exitInfo || null,
+          salvaged: failedRun?.salvaged === true,
+          lastPreservationSha: failedRun?.lastPreservationSha || null,
+        });
+        const rec = recordProviderAttempt(st, failedProvider, {
+          capabilityFailure: classification.capabilityFailure,
+          reason: failedRun?.reason || classification.reason,
+          salvaged: failedRun?.salvaged === true || classification.reason === 'salvaged_timeout',
+          at: ts,
+          updateFailedProviders: false,
+        });
+        if (rec.changed) {
+          st.meta = { ...(st.meta || {}), providerAttempts: rec.providerAttempts };
+        }
+      }
+
+      st.status = 'queued';
+      st.assignee = null;
+      st.claimedUntil = null;
+      st.completedAt = null;
+      delete st.claimedAt;
+      delete st.claimedBy;
+      delete st.claimToken;
+      st.meta = {
+        ...(st.meta || {}),
+        attemptId: null,
+        fenceToken: null,
+        sameProviderRetries: decision.sameProviderRetries,
+      };
+      if (failedAgentId) st.lastFailedAgentId = failedAgentId;
+      if (failureReason) st.failureReason = failureReason;
+      st.lastRetryAt = decision.lastRetryAt;
+      st.nextRetryAt = decision.nextRetryAt;
+      st.backoffMs = decision.backoffMs;
+      const reasonSuffix = failureReason ? ` (${failureReason})` : '';
+      st.error = `Same-provider retry ${decision.sameProviderRetries}/${decision.maxRetries} — backoff ${decision.backoffMs}ms${reasonSuffix}`;
+      st.updatedAt = ts;
+      task.updatedAt = ts;
+
+      logCtx = {
+        sameProviderRetries: decision.sameProviderRetries,
+        maxRetries: decision.maxRetries,
+        backoffMs: decision.backoffMs,
+        nextRetryAt: decision.nextRetryAt,
+        lastFailedAgentId: failedAgentId,
+        failureReason,
+      };
+      outcome = true;
+      return d;
+    });
+
+    if (outcome === true && logCtx) {
+      this._appendEvent(projectId, {
+        action: 'subtask_retried',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: `Same-provider retry ${logCtx.sameProviderRetries}/${logCtx.maxRetries}, backoff ${logCtx.backoffMs}ms${logCtx.failureReason ? ` (${logCtx.failureReason})` : ''}`,
+        patch: {
+          sameProviderRetries: logCtx.sameProviderRetries,
+          backoffMs: logCtx.backoffMs,
+          nextRetryAt: logCtx.nextRetryAt,
+          lastFailedAgentId: logCtx.lastFailedAgentId,
+          failureReason: logCtx.failureReason,
+        },
+      });
+      log.info('Subtask queued for same-provider retry', {
+        projectId, taskId, subtaskId,
+        attempt: logCtx.sameProviderRetries,
+        maxRetries: logCtx.maxRetries,
+        backoffMs: logCtx.backoffMs,
+        lastFailedAgentId: logCtx.lastFailedAgentId,
+      });
+      this._renderTodoMd(projectId);
+    }
+
+    if (outcome === true) {
+      this._notifyInvalidated({ type: 'subtask_requeued', projectId, taskId, subtaskId, reason: 'retrySameProviderSubtask' });
+    }
+    return outcome;
+  }
+
+  /**
+   * Operator-initiated single-subtask retry (CAS-scoped).
+   * Unlike retrySubtask(), does not enforce automatic retry/backoff caps and
+   * leaves sibling done subtasks untouched. Resets only the target subtask
+   * (plus non-executing downstream dependents only when cascadeDependents === true).
+   */
+  operatorRetrySubtask(projectId, taskId, subtaskId, opts = {}) {
+    const actor = typeof opts?.actor === 'string' && opts.actor.trim() ? opts.actor.trim() : 'operator';
+    const reason = typeof opts?.reason === 'string' ? opts.reason.trim() : '';
+    const cascadeDependents = opts?.cascadeDependents === true;
+
+    const makeErr = (code, statusCode, message, extra = {}) => {
+      const err = new Error(message);
+      err.code = code;
+      err.statusCode = statusCode;
+      Object.assign(err, extra);
+      return err;
+    };
+
+    const getDeps = (st) => {
+      const ids = [];
+      for (const list of [st?.dependsOn, st?.blockedBy, st?.meta?.dependsOn, st?.meta?.blockedBy]) {
+        if (Array.isArray(list)) {
+          for (const id of list) {
+            if (typeof id === 'string' && id) ids.push(id);
+          }
+        } else if (typeof list === 'string' && list) {
+          ids.push(list);
+        }
+      }
+      return ids;
+    };
+
+    const resetSubtask = (target, now) => {
+      const nextMeta = target.meta && typeof target.meta === 'object' && !Array.isArray(target.meta)
+        ? { ...target.meta }
+        : {};
+      if (nextMeta.lastDispatch) {
+        nextMeta.lastFailedDispatch = structuredClone(nextMeta.lastDispatch);
+        delete nextMeta.lastDispatch;
+      } else if (!nextMeta.lastFailedDispatch && target.lastDispatch) {
+        nextMeta.lastFailedDispatch = structuredClone(target.lastDispatch);
+      }
+      if ('lastDispatch' in target) delete target.lastDispatch;
+      if (target.error && !nextMeta.lastExhaustedError) {
+        nextMeta.lastExhaustedError = target.error;
+      }
+      nextMeta.attemptId = null;
+      nextMeta.fenceToken = null;
+      nextMeta.sameProviderRetries = 0;
+      delete nextMeta.parkReason;
+      if ('crashResumeCount' in nextMeta) nextMeta.crashResumeCount = 0;
+      if ('restartResumeCount' in nextMeta) nextMeta.restartResumeCount = 0;
+      if ('restartResumeTimestamps' in nextMeta) nextMeta.restartResumeTimestamps = [];
+
+      target.status = 'queued';
+      target.assignee = null;
+      target.claimedUntil = null;
+      target.completedAt = null;
+      delete target.claimedAt;
+      delete target.claimedBy;
+      delete target.completedBy;
+      delete target.failureReason;
+      delete target.lastFailedAgentId;
+      target.error = null;
+      target.retryAttempts = 0;
+      target.retryCount = 0;
+      target.escalationCount = 0;
+      target.nextRetryAt = null;
+      target.backoffMs = 0;
+      delete target.cooldownUntil;
+      delete target.verdict;
+      target.meta = nextMeta;
+      target.updatedAt = now;
+    };
+
+    let resultInfo = null;
+
+    const saved = this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        throw makeErr('TASK_NOT_FOUND', 404, `Task not found: ${taskId}`);
+      }
+      if (task.status === 'done' || task.status === 'completed' || task.status === 'cancelled') {
+        throw makeErr(
+          'TASK_TERMINAL_CONFLICT',
+          409,
+          `Cannot retry subtask on ${task.status} task ${taskId}`,
+        );
+      }
+      const subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
+      const st = subtasks.find(s => s.id === subtaskId);
+      if (!st) {
+        throw makeErr('SUBTASK_NOT_FOUND', 404, `Subtask not found: ${subtaskId}`);
+      }
+      if (st.status === 'claimed' || st.status === 'executing' || st.status === 'done') {
+        throw makeErr(
+          'SUBTASK_STATUS_CONFLICT',
+          409,
+          `Cannot retry subtask ${subtaskId} in status '${st.status}'`,
+        );
+      }
+
+      // BFS over transitive downstream dependents (cycle-safe).
+      const downstream = [];
+      const visited = new Set([subtaskId]);
+      const queue = [subtaskId];
+      while (queue.length > 0) {
+        const curId = queue.shift();
+        for (const other of subtasks) {
+          if (!other?.id || visited.has(other.id)) continue;
+          if (getDeps(other).includes(curId)) {
+            visited.add(other.id);
+            downstream.push(other);
+            queue.push(other.id);
+          }
+        }
+      }
+
+      const activeDependents = downstream.filter(
+        dep => dep.status === 'executing' || dep.status === 'claimed'
+      );
+      if (activeDependents.length > 0) {
+        throw makeErr(
+          'DOWNSTREAM_SUBTASK_EXECUTING',
+          409,
+          `Cannot retry subtask ${subtaskId}: downstream dependent(s) active (${activeDependents.map(x => x.id).join(', ')})`,
+          { executingDependents: activeDependents.map(x => x.id) },
+        );
+      }
+
+      const now = new Date().toISOString();
+      const priorTaskStatus = task.status;
+      const priorSubtaskStatus = st.status;
+      const isAuditSubtask = Boolean(st.meta?.auditTask);
+      const retriedSubtaskIds = [subtaskId];
+
+      resetSubtask(st, now);
+
+      if (cascadeDependents) {
+        for (const dep of downstream) {
+          resetSubtask(dep, now);
+          retriedSubtaskIds.push(dep.id);
+        }
+      }
+
+      const hadHardStop = Boolean(task.metadata?.hardStop);
+
+      const applyTransitionPath = (path) => {
+        for (const next of path) {
+          const allowed = TASK_TRANSITIONS[task.status];
+          if (!allowed || !allowed.includes(next)) {
+            throw makeErr(
+              'INVALID_TASK_TRANSITION',
+              409,
+              `Invalid transition: ${task.status} → ${next}`,
+            );
+          }
+          task.status = next;
+        }
+      };
+
+      if (isAuditSubtask) {
+        if (priorTaskStatus === 'failed' || priorTaskStatus === 'awaiting_operator') {
+          // Legal multi-step transition through declared TASK_TRANSITIONS edges:
+          // failed|awaiting_operator -> queued -> executing -> reviewing.
+          clearHardStopOnResume(task, priorTaskStatus, 'queued');
+          applyTransitionPath(['queued', 'executing', 'reviewing']);
+          task.completedAt = null;
+          delete task.failureReason;
+          delete task.requeueCount;
+          delete task.requeueExhausted;
+          delete task.backlogRetryCount;
+        } else if (priorTaskStatus === 'reviewing') {
+          task.status = 'reviewing';
+        }
+      } else if (priorTaskStatus === 'failed') {
+        // Legal two-step transition: failed -> queued -> executing.
+        applyTransitionPath(['queued', 'executing']);
+        task.completedAt = null;
+        delete task.failureReason;
+        delete task.requeueCount;
+        delete task.requeueExhausted;
+        delete task.backlogRetryCount;
+      } else if (priorTaskStatus === 'awaiting_operator') {
+        clearHardStopOnResume(task, priorTaskStatus, 'executing');
+        applyTransitionPath(['executing']);
+        task.completedAt = null;
+        delete task.requeueCount;
+        delete task.requeueExhausted;
+        delete task.backlogRetryCount;
+      } else if (priorTaskStatus === 'reviewing') {
+        applyTransitionPath(['executing']);
+      } else if (priorTaskStatus === 'deferred') {
+        // Legal two-step transition: deferred -> queued -> executing.
+        // Clear deferral markers set by deferTask(), matching resumeDueDeferredTasks().
+        applyTransitionPath(['queued', 'executing']);
+        task.nextAttemptAt = null;
+        task.deferReason = null;
+        task.completedAt = null;
+      } else if (priorTaskStatus === 'sleeping') {
+        applyTransitionPath(['executing']);
+        task.completedAt = null;
+      }
+
+      if ((priorTaskStatus === 'failed' || priorTaskStatus === 'awaiting_operator') && task.metadata?.hardStop) {
+        const nextTaskMeta = { ...task.metadata };
+        delete nextTaskMeta.hardStop;
+        task.metadata = nextTaskMeta;
+      }
+      const hardStopCleared = hadHardStop && !task.metadata?.hardStop;
+      task.updatedAt = now;
+
+      const retriedIdSet = new Set(retriedSubtaskIds);
+      const preservedCancelled = new Set(
+        subtasks.filter(s => s && s.id && s.status === 'cancelled' && !retriedIdSet.has(s.id))
+      );
+      validateTaskIntegrity(
+        preservedCancelled.size === 0
+          ? task
+          : { ...task, subtasks: subtasks.filter(s => !preservedCancelled.has(s)) }
+      );
+      resultInfo = {
+        priorTaskStatus,
+        priorSubtaskStatus,
+        taskStatus: task.status,
+        retriedSubtaskIds,
+        hardStopCleared,
+      };
+      return d;
+    });
+
+    const updatedTask = saved.tasks.find(t => t.id === taskId);
+
+    this._appendEvent(projectId, {
+      action: 'subtask_retried',
+      taskId,
+      subtaskId,
+      agent: actor,
+      reason: reason || `Operator retried subtask ${subtaskId}`,
+      patch: {
+        operatorRetry: true,
+        cascadeDependents,
+        retriedSubtaskIds: resultInfo.retriedSubtaskIds,
+        priorTaskStatus: resultInfo.priorTaskStatus,
+        taskStatus: resultInfo.taskStatus,
+        hardStopCleared: resultInfo.hardStopCleared,
+      },
+    });
+    log.info('Operator retried subtask', {
+      projectId,
+      taskId,
+      subtaskId,
+      actor,
+      cascadeDependents,
+      retriedSubtaskIds: resultInfo.retriedSubtaskIds,
+      priorTaskStatus: resultInfo.priorTaskStatus,
+      taskStatus: resultInfo.taskStatus,
+      hardStopCleared: resultInfo.hardStopCleared,
+    });
+    this._renderTodoMd(projectId);
+    this._notifyInvalidated({
+      type: 'subtask_requeued',
+      projectId,
+      taskId,
+      subtaskId,
+      retriedSubtaskIds: resultInfo.retriedSubtaskIds,
+      reason: reason || 'operatorRetrySubtask',
+    });
+
+    return {
+      ok: true,
+      projectId,
+      taskId,
+      subtaskId,
+      retriedSubtaskIds: resultInfo.retriedSubtaskIds,
+      priorTaskStatus: resultInfo.priorTaskStatus,
+      taskStatus: resultInfo.taskStatus,
+      hardStopCleared: resultInfo.hardStopCleared,
+      task: updatedTask,
+    };
+  }
+
+  /**
    * Atomically requeue a timed-out subtask only when the persisted attempt id
    * and fence token still match. A successor claim is left untouched.
    * Returns true, 'exhausted' when the owned attempt was already settled
@@ -2242,6 +3498,8 @@ export class TaskManager {
    */
   settleOwnedTimeout(projectId, taskId, subtaskId, {
     agentId, attemptId, fenceToken, reason, provider, beforeTerminalWrite,
+    error = null, exitInfo = null, salvaged = false, lastPreservationSha = null,
+    recordProviderFailure = true, allowEscalation = true,
   } = {}) {
     const owns = (st) => Boolean(st)
       && st.status === 'executing'
@@ -2269,9 +3527,27 @@ export class TaskManager {
       }
       const decision = boundedRetryDecision(st);
       const prevProviders = Array.isArray(st.failedProviders) ? st.failedProviders : [];
-      const nextFailedProviders = (provider && !prevProviders.includes(provider))
-        ? [...prevProviders, provider]
-        : prevProviders;
+      const classification = classifyProviderFailure({
+        error: error || { message: reason || 'Timed out' },
+        exitInfo: exitInfo || null,
+        salvaged: salvaged === true,
+        lastPreservationSha: lastPreservationSha || null,
+      });
+      const recordAttempt = (target, at, updateFailedProviders) => {
+        if (!provider) return null;
+        const rec = recordProviderAttempt(target, provider, {
+          capabilityFailure: classification.capabilityFailure,
+          reason: reason || classification.reason,
+          salvaged: salvaged === true || classification.reason === 'salvaged_timeout',
+          at,
+          updateFailedProviders,
+        });
+        if (rec.changed) {
+          target.meta = { ...(target.meta || {}), providerAttempts: rec.providerAttempts };
+          if (updateFailedProviders) target.failedProviders = rec.failedProviders;
+        }
+        return rec;
+      };
       if (decision.outcome !== 'exhausted') {
         const now = decision.lastRetryAt;
         const retryCount = (st.retryCount || 0) + 1;
@@ -2284,7 +3560,11 @@ export class TaskManager {
         st.meta = { ...(st.meta || {}), attemptId: null, fenceToken: null, lastTimeoutReason: reason || null };
         st.retryAttempts = decision.attempts;
         st.retryCount = retryCount;
-        st.failedProviders = nextFailedProviders;
+        st.failedProviders = prevProviders;
+        if (recordProviderFailure) {
+          const rec = recordAttempt(st, now, true);
+          if (rec) st.failedProviders = rec.failedProviders;
+        }
         st.lastRetryAt = decision.lastRetryAt;
         st.nextRetryAt = decision.nextRetryAt;
         st.backoffMs = decision.backoffMs;
@@ -2313,7 +3593,7 @@ export class TaskManager {
       const priorComplexity = st.complexity || 'medium';
       const currentIdx = ESCALATION.indexOf(priorComplexity);
       const nextComplexity = currentIdx < ESCALATION.length - 1 ? ESCALATION[currentIdx + 1] : priorComplexity;
-      if (!verbatim && escalationCount <= 3 && nextComplexity !== priorComplexity) {
+      if (allowEscalation !== false && !verbatim && escalationCount <= 3 && nextComplexity !== priorComplexity) {
         st.status = 'queued';
         st.assignee = null;
         st.meta = { ...(st.meta || {}), attemptId: null, fenceToken: null, lastTimeoutReason: reason || null };
@@ -2322,6 +3602,7 @@ export class TaskManager {
         delete st.claimedAt;
         delete st.claimedBy;
         st.complexity = nextComplexity;
+        if (recordProviderFailure) recordAttempt(st, now, false);
         st.failedProviders = [];
         st.retryCount = retryCount;
         st.escalationCount = escalationCount;
@@ -2331,15 +3612,23 @@ export class TaskManager {
         outcome = { outcome: 'escalate', retryCount, escalationCount, complexity: nextComplexity };
         return d;
       }
+      const priorError = st.error || null;
       const finalError = verbatim
-        ? `${reason || 'Timed out'} — verbatim retry-once-then-flag exhausted`
-        : `${reason || 'Timed out'} — retry budget exhausted`;
+        ? `${reason || priorError || 'Timed out'} — verbatim retry-once-then-flag exhausted`
+        : `${reason || priorError || 'Timed out'} — retry budget exhausted`;
+      if (recordProviderFailure) recordAttempt(st, now, false);
       st.status = 'failed';
       st.completedAt = now;
       st.error = finalError;
       st.updatedAt = now;
       task.updatedAt = now;
-      outcome = { outcome: 'fail', failed: true, error: finalError };
+      outcome = {
+        outcome: 'fail',
+        failed: true,
+        error: finalError,
+        exhaustionReason: 'provider_attempts_exhausted',
+        noAlternateProvider: allowEscalation === false,
+      };
       return d;
     });
     if (outcome.outcome === 'retry') {
@@ -2386,6 +3675,275 @@ export class TaskManager {
   }
 
   /**
+   * Atomically return an executing or claimed subtask interrupted by a graceful
+   * restart or unexpected crash back to `queued` without punitive side effects:
+   *   - never increments retryCount, retryAttempts, or escalationCount
+   *   - never fails verbatim subtasks
+   *   - never records provider failure penalties or modifies failedProviders
+   *   - persists resumeBranch, resumeHeadSha, resumeChangedFiles,
+   *     resumeSessionId, interruptedAt, and interruptedByShutdown in st.meta
+   *
+   * Enforces persisted resume-loop caps so infinite crash/restart cycles park
+   * both subtask and task into `awaiting_operator`:
+   *   - crashResumeCount: cap 2
+   *   - restartResumeCount: cap 5 total, or 3 within a 30-minute sliding window
+   */
+  requeueInterruptedSubtask(projectId, taskId, subtaskId, resumeMeta = {}) {
+    const metaInput = resumeMeta && typeof resumeMeta === 'object' ? resumeMeta : {};
+    const nowMs = Number.isFinite(metaInput.nowMs) ? metaInput.nowMs : Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let result = {
+      outcome: 'missing',
+      requeued: false,
+      parked: false,
+      kind: null,
+      reason: null,
+      crashResumeCount: 0,
+      restartResumeCount: 0,
+      restartResumeTimestamps: [],
+      subtaskStatus: null,
+      taskStatus: null,
+      resumeMeta: null,
+    };
+
+    this._saveWithRetry(projectId, (d) => {
+      const task = d.tasks.find(t => t.id === taskId);
+      if (!task) {
+        result = { ...result, outcome: 'missing' };
+        return d;
+      }
+      if (TERMINAL_TASK_STATUSES.has(task.status)) {
+        result = { ...result, outcome: 'terminal', taskStatus: task.status };
+        return d;
+      }
+      const st = (task.subtasks || []).find(s => s.id === subtaskId);
+      if (!st) {
+        result = { ...result, outcome: 'missing', taskStatus: task.status };
+        return d;
+      }
+      if (st.status !== 'executing' && st.status !== 'claimed') {
+        result = {
+          ...result,
+          outcome: 'stale',
+          subtaskStatus: st.status,
+          taskStatus: task.status,
+        };
+        return d;
+      }
+      if (
+        (metaInput.expectedAttemptId !== undefined && st.meta?.attemptId !== metaInput.expectedAttemptId)
+        || (metaInput.expectedFenceToken !== undefined && st.meta?.fenceToken !== metaInput.expectedFenceToken)
+        || (metaInput.expectedAssignee !== undefined && st.assignee !== metaInput.expectedAssignee)
+        || (metaInput.expectedClaimedAt !== undefined && st.claimedAt !== metaInput.expectedClaimedAt)
+      ) {
+        result = {
+          ...result,
+          outcome: 'stale',
+          subtaskStatus: st.status,
+          taskStatus: task.status,
+        };
+        return d;
+      }
+
+      const prevMeta = st.meta && typeof st.meta === 'object' ? st.meta : {};
+      const isRestart = metaInput.kind === 'restart'
+        || (metaInput.kind !== 'crash' && (metaInput.interruptedByShutdown ?? prevMeta.interruptedByShutdown) === true);
+
+      const mergedResume = {
+        resumeBranch: Object.prototype.hasOwnProperty.call(metaInput, 'resumeBranch')
+          ? (metaInput.resumeBranch ?? null)
+          : (prevMeta.resumeBranch ?? null),
+        resumeHeadSha: Object.prototype.hasOwnProperty.call(metaInput, 'resumeHeadSha')
+          ? (metaInput.resumeHeadSha ?? null)
+          : (prevMeta.resumeHeadSha ?? null),
+        resumeChangedFiles: Object.prototype.hasOwnProperty.call(metaInput, 'resumeChangedFiles')
+          ? (Array.isArray(metaInput.resumeChangedFiles) ? [...metaInput.resumeChangedFiles] : null)
+          : (Array.isArray(prevMeta.resumeChangedFiles) ? [...prevMeta.resumeChangedFiles] : null),
+        resumeSessionId: Object.prototype.hasOwnProperty.call(metaInput, 'resumeSessionId')
+          ? (metaInput.resumeSessionId ?? null)
+          : (prevMeta.resumeSessionId ?? null),
+        interruptedAt: metaInput.interruptedAt !== undefined ? metaInput.interruptedAt : nowIso,
+        interruptedByShutdown: isRestart,
+      };
+
+      const prevCrashCount = Number.isInteger(prevMeta.crashResumeCount) && prevMeta.crashResumeCount >= 0
+        ? prevMeta.crashResumeCount
+        : 0;
+      const prevRestartCount = Number.isInteger(prevMeta.restartResumeCount) && prevMeta.restartResumeCount >= 0
+        ? prevMeta.restartResumeCount
+        : 0;
+      const windowStartMs = nowMs - RESTART_RESUME_WINDOW_MS;
+      const recentRestartTimestamps = (Array.isArray(prevMeta.restartResumeTimestamps) ? prevMeta.restartResumeTimestamps : [])
+        .map((ts) => (typeof ts === 'number' ? ts : Date.parse(ts)))
+        .filter((ms) => Number.isFinite(ms) && ms >= windowStartMs)
+        .map((ms) => new Date(ms).toISOString());
+
+      let parkReason = null;
+      let nextCrashCount = prevCrashCount;
+      let nextRestartCount = prevRestartCount;
+      let nextRestartTimestamps = recentRestartTimestamps;
+
+      if (isRestart) {
+        if (prevRestartCount >= RESTART_RESUME_CAP) {
+          parkReason = 'restart_resume_cap_exceeded';
+        } else if (recentRestartTimestamps.length >= RESTART_RESUME_WINDOW_CAP) {
+          parkReason = 'restart_resume_window_exceeded';
+        } else {
+          nextRestartCount = prevRestartCount + 1;
+          nextRestartTimestamps = [...recentRestartTimestamps, nowIso];
+        }
+      } else {
+        if (prevCrashCount >= CRASH_RESUME_CAP) {
+          parkReason = 'crash_resume_cap_exceeded';
+        } else {
+          nextCrashCount = prevCrashCount + 1;
+        }
+      }
+
+      const nextMeta = {
+        ...prevMeta,
+        ...mergedResume,
+        attemptId: null,
+        fenceToken: null,
+        crashResumeCount: nextCrashCount,
+        restartResumeCount: nextRestartCount,
+        restartResumeTimestamps: nextRestartTimestamps,
+      };
+
+      // Release claim ownership without touching retryCount, retryAttempts,
+      // escalationCount, failedProviders, providerAttempts, cooldown, or verbatim.
+      st.assignee = null;
+      st.claimedUntil = null;
+      st.completedAt = null;
+      delete st.claimedAt;
+      delete st.claimedBy;
+      delete st.claimToken;
+      st.updatedAt = nowIso;
+      task.updatedAt = nowIso;
+
+      if (parkReason) {
+        const priorTaskStatus = task.status;
+        nextMeta.parkReason = parkReason;
+        st.meta = nextMeta;
+        st.status = 'awaiting_operator';
+        st.error = parkReason === 'crash_resume_cap_exceeded'
+          ? `Parked in awaiting_operator: crash resume cap (${CRASH_RESUME_CAP}) exceeded`
+          : parkReason === 'restart_resume_cap_exceeded'
+            ? `Parked in awaiting_operator: restart resume cap (${RESTART_RESUME_CAP}) exceeded`
+            : `Parked in awaiting_operator: restart resume rate cap (${RESTART_RESUME_WINDOW_CAP} in 30m) exceeded`;
+        task.status = 'awaiting_operator';
+        task.completedAt = null;
+        task.metadata = {
+          ...(task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata) ? task.metadata : {}),
+          hardStop: {
+            reason: parkReason,
+            fromStatus: priorTaskStatus,
+            subtaskId,
+            crashResumeCount: nextCrashCount,
+            restartResumeCount: nextRestartCount,
+            restartResumeTimestamps: nextRestartTimestamps,
+            ...mergedResume,
+            parkedAt: nowIso,
+          },
+        };
+        validateTaskIntegrity(task);
+        result = {
+          outcome: 'parked',
+          requeued: false,
+          parked: true,
+          kind: isRestart ? 'restart' : 'crash',
+          reason: parkReason,
+          crashResumeCount: nextCrashCount,
+          restartResumeCount: nextRestartCount,
+          restartResumeTimestamps: nextRestartTimestamps,
+          subtaskStatus: st.status,
+          taskStatus: task.status,
+          resumeMeta: mergedResume,
+        };
+        return d;
+      }
+
+      delete nextMeta.parkReason;
+      st.meta = nextMeta;
+      st.status = 'queued';
+      validateTaskIntegrity(task);
+      result = {
+        outcome: 'requeued',
+        requeued: true,
+        parked: false,
+        kind: isRestart ? 'restart' : 'crash',
+        reason: null,
+        crashResumeCount: nextCrashCount,
+        restartResumeCount: nextRestartCount,
+        restartResumeTimestamps: nextRestartTimestamps,
+        subtaskStatus: st.status,
+        taskStatus: task.status,
+        resumeMeta: mergedResume,
+      };
+      return d;
+    });
+
+    if (result.outcome === 'requeued') {
+      this._appendEvent(projectId, {
+        action: 'subtask_interrupted_requeued',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: result.kind === 'restart'
+          ? 'Requeued after restart interruption (non-punitive)'
+          : 'Requeued after crash interruption (non-punitive)',
+        patch: {
+          kind: result.kind,
+          resumeBranch: result.resumeMeta.resumeBranch,
+          resumeHeadSha: result.resumeMeta.resumeHeadSha,
+          crashResumeCount: result.crashResumeCount,
+          restartResumeCount: result.restartResumeCount,
+        },
+      });
+      this._renderTodoMd(projectId);
+      this._notifyInvalidated({
+        type: 'subtask_requeued',
+        projectId,
+        taskId,
+        subtaskId,
+        reason: result.kind === 'restart' ? 'restart_interruption' : 'crash_interruption',
+      });
+    } else if (result.outcome === 'parked') {
+      this._appendEvent(projectId, {
+        action: 'subtask_parked_awaiting_operator',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: result.reason,
+        patch: {
+          reason: result.reason,
+          crashResumeCount: result.crashResumeCount,
+          restartResumeCount: result.restartResumeCount,
+        },
+      });
+      log.warn('Interrupted subtask parked in awaiting_operator', {
+        projectId,
+        taskId,
+        subtaskId,
+        reason: result.reason,
+        crashResumeCount: result.crashResumeCount,
+        restartResumeCount: result.restartResumeCount,
+      });
+      this._renderTodoMd(projectId);
+      this._notifyInvalidated({
+        type: 'task_parked',
+        projectId,
+        taskId,
+        subtaskId,
+        reason: result.reason,
+      });
+    }
+
+    return result;
+  }
+
+  /**
    * Get the next queued subtask for a task, or null if none.
    * Priority: previously-failed subtasks (retryCount > 0 or error set) before fresh ones,
    * then natural array order (original plan sequence) within each group.
@@ -2398,11 +3956,6 @@ export class TaskManager {
     const task = data.tasks.find(t => t.id === taskId);
     if (!task) return null;
     let queued = task.subtasks.filter(s => s.status === 'queued');
-    // In pull model: skip subtasks this provider has already failed on so the agent can still
-    // work on other subtasks in the same task (rather than skipping the entire task).
-    if (excludeProvider) {
-      queued = queued.filter(s => !(s.failedProviders || []).includes(excludeProvider));
-    }
     // Respect exponential backoff: skip subtasks whose nextRetryAt is still in the future
     const now = new Date().toISOString();
     queued = queued.filter(s => !s.nextRetryAt || s.nextRetryAt <= now);
@@ -2414,9 +3967,19 @@ export class TaskManager {
       });
     }
     if (queued.length === 0) return null;
-    // "Clean up your toys" — retry previously-failed subtasks before starting new ones
-    const retry = queued.filter(s => s.error || (s.retryCount ?? 0) > 0);
-    return retry[0] ?? queued[0];
+    // Soft provider preference: deprioritize subtasks where the polling provider
+    // has capability failures, but NEVER hard-skip them (a sole eligible provider
+    // on a single-provider project must stay claimable). "Clean up your toys"
+    // retry preference then breaks ties, followed by natural plan order.
+    const ordered = queued.map((s, index) => ({
+      s,
+      index,
+      score: excludeProvider ? providerAttemptScore(s, excludeProvider) : 0,
+      retry: (s.error || (s.retryCount ?? 0) > 0) ? 1 : 0,
+    })).sort((a, b) => (a.score - b.score)
+      || (b.retry - a.retry)
+      || (a.index - b.index));
+    return ordered[0].s;
   }
 
   /**
@@ -2425,7 +3988,7 @@ export class TaskManager {
    * @param {string} agentId
    */
   isAgentOnCooldown(projectId, agentId) {
-    const data = this.load(projectId);
+    const data = this._loadReadOnly(projectId);
     if (!data || !data.tasks) return { onCooldown: false };
     for (const task of data.tasks) {
       if (!task || !task.subtasks) continue;
@@ -2441,29 +4004,92 @@ export class TaskManager {
   }
 
   /**
+   * Extend (never shorten) claimedUntil for a matching active claim.
+   * Returns true if claimedUntil was extended, false otherwise.
+   *
+   * @param {string} projectId
+   * @param {string} taskId
+   * @param {string} subtaskId
+   * @param {Object} [opts]
+   * @param {string|null} [opts.agentId]
+   * @param {string|null} [opts.claimToken]
+   * @param {number} [opts.extendMs=300000]
+   * @returns {boolean}
+   */
+  renewSubtaskLease(projectId, taskId, subtaskId, { agentId = null, claimToken = null, extendMs = 300_000 } = {}) {
+    const ms = Number(extendMs);
+    if (!Number.isFinite(ms) || ms <= 0) return false;
+    let renewed = false;
+    this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
+      renewed = false;
+      if (!task || TERMINAL_TASK_STATUSES.has(task.status)) return d;
+      const st = task.subtasks?.find(s => s.id === subtaskId);
+      if (!st) return d;
+      if (st.status !== 'claimed' && st.status !== 'executing') return d;
+      if (agentId != null && st.assignee !== agentId) return d;
+      if (claimToken != null && st.claimToken !== claimToken) return d;
+
+      const candidateMs = Date.now() + ms;
+      const currentMs = st.claimedUntil ? new Date(st.claimedUntil).getTime() : 0;
+      if (Number.isFinite(currentMs) && candidateMs <= currentMs) return d;
+
+      const ts = new Date().toISOString();
+      st.claimedUntil = new Date(candidateMs).toISOString();
+      st.updatedAt = ts;
+      renewed = true;
+      return d;
+    });
+    return renewed;
+  }
+
+  /**
    * Check for expired claims (claimedUntil passed) and handle them.
    * On first timeout: requeue to same pool. On second timeout: escalate to higher-tier agent.
    * Re-verifies ownership inside each CAS write so a completion or successor claim
    * that landed after the scan cannot be clobbered (audit 2026-08-11).
    * @param {string} projectId
    * @param {Object} [agentMap] - optional agent map for provider lookup during escalation
+   * @param {Object} [options]
+   * @param {Function} [options.isAttemptLive] - predicate (subtask, task) => boolean; skips expiry when true
    * Returns array of expired subtask descriptors from the scan (pre-mutation).
    */
-  checkExpiredClaims(projectId, agentMap = {}) {
-    const data = this.load(projectId);
+  checkExpiredClaims(projectId, agentMap = {}, options = {}) {
+    const isAttemptLive = typeof options?.isAttemptLive === 'function' ? options.isAttemptLive : null;
+    const isLive = (st, task) => {
+      if (!isAttemptLive || !st) return false;
+      try {
+        return Boolean(isAttemptLive(st, task));
+      } catch (err) {
+        log.warn('checkExpiredClaims: isAttemptLive predicate threw — skipping expiry for safety', {
+          projectId, taskId: task?.id || null, subtaskId: st?.id || null, error: err?.message,
+        });
+        return true;
+      }
+    };
+
+    const data = this._loadReadOnly(projectId);
     const expired = [];
     const now = Date.now();
 
     for (const task of data.tasks) {
-      if (task.status !== 'executing' || task.type === 'daemon') continue;
+      if ((task.status !== 'executing' && task.status !== 'reviewing') || task.type === 'daemon') continue;
       for (const st of task.subtasks) {
         if ((st.status === 'claimed' || st.status === 'executing') && st.claimedUntil) {
           if (now > new Date(st.claimedUntil).getTime()) {
+            if (isLive(st, task)) {
+              log.debug('checkExpiredClaims: skipping live attempt in scan', {
+                projectId, taskId: task.id, subtaskId: st.id, assignee: st.assignee,
+                attemptId: st.meta?.attemptId || null,
+              });
+              continue;
+            }
             expired.push({
               taskId: task.id,
               subtaskId: st.id,
               assignee: st.assignee,
               claimedAt: st.claimedAt || null,
+              claimToken: st.claimToken || null,
+              attemptId: st.meta?.attemptId || null,
             });
           }
         }
@@ -2471,24 +4097,28 @@ export class TaskManager {
     }
 
     // Handle expirations
-    for (const { taskId, subtaskId, assignee, claimedAt } of expired) {
+    for (const { taskId, subtaskId, assignee, claimedAt, claimToken, attemptId } of expired) {
       const key = `${taskId}:${subtaskId}`;
       const count = this._requeueCounts.get(key) || 0;
 
       if (count < 1) {
-        // Requeue once (same agent pool) — CAS re-check: still this claim generation
-        // and still non-terminal. Skip (do not burn the requeue count) if the scan
-        // was stale relative to a concurrent completion or re-claim.
+        // Requeue once (same agent pool) — CAS re-check: still this claim generation,
+        // still non-terminal, and still not live. Skip (do not burn the requeue count)
+        // if the scan was stale relative to a concurrent completion, re-claim, or live worker.
         let applied = false;
         this._saveWithRetry(projectId, (d) => {
+          applied = false;
           const task = d.tasks.find(t => t.id === taskId);
           if (!task || TERMINAL_TASK_STATUSES.has(task.status)) return d;
           const st = task.subtasks.find(s => s.id === subtaskId);
           if (!st) return d;
           if (st.status !== 'claimed' && st.status !== 'executing') return d;
           if (assignee && st.assignee !== assignee) return d;
-          if (claimedAt && st.claimedAt && st.claimedAt !== claimedAt) return d;
+          if ((st.claimedAt || null) !== claimedAt) return d;
+          if ((st.claimToken || null) !== claimToken) return d;
+          if ((st.meta?.attemptId || null) !== attemptId) return d;
           if (st.claimedUntil && new Date(st.claimedUntil).getTime() > Date.now()) return d;
+          if (isLive(st, task)) return d;
 
           // Cooldown expiry cleanup (best-effort, same write)
           if (st.cooldownUntil && new Date(st.cooldownUntil).getTime() < Date.now()) {
@@ -2506,6 +4136,7 @@ export class TaskManager {
           st.completedAt = null;
           delete st.claimedAt;
           delete st.claimedBy;
+          delete st.claimToken;
           if (st.meta) {
             st.meta = { ...st.meta, attemptId: null, fenceToken: null };
           }
@@ -2527,11 +4158,30 @@ export class TaskManager {
           });
         }
       } else {
+        // Re-check liveness and claim generation before second-timeout escalation / permanent fail
+        const freshData = this._loadReadOnly(projectId);
+        const freshTask = freshData.tasks.find(t => t.id === taskId);
+        const freshSt = freshTask?.subtasks?.find(s => s.id === subtaskId);
+        if (!freshTask || TERMINAL_TASK_STATUSES.has(freshTask.status) || !freshSt) continue;
+        if (freshSt.status !== 'claimed' && freshSt.status !== 'executing') continue;
+        if (assignee && freshSt.assignee !== assignee) continue;
+        if ((freshSt.claimedAt || null) !== claimedAt) continue;
+        if ((freshSt.claimToken || null) !== claimToken) continue;
+        if ((freshSt.meta?.attemptId || null) !== attemptId) continue;
+        if (freshSt.claimedUntil && new Date(freshSt.claimedUntil).getTime() > Date.now()) continue;
+        if (isLive(freshSt, freshTask)) {
+          log.debug('checkExpiredClaims: skipping second-timeout escalation for live attempt', {
+            projectId, taskId, subtaskId, assignee: freshSt.assignee,
+            attemptId: freshSt.meta?.attemptId || null,
+          });
+          continue;
+        }
+
         // Second timeout — escalate to higher-tier provider instead of giving up
         const provider = agentMap[assignee]?.provider || assignee;
         const escalated = this.escalateSubtask(
           projectId, taskId, subtaskId, provider,
-          { agentId: assignee, claimedAt: claimedAt || undefined },
+          { agentId: assignee, claimedAt: claimedAt || undefined, claimToken, attemptId },
         );
         if (escalated === 'stale') continue; // claim changed hands since expiry scan — nothing to do
         if (!escalated) {
@@ -2635,7 +4285,7 @@ export class TaskManager {
    * Check if a daemon task's sleep period has elapsed.
    */
   isDaemonReady(projectId, taskId) {
-    const task = this.getTask(projectId, taskId);
+    const task = this.getTaskReadOnly(projectId, taskId);
     if (!task || task.type !== 'daemon' || task.status !== 'sleeping') return false;
     if (task.daemon.paused) return false;
     if (!task.daemon.sleepUntil) return true;
@@ -2798,7 +4448,7 @@ export class TaskManager {
    * Check if a daemon task needs re-planning (every N cycles).
    */
   daemonNeedsReplan(projectId, taskId, rePlanInterval = 5) {
-    const task = this.getTask(projectId, taskId);
+    const task = this.getTaskReadOnly(projectId, taskId);
     if (!task?.daemon) return false;
     return (task.daemon.cycleCount || 0) > 0 && (task.daemon.cycleCount % rePlanInterval) === 0;
   }
@@ -2852,7 +4502,7 @@ export class TaskManager {
   // --- TODO.md Rendering ---
 
   _renderTodoMd(projectId) {
-    const data = this.load(projectId);
+    const data = this.load(projectId, { clone: false });
     if (data.tasks.length === 0) return;
 
     const lines = ['# Task Progress', '', '*Auto-generated from tasks.json — do not edit manually.*', ''];
@@ -2927,7 +4577,7 @@ export class TaskManager {
   }
 
   formatTaskDetail(projectId, taskId) {
-    const task = this.getTask(projectId, taskId);
+    const task = this.getTaskReadOnly(projectId, taskId);
     if (!task) return `Task not found: ${taskId}`;
 
     const lines = [
@@ -2982,7 +4632,7 @@ export class TaskManager {
    * @param {Object} [campaignManager] - optional CampaignManager for campaign context injection
    */
   formatForAgentContext(projectId, taskId, subtaskId, campaignManager = null, learningsManager = null, vaultQuery = null, agentRole = null, provider = null, agentId = null, agentMemoryStore = null, contextMeta = null) {
-    const task = this.getTask(projectId, taskId);
+    const task = this.getTaskReadOnly(projectId, taskId);
     if (!task) return null;
 
     const st = task.subtasks.find(s => s.id === subtaskId);

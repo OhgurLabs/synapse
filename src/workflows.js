@@ -18,8 +18,7 @@
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync } from 'fs';
 import { dirname, resolve } from 'path';
-import http from 'http';
-import https from 'https';
+import { guardedFetch } from './guarded-fetch.js';
 import { createLogger } from './logger.js';
 import { computeBackoffWithJitter } from './utils/backoff.js';
 import { createCheckpoint, restoreCheckpoint, cleanupCheckpoint } from './filesystem-checkpoint.js';
@@ -34,6 +33,8 @@ import { VALID_NODE_TYPES, validateDAG, topologicalSort } from './workflow-dag.j
 const VALID_WF_STATUSES = new Set(['active', 'paused', 'archived']);
 const VALID_RUN_STATUSES = new Set(['running', 'completed', 'failed', 'cancelled']);
 const VALID_NODE_STATUSES = new Set(['pending', 'ready', 'running', 'completed', 'failed', 'skipped']);
+const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024; // 4MB hard cap
+const HTTP_TIMEOUT_MS = 30_000;
 
 function generateId(prefix) {
   return `${prefix}_${Date.now()}_${randomBytes(4).toString('hex')}`;
@@ -517,7 +518,8 @@ export class WorkflowManager {
  */
 export function createWorkflowLoop(deps) {
   const { workflowManager, stateManager, taskManager, addMessage, broadcastToChannel,
-    queueTurn, handleUserMessage, events, config, credentialVault, governanceManager } = deps;
+    queueTurn, handleUserMessage, events, config, credentialVault, governanceManager,
+    guardedFetchOptions } = deps;
 
   const CHECK_INTERVAL_MS = config.workflows?.checkIntervalMs || 10000;
   let tickInterval = null;
@@ -1473,36 +1475,86 @@ export function createWorkflowLoop(deps) {
   }
 
   /**
-   * Make an HTTP/HTTPS request. Returns { status, headers, body }.
+   * Make an HTTP/HTTPS request via guardedFetch (SSRF denylist, pinned IP lookup,
+   * manual redirects) with a 30s AbortSignal timeout and a hard 4MB response body cap.
+   * Returns { status, headers, body }.
    */
-  function httpRequest(url, method, headers, body) {
-    return new Promise((resolve, reject) => {
-      const parsedUrl = new URL(url);
-      const transport = parsedUrl.protocol === 'https:' ? https : http;
-      const opts = {
-        hostname: parsedUrl.hostname,
-        port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
-        path: parsedUrl.pathname + parsedUrl.search,
+  async function httpRequest(url, method, headers, body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error('HTTP request timed out after 30s'));
+    }, HTTP_TIMEOUT_MS);
+
+    try {
+      const init = {
         method,
         headers,
+        signal: controller.signal,
       };
+      if (body !== null && body !== undefined && !['GET', 'HEAD'].includes(method)) {
+        init.body = body;
+      }
 
-      const req = transport.request(opts, (res) => {
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-          resolve({ status: res.statusCode, headers: res.headers, body: data });
-        });
-      });
+      let res;
+      try {
+        res = await guardedFetch(url, init, guardedFetchOptions);
+      } catch (err) {
+        if (err?.code === 'SSRF_BLOCKED' && !String(err.message).includes('SSRF_BLOCKED')) {
+          const wrapped = new Error(`SSRF_BLOCKED: ${err.message}`);
+          wrapped.code = err.code;
+          wrapped.url = err.url;
+          wrapped.matchedRule = err.matchedRule;
+          throw wrapped;
+        }
+        throw err;
+      }
 
-      req.on('error', reject);
-      req.setTimeout(30000, () => {
-        req.destroy(new Error('HTTP request timed out after 30s'));
-      });
+      const responseHeaders = Object.fromEntries(res.headers.entries());
 
-      if (body) req.write(body);
-      req.end();
-    });
+      const contentLengthHeader = res.headers.get('content-length');
+      if (contentLengthHeader !== null) {
+        const contentLength = Number(contentLengthHeader);
+        if (Number.isFinite(contentLength) && contentLength > MAX_HTTP_RESPONSE_BYTES) {
+          const err = new Error(`HTTP response body exceeds ${MAX_HTTP_RESPONSE_BYTES} byte (4MB) limit`);
+          err.code = 'HTTP_RESPONSE_TOO_LARGE';
+          await res.body?.cancel(err).catch(() => {});
+          controller.abort(err);
+          throw err;
+        }
+      }
+
+      let responseBody = '';
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+              const err = new Error(`HTTP response body exceeds ${MAX_HTTP_RESPONSE_BYTES} byte (4MB) limit`);
+              err.code = 'HTTP_RESPONSE_TOO_LARGE';
+              await reader.cancel(err).catch(() => {});
+              controller.abort(err);
+              throw err;
+            }
+            chunks.push(value);
+          }
+          responseBody = Buffer.concat(
+            chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+          ).toString('utf8');
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+      }
+
+      return { status: res.status, headers: responseHeaders, body: responseBody };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

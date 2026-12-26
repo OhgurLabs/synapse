@@ -47,7 +47,9 @@ function collectMilestoneProgress(campaign) {
 
 function collectCompletedSubtasks(taskManager, projectId, campaignId) {
   const completed = [];
-  const allTasks = taskManager.listTasks?.(projectId) || [];
+  const allTasks = (typeof taskManager?.listTasksReadOnly === 'function'
+    ? taskManager.listTasksReadOnly(projectId)
+    : taskManager?.listTasks?.(projectId)) || [];
   const tasks = allTasks.filter(t => t.campaignId === campaignId);
 
   for (const task of tasks) {

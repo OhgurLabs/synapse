@@ -3,12 +3,55 @@
  * so a drain reason cannot inject markup.
  */
 
-function bannerText(msg) {
+function parseCount(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  }
+  return null;
+}
+
+function plural(n, singular, pluralWord) {
+  return `${n} ${n === 1 ? singular : pluralWord}`;
+}
+
+export function bannerText(msg) {
   const base = 'Synapse is draining. Scheduled work, strategist ticks, and campaign or milestone decomposition are paused. Executions and loop runs already running will finish. Chat, API, and MCP can still start work.';
+  const hasExecField = msg != null && Object.prototype.hasOwnProperty.call(msg, 'activeExecutions') && msg.activeExecutions !== undefined;
+  const hasLoopField = msg != null && Object.prototype.hasOwnProperty.call(msg, 'activeLoopRuns') && msg.activeLoopRuns !== undefined;
+  const execCount = parseCount(msg?.activeExecutions);
+  const loopCount = parseCount(msg?.activeLoopRuns);
+  const degraded = msg?.degraded === true;
+
+  let statusText = '';
+  if (degraded || (hasExecField && execCount === null) || (hasLoopField && loopCount === null)) {
+    const known = [];
+    if (execCount !== null) known.push(plural(execCount, 'execution', 'executions'));
+    if (loopCount !== null) known.push(plural(loopCount, 'loop run', 'loop runs'));
+    statusText = known.length > 0
+      ? `In-flight status degraded (${known.join(', ')} reported).`
+      : 'In-flight counts unavailable (degraded).';
+  } else if (execCount !== null && loopCount !== null) {
+    const total = execCount + loopCount;
+    if (total === 0) {
+      statusText = msg?.readyToRestart === true
+        ? 'Ready to restart.'
+        : '0 in flight (0 executions, 0 loop runs).';
+    } else {
+      statusText = `${total} in flight (${plural(execCount, 'execution', 'executions')}, ${plural(loopCount, 'loop run', 'loop runs')}).`;
+    }
+  }
+
   const reason = typeof msg?.reason === 'string'
     ? msg.reason.replace(/[\u0000-\u001f]+/g, ' ').trim()
     : '';
-  return reason ? `${base} Reason: ${reason}` : base;
+  return [base, statusText, reason ? `Reason: ${reason}` : ''].filter(Boolean).join(' ');
 }
 
 let offsetObserver = null;

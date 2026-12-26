@@ -11,7 +11,7 @@
 import { createLogger } from './logger.js';
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
-import Database from './persistence/sqlite-provider.js';
+import Database, { applyStandardPragmas } from './persistence/sqlite-provider.js';
 import { mkdirSync, existsSync, readFileSync, renameSync } from 'fs';
 import { dirname } from 'path';
 import { createDatabaseWithRecovery } from './orchestrator/db-recovery.js';
@@ -31,11 +31,14 @@ const CB_TRANSITIONS_INDEXES = [
   'idx_cb_transitions_provider',
 ];
 
+export const MAX_ID_INDEX_SIZE = 2000;
+
 /**
  * DispatchLog — SQLite-backed audit trail of routing decisions.
  * @param {Object} [options] - Configuration
  * @param {string} [options.dbPath] - Path to SQLite database file (required)
  * @param {string} [options.legacyJsonlPath] - Path to legacy JSONL file for migration (optional)
+ * @param {number} [options.maxIdIndexSize=2000] - Max entries retained in the in-memory LRU _idIndex
  */
 export class DispatchLog {
   constructor(options = {}) {
@@ -45,6 +48,10 @@ export class DispatchLog {
 
     this.dbPath = options.dbPath;
     this.legacyJsonlPath = options.legacyJsonlPath || null;
+    this.maxIdIndexSize =
+      Number.isInteger(options.maxIdIndexSize) && options.maxIdIndexSize >= 0
+        ? options.maxIdIndexSize
+        : MAX_ID_INDEX_SIZE;
     this._emitter = new EventEmitter();
 
     // Ensure parent directory exists
@@ -63,16 +70,16 @@ export class DispatchLog {
       enableRecovery: true,
     });
 
-    // Enable WAL mode for better concurrency
+    // Enable WAL mode and standard performance pragmas for better concurrency
     this.db.pragma('journal_mode = WAL');
+    applyStandardPragmas(this.db);
 
     this._initDispatchDecisionsTable();
     this._initCbTransitionsTable();
 
-    // In-memory Map index for O(1) lookup by dispatch id.
-    // This cache is populated for records appended during this process.
-    // For records that predate the current process (e.g., from prior runs),
-    // getById() falls through to SQLite query via _getByIdStmt.
+    // Bounded LRU in-memory Map index (ordered oldest -> newest) for O(1) lookup by dispatch id.
+    // Populated for recently appended/updated records up to maxIdIndexSize entries.
+    // For evicted records or records predating this process, getById() falls through to _getByIdStmt.
     this._idIndex = new Map();
 
     // Prepare statements for reuse
@@ -568,10 +575,22 @@ export class DispatchLog {
       throw err;
     }
 
-    // Populate in-memory index for O(1) lookup
-    this._idIndex.set(auditRecord.id, auditRecord);
+    // Populate bounded LRU in-memory index for O(1) lookup
+    this._setIdIndex(auditRecord.id, auditRecord);
 
     return auditRecord;
+  }
+
+  _setIdIndex(id, record) {
+    if (this.maxIdIndexSize <= 0) return;
+    if (this._idIndex.has(id)) {
+      this._idIndex.delete(id);
+    }
+    this._idIndex.set(id, record);
+    while (this._idIndex.size > this.maxIdIndexSize) {
+      const oldestKey = this._idIndex.keys().next().value;
+      this._idIndex.delete(oldestKey);
+    }
   }
 
   /**
@@ -595,10 +614,11 @@ export class DispatchLog {
       const result = this._updateOutcomeStmt.run(outcome, id);
       const updated = result.changes > 0;
 
-      // Update in-memory cache if the record exists there
+      // Update in-memory cache if the record exists there and refresh LRU position
       if (updated && this._idIndex.has(id)) {
         const cached = this._idIndex.get(id);
         cached.outcome = outcome;
+        this._setIdIndex(id, cached);
       }
 
       return updated;
@@ -816,9 +836,11 @@ export class DispatchLog {
       return null;
     }
 
-    // Check in-memory index first (O(1) for records appended in this process)
+    // Check in-memory LRU index first (O(1) for hot records)
     const cached = this._idIndex.get(id);
     if (cached) {
+      this._idIndex.delete(id);
+      this._idIndex.set(id, cached);
       return cached;
     }
 
@@ -1294,7 +1316,10 @@ export function createDispatchLog(opts = {}) {
   // If no dbPath provided, derive from config or use default
   const finalDbPath = dbPath || config?.dispatchLog?.dbPath || './data/dispatch.db';
 
-  const dispatchLog = new DispatchLog({ dbPath: finalDbPath });
+  const dispatchLog = new DispatchLog({
+    dbPath: finalDbPath,
+    ...(opts.maxIdIndexSize !== undefined ? { maxIdIndexSize: opts.maxIdIndexSize } : {}),
+  });
 
   return {
     append: dispatchLog.append.bind(dispatchLog),

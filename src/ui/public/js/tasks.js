@@ -39,6 +39,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     executing: '⚡',
     planning: '🧠',
     reviewing: '👀',
+    awaiting_operator: '⏸',
     queued: '⏳',
     completed: '✅',
     failed: '❌',
@@ -50,6 +51,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     executing: 'executing',
     planning: 'planning',
     reviewing: 'reviewing',
+    awaiting_operator: 'awaiting_operator',
     queued: 'queued',
     completed: 'completed',
     failed: 'failed',
@@ -66,11 +68,18 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     return null;
   }
 
+  function escapeSelectorValue(value) {
+    const str = String(value ?? '');
+    return (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+      ? CSS.escape(str)
+      : str.replace(/["\\]/g, '\\$&');
+  }
+
   function markConversationUnread(threadId) {
     unreadConversationThreads.add(threadId);
     const task = findTaskByThreadId(threadId);
     if (!task) return;
-    const itemEl = document.querySelector(`.task-item[data-task-id="${task.id}"]`);
+    const itemEl = document.querySelector(`.task-item[data-task-id="${escapeSelectorValue(task.id)}"]`);
     if (!itemEl) return;
     const badge = itemEl.querySelector('.task-thread-badge');
     if (badge) {
@@ -83,7 +92,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     unreadConversationThreads.delete(threadId);
     const task = findTaskByThreadId(threadId);
     if (!task) return;
-    const itemEl = document.querySelector(`.task-item[data-task-id="${task.id}"]`);
+    const itemEl = document.querySelector(`.task-item[data-task-id="${escapeSelectorValue(task.id)}"]`);
     if (!itemEl) return;
     const badge = itemEl.querySelector('.task-thread-badge');
     if (badge) {
@@ -152,18 +161,37 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
   // for that project's list once, and never guess from another project.
   const requestedCampaignTitles = new Set();
   function lookupCampaignTitle(projId, campId) {
-    const found = workspace().model.campaignsOf(projId).find(c => c.id === campId);
-    if (found) return found.title || found.name || campId;
+    const model = workspace().model;
+    const found = model.campaignTitleOf?.(projId, campId) ?? model.campaignsOf(projId).find(c => c.id === campId)?.title;
+    if (found) return found;
     const key = projId + '/' + campId;
-    if (workspace().model.campaignLoadState(projId).status === 'ready' && !requestedCampaignTitles.has(key)) {
+    if (requestedCampaignTitles.has(key)) return null;
+    // A list that never loaded (or failed) is fetched now; a ready list that
+    // lacks the campaign gets a coalesced refresh, because it may be new.
+    if (model.campaignLoadPending?.(projId)) {
+      requestedCampaignTitles.add(key);
+      workspace().ensureCampaigns(projId, { visible: true }).catch(() => {});
+    } else if (model.campaignLoadState(projId).status === 'ready') {
       requestedCampaignTitles.add(key);
       workspace().touchCampaigns(projId);
     }
     return null;
   }
 
+  let tasksDirty = false;
+  function isWorkViewVisible() {
+    const current = window.SynapseShellNav?.current;
+    return !current || current === 'work';
+  }
+
   function renderTasks() {
-    if (tasksPanel) window.SynapseShellNav.repaint(tasksPanel, paintTasks);
+    if (!tasksPanel) return;
+    if (!isWorkViewVisible()) {
+      tasksDirty = true;
+      return;
+    }
+    tasksDirty = false;
+    window.SynapseShellNav.repaint(tasksPanel, paintTasks);
   }
 
   const COMPLETED_OPEN_KEY = 'synapse:ui:tasks-completed-open';
@@ -285,8 +313,17 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     for (const task of activeTasks) {
       const key = JSON.stringify([task._projId, task.campaignId || null]);
       if (!groups.has(key)) {
+        const title = task.campaignId
+          ? (lookupCampaignTitle(task._projId, task.campaignId)
+            || (() => {
+              const status = workspace().model.campaignLoadState?.(task._projId)?.status;
+              if (status === 'empty') return 'Loading campaign…';
+              if (status === 'stale' || status === 'failed' || status === 'rate_limited') return 'Campaigns not loaded';
+              return 'Campaign unavailable';
+            })())
+          : 'Standalone';
         groups.set(key, {
-          title: task.campaignId ? lookupCampaignTitle(task._projId, task.campaignId) || 'Campaign unavailable' : 'Standalone',
+          title,
           projId: task._projId,
           campaignId: task.campaignId || null,
           tasks: [],
@@ -366,12 +403,14 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     const isDaemon = task.type === 'daemon';
     const statusClass = task.status === 'sleeping' ? 'sleeping'
       : task.status === 'executing' ? 'executing'
-      : task.status === 'planning' ? 'planning' : '';
+      : task.status === 'planning' ? 'planning'
+      : task.status === 'awaiting_operator' ? 'awaiting_operator' : '';
     item.className = `task-item${isDaemon ? ' daemon' : ''}${statusClass ? ' ' + statusClass : ''}`;
 
     const icon = task.status === 'sleeping' ? '\uD83D\uDCA4'
       : task.status === 'executing' ? '\u25B6'
       : task.status === 'planning' ? '\u23F3'
+      : task.status === 'awaiting_operator' ? '\u23F8'
       : task.status === 'failed' ? '\u2716'
       : task.status === 'completed' || task.status === 'done' ? '\u2714'
       : task.status === 'queued' ? '\u23F8' : '\u2022';
@@ -381,7 +420,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     let metaHtml = '';
     let btnHtml = '';
     if (isDaemon && task.daemon) {
-      const cycle = task.daemon.cycleCount || 0;
+      const cycle = Number(task.daemon.cycleCount) || 0;
       metaHtml = `<span class="task-meta">c${cycle}</span>`;
       if (task.status === 'sleeping' && task.daemon.sleepUntil) {
         const remaining = Math.max(0, Math.round((new Date(task.daemon.sleepUntil) - Date.now()) / 60000));
@@ -398,9 +437,14 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       // projection — no `subtasks` array, but precomputed counts. Fall back to
       // the array for tasks that arrived from a detail fetch (those are full
       // objects), so both shapes render the same "done/total".
-      const done = task.subtasksDone ?? (task.subtasks || []).filter(s => s.status === 'done').length;
-      const total = task.subtaskCount ?? (task.subtasks || []).length;
+      const done = Number(task.subtasksDone ?? (task.subtasks || []).filter(s => s.status === 'done').length) || 0;
+      const total = Number(task.subtaskCount ?? (task.subtasks || []).length) || 0;
       if (total > 0) metaHtml = `<span class="task-meta">${done}/${total}</span>`;
+    }
+
+    if (task.status === 'awaiting_operator') {
+      item.classList.add('is-awaiting-operator');
+      metaHtml += `<span class="task-meta task-awaiting-operator">awaiting operator</span>`;
     }
 
     const isFailed = task.status === 'failed';
@@ -498,6 +542,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     overlay.onkeydown = (e) => { if (e.key === 'Tab') window.SynapseModals?.focusTrap?.(e, overlay); };
 
     // Subtasks — use .td-subtask rows with colored dot icons
+    const isParentClosed = ['done', 'completed', 'cancelled'].includes(task.status);
     let subtasksHtml = '';
     if (task.subtasks && task.subtasks.length > 0) {
       subtasksHtml = `<div class="td-section">Subtasks</div>`;
@@ -505,23 +550,53 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         const isDone = st.status === 'done' || st.status === 'completed';
         const iconClass = isDone ? 'done' : st.status === 'failed' ? 'failed' : st.status === 'executing' ? 'executing' : 'pending';
         const label = esc(st.text || st.title || st.description || '');
+        const isResumed = Boolean(
+          st.meta?.resumedFromRestart
+          || st.meta?.interruptedByRestart
+          || st.meta?.interruptedByShutdown
+        );
+        let resumedBadgeHtml = '';
+        if (isResumed) {
+          const titleParts = ['Resumed after restart'];
+          if (st.meta?.resumeBranch) titleParts.push(`branch: ${String(st.meta.resumeBranch)}`);
+          if (st.meta?.resumeHeadSha) titleParts.push(`sha: ${String(st.meta.resumeHeadSha).slice(0, 12)}`);
+          resumedBadgeHtml = `<span class="st-resumed" title="${esc(titleParts.join(' · '))}">Resumed</span>`;
+        }
+        const canRetrySubtask = !isParentClosed && (st.status === 'failed' || st.status === 'cancelled');
+        const retryBtnHtml = canRetrySubtask
+          ? `<button class="st-retry-btn task-action-btn" type="button" data-subtask-id="${esc(st.id)}" style="padding:2px 6px;font-size:10px;flex-shrink:0">↻ Retry</button>`
+          : '';
+        const verdictSlug = String(st.verdict || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        const verdictClass = verdictSlug ? ` st-verdict-${verdictSlug}` : '';
         subtasksHtml += `<div class="td-subtask">
           <span class="st-icon ${iconClass}">●</span>
           <span class="st-text">${label}</span>
           ${st.suggestedRole ? `<span class="st-role">${esc(st.suggestedRole)}</span>` : ''}
-          ${st.verdict ? `<span class="st-verdict st-verdict-${(st.verdict || '').toLowerCase()}">${esc(st.verdict)}</span>` : ''}
+          ${resumedBadgeHtml}
+          ${st.verdict ? `<span class="st-verdict${verdictClass}">${esc(st.verdict)}</span>` : ''}
           ${st.assignee ? `<span class="st-agent">${esc(st.assignee)}</span>` : ''}
+          ${retryBtnHtml}
         </div>`;
-        // Failed subtask: expose error + last dispatch prompt/response so the
-        // operator can see WHY, not just that it failed (lifecycle.js stores
-        // truncated previews in meta.lastDispatch).
-        if (st.status === 'failed' && (st.error || st.meta?.lastDispatch)) {
-          const ld = st.meta?.lastDispatch;
+        // Non-done subtask with diagnostics: expose error + last/failed dispatch
+        // prompt/response so the operator can see WHY (lifecycle.js stores
+        // truncated previews in meta.lastDispatch; operatorRetrySubtask preserves
+        // meta.lastFailedDispatch across retries).
+        const hasDiag = Boolean(st.error || st.meta?.lastDispatch || st.meta?.lastFailedDispatch);
+        if (!isDone && hasDiag) {
+          const ld = st.meta?.lastDispatch || st.meta?.lastFailedDispatch;
+          const summaryLabel = st.error || ld?.error || (st.status === 'failed' ? 'failure detail' : 'dispatch detail');
+          const dispatchLabel = st.meta?.lastDispatch ? 'Prompt sent to' : 'Last failed prompt sent to';
           subtasksHtml += `<details class="td-subtask" style="display:block;padding-left:22px;font-size:11px;opacity:.85">
-            <summary style="cursor:pointer">${esc(st.error || ld?.error || 'failure detail')}</summary>`;
-          if (ld?.promptPreview) subtasksHtml += `<div style="margin-top:4px"><b>Prompt sent to ${esc(ld.agentId || '?')}:</b><pre style="white-space:pre-wrap;max-height:180px;overflow-y:auto;background:var(--bg-secondary,#1a1a1a);padding:6px;border-radius:4px">${esc(ld.promptPreview)}</pre></div>`;
+            <summary style="cursor:pointer">${esc(summaryLabel)}</summary>`;
+          if (ld?.promptPreview) subtasksHtml += `<div style="margin-top:4px"><b>${esc(dispatchLabel)} ${esc(ld.agentId || '?')}:</b><pre style="white-space:pre-wrap;max-height:180px;overflow-y:auto;background:var(--bg-secondary,#1a1a1a);padding:6px;border-radius:4px">${esc(ld.promptPreview)}</pre></div>`;
           if (ld?.responsePreview) subtasksHtml += `<div><b>Response:</b><pre style="white-space:pre-wrap;max-height:180px;overflow-y:auto;background:var(--bg-secondary,#1a1a1a);padding:6px;border-radius:4px">${esc(ld.responsePreview)}</pre></div>`;
           if (ld?.error && st.error !== ld.error) subtasksHtml += `<div><b>Transport error:</b> ${esc(ld.error)}</div>`;
+          if (st.meta?.lastDispatch && st.meta?.lastFailedDispatch && st.meta.lastFailedDispatch !== st.meta.lastDispatch) {
+            const lfd = st.meta.lastFailedDispatch;
+            if (lfd.error) subtasksHtml += `<div style="margin-top:4px"><b>Last failed attempt (${esc(lfd.agentId || '?')}):</b> ${esc(lfd.error)}</div>`;
+            if (lfd.promptPreview) subtasksHtml += `<div><b>Last failed prompt:</b><pre style="white-space:pre-wrap;max-height:180px;overflow-y:auto;background:var(--bg-secondary,#1a1a1a);padding:6px;border-radius:4px">${esc(lfd.promptPreview)}</pre></div>`;
+            if (lfd.responsePreview) subtasksHtml += `<div><b>Last failed response:</b><pre style="white-space:pre-wrap;max-height:180px;overflow-y:auto;background:var(--bg-secondary,#1a1a1a);padding:6px;border-radius:4px">${esc(lfd.responsePreview)}</pre></div>`;
+          }
           subtasksHtml += `</details>`;
         }
       }
@@ -546,8 +621,8 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     // Metadata row
     const metaParts = [];
     if (task.channel) metaParts.push(`<span>📁 ${esc(task.channel)}</span>`);
-    if (task.createdAt) metaParts.push(`<span>Created: ${fmt(task.createdAt)}</span>`);
-    if (task.completedAt) metaParts.push(`<span>Completed: ${fmt(task.completedAt)}</span>`);
+    if (task.createdAt) metaParts.push(`<span>Created: ${esc(fmt(task.createdAt))}</span>`);
+    if (task.completedAt) metaParts.push(`<span>Completed: ${esc(fmt(task.completedAt))}</span>`);
     const metaHtml = metaParts.length ? `<div class="td-meta">${metaParts.join('')}</div>` : '';
 
     // Action buttons — only contextually relevant ones. Pause/resume is a
@@ -564,6 +639,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     } else if (isDaemonPaused) {
       actionsHtml = `<div class="td-actions"><button class="task-action-btn" data-action="resume">▶ Resume</button></div>`;
     }
+    if (task.status === 'failed' || task.status === 'awaiting_operator') {
+      actionsHtml += `<div class="td-actions"><button class="task-requeue-btn task-action-btn" type="button">↻ Requeue Task</button></div>`;
+    }
     // Cancel — the only cancel UI used to live on the removed operator page,
     // leaving no way to cancel a task from the dashboard at all.
     if (!isTerminal) {
@@ -574,7 +652,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       ? `<div class="td-actions"><button class="td-conversation-btn">💬 View Conversation</button></div>`
       : '';
 
-    const statusClass = task.status || 'queued';
+    const rawStatus = String(task.status || 'queued');
+    const statusClass = rawStatus.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'queued';
+    const statusLabel = esc(rawStatus.toUpperCase());
     const title = esc(task.title || 'Untitled Task');
     const description = esc(task.description || task.content || '');
 
@@ -590,7 +670,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           <button class="td-close" data-task-action="close-detail">✕</button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-          <span class="td-status ${statusClass}" style="margin-bottom:0">${statusClass.toUpperCase()}</span>
+          <span class="td-status ${statusClass}" style="margin-bottom:0">${statusLabel}</span>
           ${projDisplay ? `<span style="font-size:10px;color:var(--text-faint);background:var(--surface-3);padding:2px 8px;border-radius:3px;border:1px solid var(--border)">${esc(projDisplay)}</span>` : ''}
         </div>
         ${description ? `<div class="td-desc">${description}</div>` : ''}
@@ -606,7 +686,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     }
 
     if (actionsHtml) {
-      const btn = overlay.querySelector('.task-action-btn');
+      const btn = overlay.querySelector('.task-action-btn[data-action]');
       if (btn) btn.onclick = () => {
         window.SynapseWebSocket.authFetch(
           `/api/projects/${projectId}/tasks/${task.id}/${btn.dataset.action}`,
@@ -619,6 +699,63 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
         }).catch(e => {
           window.SynapseMessages?.showToast?.(`${btn.dataset.action} failed: ${e.message}`, 'error');
         }).finally(() => fetchAllTasks());
+      };
+    }
+
+    overlay.querySelectorAll('.st-retry-btn').forEach(btn => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const subtaskId = btn.dataset.subtaskId;
+        if (!subtaskId) return;
+        btn.disabled = true;
+        try {
+          const res = await window.SynapseWebSocket.authFetch(
+            `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.id)}/subtasks/${encodeURIComponent(subtaskId)}/retry`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            }
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
+          window.SynapseMessages?.showToast?.(`Retrying subtask ${subtaskId}`, 'success');
+          await fetchAllTasks();
+          if (data.task) renderTaskDetail(data.task, projectId);
+          else await openTaskDetail(projectId, task.id, { refreshOnly: true });
+        } catch (err) {
+          btn.disabled = false;
+          window.SynapseMessages?.showToast?.(`Subtask retry failed: ${err.message}`, 'error');
+        }
+      };
+    });
+
+    const requeueBtn = overlay.querySelector('.task-requeue-btn');
+    if (requeueBtn) {
+      requeueBtn.onclick = async () => {
+        requeueBtn.disabled = true;
+        const requeueReason = task.status === 'awaiting_operator'
+          ? 'Operator requeued awaiting_operator task from UI'
+          : 'Operator requeued failed task from UI';
+        try {
+          const res = await window.SynapseWebSocket.authFetch(
+            `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.id)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ status: 'queued', reason: requeueReason }),
+            }
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
+          window.SynapseMessages?.showToast?.('Task requeued', 'success');
+          await fetchAllTasks();
+          if (data.task) renderTaskDetail(data.task, projectId);
+          else await openTaskDetail(projectId, task.id, { refreshOnly: true });
+        } catch (err) {
+          requeueBtn.disabled = false;
+          window.SynapseMessages?.showToast?.(`Requeue failed: ${err.message}`, 'error');
+        }
       };
     }
 
@@ -674,10 +811,16 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     if (tasksPanel) {
       workspace().subscribe(() => nextFrame(renderTasks));
       refreshTasks();
-      setInterval(refreshTasks, 30000);
+      setInterval(() => {
+        if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
+        refreshTasks();
+      }, 30000);
       window.addEventListener('synapse:view-changed', (e) => {
-        if (e?.detail?.view === 'work' && !workspace().isCompletedLoaded?.()) {
-          void workspace().loadCompletedTasks?.();
+        if (e?.detail?.view === 'work') {
+          if (tasksDirty) renderTasks();
+          if (!workspace().isCompletedLoaded?.()) {
+            void workspace().loadCompletedTasks?.();
+          }
         }
       });
     }

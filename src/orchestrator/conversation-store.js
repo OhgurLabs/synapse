@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { EventEmitter } from 'events';
+import { applyStandardPragmas } from '../persistence/sqlite-provider.js';
 import { createLogger } from '../logger.js';
 import { createDatabaseWithRecovery } from './db-recovery.js';
 
@@ -45,7 +46,7 @@ export class ConversationStore {
     });
 
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = FULL');
+    applyStandardPragmas(this.db);
     this._initTables();
     this._prepareStatements();
   }

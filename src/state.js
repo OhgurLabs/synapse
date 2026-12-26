@@ -22,6 +22,43 @@ const log = createLogger('state');
 // Cap for project-level systemInstructions — injected into every agent
 // prompt's trusted region; unbounded text would bloat every dispatch.
 const MAX_SYSTEM_INSTRUCTIONS_LENGTH = 4000;
+const MAX_VERIFIED_OPERATIONS = 64;
+const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+export function normalizeVerifiedOperations(ops) {
+  if (ops === null) return [];
+  if (!Array.isArray(ops)) {
+    const err = new Error('verifiedOperations must be an array of operation IDs or null');
+    err.code = 'INVALID_VERIFIED_OPERATIONS';
+    err.statusCode = 400;
+    throw err;
+  }
+  if (ops.length > MAX_VERIFIED_OPERATIONS) {
+    const err = new Error(`verifiedOperations exceeds maximum of ${MAX_VERIFIED_OPERATIONS} entries`);
+    err.code = 'INVALID_VERIFIED_OPERATIONS';
+    err.statusCode = 400;
+    throw err;
+  }
+  const seen = new Set();
+  const result = [];
+  for (const entry of ops) {
+    if (typeof entry !== 'string' || !SAFE_OPERATION_ID_RE.test(entry)) {
+      const err = new Error('verifiedOperations entries must be non-empty safe operation IDs (alphanumeric, hyphens, underscores; max 64 chars)');
+      err.code = 'INVALID_VERIFIED_OPERATIONS';
+      err.statusCode = 400;
+      throw err;
+    }
+    if (seen.has(entry)) {
+      const err = new Error('verifiedOperations must not contain duplicate entries');
+      err.code = 'INVALID_VERIFIED_OPERATIONS';
+      err.statusCode = 400;
+      throw err;
+    }
+    seen.add(entry);
+    result.push(entry);
+  }
+  return result;
+}
 export function resolveNewProjectAllocation(allocation) {
   if (allocation === undefined) return 0;
   if (typeof allocation !== 'number' || !Number.isFinite(allocation) || allocation < 0 || allocation > 100) {
@@ -596,6 +633,13 @@ export class StateManager {
     cfg.projectType = cfg.projectType === 'research' ? 'research' : 'general';
     cfg.councilMode = (cfg.projectType === 'research' && cfg.councilMode === 'auto') ? 'auto' : 'on_request';
     cfg.councilMaxTokens = (Number.isInteger(cfg.councilMaxTokens) && cfg.councilMaxTokens > 0) ? cfg.councilMaxTokens : 24000;
+    try {
+      cfg.verifiedOperations = cfg.verifiedOperations === undefined
+        ? []
+        : normalizeVerifiedOperations(cfg.verifiedOperations);
+    } catch {
+      cfg.verifiedOperations = [];
+    }
 
     this.projects.set(id, cfg);
     return cfg;
@@ -659,6 +703,7 @@ export class StateManager {
       projectType: 'general',
       councilMode: 'on_request',
       councilMaxTokens: 24000,
+      verifiedOperations: [],
     };
 
     this.projects.set(id, cfg);
@@ -1373,6 +1418,25 @@ export class StateManager {
   }
 
   /**
+   * Explicitly allowlisted read-only operation IDs for this project (D06).
+   * Defaults to [] (fail closed). Null clears to []. Rejects non-arrays,
+   * unsafe/empty operation IDs, duplicates, and oversized lists.
+   */
+  setProjectVerifiedOperations(id, ops) {
+    this.assertProjectWritable(id);
+    const cfg = this.projects.get(id);
+    if (!cfg) throw new Error(`Project not found: ${id}`);
+    cfg.verifiedOperations = normalizeVerifiedOperations(ops);
+    this._saveProjectConfig(id);
+    return [...cfg.verifiedOperations];
+  }
+
+  getProjectVerifiedOperations(id) {
+    const cfg = this.projects.get(id);
+    return Array.isArray(cfg?.verifiedOperations) ? [...cfg.verifiedOperations] : [];
+  }
+
+  /**
    * GLOBAL default priority (operator: "set a one-time rank order in general
    * settings and call it a day"). Lives in the global .synapse/config.json.
    * Per-project priority overrides it — see getEffectiveAgentPriority.
@@ -1443,6 +1507,7 @@ export class StateManager {
       reviewDeveloperFallback: cfg.reviewDeveloperFallback === true,
       escalationPolicy: cfg.escalationPolicy || null,
       preview: this.getProjectPreview(id),
+      verifiedOperations: this.getProjectVerifiedOperations(id),
       repoConfig: repoConfigOrDefault(cfg),
       // Normalised here for the same reason repoConfig is: anything reading
       // this off listProjects() must see real booleans, not undefined.

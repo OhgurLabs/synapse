@@ -1,5 +1,12 @@
 import { spawn } from 'child_process';
 import { backendKeyFor } from '../provider-capabilities.js';
+import {
+  ATTEMPT_ID_ENV,
+  buildOmpDaemonEnv,
+  extractWorktreeAttemptId,
+  prepareContainedSpawn,
+  reapEscapedDescendants,
+} from '../containment.js';
 import globalConfig from '../config.js';
 import { guardedFetch } from '../guarded-fetch.js';
 import { estimateTokens } from '../utils/token-parsing.js';
@@ -26,6 +33,13 @@ export class OllamaAgent {
     this._defaultCliArgs = [];
     this._defaultHarnessOptions = {};
     this.activeChildren = new Set();
+    this._childMeta = new WeakMap();
+    this._prepareContainedSpawn = config.prepareContainedSpawn || prepareContainedSpawn;
+    this._reapEscapedDescendants = config.reapEscapedDescendants || reapEscapedDescendants;
+    this._spawnImpl = config.spawnImpl || spawn;
+    this._stopGraceMs = Number.isFinite(Number(config.stopGraceMs)) && Number(config.stopGraceMs) >= 0
+      ? Number(config.stopGraceMs)
+      : STOP_GRACE_MS;
     this.sandbox = null; // injected by orchestrator
     this.auditLogger = config.auditLogger || null;
     this.metricsStore = config.metricsStore || null;
@@ -125,30 +139,87 @@ export class OllamaAgent {
     if (this.sandbox) {
       return this._sendSandboxed(cliPath, args, workingDir, options, message);
     }
+    return this._sendDirect(cliPath, args, workingDir, options, message);
+  }
 
+  _sendDirect(cliPath, args, workingDir, options = {}, message = '') {
+    const dispatchId = options.dispatchId || null;
+    const campaignId = options.campaignId || null;
+    const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
+    const execCwd = workingDir || this.projectDir || null;
+    const worktreePath = options?.worktreePath
+      || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
     const startTime = Date.now();
+    const graceMs = this._stopGraceMs;
+    const directEnv = {
+      ...process.env,
+      ...buildOmpDaemonEnv(),
+      ...(attemptId ? { [ATTEMPT_ID_ENV]: attemptId } : {}),
+    };
+    const safeGroupKill = (child, sig) => {
+      const pid = child?.pid;
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+        try { process.kill(-pid, sig); return true; } catch { /* already dead */ }
+      }
+      return false;
+    };
+    const isGroupAlive = (child) => {
+      const pid = child?.pid;
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return false;
+      try { process.kill(-pid, 0); return true; } catch { return false; }
+    };
+
+    let ownedChild = null;
+    let ownedContainment = null;
     const promise = new Promise((resolve, reject) => {
-      const child = spawn(this.cliPath || this._defaultCliPath, args, {
-        cwd: workingDir || this.projectDir,
-        env: process.env,
+      const containment = this._prepareContainedSpawn(cliPath, args, {
+        env: directEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
+        attemptId,
+        worktreePath,
+        graceMs,
+      });
+      ownedContainment = containment;
+
+      const child = this._spawnImpl(containment.cmd, containment.args, {
+        cwd: execCwd,
+        env: containment.env,
+        stdio: containment.stdio,
         detached: true,
       });
-      child.stdin.write(message);
-      child.stdin.end();
+      containment.attachChild?.(child);
+      ownedChild = child;
+      this._childMeta.set(child, { containment, attemptId, worktreePath });
+      if (child.stdin && typeof child.stdin.write === 'function') {
+        child.stdin.write(message);
+        child.stdin.end?.();
+      }
       this.activeChildren.add(child);
 
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', d => stdout += d);
-      child.stderr.on('data', d => stderr += d);
+      child.stdout?.on('data', d => stdout += d);
+      child.stderr?.on('data', d => stderr += d);
 
-      child.on('close', (code) => {
+      const runTeardownBounded = async (reason) => {
+        if (!containment || typeof containment.teardown !== 'function') return;
+        const waitTimeoutMs = Math.min(Math.max(graceMs + 500, 1000), 5000);
+        await new Promise((done) => {
+          const timer = setTimeout(done, waitTimeoutMs);
+          timer.unref?.();
+          Promise.resolve(containment.teardown({ reason, waitTimeoutMs }))
+            .catch(() => {})
+            .finally(() => { clearTimeout(timer); done(); });
+        });
+      };
+
+      child.on('close', async (code) => {
+        await runTeardownBounded('exit');
         this.activeChildren.delete(child);
         const durationMs = Date.now() - startTime;
-        // Kill orphaned MCP children in the process group (ESLint servers, etc.)
-        if (child.pid) {
-          try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already dead */ }
+        // Fallback cleanup for orphaned MCP children when not in cgroup/subreaper
+        if (containment.tier === 'proc-reaper' && isGroupAlive(child)) {
+          safeGroupKill(child, 'SIGTERM');
         }
         // opencode run outputs the agent's final text to stdout
         // Strip ANSI escape codes and tool-use log lines (prefixed with |)
@@ -176,7 +247,8 @@ export class OllamaAgent {
         });
       });
 
-      child.on('error', (err) => {
+      child.on('error', async (err) => {
+        await runTeardownBounded('spawn_error');
         this.activeChildren.delete(child);
         const durationMs = Date.now() - startTime;
         this._recordLatency(dispatchId, durationMs, false, campaignId);
@@ -186,23 +258,62 @@ export class OllamaAgent {
     });
 
     promise.abort = () => {
-      for (const child of this.activeChildren) {
-        try { process.kill(-child.pid, 'SIGTERM'); } catch (e) { /* already dead */ continue; }
-        // SIGKILL fallback after grace period
-        const pid = child.pid;
-        setTimeout(() => {
-          try { process.kill(-pid, 0); process.kill(-pid, 'SIGKILL'); } catch { /* dead */ }
-        }, STOP_GRACE_MS);
+      const child = ownedChild;
+      if (!child) return;
+      if (ownedContainment && typeof ownedContainment.teardown === 'function') {
+        const teardownPromise = Promise.resolve(
+          ownedContainment.teardown({ reason: 'abort', waitTimeoutMs: Math.max(graceMs + 500, 1000) }),
+        ).catch(() => {});
+        if (ownedContainment.tier === 'subreaper') {
+          safeGroupKill(child, 'SIGTERM');
+          const timer = setTimeout(() => {
+            if (isGroupAlive(child)) safeGroupKill(child, 'SIGKILL');
+          }, Math.max(graceMs + 250, 500));
+          timer.unref?.();
+          teardownPromise.finally(() => clearTimeout(timer));
+          return;
+        }
+        if (ownedContainment.tier === 'cgroup-v2') {
+          const timer = setTimeout(() => {
+            if (isGroupAlive(child)) {
+              safeGroupKill(child, 'SIGTERM');
+              const hardTimer = setTimeout(() => {
+                if (isGroupAlive(child)) safeGroupKill(child, 'SIGKILL');
+              }, graceMs);
+              hardTimer.unref?.();
+            }
+          }, graceMs);
+          timer.unref?.();
+          teardownPromise.finally(() => clearTimeout(timer));
+          return;
+        }
+      }
+      if (safeGroupKill(child, 'SIGTERM')) {
+        const timer = setTimeout(() => {
+          if (isGroupAlive(child)) safeGroupKill(child, 'SIGKILL');
+        }, graceMs);
+        timer.unref?.();
       }
     };
     return promise;
   }
 
   async _sendSandboxed(cmd, args, workingDir, options, stdinMessage) {
+    const execCwd = workingDir || this.projectDir || null;
+    const worktreePath = options?.worktreePath
+      || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
+    const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
     const { child, promise, abort } = this.sandbox.spawn(cmd, args, {
-      cwd: workingDir || this.projectDir, env: process.env,
+      cwd: execCwd, env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
-    }, { agent: this.name, provider: 'ollama', backend: backendKeyFor({ provider: 'ollama', model: this.model, backend: this.backend }), taskId: options.taskId });
+    }, {
+      agent: this.name,
+      provider: 'ollama',
+      backend: backendKeyFor({ provider: 'ollama', model: this.model, backend: this.backend }),
+      taskId: options.taskId,
+      attemptId,
+      worktreePath,
+    });
 
     if (child && child.stdin && stdinMessage) {
       child.stdin.write(stdinMessage);
@@ -258,25 +369,76 @@ export class OllamaAgent {
   }
 
   async stop(reason = 'unknown') {
-    if (this.activeChildren.size === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
-    const count = this.activeChildren.size;
+    const snapshot = [...this.activeChildren];
+    if (snapshot.length === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
+    const count = snapshot.length;
+    const graceMs = this._stopGraceMs;
+    const safeGroupKill = (child, sig) => {
+      const pid = child?.pid;
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+        try { process.kill(-pid, sig); return true; } catch { /* already dead */ }
+      }
+      return false;
+    };
+    const isGroupAlive = (child) => {
+      const pid = child?.pid;
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return false;
+      try { process.kill(-pid, 0); return true; } catch { return false; }
+    };
 
-    // Phase 1: SIGTERM the process groups
-    for (const child of this.activeChildren) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch (e) { /* already dead */ }
-    }
-
-    // Phase 2: Wait grace period, then SIGKILL survivors
-    await new Promise(r => setTimeout(r, STOP_GRACE_MS));
-    let forced = 0;
-    for (const child of this.activeChildren) {
-      try {
-        process.kill(-child.pid, 0); // check if still alive
-        process.kill(-child.pid, 'SIGKILL');
-        forced++;
-      } catch (e) { /* already dead */ }
-    }
-    this.activeChildren.clear();
+    const results = await Promise.allSettled(snapshot.map(async (child) => {
+      const meta = this._childMeta.get(child) || null;
+      const containment = meta?.containment || child?._containment || null;
+      let forced = false;
+      if (containment && typeof containment.teardown === 'function') {
+        const teardownPromise = Promise.resolve(
+          containment.teardown({ reason, waitTimeoutMs: Math.max(graceMs + 500, 1000) }),
+        ).catch(() => null);
+        if (containment.tier === 'subreaper') {
+          safeGroupKill(child, 'SIGTERM');
+          await teardownPromise;
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+        } else if (containment.tier === 'cgroup-v2') {
+          await teardownPromise;
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGTERM');
+            if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+            if (isGroupAlive(child)) {
+              safeGroupKill(child, 'SIGKILL');
+              forced = true;
+            }
+          }
+        } else {
+          safeGroupKill(child, 'SIGTERM');
+          if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+          if (isGroupAlive(child)) {
+            safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+          await teardownPromise;
+        }
+      } else {
+        safeGroupKill(child, 'SIGTERM');
+        if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+        if (isGroupAlive(child)) {
+          safeGroupKill(child, 'SIGKILL');
+          forced = true;
+        }
+        if (meta?.attemptId || meta?.worktreePath) {
+          await Promise.resolve(this._reapEscapedDescendants({
+            attemptId: meta.attemptId || null,
+            worktreePath: meta.worktreePath || null,
+            graceMs: Math.min(graceMs, 250),
+          })).catch(() => {});
+        }
+      }
+      this.activeChildren.delete(child);
+      return forced;
+    }));
+    const forced = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
     this._healthy = null;
     return { agent: this.name, reason, cleaned: count, forced };
   }

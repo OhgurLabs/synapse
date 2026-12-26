@@ -31,6 +31,7 @@
   let overlay = null;
   let panel = null;
   let pollInterval = null;
+  let openGeneration = 0;
   let currentProjectId = null;
   let currentTaskId = null;
   let currentThreadId = null;
@@ -103,6 +104,7 @@
   }
 
   function closeConversation() {
+    openGeneration += 1;
     stopPolling();
     if (overlay) overlay.classList.remove('visible');
     currentProjectId = null;
@@ -137,6 +139,9 @@
       return;
     }
 
+    const gen = ++openGeneration;
+    stopPolling();
+
     currentProjectId = projectId;
     currentTaskId = task.id;
     currentThreadId = task.threadId;
@@ -148,10 +153,18 @@
     overlay.classList.add('visible');
     renderLoading();
 
-    await fetchAndRender();
+    const shouldPoll = await fetchAndRender();
+    // Guard against closeConversation() or a newer openConversation() occurring during fetch.
+    if (gen !== openGeneration || shouldPoll === false || !currentThreadId || !overlay || !overlay.classList.contains('visible')) {
+      return;
+    }
     stopPolling();
-    // Fallback polling for environments where WebSocket updates might not arrive
-    pollInterval = setInterval(fetchAndRender, 4000);
+    // Fallback polling only when WebSocket is disconnected and tab is visible
+    pollInterval = setInterval(function () {
+      if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return;
+      if (window.SynapseWebSocket && typeof window.SynapseWebSocket.isConnected === 'function' && window.SynapseWebSocket.isConnected()) return;
+      fetchAndRender();
+    }, 4000);
   }
 
   // Legacy API compatibility
@@ -294,10 +307,11 @@
   // --- Data fetching & rendering ---
 
   async function fetchAndRender() {
-    if (!currentProjectId || !currentTaskId) return;
+    if (!currentProjectId || !currentTaskId) return false;
+    const reqGen = openGeneration;
 
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
-    if (!authFetch) return;
+    if (!authFetch) return false;
 
     let data;
     try {
@@ -305,19 +319,21 @@
         '/api/projects/' + encodeURIComponent(currentProjectId) +
         '/tasks/' + encodeURIComponent(currentTaskId) + '/conversation'
       );
+      if (reqGen !== openGeneration) return false;
 
       if (resp.status === 404) {
         renderNoConversation();
         stopPolling();
-        return;
+        return false;
       }
 
       if (!resp.ok) {
         renderError('Failed to load conversation (HTTP ' + resp.status + ')');
-        return;
+        return true;
       }
 
       data = await resp.json();
+      if (reqGen !== openGeneration) return false;
       cachedData = data;
 
       // Seed seenMsgIds from response
@@ -328,11 +344,13 @@
         }
       }
     } catch (err) {
+      if (reqGen !== openGeneration) return false;
       renderError('Network error: ' + (err && err.message ? err.message : String(err)));
-      return;
+      return true;
     }
 
     renderConversation(data);
+    return true;
   }
 
   function renderNoConversation() {

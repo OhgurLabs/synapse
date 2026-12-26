@@ -513,6 +513,7 @@
   @media (max-width: 768px) {
     #campaign-detail-panel { width: 90vw; max-height: 90vh; padding: 16px; }
     #campaign-detail-panel .cd-scroll-body { max-height: calc(90vh - 150px); }
+    .cd-lifecycle-btn { min-height: 40px; }
   }
 
   @media (max-width: 600px) {
@@ -868,6 +869,7 @@
   .td-subtask .st-verdict { font-size: 10px; font-weight: 600; text-transform: uppercase; padding: 1px 5px; border-radius: 3px; }
   .td-subtask .st-verdict-pass { color: var(--success); background: rgba(34,197,94,0.1); }
   .td-subtask .st-verdict-fail { color: var(--danger); background: rgba(248,113,113,0.1); }
+  .td-subtask .st-resumed { font-size: 10px; font-weight: 600; text-transform: uppercase; padding: 1px 5px; border-radius: 3px; flex-shrink: 0; white-space: nowrap; color: var(--info-text); background: var(--info-bg); border: 1px solid var(--info-border); }
   .td-finding { padding: 6px 8px; font-size: 12px; border-left: 2px solid var(--warning); margin-bottom: 4px; color: var(--text-muted); background: rgba(245,158,11,0.05); border-radius: 0 4px 4px 0; }
   .td-finding .finding-severity { font-weight: 600; text-transform: uppercase; font-size: 10px; }
   .td-finding .finding-severity.high { color: var(--danger); }
@@ -909,6 +911,31 @@
     font-family: inherit;
     font-size: 12px;
     font-weight: 500;
+  }
+  .chat-empty-state .chat-empty-add-agent-btn {
+    display: inline-block;
+    padding: 2px 9px;
+    margin: 0 2px;
+    border: 1px solid var(--accent-border);
+    border-radius: 5px;
+    background: var(--accent-bg);
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    cursor: pointer;
+    vertical-align: baseline;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+  .chat-empty-state .chat-empty-add-agent-btn:hover {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--on-primary);
+  }
+  .chat-empty-state .chat-empty-add-agent-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .chat-empty-state .chat-empty-vision-hint {
     display: block;
@@ -1848,4 +1875,301 @@
 .task-complete-view-btn:hover {
   background: var(--surface-hover);
   border-color: var(--border-focus);
+}
+
+/* Settings -> Self-Heal panel (token-only, dark/light contrast, mobile U08) */
+#settings-panel-selfheal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+}
+#settings-panel-selfheal .selfheal-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--success-border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+}
+#settings-panel-selfheal .selfheal-status.is-halted {
+  border-color: var(--danger-border);
+  border-left-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+#settings-panel-selfheal .selfheal-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+#settings-panel-selfheal .selfheal-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+#settings-panel-selfheal .selfheal-status-badge.is-ready {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
+}
+#settings-panel-selfheal .selfheal-status-badge.is-halted {
+  background: var(--danger-solid);
+  color: var(--on-solid);
+  border: 1px solid var(--danger-border);
+}
+#settings-panel-selfheal .selfheal-status-detail {
+  font-size: 12px;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+#settings-panel-selfheal .selfheal-status.is-halted .selfheal-status-detail {
+  color: var(--danger-text);
+}
+#settings-panel-selfheal .selfheal-targets-block {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+#settings-panel-selfheal .selfheal-targets-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-dim);
+}
+#settings-panel-selfheal .selfheal-status.is-halted .selfheal-targets-title {
+  color: var(--danger-text);
+}
+#settings-panel-selfheal .selfheal-paused-targets-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+#settings-panel-selfheal .selfheal-status.is-halted .selfheal-paused-targets-empty {
+  color: var(--danger-text);
+}
+#settings-panel-selfheal .selfheal-paused-targets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+#settings-panel-selfheal .selfheal-paused-target-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-3);
+}
+#settings-panel-selfheal .selfheal-paused-target-summary {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+#settings-panel-selfheal .selfheal-resume-btn {
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#settings-panel-selfheal .selfheal-resume-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+#settings-panel-selfheal .selfheal-resume-btn:disabled {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+#settings-panel-selfheal .selfheal-status.is-halted .selfheal-paused-targets {
+  color: var(--danger-text);
+}
+#settings-panel-selfheal .selfheal-tier-warning {
+  padding: var(--space-3);
+  border: 1px solid var(--warning-border);
+  border-left: 3px solid var(--warning-border);
+  border-radius: 8px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+#settings-panel-selfheal .selfheal-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+#settings-panel-selfheal .selfheal-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  cursor: pointer;
+  color: var(--text);
+}
+#settings-panel-selfheal .selfheal-toggle-row:hover {
+  background: var(--surface-hover);
+}
+#settings-panel-selfheal .selfheal-toggle-row:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+#settings-panel-selfheal .selfheal-toggle-row:has(input:disabled):hover {
+  background: var(--surface-2);
+}
+#settings-panel-selfheal .selfheal-toggle-row input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  flex: 0 0 20px;
+  accent-color: var(--primary);
+}
+#settings-panel-selfheal .selfheal-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+#settings-panel-selfheal .selfheal-toggle-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+#settings-panel-selfheal .selfheal-toggle-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+#settings-panel-selfheal .selfheal-number-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  padding-top: var(--space-1);
+}
+#settings-panel-selfheal .selfheal-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+#settings-panel-selfheal .selfheal-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+#settings-panel-selfheal .selfheal-input {
+  width: 100%;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--outline);
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--text);
+  box-sizing: border-box;
+}
+#settings-panel-selfheal .selfheal-input:disabled {
+  color: var(--text-muted);
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+#settings-panel-selfheal .selfheal-input.is-invalid {
+  border-color: var(--danger-border);
+}
+#settings-panel-selfheal .selfheal-field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+#settings-panel-selfheal .selfheal-error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+#settings-panel-selfheal .selfheal-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+}
+#settings-panel-selfheal .selfheal-save-btn {
+  min-height: 40px;
+  padding: 8px 18px;
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#settings-panel-selfheal .selfheal-save-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+#settings-panel-selfheal .selfheal-save-btn:disabled {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  #settings-panel-selfheal .selfheal-number-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #settings-panel-selfheal .selfheal-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  #settings-panel-selfheal .selfheal-toggle-row {
+    min-height: 44px;
+    align-items: center;
+  }
+  #settings-panel-selfheal .selfheal-save-btn {
+    width: 100%;
+    min-height: 44px;
+    font-size: 15px;
+  }
+  #settings-panel-selfheal .selfheal-resume-btn {
+    width: 100%;
+    min-height: 44px;
+    font-size: 14px;
+  }
 }

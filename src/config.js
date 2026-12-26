@@ -7,7 +7,7 @@
 // Example: SYNAPSE_SERVER_PORT=9090, SYNAPSE_ORCHESTRATOR_MAX_TOTAL_TURNS=30
 //
 // All ENV overrides (114):
-//   Server:      SYNAPSE_SERVER_PORT, SYNAPSE_BIND_HOST, SYNAPSE_PROJECT_DIR, SYNAPSE_KEEP_ALIVE_TIMEOUT_MS,
+//   Server:      SYNAPSE_SERVER_PORT, SYNAPSE_PREVIEW_PORT, SYNAPSE_BIND_HOST, SYNAPSE_PROJECT_DIR, SYNAPSE_KEEP_ALIVE_TIMEOUT_MS,
 //                SYNAPSE_HEADERS_TIMEOUT_MS, SYNAPSE_REQUEST_TIMEOUT_MS, SYNAPSE_SOCKET_TIMEOUT_MS
 //   Orchestrator: SYNAPSE_MAX_TOTAL_TURNS, SYNAPSE_BASE_TURN_BUDGET, SYNAPSE_REPETITION_THRESHOLD,
 //                 SYNAPSE_INFO_GAIN_THRESHOLD, SYNAPSE_REPETITION_PATIENCE, SYNAPSE_WRAP_UP_BUDGET,
@@ -41,7 +41,7 @@
 //   Campaigns:   SYNAPSE_STRATEGIST_INTERVAL_MS, SYNAPSE_CAMPAIGN_DECOMPOSE_MAX_TURNS,
 //                 SYNAPSE_CAMPAIGN_DECOMPOSE_TIMEOUT_MS, SYNAPSE_CAMPAIGN_MAX_MILESTONES,
 //                 SYNAPSE_CAMPAIGN_MAX_TASKS_PER_MS, SYNAPSE_CAMPAIGN_AUTO_RETRY, SYNAPSE_CAMPAIGN_MAX_RETRIES,
-//                 SYNAPSE_CAMPAIGN_APPROVAL_TIMEOUT_MS,
+//                 SYNAPSE_CAMPAIGN_APPROVAL_TIMEOUT_MS, SYNAPSE_MAX_PARALLEL_MILESTONES,
 //                 SYNAPSE_CAMPAIGN_MAX_TURNS_ESCALATION
 //   ApprovalTimeoutWatcher: SYNAPSE_APPROVAL_TIMEOUT_SCAN_INTERVAL_MS
 //   Review:      SYNAPSE_REVIEW_MAX_FIX_CYCLES, SYNAPSE_REVIEW_AND_REVISE_ENABLED,
@@ -82,10 +82,36 @@
 //                 SYNAPSE_MCP_FALLBACK_STRATEGY, SYNAPSE_MCP_FALLBACK_DIVERSIFY_SERVERS, SYNAPSE_MCP_FALLBACK_SKIP_OPEN_CIRCUITS,
 //                 SYNAPSE_MCP_FALLBACK_ON_TIMEOUT, SYNAPSE_MCP_FALLBACK_ON_CONNECTION_ERROR, SYNAPSE_MCP_FALLBACK_ON_TOOL_ERROR, SYNAPSE_MCP_FALLBACK_ON_CIRCUIT_OPEN
 
+import { isAbsolute } from 'path';
 import { PROVIDER_DEFAULT_MODELS } from './model-defaults.js';
 import { knownProviderIds } from './harnesses/registry.js';
 import { localProviders } from './provider-inference.js';
 import { parseBindHost } from './bind-host.js';
+
+export const DEFAULT_WORKTREES_DIR = '.synapse-worktrees';
+
+export function normalizeWorktreesDirName(value, fallback = DEFAULT_WORKTREES_DIR) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'string') {
+    throw new Error(`[config] worktrees.dirName / SYNAPSE_WORKTREES_DIR must be a string (got ${typeof value})`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error('[config] worktrees.dirName / SYNAPSE_WORKTREES_DIR must not be empty or whitespace-only');
+  }
+  if (trimmed.includes('\0')) {
+    throw new Error('[config] worktrees.dirName / SYNAPSE_WORKTREES_DIR must not contain null bytes');
+  }
+  if (isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/.test(trimmed)) {
+    throw new Error(`[config] worktrees.dirName / SYNAPSE_WORKTREES_DIR must be a relative path (got ${JSON.stringify(value)})`);
+  }
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const segments = normalized.split('/');
+  if (!normalized || segments.some(seg => !seg || seg === '.' || seg === '..')) {
+    throw new Error(`[config] worktrees.dirName / SYNAPSE_WORKTREES_DIR contains invalid path segment (got ${JSON.stringify(value)})`);
+  }
+  return normalized;
+}
 
 function envInt(key, fallback, min, max) {
   const v = process.env[key];
@@ -372,10 +398,13 @@ function validateCircuitBreakerOverrides(overrides) {
   }
 }
 
+const serverPort = envInt('SYNAPSE_SERVER_PORT', 8080, 1, 65535);
+
 const config = Object.freeze({
 
   server: Object.freeze({
-    port:               envInt('SYNAPSE_SERVER_PORT', 8080, 1, 65535),
+    port:               serverPort,
+    previewPort:        envInt('SYNAPSE_PREVIEW_PORT', serverPort < 65535 ? serverPort + 1 : 0, 0, 65535),
     // null = server.listen(port) with no host argument (previous behaviour).
     bindHost:           envBindHost('SYNAPSE_BIND_HOST'),
     projectDir:         envStr('SYNAPSE_PROJECT_DIR', process.cwd()),
@@ -466,7 +495,7 @@ const config = Object.freeze({
     warmOmpChatWorkers: process.env.SYNAPSE_WARM_OMP_CHAT_WORKERS !== 'false',
     warmOmpIdleTtlMs: parseInt(process.env.SYNAPSE_WARM_OMP_IDLE_TTL_MS || '300000', 10),
     warmOmpMaxWorkers: parseInt(process.env.SYNAPSE_WARM_OMP_MAX_WORKERS || '8', 10),
-    timeouts: Object.freeze({
+    timeouts: Object.freeze(withLocalAliases({
       claude:   envInt('SYNAPSE_TIMEOUT_CLAUDE_MS', 900000),   // 15 min
       codex:    envInt('SYNAPSE_TIMEOUT_CODEX_MS', 360000),    // 6 min
       gemini:   envInt('SYNAPSE_TIMEOUT_GEMINI_MS', 270000),   // 4.5 min
@@ -475,7 +504,7 @@ const config = Object.freeze({
       opencode: envInt('SYNAPSE_TIMEOUT_OPENCODE_MS', 900000), // 15 min
       ollama:   envInt('SYNAPSE_TIMEOUT_OLLAMA_MS', 900000),   // 15 min (legacy wrapper-HTTP path)
       glm:      envInt('SYNAPSE_TIMEOUT_GLM_MS', 900000),      // 15 min (legacy wrapper-HTTP path)
-    }),
+    })),
     defaults: Object.freeze({
       // Models come from src/model-defaults.js — the SINGLE table shared
       // with the CLI wizard. (Two hand-maintained copies drifted; the stale
@@ -597,9 +626,13 @@ const config = Object.freeze({
     // How long a queued subtask is reserved for higher-ranked agents before any
     // eligible agent may claim it (non-strict rank mode). Strict mode ignores this
     // and queues indefinitely for the top-ranked agent. 0 disables the grace window.
-    rankGraceMs: envInt('SYNAPSE_RANK_GRACE_MS', 45000),
+    rankGraceMs: envInt('SYNAPSE_RANK_GRACE_MS', 15000),
     heartbeatStallMs:    envInt('SYNAPSE_HEARTBEAT_STALL_MS', 300000),
     maxRequeues:         envInt('SYNAPSE_TASK_MAX_REQUEUES', 1),
+    // Bounded same-provider retry defaults for single-provider rosters facing
+    // transient errors (empty_response, timeout, stream/network) before hard stop.
+    sameProviderMaxRetries: envInt('SYNAPSE_SAME_PROVIDER_MAX_RETRIES', 2, 0, 10),
+    sameProviderBackoffMs:  Object.freeze([30000, 90000]),
     // Pull model: agents seek work themselves via idle loops; pickup slots limit simultaneous grabs.
     // maxConcurrentTasks / dispatchStaggerMs are replaced by this token-bucket approach.
     pickupSlots:         envInt('SYNAPSE_TASK_PICKUP_SLOTS', 3),      // max simultaneous grab attempts
@@ -974,6 +1007,7 @@ const config = Object.freeze({
     autoRetryFailedTasks:    process.env.SYNAPSE_CAMPAIGN_AUTO_RETRY !== 'false',        // auto-retry on partial failure
     maxAutoRetries:          envInt('SYNAPSE_CAMPAIGN_MAX_RETRIES', 3),                  // retry up to 3x with escalation before giving up
     maxActiveCampaigns:      envInt('SYNAPSE_MAX_ACTIVE_CAMPAIGNS', 2),                  // 2 active per project: Campaign 1 has priority; Campaign 2 absorbs capacity during time-gates
+    maxParallelMilestones:   envInt('SYNAPSE_MAX_PARALLEL_MILESTONES', 2, 1, 5),         // concurrent unblocked milestones per campaign (clamped 1..5)
     // Approval gate timeout — milestones with requireApproval flag pause execution until operator /approve or timeout
     approvalTimeoutMs:       envInt('SYNAPSE_CAMPAIGN_APPROVAL_TIMEOUT_MS', 86400000),   // 24h default timeout for pending approvals (auto-resume with circuit breaker)
     // Max conversation turns before the resolver escalates to the architect
@@ -1081,12 +1115,23 @@ const config = Object.freeze({
     maxConcurrentPoolSessions: envInt('SYNAPSE_MAX_CONCURRENT_POOL_SESSIONS', 4, 1, 64),
     evictionCooldownMs:        envInt('SYNAPSE_POOL_EVICTION_COOLDOWN_MS', 600_000, 1_000, 86_400_000),
     leaseMs:                   envInt('SYNAPSE_ATTEMPT_LEASE_MS', 720_000, 5_000, 86_400_000),
+    // Default 12s leaves headroom inside systemd TimeoutStopSec=30 for
+    // teardown, detached worktree salvage, and SQLite WAL checkpoints.
+    // Set to 0 in unit tests to skip drain wait instantly.
+    shutdownDrainTimeoutMs:    envInt('SYNAPSE_SHUTDOWN_DRAIN_TIMEOUT_MS', 12_000, 0, 85_000),
+    poolLimits: Object.freeze({
+      'anthropic-shared':       envInt('SYNAPSE_POOL_LIMIT_ANTHROPIC_SHARED', 4, 1, 64),
+      'antigravity:gemini':     envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_GEMINI', 4, 1, 64),
+      'antigravity:claude-gpt': envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_CLAUDE_GPT', 2, 1, 64),
+      'antigravity:argon':      envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_ARGON', 2, 1, 64),
+      'llama':                  envInt('SYNAPSE_POOL_LIMIT_LLAMA', 2, 1, 64),
+    }),
   }),
 
   // Phase 1A: Per-subtask Git Worktree Transactionality
   worktrees: Object.freeze({
     enabled: envBool('SYNAPSE_WORKTREES_ENABLED', true),
-    dirName: process.env.SYNAPSE_WORKTREES_DIR || '.synapse-worktrees',
+    dirName: normalizeWorktreesDirName(process.env.SYNAPSE_WORKTREES_DIR),
   }),
 });
 

@@ -45,7 +45,7 @@ export function executeWithNetworkResilience(operationFactory, options = {}) {
         const providerError = toProviderError(error, { provider });
         lastError = providerError;
 
-        if (!isRetryableNetworkError(providerError, { provider }) || attempt >= retryConfig.maxAttempts - 1) {
+        if (aborted || !isRetryableNetworkError(providerError, { provider }) || attempt >= retryConfig.maxAttempts - 1) {
           throw providerError;
         }
 
@@ -63,9 +63,9 @@ export function executeWithNetworkResilience(operationFactory, options = {}) {
     throw lastError;
   })();
 
-  promise.abort = () => {
+  promise.abort = (reason) => {
     aborted = true;
-    if (activeAbort) activeAbort();
+    if (activeAbort) activeAbort(reason);
   };
 
   return promise;

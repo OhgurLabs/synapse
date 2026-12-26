@@ -124,11 +124,11 @@ export function validateAgentConfig(patch, existingAgent, rolesConfig, providerD
     }
   }
 
-  // timeout: positive integer
+  // timeout: positive integer (ms) or null (null = inherit default)
   if ('timeout' in patch) {
     const t = patch.timeout;
-    if (!Number.isInteger(t) || t <= 0) { // Must be positive
-      errors.push(`Field "timeout" must be a positive integer (milliseconds), got: ${JSON.stringify(t)}.`);
+    if (t !== null && (!Number.isInteger(t) || t <= 0)) { // Must be positive integer or null
+      errors.push(`Field "timeout" must be a positive integer (milliseconds) or null, got: ${JSON.stringify(t)}.`);
     }
   }
 

@@ -38,6 +38,55 @@
   let runsPollTimer = null;
   const RUN_POLL_MS = 3000;
 
+  // ── Self-Heal Remediation Section State ───────────────────
+  let selfHealFindings = [];
+  let selfHealLoading = false;
+  let selfHealError = null;
+  let selfHealBudgets = null;
+  let selfHealBudget = null;
+  let selfHealCampaignsByProject = {};
+  let selfHealCampaignsLoading = {};
+  let selfHealCampaignsError = {};
+  let selfHealSelectedProjectId = '';
+  let selfHealSelectedCampaignId = '';
+  let selfHealSelectedMilestoneId = '';
+  let selfHealDismissReasons = {};
+  let selfHealApproveShas = {};
+  let selfHealApproveReasons = {};
+  let selfHealExpandedIds = new Set();
+  let selfHealActionBusy = false;
+  let selfHealSeq = 0;
+
+  const READ_ONLY_SELF_HEAL_ROLES = new Set(['viewer', 'support']);
+  const UNUSABLE_CAMPAIGN_STATUSES = new Set(['retired', 'completed', 'failed']);
+  const KNOWN_SELF_HEAL_STATUSES = new Set([
+    'open',
+    'verified',
+    'unverified',
+    'repro_timeout',
+    'repro_unsafe',
+    'awaiting_independent_triage',
+    'triaged',
+    'resolved',
+  ]);
+  const KNOWN_REMEDIATION_STATES = new Set([
+    'queued',
+    'healing',
+    'dismissed',
+    'needs_operator_attention',
+    'awaiting_operator_approval',
+    'resolved',
+    'halted',
+  ]);
+
+  function sessionIsNonOperatorForSelfHeal() {
+    const auth = window.SynapseAuth;
+    if (!auth) return false;
+    const role = typeof auth.userRole === 'string' ? auth.userRole.toLowerCase() : '';
+    if (READ_ONLY_SELF_HEAL_ROLES.has(role)) return true;
+    return !!auth.userId && auth.userId !== 'default' && role !== 'admin' && role !== 'operator';
+  }
+
   function isLivePhase(phase) {
     return typeof phase === 'string' && phase.length > 0 && phase !== 'terminal';
   }
@@ -106,6 +155,7 @@
     if (!container) return null;
     const data = {};
     container.querySelectorAll('input, select, textarea').forEach(el => {
+      if (el.getAttribute('data-selfheal-managed') === '1') return;
       const key = controlSnapshotKey(el);
       if (!key) return;
       data[key] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
@@ -117,6 +167,7 @@
     const container = document.getElementById('loops-view');
     if (!container || !data) return;
     container.querySelectorAll('input, select, textarea').forEach(el => {
+      if (el.getAttribute('data-selfheal-managed') === '1') return;
       const key = controlSnapshotKey(el);
       if (!key || !Object.prototype.hasOwnProperty.call(data, key)) return;
       if (el.type === 'checkbox' || el.type === 'radio') el.checked = Boolean(data[key]);
@@ -230,13 +281,17 @@
     // Paint the toolbar + loading shell synchronously before the first await
     // so #loops-view never sits blank while the fetches are in flight.
     const seq = ++refreshSeq;
+    const shSeq = ++selfHealSeq;
     loopsLoading = true;
     loopsError = null;
+    selfHealLoading = true;
+    selfHealError = null;
     render();
     try {
-      const [projRes, loopsRes] = await Promise.all([
+      const [projRes, loopsRes, selfHealRes] = await Promise.all([
         apiFetch('/api/projects').catch(() => null),
         apiFetch(buildLoopsQueryUrl()),
+        apiFetch(buildSelfHealFindingsUrl()).catch(() => null),
       ]);
       // A scope change or Refresh during loading starts a newer request; the
       // older response must not clear the shell or overwrite newer state.
@@ -247,6 +302,18 @@
           if (seq !== refreshSeq) return;
           projectsList = Array.isArray(pData) ? pData : (pData.projects || []);
         } catch { /* non-fatal: scope filter still works without project list */ }
+      }
+      if (shSeq === selfHealSeq) {
+        await applySelfHealFetchResult(selfHealRes, shSeq);
+        if (seq !== refreshSeq) return;
+        selfHealCampaignsError = {};
+        syncSelfHealSelection();
+        if (selfHealSelectedProjectId) {
+          await loadSelfHealCampaigns(selfHealSelectedProjectId, { force: true });
+          if (seq !== refreshSeq) return;
+          syncSelfHealSelection();
+        }
+        prefetchFindingProjectCampaigns();
       }
       if (loopsRes && loopsRes.ok) {
         const lData = await loopsRes.json();
@@ -283,6 +350,7 @@
     } finally {
       if (seq === refreshSeq) {
         loopsLoading = false;
+        if (shSeq === selfHealSeq) selfHealLoading = false;
         if (preserved) statusNotice = preserved;
         render();
       }
@@ -293,6 +361,182 @@
     if (scopeFilter === '__global__') return '/api/loops?scope=global';
     if (scopeFilter) return `/api/loops?projectId=${encodeURIComponent(scopeFilter)}`;
     return '/api/loops';
+  }
+
+  function buildSelfHealFindingsUrl() {
+    if (scopeFilter && scopeFilter !== '__global__') {
+      return `/api/self-heal/findings?projectId=${encodeURIComponent(scopeFilter)}`;
+    }
+    return '/api/self-heal/findings';
+  }
+
+  async function applySelfHealFetchResult(res, seq) {
+    if (!res || !res.ok) {
+      selfHealFindings = [];
+      selfHealBudget = null;
+      selfHealBudgets = null;
+      const errText = res ? await readApiError(res) : 'request failed';
+      if (seq !== selfHealSeq) return;
+      selfHealError = `Failed to load self-heal findings: ${errText}`;
+      selfHealLoading = false;
+      return;
+    }
+    try {
+      const data = await res.json();
+      if (seq !== selfHealSeq) return;
+      selfHealFindings = Array.isArray(data?.findings) ? data.findings : [];
+      selfHealBudget = (data && data.budget && typeof data.budget === 'object') ? data.budget : null;
+      selfHealBudgets = (data && data.budgets && typeof data.budgets === 'object' && !Array.isArray(data.budgets))
+        ? data.budgets
+        : null;
+      selfHealError = null;
+    } catch (err) {
+      if (seq !== selfHealSeq) return;
+      selfHealFindings = [];
+      selfHealBudget = null;
+      selfHealBudgets = null;
+      selfHealError = `Error parsing self-heal findings: ${err?.message || 'invalid JSON'}`;
+    } finally {
+      if (seq === selfHealSeq) selfHealLoading = false;
+    }
+  }
+
+  async function refreshSelfHeal() {
+    const seq = ++selfHealSeq;
+    selfHealLoading = true;
+    selfHealError = null;
+    render();
+    try {
+      const res = await apiFetch(buildSelfHealFindingsUrl()).catch(() => null);
+      if (seq !== selfHealSeq) return;
+      await applySelfHealFetchResult(res, seq);
+      if (seq !== selfHealSeq) return;
+      syncSelfHealSelection();
+      if (selfHealSelectedProjectId) {
+        await loadSelfHealCampaigns(selfHealSelectedProjectId);
+        if (seq !== selfHealSeq) return;
+        syncSelfHealSelection();
+      }
+      prefetchFindingProjectCampaigns();
+    } finally {
+      if (seq === selfHealSeq) {
+        selfHealLoading = false;
+        render();
+      }
+    }
+  }
+
+  function getAvailableSelfHealProjects() {
+    const map = new Map();
+    for (const p of projectsList) {
+      if (!p || p.sealed || !p.id) continue;
+      map.set(p.id, p.displayName || p.id);
+    }
+    for (const f of selfHealFindings) {
+      if (f?.projectId && !map.has(f.projectId)) {
+        map.set(f.projectId, f.projectId);
+      }
+    }
+    return [...map.entries()].map(([id, label]) => ({ id, label }));
+  }
+
+  function getUsableCampaigns(projectId) {
+    const list = selfHealCampaignsByProject[projectId];
+    if (!Array.isArray(list)) return [];
+    return list.filter(c => c && c.id && !UNUSABLE_CAMPAIGN_STATUSES.has(String(c.status || '').toLowerCase()));
+  }
+
+  function syncSelfHealSelection() {
+    const available = getAvailableSelfHealProjects();
+    if (scopeFilter && scopeFilter !== '__global__') {
+      selfHealSelectedProjectId = scopeFilter;
+    } else if (!selfHealSelectedProjectId || !available.some(p => p.id === selfHealSelectedProjectId)) {
+      selfHealSelectedProjectId = available[0]?.id || '';
+    }
+
+    const campaigns = getUsableCampaigns(selfHealSelectedProjectId);
+    if (!campaigns.some(c => c.id === selfHealSelectedCampaignId)) {
+      const preferred = campaigns.find(c => Array.isArray(c.milestones) && c.milestones.length > 0) || campaigns[0] || null;
+      selfHealSelectedCampaignId = preferred?.id || '';
+    }
+
+    const activeCampaign = campaigns.find(c => c.id === selfHealSelectedCampaignId) || null;
+    const milestones = Array.isArray(activeCampaign?.milestones) ? activeCampaign.milestones.filter(m => m && m.id) : [];
+    if (!milestones.some(m => m.id === selfHealSelectedMilestoneId)) {
+      selfHealSelectedMilestoneId = milestones[0]?.id || '';
+    }
+  }
+
+  async function loadSelfHealCampaigns(projectId, opts = {}) {
+    if (!projectId) return;
+    if (!opts.force && (selfHealCampaignsByProject[projectId] || selfHealCampaignsLoading[projectId])) return;
+    selfHealCampaignsLoading[projectId] = true;
+    delete selfHealCampaignsError[projectId];
+    try {
+      const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/campaigns`);
+      if (!res || !res.ok) {
+        selfHealCampaignsByProject[projectId] = [];
+        selfHealCampaignsError[projectId] = res ? await readApiError(res) : 'request failed';
+        return;
+      }
+      const data = await res.json();
+      selfHealCampaignsByProject[projectId] = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.campaigns) ? data.campaigns : []);
+    } catch (err) {
+      selfHealCampaignsByProject[projectId] = [];
+      selfHealCampaignsError[projectId] = err?.message || 'campaign fetch failed';
+    } finally {
+      delete selfHealCampaignsLoading[projectId];
+    }
+  }
+
+  function prefetchFindingProjectCampaigns() {
+    const projectIds = new Set();
+    for (const f of selfHealFindings) {
+      if (f?.projectId && f.projectId !== selfHealSelectedProjectId) {
+        projectIds.add(f.projectId);
+      }
+    }
+    for (const pid of projectIds) {
+      if (!selfHealCampaignsByProject[pid] && !selfHealCampaignsLoading[pid] && !selfHealCampaignsError[pid]) {
+        loadSelfHealCampaigns(pid).then(() => render());
+      }
+    }
+  }
+
+  function resolveHealTarget(finding) {
+    const projectId = String(finding?.projectId || selfHealSelectedProjectId || '').trim();
+    if (!projectId) return { projectId: '', campaignId: '', milestoneId: '' };
+
+    if (projectId === selfHealSelectedProjectId && selfHealSelectedCampaignId && selfHealSelectedMilestoneId) {
+      return {
+        projectId,
+        campaignId: selfHealSelectedCampaignId,
+        milestoneId: selfHealSelectedMilestoneId,
+      };
+    }
+
+    const rem = finding?.remediation;
+    if (rem?.campaignId && rem?.milestoneId) {
+      return {
+        projectId,
+        campaignId: String(rem.campaignId).trim(),
+        milestoneId: String(rem.milestoneId).trim(),
+      };
+    }
+
+    const campaigns = getUsableCampaigns(projectId);
+    const withMilestone = campaigns.find(c => Array.isArray(c.milestones) && c.milestones.some(m => m && m.id));
+    if (withMilestone) {
+      const ms = withMilestone.milestones.find(m => m && m.id);
+      return {
+        projectId,
+        campaignId: String(withMilestone.id),
+        milestoneId: String(ms.id),
+      };
+    }
+    return { projectId, campaignId: '', milestoneId: '' };
   }
 
   const runUrl = id => `/api/loops/runs/${encodeURIComponent(id)}`;
@@ -736,6 +980,256 @@
     `;
   }
 
+  function renderSelfHealBudgetHtml() {
+    const formatChip = (label, b) => {
+      if (!b || typeof b !== 'object') return '';
+      const used = Number.isFinite(Number(b.used)) ? Number(b.used) : 0;
+      const limit = Number.isFinite(Number(b.limit)) ? Number(b.limit) : 0;
+      const remaining = Number.isFinite(Number(b.remaining)) ? Number(b.remaining) : Math.max(0, limit - used);
+      const exhausted = b.exhausted === true || (limit >= 0 && used >= limit);
+      const dayText = b.utcDay ? ` · ${esc(b.utcDay)}` : '';
+      return `<span class="selfheal-budget-chip${exhausted ? ' is-exhausted' : ''}">`
+        + `${label ? `<strong>${esc(label)}:</strong> ` : ''}${used}/${limit} used · ${remaining} left`
+        + `${exhausted ? ' (exhausted)' : ''}${dayText}</span>`;
+    };
+
+    if (selfHealBudget) {
+      return `<div class="selfheal-budgets" id="selfheal-budgets" aria-label="Daily self-heal budget">${formatChip('Daily budget', selfHealBudget)}</div>`;
+    }
+    if (selfHealBudgets && Object.keys(selfHealBudgets).length > 0) {
+      const chips = Object.entries(selfHealBudgets)
+        .map(([pid, b]) => formatChip(pid, b))
+        .filter(Boolean)
+        .join('');
+      if (chips) {
+        return `<div class="selfheal-budgets" id="selfheal-budgets" aria-label="Daily self-heal budgets">${chips}</div>`;
+      }
+    }
+    return '';
+  }
+
+  function renderSelfHealFindingRow(finding, idx, readOnly) {
+    const f = finding || {};
+    const rem = (f.remediation && typeof f.remediation === 'object') ? f.remediation : null;
+    const rawTier = rem?.blastRadiusTier;
+    // Fail closed to Tier 2 whenever blastRadiusTier is absent or ambiguous (D06/A13).
+    const tier = rawTier === 1 ? 1 : 2;
+    const tierLabel = tier === 1 ? 'Tier 1' : 'Tier 2';
+    const tierTitle = tier === 1
+      ? 'Tier 1 — Eligible for opt-in canary-guarded auto-merge'
+      : 'Tier 2 — Operator Approve & Close required (D06/A13)';
+    const tierClass = tier === 1 ? 'selfheal-tier-1' : 'selfheal-tier-2';
+
+    const severity = (f.severity === 'P0' || f.severity === 'P1' || f.severity === 'P2') ? f.severity : 'P2';
+    const findingStatus = typeof f.status === 'string' && f.status ? f.status : 'unknown';
+    const statusClass = KNOWN_SELF_HEAL_STATUSES.has(findingStatus) ? `selfheal-status-${findingStatus}` : 'selfheal-status-other';
+    const remState = (rem && typeof rem.state === 'string' && rem.state) ? rem.state : null;
+    const remStateClass = remState && KNOWN_REMEDIATION_STATES.has(remState) ? `selfheal-state-${remState}` : 'selfheal-state-other';
+
+    const occurrenceCount = Number.isFinite(Number(f.occurrenceCount)) ? Number(f.occurrenceCount) : 1;
+    const occLabel = `${occurrenceCount} ${occurrenceCount === 1 ? 'occurrence' : 'occurrences'}`;
+    const findingId = typeof f.findingId === 'string' ? f.findingId : '';
+    const isExpanded = findingId ? selfHealExpandedIds.has(findingId) : false;
+    const HEAD_SOURCE_LABELS = {
+      worktree: 'worktree HEAD',
+      subtask_branch: 'subtask branch',
+      project_head: 'project HEAD',
+      project_branch: 'project branch',
+    };
+    const reasonDraft = findingId && Object.prototype.hasOwnProperty.call(selfHealDismissReasons, findingId)
+      ? selfHealDismissReasons[findingId]
+      : '';
+    const approveShaDraft = findingId && Object.prototype.hasOwnProperty.call(selfHealApproveShas, findingId)
+      ? selfHealApproveShas[findingId]
+      : '';
+    const approveReasonDraft = findingId && Object.prototype.hasOwnProperty.call(selfHealApproveReasons, findingId)
+      ? selfHealApproveReasons[findingId]
+      : '';
+    const isAwaitingApproval = remState === 'awaiting_operator_approval';
+    const serverHeadSha = typeof rem?.headSha === 'string' && /^[a-f0-9]{40}$/i.test(rem.headSha)
+      ? rem.headSha.toLowerCase()
+      : null;
+    const serverHeadSource = typeof rem?.headSource === 'string' && rem.headSource
+      ? rem.headSource
+      : null;
+    const headSourceLabel = serverHeadSource ? (HEAD_SOURCE_LABELS[serverHeadSource] || serverHeadSource) : null;
+    const mergeStatus = remState === 'resolved' && (rem?.mergeStatus === 'merged' || rem?.mergeStatus === 'unmerged' || rem?.mergeStatus === 'unknown')
+      ? rem.mergeStatus
+      : null;
+    const mergeBadgeHtml = mergeStatus === 'unmerged'
+      ? `<span class="loop-badge selfheal-merge-unmerged" title="${esc(`Approved commit is not merged into ${rem?.targetBranch || 'target branch'} yet`)}">unmerged</span>`
+      : (mergeStatus === 'unknown'
+        ? `<span class="loop-badge selfheal-merge-unknown" title="${esc(`Could not verify whether approved commit is merged into ${rem?.targetBranch || 'target branch'}`)}">merge unknown</span>`
+        : '');
+    const mergeStatusText = mergeStatus
+      ? (rem?.targetBranch ? `${mergeStatus} (target: ${rem.targetBranch})` : mergeStatus)
+      : '—';
+    const approvedShaText = typeof rem?.approvedSha === 'string' && rem.approvedSha ? rem.approvedSha : null;
+
+    const disabledAttr = (readOnly || selfHealActionBusy) ? ' disabled' : '';
+    const blastReasons = Array.isArray(rem?.blastRadiusReasons)
+      ? rem.blastRadiusReasons.filter(r => r !== null && r !== undefined && String(r).trim() !== '').map(String)
+      : [];
+    const locationText = `${f.filePath || '—'}:${Number.isFinite(Number(f.line)) ? Number(f.line) : 0}`;
+    const huntTriageText = `${f.huntProvider || '—'} / ${f.triageProvider || 'pending'}`;
+    const repairReviewText = `${rem?.repairProvider || '—'} / ${rem?.reviewProvider || '—'}`;
+    const cooldownText = rem?.cooldownUntil || '—';
+
+    return `
+      <article class="selfheal-finding" data-selfheal-finding-index="${idx}">
+        <div class="selfheal-finding-header">
+          <div class="selfheal-finding-badges">
+            <span class="loop-badge selfheal-severity-${esc(severity)}">${esc(severity)}</span>
+            <span class="loop-badge ${esc(statusClass)}">${esc(findingStatus)}</span>
+            ${remState ? `<span class="loop-badge ${esc(remStateClass)}">${esc(remState)}</span>` : ''}
+            ${mergeBadgeHtml}
+            <span class="loop-badge ${esc(tierClass)}" title="${esc(tierTitle)}">${esc(tierLabel)}</span>
+            <span class="selfheal-occurrences">${esc(occLabel)}</span>
+            ${f.projectId ? `<span class="selfheal-project-tag">${esc(f.projectId)}</span>` : ''}
+          </div>
+          <div class="selfheal-finding-title">
+            <code>${esc(locationText)}</code>
+            <span class="selfheal-finding-id">ID: <code>${esc(findingId || '—')}</code></span>
+          </div>
+        </div>
+        <div class="selfheal-linkage">
+          <span>Campaign: ${rem?.campaignId ? `<code>${esc(rem.campaignId)}</code>` : '—'}</span>
+          <span>Milestone: ${rem?.milestoneId ? `<code>${esc(rem.milestoneId)}</code>` : '—'}</span>
+          <span>Task: ${rem?.taskId ? `<code>${esc(rem.taskId)}</code>` : '—'}</span>
+        </div>
+        <details class="selfheal-details" data-selfheal-details-idx="${idx}"${isExpanded ? ' open' : ''}>
+          <summary>Details &amp; evidence metadata</summary>
+          <dl class="selfheal-meta-grid">
+            <div><dt>File / Line</dt><dd><code>${esc(locationText)}</code></dd></div>
+            <div><dt>Root cause</dt><dd>${esc(f.rootCause || '—')}</dd></div>
+            <div><dt>Repro command</dt><dd>${f.reproCmd ? `<code>${esc(f.reproCmd)}</code>` : '—'}</dd></div>
+            <div><dt>Blast-radius reasons</dt><dd>${blastReasons.length > 0 ? esc(blastReasons.join(', ')) : '—'}</dd></div>
+            <div><dt>Hunt / Triage providers</dt><dd>${esc(huntTriageText)}</dd></div>
+            <div><dt>Repair / Review providers</dt><dd>${esc(repairReviewText)}</dd></div>
+            <div><dt>Last error</dt><dd>${esc(rem?.lastError || '—')}</dd></div>
+            <div><dt>Dismiss reason</dt><dd>${esc(rem?.dismissReason || '—')}</dd></div>
+            <div><dt>Cooldown until</dt><dd>${esc(cooldownText)}</dd></div>
+            ${mergeStatus ? `<div><dt>Merge status</dt><dd>${esc(mergeStatusText)}</dd></div>` : ''}
+            ${approvedShaText ? `<div><dt>Approved SHA</dt><dd><code>${esc(approvedShaText.slice(0, 12))}</code></dd></div>` : ''}
+          </dl>
+        </details>
+        ${isAwaitingApproval ? `
+        <div class="selfheal-approve-row">
+          <p class="selfheal-approve-note">Records operator approval and closes the finding; does not auto-merge into the target branch.</p>
+          <div class="selfheal-approve-head">
+            <span class="selfheal-approve-head-label">Current HEAD${headSourceLabel ? ` (${esc(headSourceLabel)})` : ''}:</span>
+            ${serverHeadSha
+              ? `<code class="selfheal-approve-head-sha" data-selfheal-head-sha-idx="${idx}" title="${esc(serverHeadSha)}">${esc(serverHeadSha)}</code>
+                 <button type="button" class="loops-btn selfheal-btn selfheal-copy-sha-btn" data-selfheal-copy-sha-idx="${idx}" aria-label="Copy HEAD SHA for ${esc(findingId || `finding ${idx + 1}`)}">Copy</button>`
+              : `<span class="selfheal-approve-head-missing" data-selfheal-head-sha-idx="${idx}">Unavailable — resolve repository/worktree HEAD before approving</span>`}
+          </div>
+          <div class="selfheal-approve-fields">
+            <label class="selfheal-approve-label">
+              <span>Operator SHA pin (40-hex commit SHA)</span>
+              <input type="text" class="selfheal-approve-sha-input" data-selfheal-managed="1" data-selfheal-approve-sha-idx="${idx}" value="${esc(approveShaDraft)}" placeholder="Exact 40-hex HEAD commit SHA" maxlength="40" aria-label="Approved commit SHA for ${esc(findingId || `finding ${idx + 1}`)}" autocomplete="off" spellcheck="false"${disabledAttr}>
+            </label>
+            <label class="selfheal-approve-label selfheal-approve-reason-label">
+              <span>Approval reason (optional)</span>
+              <input type="text" class="selfheal-approve-reason-input" data-selfheal-managed="1" data-selfheal-approve-reason-idx="${idx}" value="${esc(approveReasonDraft)}" placeholder="Optional approval reason" aria-label="Approval reason for ${esc(findingId || `finding ${idx + 1}`)}" autocomplete="off"${disabledAttr}>
+            </label>
+            <button type="button" class="loops-btn loops-btn-primary selfheal-btn selfheal-approve-btn" data-selfheal-approve-idx="${idx}"${disabledAttr}>Approve &amp; Close</button>
+          </div>
+        </div>` : ''}
+        <div class="selfheal-finding-actions">
+          <input type="text" class="selfheal-dismiss-input" data-selfheal-managed="1" data-selfheal-reason-idx="${idx}" value="${esc(reasonDraft)}" placeholder="Optional dismiss reason" aria-label="Dismiss reason for ${esc(findingId || `finding ${idx + 1}`)}" autocomplete="off"${disabledAttr}>
+          <div class="selfheal-action-buttons">
+            <button type="button" class="loops-btn selfheal-btn" data-selfheal-dismiss-idx="${idx}"${disabledAttr}>Dismiss</button>
+            <button type="button" class="loops-btn loops-btn-primary selfheal-btn" data-selfheal-heal-idx="${idx}"${disabledAttr}>Heal</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderSelfHealSection() {
+    const readOnly = sessionIsNonOperatorForSelfHeal();
+    const availableProjects = getAvailableSelfHealProjects();
+    const campaigns = getUsableCampaigns(selfHealSelectedProjectId);
+    const activeCampaign = campaigns.find(c => c.id === selfHealSelectedCampaignId) || null;
+    const milestones = Array.isArray(activeCampaign?.milestones)
+      ? activeCampaign.milestones.filter(m => m && m.id)
+      : [];
+    const campaignsBusy = Boolean(selfHealCampaignsLoading[selfHealSelectedProjectId]);
+    const campaignsErr = selfHealCampaignsError[selfHealSelectedProjectId] || null;
+    const canRunNow = !readOnly && !selfHealActionBusy && Boolean(selfHealSelectedProjectId && selfHealSelectedCampaignId && selfHealSelectedMilestoneId);
+
+    const isProjectScoped = Boolean(scopeFilter && scopeFilter !== '__global__');
+    const projectOptionsHtml = isProjectScoped
+      ? `<option value="${esc(selfHealSelectedProjectId)}" selected>${esc(availableProjects.find(p => p.id === selfHealSelectedProjectId)?.label || selfHealSelectedProjectId)}</option>`
+      : (availableProjects.length === 0
+        ? '<option value="">No projects</option>'
+        : availableProjects.map(p => `<option value="${esc(p.id)}"${p.id === selfHealSelectedProjectId ? ' selected' : ''}>${esc(p.label)}</option>`).join(''));
+
+    const campaignOptionsHtml = campaigns.length === 0
+      ? `<option value="">${campaignsBusy ? 'Loading campaigns…' : 'No active campaigns'}</option>`
+      : campaigns.map(c => `<option value="${esc(c.id)}"${c.id === selfHealSelectedCampaignId ? ' selected' : ''}>${esc(c.title || c.id)} (${esc(c.status || 'active')})</option>`).join('');
+
+    const milestoneOptionsHtml = milestones.length === 0
+      ? '<option value="">No milestones</option>'
+      : milestones.map(m => `<option value="${esc(m.id)}"${m.id === selfHealSelectedMilestoneId ? ' selected' : ''}>${esc(m.title || m.id)}</option>`).join('');
+
+    let bodyHtml;
+    if (selfHealLoading && selfHealFindings.length === 0) {
+      bodyHtml = `<div class="selfheal-loading" aria-busy="true">
+        <span class="loops-skeleton-line loops-skeleton-line--title"></span>
+        <span class="loops-skeleton-line"></span>
+      </div>`;
+    } else if (selfHealError) {
+      bodyHtml = `<div class="selfheal-error" role="alert">
+        <strong>Self-Heal findings unavailable</strong>
+        <p>${esc(selfHealError)}</p>
+        <button type="button" class="loops-btn selfheal-btn" id="btn-selfheal-retry">Retry</button>
+      </div>`;
+    } else if (selfHealFindings.length === 0) {
+      bodyHtml = `<div class="selfheal-empty">
+        <strong>No self-heal findings in this scope</strong>
+        <p>Findings reported by self-audit runs appear here with blast-radius tier and campaign linkage.</p>
+      </div>`;
+    } else {
+      bodyHtml = `<div class="selfheal-findings-list">${selfHealFindings.map((f, idx) => renderSelfHealFindingRow(f, idx, readOnly)).join('')}</div>`;
+    }
+
+    const linkageWarning = (!campaignsBusy && selfHealSelectedProjectId && (campaignsErr || campaigns.length === 0 || milestones.length === 0))
+      ? `<p class="selfheal-linkage-hint" role="note">${esc(campaignsErr
+          ? `Could not load campaigns for ${selfHealSelectedProjectId}: ${campaignsErr}`
+          : 'Select an active campaign and milestone to dispatch linked repair tasks (unlinked standalone tasks are forbidden).')}</p>`
+      : '';
+
+    return `
+      <section id="selfheal-section" class="loops-card selfheal-section" aria-labelledby="selfheal-section-title">
+        <div class="selfheal-header">
+          <div>
+            <h3 id="selfheal-section-title">Self-Heal Remediation</h3>
+            <p class="selfheal-subtitle">Project-scoped audit findings, blast-radius tiers (fail-closed to Tier 2), and campaign-linked repair actions.</p>
+          </div>
+          ${renderSelfHealBudgetHtml()}
+        </div>
+        ${readOnly ? '<div class="selfheal-readonly" role="status"><strong>Read-only access</strong><span>Your role cannot trigger self-heal cycles, dismiss findings, or dispatch repairs. Server access control enforces permissions.</span></div>' : ''}
+        <div class="selfheal-controls">
+          <label>Target project
+            <select id="selfheal-project-select" data-selfheal-managed="1"${(readOnly || selfHealActionBusy || isProjectScoped || availableProjects.length === 0) ? ' disabled' : ''}>${projectOptionsHtml}</select>
+          </label>
+          <label>Campaign
+            <select id="selfheal-campaign-select" data-selfheal-managed="1"${(readOnly || selfHealActionBusy || campaigns.length === 0) ? ' disabled' : ''}>${campaignOptionsHtml}</select>
+          </label>
+          <label>Milestone
+            <select id="selfheal-milestone-select" data-selfheal-managed="1"${(readOnly || selfHealActionBusy || milestones.length === 0) ? ' disabled' : ''}>${milestoneOptionsHtml}</select>
+          </label>
+          <div class="selfheal-run-wrap">
+            <button type="button" class="loops-btn loops-btn-primary selfheal-btn" id="btn-selfheal-run-now"${canRunNow ? '' : ' disabled'}>Run Now</button>
+          </div>
+        </div>
+        ${linkageWarning}
+        ${bodyHtml}
+      </section>
+    `;
+  }
+
   function render() {
     const container = document.getElementById('loops-view');
     if (!container) return;
@@ -797,6 +1291,7 @@
         <div>${listHtml}</div>
         <div>${renderDetailPane()}</div>
       </div>
+      ${renderSelfHealSection()}
     `;
 
     container.dataset.formLoop = selectedLoopId || '';
@@ -1021,6 +1516,295 @@
         await refreshAll();
       });
     });
+
+    // ── Self-Heal Remediation Events ────────────────────────
+    const shRetryBtn = container.querySelector('#btn-selfheal-retry');
+    if (shRetryBtn) shRetryBtn.addEventListener('click', () => refreshSelfHeal());
+
+    const shProjectSel = container.querySelector('#selfheal-project-select');
+    if (shProjectSel) {
+      shProjectSel.addEventListener('change', async () => {
+        selfHealSelectedProjectId = shProjectSel.value;
+        selfHealSelectedCampaignId = '';
+        selfHealSelectedMilestoneId = '';
+        if (selfHealSelectedProjectId) {
+          await loadSelfHealCampaigns(selfHealSelectedProjectId, { force: true });
+        }
+        syncSelfHealSelection();
+        render();
+      });
+    }
+
+    const shCampaignSel = container.querySelector('#selfheal-campaign-select');
+    if (shCampaignSel) {
+      shCampaignSel.addEventListener('change', () => {
+        selfHealSelectedCampaignId = shCampaignSel.value;
+        selfHealSelectedMilestoneId = '';
+        syncSelfHealSelection();
+        render();
+      });
+    }
+
+    const shMilestoneSel = container.querySelector('#selfheal-milestone-select');
+    if (shMilestoneSel) {
+      shMilestoneSel.addEventListener('change', () => {
+        selfHealSelectedMilestoneId = shMilestoneSel.value;
+        render();
+      });
+    }
+
+    container.querySelectorAll('[data-selfheal-details-idx]').forEach(det => {
+      det.addEventListener('toggle', () => {
+        const idx = Number(det.getAttribute('data-selfheal-details-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId) return;
+        if (det.open) selfHealExpandedIds.add(finding.findingId);
+        else selfHealExpandedIds.delete(finding.findingId);
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-reason-idx]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.getAttribute('data-selfheal-reason-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId) return;
+        selfHealDismissReasons[finding.findingId] = inp.value;
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-approve-sha-idx]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.getAttribute('data-selfheal-approve-sha-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId) return;
+        selfHealApproveShas[finding.findingId] = inp.value;
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-approve-reason-idx]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.getAttribute('data-selfheal-approve-reason-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId) return;
+        selfHealApproveReasons[finding.findingId] = inp.value;
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-copy-sha-idx]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.getAttribute('data-selfheal-copy-sha-idx'));
+        const finding = selfHealFindings[idx];
+        const sha = typeof finding?.remediation?.headSha === 'string' && /^[a-f0-9]{40}$/i.test(finding.remediation.headSha)
+          ? finding.remediation.headSha.toLowerCase()
+          : '';
+        if (!sha) return;
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(sha);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        if (!copied) {
+          const ta = document.createElement('textarea');
+          ta.value = sha;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            copied = document.execCommand('copy');
+          } catch {
+            copied = false;
+          } finally {
+            ta.remove();
+          }
+        }
+        if (copied) {
+          const prevLabel = btn.textContent;
+          btn.textContent = 'Copied';
+          setTimeout(() => {
+            if (btn.isConnected && btn.textContent === 'Copied') btn.textContent = prevLabel || 'Copy';
+          }, 1500);
+        } else {
+          setStickyNotice(`Could not copy HEAD SHA automatically. Select and copy: ${sha}`);
+          render();
+        }
+      });
+    });
+
+    const shRunBtn = container.querySelector('#btn-selfheal-run-now');
+    if (shRunBtn) {
+      shRunBtn.addEventListener('click', async () => {
+        if (sessionIsNonOperatorForSelfHeal() || selfHealActionBusy) return;
+        const projectId = selfHealSelectedProjectId.trim();
+        const campaignId = selfHealSelectedCampaignId.trim();
+        const milestoneId = selfHealSelectedMilestoneId.trim();
+        if (!projectId || !campaignId || !milestoneId) {
+          setStickyNotice('Self-heal Run Now requires projectId, campaignId, and milestoneId (no unlinked standalone tasks).');
+          render();
+          return;
+        }
+        selfHealActionBusy = true;
+        render();
+        try {
+          const res = await apiFetch('/api/self-heal/run-now', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId, campaignId, milestoneId }),
+          });
+          if (res && res.ok) {
+            let out = {};
+            try { out = await res.json(); } catch { /* ignore empty body */ }
+            const dispatched = Array.isArray(out.dispatched) ? out.dispatched.length : 0;
+            const skipped = Array.isArray(out.skipped) ? out.skipped.length : 0;
+            const errors = Array.isArray(out.errors) ? out.errors.length : 0;
+            setStickyNotice(`Self-heal cycle complete for ${projectId}: ${dispatched} dispatched, ${skipped} skipped, ${errors} error(s).`);
+          } else {
+            setStickyNotice(`Self-heal run failed: ${await readApiError(res)}`);
+          }
+        } catch (err) {
+          setStickyNotice(`Self-heal run failed: ${err?.message || 'network error'}`);
+        } finally {
+          selfHealActionBusy = false;
+        }
+        await refreshSelfHeal();
+      });
+    }
+
+    container.querySelectorAll('[data-selfheal-approve-idx]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (sessionIsNonOperatorForSelfHeal() || selfHealActionBusy) return;
+        const idx = Number(btn.getAttribute('data-selfheal-approve-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId || !finding?.projectId) return;
+        const approvedSha = String(selfHealApproveShas[finding.findingId] || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{40}$/.test(approvedSha)) {
+          setStickyNotice(`Approve & Close for ${finding.findingId} requires an exact 40-hex commit SHA pin.`);
+          render();
+          container.querySelector(`[data-selfheal-approve-sha-idx="${idx}"]`)?.focus();
+          return;
+        }
+        const reason = String(selfHealApproveReasons[finding.findingId] || '').trim();
+        const payload = {
+          projectId: finding.projectId,
+          approvedSha,
+          ...(reason ? { reason } : {}),
+        };
+        selfHealActionBusy = true;
+        render();
+        try {
+          const res = await apiFetch(`/api/self-heal/findings/${encodeURIComponent(finding.findingId)}/approve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (res && res.ok) {
+            let out = {};
+            try { out = await res.json(); } catch { /* ignore empty body */ }
+            delete selfHealApproveShas[finding.findingId];
+            delete selfHealApproveReasons[finding.findingId];
+            const shortSha = approvedSha.slice(0, 12);
+            const targetBranch = out?.mergeCheck?.targetBranch || out?.remediation?.targetBranch || 'target branch';
+            const mergeMsg = out?.mergeStatus === 'merged'
+              ? ` (merged into ${targetBranch}).`
+              : (out?.mergeStatus === 'unmerged'
+                ? ` — UNMERGED: commit is not on ${targetBranch} yet. Merge manually to land the fix.`
+                : ` (merge status unknown for ${targetBranch}; approval does not auto-merge).`);
+            const taskMsg = out?.taskAction === 'reconciled_done' && out?.reconciledTaskId
+              ? ` Reconciled task ${out.reconciledTaskId} to done.`
+              : (out?.taskAction === 'preserved_daemon' && out?.preservedDaemonTaskId
+                ? ` Preserved daemon task ${out.preservedDaemonTaskId}.`
+                : '');
+            setStickyNotice(`Approved and closed finding ${finding.findingId} at ${shortSha}${mergeMsg}${taskMsg}`);
+          } else {
+            setStickyNotice(`Self-heal approve failed: ${await readApiError(res)}`);
+          }
+        } catch (err) {
+          setStickyNotice(`Self-heal approve failed: ${err?.message || 'network error'}`);
+        } finally {
+          selfHealActionBusy = false;
+        }
+        await refreshSelfHeal();
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-dismiss-idx]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (sessionIsNonOperatorForSelfHeal() || selfHealActionBusy) return;
+        const idx = Number(btn.getAttribute('data-selfheal-dismiss-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId || !finding?.projectId) return;
+        const reason = String(selfHealDismissReasons[finding.findingId] || '').trim();
+        const payload = { projectId: finding.projectId };
+        if (reason) payload.reason = reason;
+        selfHealActionBusy = true;
+        render();
+        try {
+          const res = await apiFetch(`/api/self-heal/findings/${encodeURIComponent(finding.findingId)}/dismiss`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (res && res.ok) {
+            try { await res.json(); } catch { /* ignore empty body */ }
+            delete selfHealDismissReasons[finding.findingId];
+            setStickyNotice(`Dismissed finding ${finding.findingId}.`);
+          } else {
+            setStickyNotice(`Self-heal dismiss failed: ${await readApiError(res)}`);
+          }
+        } catch (err) {
+          setStickyNotice(`Self-heal dismiss failed: ${err?.message || 'network error'}`);
+        } finally {
+          selfHealActionBusy = false;
+        }
+        await refreshSelfHeal();
+      });
+    });
+
+    container.querySelectorAll('[data-selfheal-heal-idx]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (sessionIsNonOperatorForSelfHeal() || selfHealActionBusy) return;
+        const idx = Number(btn.getAttribute('data-selfheal-heal-idx'));
+        const finding = selfHealFindings[idx];
+        if (!finding?.findingId) return;
+        let target = resolveHealTarget(finding);
+        if (target.projectId && (!target.campaignId || !target.milestoneId) && !selfHealCampaignsByProject[target.projectId]) {
+          await loadSelfHealCampaigns(target.projectId);
+          target = resolveHealTarget(finding);
+        }
+        if (!target.projectId || !target.campaignId || !target.milestoneId) {
+          setStickyNotice(`Self-heal requires a target campaign and milestone for ${finding.projectId || 'this project'} (no unlinked standalone tasks).`);
+          render();
+          return;
+        }
+        selfHealActionBusy = true;
+        render();
+        try {
+          const res = await apiFetch(`/api/self-heal/findings/${encodeURIComponent(finding.findingId)}/heal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(target),
+          });
+          if (res && res.ok) {
+            let out = {};
+            try { out = await res.json(); } catch { /* ignore empty body */ }
+            const taskId = out?.task?.id || out?.remediation?.taskId || 'queued';
+            setStickyNotice(`Queued self-heal task ${taskId} for ${finding.findingId} (${target.campaignId} / ${target.milestoneId}).`);
+          } else {
+            setStickyNotice(`Self-heal heal failed: ${await readApiError(res)}`);
+          }
+        } catch (err) {
+          setStickyNotice(`Self-heal heal failed: ${err?.message || 'network error'}`);
+        } finally {
+          selfHealActionBusy = false;
+        }
+        await refreshSelfHeal();
+      });
+    });
   }
 
   function openLoopsForScope(projectId = '') {
@@ -1065,6 +1849,7 @@
     openLoopsForScope,
     setActiveView,
     refreshAll,
+    refreshSelfHeal,
     buildApprovePayload,
   };
 })();

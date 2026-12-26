@@ -543,14 +543,25 @@ export class PrStore {
       // never be an approving review (it would count toward a merge quorum).
       throw new Error(`addReview: policy principal "${AUTO_APPROVAL_PRINCIPAL}" cannot approve a PR`);
     }
+    // P0-9 (A10): Approvals must be pinned to an explicit non-empty source SHA string.
+    // Preserves short-SHA test fixtures ('sha1', 'abc123def456') while rejecting missing/empty/non-string values.
+    let approvedSourceSha = null;
+    if (review.status === 'approved') {
+      if (typeof review.approvedSourceSha !== 'string' || !review.approvedSourceSha.trim()) {
+        throw new Error('addReview: approvedSourceSha is required for approved reviews (A10)');
+      }
+      approvedSourceSha = review.approvedSourceSha.trim();
+    } else if (typeof review.approvedSourceSha === 'string' && review.approvedSourceSha.trim()) {
+      approvedSourceSha = review.approvedSourceSha.trim();
+    }
 
     const now = new Date().toISOString();
     const newReview = {
       id: this._newReviewId(),
       reviewer: review.reviewer,
       status: review.status,
-      // Codex R2: approval is tied to a specific source SHA. Merge verifies.
-      approvedSourceSha: review.approvedSourceSha || null,
+      // Codex R2 / A10: approval is tied to a specific source SHA. Merge verifies.
+      approvedSourceSha,
       findings: Array.isArray(review.findings) ? review.findings : [],
       summary: review.summary || '',
       ...(review.reviewedSourceSha ? { reviewedSourceSha: review.reviewedSourceSha } : {}),
@@ -772,6 +783,7 @@ export class PrStore {
     if (!ok) throw new Error(`closePR: atomic write failed for ${pr.id}`);
     this._upsertIndexEntry(projectId, pr);
     log.info('PR closed', { prId, projectId, reason });
+    this._emit('pr:closed', pr);
     return pr;
   }
 

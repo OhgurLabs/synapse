@@ -31,8 +31,10 @@
 import {
   isGate, milestoneTaskIds, TERMINAL_CAMPAIGN_STATUSES,
   isMilestoneBoundaryHeld, milestoneBoundaryGate, MILESTONE_RECONCILE_STATUSES,
+  campaignSignoffKind, campaignSignoffPresentation,
 } from './workspace-model.js';
 import { isProjectExpandedInTree, projectState } from './project-tree.js';
+import { isSafeHref } from './markdown-sanitize.js';
 
 (function () {
   'use strict';
@@ -220,8 +222,10 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     if (!traceLink) {
       return '<span class="trace-link trace-link-disabled" title="No trace ID available">No trace ID</span>';
     }
-    if (traceLink.disabled) {
-      return '<span class="trace-link trace-link-disabled" title="Tracing is not configured">' + esc(traceLink.text || 'Tracing disabled') + '</span>';
+    if (traceLink.disabled || !isSafeHref(traceLink.url)) {
+      const title = traceLink.disabled ? 'Tracing is not configured' : 'Invalid trace URL';
+      const label = traceLink.disabled ? (traceLink.text || 'Tracing disabled') : 'Tracing disabled';
+      return '<span class="trace-link trace-link-disabled" title="' + title + '">' + esc(label) + '</span>';
     }
     return '<a href="' + esc(traceLink.url) + '" target="_blank" rel="noopener noreferrer" class="trace-link-btn" data-trace-id="' + esc(traceId) + '">' +
       '<span class="trace-link-icon">\uD83D\uDD0D</span>' +
@@ -331,7 +335,10 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
 
   // --- Campaign Management ---
 
+  let openCampaignDetailSeq = 0;
+
   function closeCampaignDetail() {
+    openCampaignDetailSeq++;
     const overlay = document.getElementById('campaign-detail-overlay');
     if (overlay) overlay.classList.remove('visible');
     clearOpenDispatchDetailRow();
@@ -444,6 +451,13 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     return !!(proj && proj.retired);
   }
 
+  function canPreviewProject(projId) {
+    if (!projId) return false;
+    const proj = window.SynapseInput?.projects?.find(p => p && p.id === projId) || null;
+    if (!proj || proj.sealed === true || proj.retired === true) return false;
+    return workspace().model.projectState(projId) === 'active';
+  }
+
   function renderArchivedProjectsDisclosure(panel, campaignList, esc) {
     const byProject = new Map();
     for (const camp of campaignList) {
@@ -497,6 +511,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
       toggleDisclosure();
     });
 
+    const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
     for (const [, group] of byProject) {
       const projectEl = document.createElement('div');
       projectEl.className = 'camp-archived-project';
@@ -520,7 +535,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         badgeWrap.innerHTML = campStatusBadgeHtml(camp.status, esc);
         head.appendChild(badgeWrap);
         row.appendChild(head);
-        if (camp.status === 'retired') {
+        if (camp.status === 'retired' && !isViewerRole) {
           const actions = document.createElement('div');
           actions.className = 'camp-actions';
           actions.innerHTML = campRetireActionHtml('revive', camp._projId, camp.id, camp.title, esc);
@@ -545,9 +560,21 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     panel.appendChild(groupEl);
   }
 
+  let campaignsDirty = false;
+  function isWorkViewVisible() {
+    const current = window.SynapseShellNav?.current;
+    return !current || current === 'work';
+  }
+
   function renderCampaigns() {
     const panel = document.getElementById('campaigns-panel');
-    if (panel) window.SynapseShellNav.repaint(panel, () => paintCampaigns(panel));
+    if (!panel) return;
+    if (!isWorkViewVisible()) {
+      campaignsDirty = true;
+      return;
+    }
+    campaignsDirty = false;
+    window.SynapseShellNav.repaint(panel, () => paintCampaigns(panel));
   }
 
   function paintCampaigns(panel) {
@@ -615,6 +642,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     }
 
     const collapsed = loadCollapsedCampGroups();
+    const tasksByProj = workspace().model?.tasksByProject?.() || {};
 
     // Live projects first, retired projects after them — still listed, never
     // hidden.
@@ -631,6 +659,12 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
       if (group.retired) groupEl.style.opacity = '.78';
       groupEl.dataset.projId = projId;
 
+      const previewable = canPreviewProject(projId);
+      const previewActive = previewable && Boolean(window.SynapseViewer?.isPreviewing?.(projId));
+      const groupPreviewBtnHtml = previewable
+        ? `<button type="button" class="camp-group-preview-btn" data-preview-project="${esc(projId)}" aria-controls="project-viewer-pane" aria-pressed="${previewActive}" aria-expanded="${previewActive}" aria-label="Preview ${esc(group.displayName)}" title="Preview ${esc(group.displayName)}">Preview</button>`
+        : '';
+
       const groupHeader = document.createElement('div');
       groupHeader.className = 'camp-group-header' + (isCollapsed ? ' collapsed' : '');
       groupHeader.title = group.retired
@@ -640,7 +674,16 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         `<span class="camp-group-chevron">${isCollapsed ? '▶' : '▼'}</span>` +
         `<span class="camp-group-title">${esc(shortName)}</span>` +
         (group.retired ? RETIRED_BADGE_HTML : '') +
+        groupPreviewBtnHtml +
         `<span class="camp-group-count">${group.campaigns.length}</span>`;
+
+      const groupPreviewBtn = groupHeader.querySelector('.camp-group-preview-btn');
+      if (groupPreviewBtn) {
+        groupPreviewBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          window.SynapseViewer?.toggleProject?.(projId);
+        });
+      }
 
       const groupBody = document.createElement('div');
       groupBody.className = 'camp-group-body';
@@ -667,7 +710,9 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
       const ms = camp.milestones || [];
       const total = ms.length;
       const completedMs = ms.filter(m => m.status === 'completed').length;
-      const activeMs = ms.find(m => m.status === 'active');
+      const activeMilestones = ms
+        .filter(m => m.status === 'active')
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
       const pct = total > 0 ? Math.round((completedMs / total) * 100) : (camp.percentComplete || 0);
 
       const projDisplay = multiProject
@@ -691,11 +736,20 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
       </div>`;
       html += `<div class="camp-progress"><div class="camp-progress-fill" style="width:${pct}%"></div></div>`;
 
-      const cachedProjTasks = workspace().model?.tasksByProject?.()?.[camp._projId] || [];
-      const activeMsTaskIds = activeMs ? milestoneTaskIds(activeMs) : [];
+      const cachedProjTasks = tasksByProj[camp._projId] || [];
+      const activeMsTaskIds = [];
+      const seenActiveTid = new Set();
+      for (const m of activeMilestones) {
+        for (const tid of milestoneTaskIds(m)) {
+          if (!seenActiveTid.has(tid)) {
+            seenActiveTid.add(tid);
+            activeMsTaskIds.push(tid);
+          }
+        }
+      }
       let activeMsAllCancelled = false;
       let activeMsCancelledCount = 0;
-      if (activeMs && activeMsTaskIds.length > 0 && cachedProjTasks.length > 0) {
+      if (activeMilestones.length > 0 && activeMsTaskIds.length > 0 && cachedProjTasks.length > 0) {
         const byId = Object.create(null);
         for (const pt of cachedProjTasks) byId[pt.id] = pt;
         let matched = 0;
@@ -705,11 +759,20 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
           matched++;
           if (pt.status === 'cancelled') activeMsCancelledCount++;
         }
-        activeMsAllCancelled = matched === activeMsTaskIds.length && activeMsCancelledCount === activeMsTaskIds.length;
+        activeMsAllCancelled = matched === activeMsTaskIds.length
+          && activeMsCancelledCount === activeMsTaskIds.length
+          && activeMilestones.every(m => milestoneTaskIds(m).length > 0);
       }
-      const metaRight = multiProject
+      const singleActiveTitle = activeMilestones.length === 1 ? (activeMilestones[0].title || '') : '';
+      const activeMsLabel = activeMilestones.length > 1
+        ? `<span title="${esc(activeMilestones.map(m => m.title || 'Untitled').join(', '))}">${activeMilestones.length} active milestones</span>`
+        : activeMilestones.length === 1
+          ? `<span>${esc(singleActiveTitle.length > 20 ? singleActiveTitle.slice(0, 18) + '...' : singleActiveTitle)}</span>`
+          : '';
+      const projLabel = multiProject
         ? `<span class="camp-proj-label">${esc(projDisplay)}</span>`
-        : (activeMs ? `<span>${esc((activeMs.title || '').length > 20 ? (activeMs.title || '').slice(0, 18) + '...' : (activeMs.title || ''))}</span>` : '');
+        : '';
+      const metaRight = projLabel + activeMsLabel;
       const cardMetaLeft = activeMsAllCancelled
         ? `${completedMs}/${total} milestones &middot; ${activeMsCancelledCount} cancelled`
         : `${completedMs}/${total} milestones`;
@@ -719,26 +782,55 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
       // worked by bubbling to the row click) and the detail overlay it lands
       // on already renders the Closeout section — a redundant faux control.
 
+      // Sign-off copy and actions come from the same shared helper as the
+      // detail banner; recoveryStatus needs_review always wins (returns null).
+      const signoff = campaignSignoffPresentation(camp);
+      const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
+      if (signoff) {
+        html += `<div class="camp-signoff" style="margin:6px 0 0;padding:6px 8px;border:1px solid var(--accent-border,var(--accent,#9CCBFF));border-radius:6px;background:var(--accent-bg,#193653)">` +
+          `<div class="camp-signoff-title" style="font-size:12px;font-weight:600;color:var(--accent)">${esc(signoff.label)}</div>` +
+          `<div class="camp-signoff-explanation" style="font-size:11px;line-height:1.4;margin-top:2px;color:var(--text-soft)">${esc(signoff.explanation)}</div>` +
+          `</div>`;
+      }
+
       // Actions share one row: the decision a status implies (primary), the
       // switch that scopes the task list to this campaign, then Retire at
       // neutral weight.
       const action = (name, label, extra = '', cls = '') => `<button type="button" class="task-btn camp-btn${cls ? ' ' + cls : ''}" data-camp-action="${name}"` +
         ` data-project="${esc(camp._projId)}" data-campaign="${esc(camp.id)}"${extra}>${label}</button>`;
       const failedAcknowledged = camp.status === 'failed' && camp.failureAcknowledged?.status === 'failed';
+      const signoffActions = signoff && !isViewerRole
+        ? action('signoff-approve', 'Approve &amp; Close', ` data-primary-action="${esc(signoff.primaryAction)}" title="Approve and close this campaign"`, `camp-signoff-approve ${WORK_PRIMARY_CLASS}`) +
+          action('signoff-reject', 'Reject', ' title="Reject this campaign"', 'camp-signoff-reject')
+        : '';
       const next = camp.recoveryStatus === 'needs_review' ? action('open', 'Review recovery', '', WORK_PRIMARY_CLASS)
-        : camp.status === 'paused' ? action('resume', 'Resume', '', WORK_PRIMARY_CLASS)
-          : camp.status === 'awaiting_approval' || (ms.some(isGate) && camp.status !== 'failed') ? action('open', 'Review approval', '', WORK_PRIMARY_CLASS) : '';
+        : signoff ? signoffActions
+          : camp.status === 'paused' ? (!isViewerRole ? action('resume', 'Resume', '', WORK_PRIMARY_CLASS) : '')
+            : camp.status === 'awaiting_approval' || (ms.some(isGate) && camp.status !== 'failed') ? action('open', 'Review approval', '', WORK_PRIMARY_CLASS) : '';
       // A failed campaign stays a decision until acknowledged; Retire remains the deliberate close.
       const ackPrimary = !next ? ' ' + WORK_PRIMARY_CLASS : '';
-      const acknowledge = camp.status === 'failed' && !failedAcknowledged
+      const acknowledge = !isViewerRole && camp.status === 'failed' && !failedAcknowledged
         ? `<button type="button" class="task-btn camp-btn camp-ack-btn${ackPrimary}" data-camp-action="acknowledge" data-project="${esc(camp._projId)}" data-campaign="${esc(camp.id)}" aria-label="Acknowledge failed campaign: ${esc(camp.title || '')}" title="Acknowledge this failure (it no longer needs a decision)">Acknowledge</button>`
         : '';
-      html += '<div class="camp-actions">' + next + acknowledge +
+      const cardPreviewBtn = previewable
+        ? `<button type="button" class="task-btn camp-btn camp-preview-btn" data-preview-project="${esc(camp._projId)}" aria-controls="project-viewer-pane" aria-pressed="${previewActive}" aria-expanded="${previewActive}" aria-label="Preview ${esc(group.displayName)}" title="Preview ${esc(group.displayName)}">Preview</button>`
+        : '';
+      html += '<div class="camp-actions">' + next + acknowledge + cardPreviewBtn +
         action('scope', isScoped ? 'Show all tasks' : 'Show tasks', ` aria-pressed="${isScoped}"`) +
-        (isRetirableStatus(camp.status) ? campRetireActionHtml('retire', camp._projId, camp.id, camp.title, esc) : '') + '</div>';
+        (!isViewerRole && isRetirableStatus(camp.status) ? campRetireActionHtml('retire', camp._projId, camp.id, camp.title, esc) : '') + '</div>';
+      if (signoff && !isViewerRole) {
+        html += '<div class="cd-signoff-error" role="alert" style="display:none;margin-top:6px;color:var(--danger-text,var(--error,#c05050));font-size:12px"></div>';
+      }
       if (failedAcknowledged) html += '<div class="camp-acknowledged" title="Failure acknowledged — no longer needs a decision">acknowledged</div>';
 
       item.innerHTML = html;
+      const itemPreviewBtn = item.querySelector('.camp-preview-btn');
+      if (itemPreviewBtn) {
+        itemPreviewBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          window.SynapseViewer?.toggleProject?.(camp._projId);
+        });
+      }
       // The whole card is a click target, so action buttons inside it must be
       // excluded — otherwise Retire would also open the detail overlay.
       item.dataset.focusKey = camp._projId + '/' + camp.id;
@@ -770,6 +862,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
 
   function renderHistoryGroup(panel, past, esc, multiProject) {
     if (past.length === 0) return;
+    const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
     const isOpen = loadCollapsedCampGroups().has(HISTORY_OPEN_KEY);
 
     const groupEl = document.createElement('div');
@@ -826,7 +919,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         html += `<div class="camp-archived-branch" title="${esc(camp.archivedBranchRef)}"` +
           ` style="${MONO_TRUNCATE_STYLE};margin-top:2px;font-size:10px;color:${RETIRED_MUTED}">${esc(camp.archivedBranchRef)}</div>`;
       }
-      if (isRetired) html += '<div class="camp-actions" style="display:flex;gap:6px;margin-top:6px">' +
+      if (isRetired && !isViewerRole) html += '<div class="camp-actions" style="display:flex;gap:6px;margin-top:6px">' +
         campRetireActionHtml('revive', camp._projId, camp.id, camp.title, esc) +
         '</div>';
 
@@ -852,9 +945,10 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     panel.appendChild(groupEl);
   }
 
-    function openCampaignDetail(projectId, campaignId) {
+  function openCampaignDetail(projectId, campaignId) {
     const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
     if (!authFetch) return;
+    const seq = ++openCampaignDetailSeq;
     Promise.all([
       authFetch('/api/projects/' + encodeURIComponent(projectId) + '/campaigns/' + encodeURIComponent(campaignId))
         .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
@@ -864,6 +958,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         .then(function (r) { return r.ok ? r.json() : []; }).catch(function () { return []; }),
     ])
       .then(function (results) {
+        if (seq !== openCampaignDetailSeq) return;
         var camp = results[0];
         var tasks = Array.isArray(results[1]) ? results[1] : [];
         var taskMap = {};
@@ -871,6 +966,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         renderCampaignDetail(camp, projectId, taskMap);
       })
       .catch(function (e) {
+        if (seq !== openCampaignDetailSeq) return;
         console.warn('[campaigns] openCampaignDetail failed:', e.message);
         window.SynapseMessages?.showToast?.('Could not open the campaign: ' + e.message, 'error');
       });
@@ -1091,6 +1187,65 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         console.warn('[campaigns] campaignAction(' + action + ') failed:', e.message);
         window.SynapseMessages?.showToast?.('Campaign ' + action + ' failed: ' + e.message, 'error');
       });
+  }
+
+  // ── Campaign sign-off (Approve & Close / Reject) ───────────────────────
+  // Shared by the campaign detail banner and the list card. Approve & Close
+  // routes to /merge when a gate branch or gate PR is open, so a status-only
+  // /complete never marks the campaign done while the branch stays unmerged;
+  // otherwise it posts /complete. Reject posts /reject with a reason. A 4xx
+  // response renders inline in the owning surface and leaves the campaign
+  // status untouched (no refresh, buttons stay enabled).
+  function clearSignoffError(scope) {
+    if (!scope) return;
+    const el = scope.querySelector('.cd-signoff-error');
+    if (el) { el.textContent = ''; el.style.display = 'none'; }
+  }
+
+  function showSignoffError(scope, message) {
+    const el = scope && scope.querySelector('.cd-signoff-error');
+    if (!el) {
+      window.SynapseMessages?.showToast?.('Sign-off failed: ' + message, 'error');
+      return;
+    }
+    el.textContent = message;
+    el.style.display = '';
+  }
+
+  function signoffRequest(projectId, campaignId, action, body) {
+    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
+    if (!authFetch) return Promise.reject(new Error('Not connected'));
+    return authFetch(
+      '/api/projects/' + encodeURIComponent(projectId) +
+        '/campaigns/' + encodeURIComponent(campaignId) + '/' + action,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }
+    ).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (data) {
+        if (!r.ok || data.error) throw new Error(data.error || ('HTTP ' + r.status));
+        return data;
+      });
+    });
+  }
+
+  function approveSignoff(projectId, campaignId, primaryAction, scope) {
+    const action = primaryAction === 'merge' ? 'merge' : 'complete';
+    clearSignoffError(scope);
+    signoffRequest(projectId, campaignId, action, {}).then(function () {
+      refreshAfterCampaignChange(projectId, campaignId);
+    }, function (e) {
+      console.warn('[campaigns] signoff ' + action + ' failed:', e.message);
+      showSignoffError(scope, e.message);
+    });
+  }
+
+  function rejectSignoff(projectId, campaignId, scope) {
+    clearSignoffError(scope);
+    signoffRequest(projectId, campaignId, 'reject', { reason: 'Rejected via operator sign-off' }).then(function () {
+      refreshAfterCampaignChange(projectId, campaignId);
+    }, function (e) {
+      console.warn('[campaigns] signoff reject failed:', e.message);
+      showSignoffError(scope, e.message);
+    });
   }
 
   // Post-action refresh shared by pause/resume and retire/revive: the sidebar
@@ -1597,10 +1752,15 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
 
     const fetchPromise = (storage && typeof storage.getDecisions === 'function')
       ? storage.getDecisions({ campaignId: campaignId, limit: 25 })
-      : authFetch('/api/dispatch-log?campaignId=' + encodeURIComponent(campaignId) + '&limit=25').then(function (r) { return r.json(); });
+      : authFetch('/api/dispatch-log?campaignId=' + encodeURIComponent(campaignId) + '&limit=25').then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        });
 
     fetchPromise
       .then(function (data) {
+        const currentOverlay = document.getElementById('campaign-detail-overlay');
+        if (!currentOverlay || currentOverlay.dataset.campaignId !== campaignId) return;
         const payload = Array.isArray(data) ? { decisions: data, total: data.length } : (data || {});
         const decisions = (payload && Array.isArray(payload.decisions)) ? payload.decisions : [];
         const esc = getEscapeHtml();
@@ -1619,8 +1779,12 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         tbody.innerHTML = renderDispatchRows(decisions, esc, formatTimeSince);
       })
       .catch(function (err) {
+        const currentOverlay = document.getElementById('campaign-detail-overlay');
+        if (!currentOverlay || currentOverlay.dataset.campaignId !== campaignId) return;
         if (tbody) {
-          tbody.innerHTML = '<tr><td colspan="5" class="trace-link trace-link-disabled">Not configured</td></tr>';
+          const esc = getEscapeHtml();
+          const msg = esc((err && err.message) ? err.message : String(err || 'Unknown error'));
+          tbody.innerHTML = '<tr><td colspan="5" class="trace-link trace-link-disabled">Failed to load dispatches: ' + msg + '</td></tr>';
         }
         console.warn('Failed to load campaign dispatches', err);
       });
@@ -1643,6 +1807,7 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     const pct = total > 0 ? Math.round((completedMs / total) * 100) : 0;
     const status = (camp && camp.status) || 'unknown';
     const title = esc((camp && (camp.title || camp.name)) || 'Untitled Campaign');
+    const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
 
     if (!overlay.classList.contains('visible')) detailReturnFocus = document.activeElement;
     let html = '<div class="td-header">' +
@@ -1656,12 +1821,39 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
 
     // Recovery-scan verdict banner: interrupted campaign with non-resumable
     // tasks. Operator reviews, then acks here (or resumes, which also clears).
-    if (camp && camp.recoveryStatus === 'needs_review') {
-      html += '<div class="cd-lifecycle-row" style="background:var(--error-bg,rgba(200,60,60,.12));border:1px solid var(--error,#c05050);border-radius:6px;padding:8px;margin:8px 0">' +
-        '<span style="flex:1">⚠ Interrupted with non-resumable tasks — review task states before continuing.</span>' +
+    // recoveryStatus needs_review always wins over a status-only needs_review.
+    const signoffKind = campaignSignoffKind(camp);
+    if (signoffKind === 'recovery') {
+      html += '<div class="cd-recovery-banner cd-lifecycle-row" style="background:var(--error-bg,rgba(200,60,60,.12));border:1px solid var(--error,#c05050);border-radius:6px;padding:8px;margin:8px 0">' +
+        '<span style="flex:1">⚠ Interrupted recovery — review before resuming</span>' +
         '<button class="cd-lifecycle-btn" ' +
         'data-camp-action="ack-recovery" data-project="' + esc(projectId) + '" data-campaign="' + esc(camp.id) + '" ' +
         'title="Clear the needs-review flag">Mark reviewed</button></div>';
+    }
+
+    // Operator sign-off banner: a status-only needs_review campaign whose
+    // milestones are all completed. Distinct from the interrupted-recovery
+    // banner above; recovery wins and renders no sign-off copy or actions.
+    const signoff = campaignSignoffPresentation(camp);
+    if (signoff) {
+      const safeProj = esc(projectId);
+      const safeCamp = esc(camp && camp.id ? camp.id : '');
+      html += '<div class="cd-signoff-banner" style="background:var(--accent-bg,#193653);border:1px solid var(--accent,#9CCBFF);border-radius:6px;padding:10px;margin:8px 0">' +
+        '<div class="cd-signoff-title" style="font-weight:600;margin-bottom:4px">' + esc(signoff.label) + '</div>' +
+        '<div class="cd-signoff-explanation" style="font-size:12px;line-height:1.5">' + esc(signoff.explanation) + '</div>';
+      if (!isViewerRole) {
+        html += '<div class="cd-signoff-actions" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">' +
+          '<button type="button" class="cd-lifecycle-btn cd-signoff-approve" ' +
+          'data-camp-action="signoff-approve" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" ' +
+          'data-primary-action="' + esc(signoff.primaryAction) + '" ' +
+          'title="Approve and close this campaign">Approve &amp; Close</button>' +
+          '<button type="button" class="cd-lifecycle-btn cd-signoff-reject" ' +
+          'data-camp-action="signoff-reject" data-project="' + safeProj + '" data-campaign="' + safeCamp + '" ' +
+          'title="Reject this campaign">Reject</button>' +
+          '</div>' +
+          '<div class="cd-signoff-error" role="alert" style="display:none;margin-top:8px;color:var(--error,#c05050);font-size:12px"></div>';
+      }
+      html += '</div>';
     }
 
     // Campaign-lifecycle action buttons: surfaces Pause/Resume at the campaign
@@ -1674,7 +1866,6 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     //   - nothing for terminal states
     // A retired campaign gets the muted retirement panel instead, carrying
     // the reason, when, the archived branch, and the way back.
-    const isViewerRole = window.SynapseAuth?.userRole === 'viewer';
     const safeCampTitle = esc((camp && (camp.title || camp.name)) || '');
     if (status === 'retired') {
       const safeProj = esc(projectId);
@@ -2072,6 +2263,8 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
     switch (campAction) {
       case 'close-detail': closeCampaignDetail(); break;
       case 'ack-recovery': ackRecovery(project, campaign); break;
+      case 'signoff-approve': approveSignoff(project, campaign, btn.dataset.primaryAction, btn.closest('.cd-signoff-banner, .camp-item')); break;
+      case 'signoff-reject': rejectSignoff(project, campaign, btn.closest('.cd-signoff-banner, .camp-item')); break;
       case 'open': openCampaignDetail(project, campaign); break;
       case 'scope': window.SynapseShellNav.setWorkFilter({ project, campaign: btn.getAttribute('aria-pressed') === 'true' ? '' : campaign }); break;
       case 'pause': pauseCampaign(project, campaign); break;
@@ -2105,7 +2298,10 @@ import { isProjectExpandedInTree, projectState } from './project-tree.js';
         if (pid) backfillCheckpointsForProject(pid);
       });
       window.addEventListener('synapse:view-changed', function (e) {
-        if (e?.detail?.view === 'work') refreshCampaigns({ force: false });
+        if (e?.detail?.view === 'work') {
+          if (campaignsDirty) renderCampaigns();
+          refreshCampaigns({ force: false });
+        }
       });
       campActionListenerBound = true;
     }

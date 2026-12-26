@@ -1,6 +1,7 @@
 /* In-app split Project Preview / Viewer pane. Tokens only — zero raw color literals. */
 
-.chat-viewer-split {
+.chat-viewer-split,
+.work-viewer-split {
   display: flex;
   flex-direction: row;
   flex: 1 1 0;
@@ -14,9 +15,20 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
   display: none;
 }
 
-.chat-viewer-split > .transcript-stage {
+body[data-view]:not([data-view="work"]) #work-viewer-split {
+  display: none;
+}
+
+.chat-viewer-split > .transcript-stage,
+.work-viewer-split > .work-view {
   flex: 1 1 0;
   min-width: 240px;
+}
+
+@media (min-width: 769px) {
+  .work-viewer-split:has(#project-viewer-pane:not([hidden])) .work-columns {
+    grid-template-columns: min(var(--work-campaigns-width, 55%), 55%, calc(100% - 187px)) 7px minmax(180px, 1fr);
+  }
 }
 
 .viewer-resizer {
@@ -53,25 +65,36 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 8px 10px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
+  min-width: 0;
 }
 
 .viewer-toolbar-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+  max-width: 100%;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 
 .viewer-title {
   margin: 0;
+  margin-right: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 13px;
   font-weight: 650;
   color: var(--text-strong);
-  margin-right: auto;
 }
 
 .viewer-btn {
@@ -92,6 +115,12 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
   white-space: nowrap;
 }
 
+.viewer-toolbar-row .viewer-btn {
+  flex: 0 0 auto;
+  padding: 3px 6px;
+  font-size: 11.5px;
+}
+
 .viewer-btn:hover:not(:disabled) {
   background: var(--surface-hover);
   border-color: var(--outline);
@@ -107,6 +136,93 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
 .viewer-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.viewer-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.viewer-meta-row[hidden] {
+  display: none !important;
+}
+
+.viewer-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--accent-on-bg);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.viewer-mode-pill[data-mode="custom"] {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text-soft);
+}
+
+.viewer-mode-pill[hidden] {
+  display: none !important;
+}
+
+.viewer-external-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.viewer-external-link:hover {
+  background: var(--surface-hover);
+  border-color: var(--outline);
+  color: var(--text-strong);
+}
+
+.viewer-external-link:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.viewer-external-link[hidden] {
+  display: none !important;
+}
+
+.viewer-url-toggle {
+  margin-left: auto;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.viewer-url-toggle[aria-expanded="true"] {
+  background: var(--surface-3);
+  border-color: var(--outline);
+  color: var(--text-strong);
+}
+
+.viewer-url-toggle[hidden],
+.viewer-url-form[hidden] {
+  display: none !important;
 }
 
 .viewer-url-form {
@@ -147,10 +263,42 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
   color: var(--danger-text);
 }
 
+.viewer-status:has(.viewer-status-link) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  white-space: normal;
+  overflow: visible;
+}
+
+.viewer-status-msg {
+  color: inherit;
+}
+
+.viewer-status-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+
+.viewer-status-link:hover {
+  color: var(--text-strong);
+}
+
+.viewer-status-link:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 .viewer-presets {
   display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 3px;
 }
 
 .viewer-stage {
@@ -225,17 +373,53 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
   display: none !important;
 }
 
-#btn-preview[aria-pressed="true"] {
+#btn-preview[hidden],
+#work-preview[hidden] {
+  display: none !important;
+}
+
+#btn-preview:focus-visible,
+#work-preview:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+#btn-preview[aria-pressed="true"],
+#work-preview[aria-pressed="true"] {
   background: var(--primary);
   color: var(--on-primary);
   border-color: var(--accent-border);
 }
 
 @media (max-width: 768px) {
-  .chat-viewer-split {
+  .project-canvas-header:has(#btn-preview:not([hidden])) {
+    height: auto;
+    min-height: 44px;
+    max-height: none;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 6px 12px;
+  }
+  .project-header-actions:has(#btn-preview:not([hidden])) {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  #btn-preview {
+    min-height: 40px;
+    min-width: 40px;
+    height: auto;
+  }
+  #work-preview {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+  }
+  .chat-viewer-split,
+  .work-viewer-split {
     flex-direction: column;
   }
-  .chat-viewer-split > .transcript-stage {
+  .chat-viewer-split > .transcript-stage,
+  .work-viewer-split > .work-view {
     min-width: 0;
   }
   .viewer-resizer {
@@ -249,11 +433,52 @@ body[data-view]:not([data-view="projects"]) #chat-viewer-split {
     border-left: 0;
     border-top: 1px solid var(--border-strong);
   }
+  .viewer-toolbar-row {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    row-gap: 4px;
+  }
+  .viewer-title {
+    order: 1;
+    flex: 1 1 calc(100% - 96px);
+    min-width: 0;
+    margin-right: 0;
+  }
+  #viewer-close {
+    order: 2;
+    margin-left: auto;
+  }
+  .viewer-presets {
+    order: 3;
+  }
+  #viewer-reload {
+    order: 4;
+  }
+  #viewer-auto-refresh {
+    order: 5;
+  }
+  #viewer-popout {
+    order: 6;
+  }
   .viewer-url-input {
     font-size: 16px;
   }
   .viewer-btn {
     min-height: 40px;
     min-width: 40px;
+  }
+  .viewer-external-link {
+    min-height: 40px;
+    min-width: 40px;
+    padding: 4px 10px;
+  }
+  .viewer-url-toggle {
+    margin-left: 0;
+  }
+  .viewer-status-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding: 0 4px;
   }
 }

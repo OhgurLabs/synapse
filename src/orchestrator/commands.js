@@ -80,6 +80,8 @@ export function createCommandHandlers(deps) {
     timelineStore,
   } = deps;
   const deliverSteering = typeof deps.deliverSteering === 'function' ? deps.deliverSteering : null;
+  const wakeIdleAgents = typeof deps.wakeIdleAgents === 'function' ? deps.wakeIdleAgents : null;
+  const triggerPlanningPass = typeof deps.triggerPlanningPass === 'function' ? deps.triggerPlanningPass : null;
 
   const log = createLogger('commands');
 
@@ -346,6 +348,7 @@ export function createCommandHandlers(deps) {
             const task = taskManager.createTask(projectId, channelId, {
               title, description, doneCriteria, context: taskContext,
             });
+            triggerPlanningPass?.(projectId);
             addMessage(projectId, channelId, 'System',
               `Task created: \`${task.id}\`\n**${task.title}**\nStatus: ${task.status}\n\nThe heartbeat will pick this up and begin planning.`, 'system');
             broadcastToChannel(projectId, channelId, { type: 'task_created', task });
@@ -436,6 +439,7 @@ export function createCommandHandlers(deps) {
               const match = tasks.find(t => t.id === cmd.args || t.id.includes(cmd.args));
               if (!match) throw new Error(`Task not found: ${cmd.args}`);
               taskManager.updateTaskStatus(projectId, match.id, 'queued', speaker, 'Manual retry');
+              triggerPlanningPass?.(projectId);
               addMessage(projectId, channelId, 'System', `Task "${match.title}" requeued for retry.`, 'system');
             } catch (err) {
               addMessage(projectId, channelId, 'System', `Error: ${err.message}`, 'system');
@@ -564,6 +568,7 @@ export function createCommandHandlers(deps) {
               type: 'daemon',
               daemon: { sleepIntervalMs, maxDailyCost, maxPerCycleCost },
             });
+            triggerPlanningPass?.(projectId);
             const sleepMin = Math.round(sleepIntervalMs / 60000);
             addMessage(projectId, channelId, 'System',
               `Daemon task created: \`${task.id}\`\n**${task.title}**\nSleep: ${sleepMin}m between cycles | Daily cap: $${maxDailyCost || '∞'} | Per-cycle cap: $${maxPerCycleCost || '∞'}\n\nThe heartbeat will pick this up and begin planning.`, 'system');
@@ -931,9 +936,15 @@ export function createCommandHandlers(deps) {
               for (const c of activeCampaigns) {
                 const total = c.milestones.length;
                 const done = c.milestones.filter(m => m.status === 'completed').length;
-                const active = c.milestones.find(m => m.status === 'active');
+                const activeMilestones = c.milestones
+                  .filter(m => m.status === 'active')
+                  .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
                 lines.push(`\`${c.id}\` — ${c.title} (${done}/${total} milestones)`);
-                if (active) lines.push(`  Current: ${active.title}`);
+                if (activeMilestones.length === 1) {
+                  lines.push(`  Current: ${activeMilestones[0].title}`);
+                } else if (activeMilestones.length > 1) {
+                  lines.push(`  Current (${activeMilestones.length} active): ${activeMilestones.map(m => m.title).join(', ')}`);
+                }
                 if (c.nextAction) lines.push(`  Next: ${c.nextAction}`);
               }
               addMessage(projectId, channelId, 'System', lines.join('\n'), 'system');

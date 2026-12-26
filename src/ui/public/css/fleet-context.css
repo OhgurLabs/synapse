@@ -154,7 +154,8 @@
   font-weight: 640;
 }
 .fleet-status,
-.fleet-pct {
+.fleet-pct,
+.fleet-messages {
   flex: 0 0 auto;
   font-size: 11px;
   color: var(--text-muted, #9aa3b2);
@@ -215,9 +216,60 @@
   gap: 8px;
   min-width: 0;
 }
+.fleet-shared-pools-slot {
+  min-width: 0;
+  margin-top: 4px;
+}
+.fleet-view #shared-pools-section {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+.fleet-view #shared-pools-section .health-section-title {
+  padding: 0;
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 650;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-strong);
+  gap: 6px;
+}
+.fleet-view #shared-pools-section .provider-agent-count {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.fleet-view #shared-pools-section .health-empty {
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.fleet-view #shared-pools-section .shared-pools-list {
+  padding: 0;
+  gap: 6px;
+}
+.fleet-view #shared-pools-section .shared-pool-row {
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.fleet-view #shared-pools-section .shared-pool-clear-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+}
+.fleet-view #shared-pools-section .shared-pool-clear-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 @media (max-width: 720px) {
   .fleet-view { padding: 12px; }
   .fleet-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fleet-node { width: calc(100% - var(--depth, 0) * 12px); margin-left: calc(var(--depth, 0) * 12px); }
   .fleet-history-toggle { min-height: 44px; }
+  .fleet-view #shared-pools-section .shared-pool-actions { flex-wrap: wrap; }
+  .fleet-view #shared-pools-section .shared-pool-clear-btn { min-height: 40px; }
 }
