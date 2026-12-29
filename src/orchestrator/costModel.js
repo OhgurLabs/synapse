@@ -6,13 +6,28 @@
 // *provider* default that is intentionally mid-tier, not Opus-max, so Haiku
 // traffic is not silently billed as Opus when an entry is missing.
 
+import { DESCRIPTORS } from '../harnesses/registry.js';
+import { LOCAL_PROVIDER_ALIASES } from '../provider-inference.js';
+
+const LOCAL_ZERO_PRICING = Object.freeze({
+  // Local models are free regardless of the specific GGUF — the default
+  // covers every model id, so no per-model entries are needed here.
+  default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
+});
+
+// Subscription/BYOK multi-provider harnesses without direct per-token billing
+// in Synapse: explicit default entry avoids noisy unknown_provider warnings.
+const UNMETERED_HARNESS_PRICING = Object.freeze({
+  default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
+});
+
 /**
  * Pricing table keyed by provider, then model.
  * Each provider has:
  *   - [model]: direct model entry with {inputPer1M, outputPer1M} in USD
  *   - default: fallback pricing if exact model not found
  */
-const PRICING_TABLE = Object.freeze({
+const BASE_PRICING_TABLE = {
   claude: Object.freeze({
     // Historical / still-referenced
     'claude-opus-4-6': Object.freeze({ inputPer1M: 15, outputPer1M: 75 }),
@@ -39,24 +54,9 @@ const PRICING_TABLE = Object.freeze({
     default: Object.freeze({ inputPer1M: 1.25, outputPer1M: 5 }),
   }),
 
-  ollama: Object.freeze({
-    // Local models are free regardless of the specific GGUF — the default
-    // covers every model id, so no per-model entries are needed here.
-    default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
-  }),
-
-  // Alias for llama provider (same as ollama — local models)
-  llama: Object.freeze({
-    default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
-  }),
-
-  'llama-cpp': Object.freeze({
-    default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
-  }),
-
-  local: Object.freeze({
-    default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
-  }),
+  ollama: LOCAL_ZERO_PRICING,
+  ...Object.fromEntries(LOCAL_PROVIDER_ALIASES.map(alias => [alias, LOCAL_ZERO_PRICING])),
+  local: LOCAL_ZERO_PRICING,
 
   // Z.AI coding-plan agents (subscription; attribute nominal API-equivalent)
   glm: Object.freeze({
@@ -70,7 +70,22 @@ const PRICING_TABLE = Object.freeze({
     'grok-build': Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
     default: Object.freeze({ inputPer1M: 0, outputPer1M: 0 }),
   }),
-});
+};
+
+// Fill descriptor-backed default entries (antigravity, opencode, pi, omp, aider,
+// hermes, and future BYOH descriptors) (ORCH-15).
+for (const desc of DESCRIPTORS) {
+  const ids = Array.isArray(desc.identity?.providers) && desc.identity.providers.length
+    ? desc.identity.providers
+    : [desc.id];
+  for (const pid of ids) {
+    if (pid in BASE_PRICING_TABLE) continue;
+    const locality = desc.providerCapabilities?.[pid]?.locality ?? desc.capabilities?.locality;
+    BASE_PRICING_TABLE[pid] = locality === 'local' ? LOCAL_ZERO_PRICING : UNMETERED_HARNESS_PRICING;
+  }
+}
+
+const PRICING_TABLE = Object.freeze(BASE_PRICING_TABLE);
 
 /**
  * Calculate cost for a single LLM dispatch.

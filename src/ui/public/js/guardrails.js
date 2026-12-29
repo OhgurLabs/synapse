@@ -36,7 +36,6 @@ import { escapeHtml } from './markdown-sanitize.js';
   })();
   const persistFilters = () => { try { localStorage.setItem(FILTERS_KEY, JSON.stringify(filters)); } catch {} };
   let isConfigured = false;
-  let panelCollapsed = false;
 
   // --- Utility Functions ---
   function generateId() {
@@ -146,10 +145,6 @@ import { escapeHtml } from './markdown-sanitize.js';
   // --- DOM Element Accessors ---
   function getPanelElement() {
     return document.getElementById('guardrails-panel');
-  }
-
-  function getHeaderElement() {
-    return document.getElementById('guardrails-header');
   }
 
   function getBadgeElement() {
@@ -410,22 +405,6 @@ import { escapeHtml } from './markdown-sanitize.js';
     renderViolationsPanel();
   }
 
-  function togglePanel() {
-    panelCollapsed = !panelCollapsed;
-    const panel = getPanelElement();
-    const header = getHeaderElement();
-    
-    if (panel && header) {
-      if (panelCollapsed) {
-        panel.classList.add('collapsed');
-        header.classList.add('collapsed');
-      } else {
-        panel.classList.remove('collapsed');
-        header.classList.remove('collapsed');
-      }
-    }
-  }
-
   // --- Public API ---
   window.SynapseGuardrails = {
     handleViolation,
@@ -433,20 +412,7 @@ import { escapeHtml } from './markdown-sanitize.js';
     setFilter,
     resetFilters,
     configure,
-    togglePanel,
     getViolationCount: () => violations.length,
   };
-
-  // Header collapse — the CSS ships cursor:pointer + .collapsed rules and
-  // togglePanel() existed, but nothing ever bound the click.
-  const _grHeader = document.getElementById('guardrails-header');
-  if (_grHeader) {
-    _grHeader.addEventListener('click', togglePanel);
-    _grHeader.setAttribute('role', 'button');
-    _grHeader.setAttribute('tabindex', '0');
-    _grHeader.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePanel(); }
-    });
-  }
 
 })();

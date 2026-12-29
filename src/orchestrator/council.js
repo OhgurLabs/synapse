@@ -25,6 +25,8 @@ import { resolveAgentPoolKey } from './execution-contract.js';
 import { assertGeminiTransport, loadRoutingPolicy } from '../agents/routing-policy.js';
 import { sha256Text } from './council-store.js';
 import { principalAllowsProject } from './policy.js';
+import { isLocalInference } from '../provider-inference.js';
+import { getDescriptor } from '../harnesses/registry.js';
 
 const log = createLogger('council');
 
@@ -76,12 +78,23 @@ export function resolveBackingProviderKey(agentDef) {
   const model = String(agentDef?.model || '').trim().toLowerCase();
   const provider = String(agentDef?.provider || '').trim().toLowerCase();
   if (
+    isLocalInference(agentDef)
+    || model.startsWith('golden/')
+    || /\.gguf$/i.test(model)
+    || provider === 'local-llama'
+  ) {
+    return 'local-llama';
+  }
+  const desc = getDescriptor(provider);
+  const descVendor = desc?.providerCapabilities?.[provider]?.backingVendor
+    ?? desc?.capabilities?.backingVendor
+    ?? null;
+  if (descVendor) return descVendor;
+  if (
     model.startsWith('google-antigravity/')
     || model.startsWith('google/')
     || model.startsWith('gemini')
-    || provider === 'antigravity'
     || provider === 'google-antigravity'
-    || provider === 'gemini'
     || provider === 'google'
   ) {
     return 'google';
@@ -90,7 +103,6 @@ export function resolveBackingProviderKey(agentDef) {
     model.startsWith('openai-codex/')
     || model.startsWith('openai/')
     || model.startsWith('gpt-')
-    || provider === 'codex'
     || provider === 'openai'
   ) {
     return 'openai';
@@ -99,7 +111,6 @@ export function resolveBackingProviderKey(agentDef) {
     model.startsWith('xai-oauth/')
     || model.startsWith('xai/')
     || model.startsWith('grok')
-    || provider === 'grok'
     || provider === 'xai'
   ) {
     return 'xai';
@@ -107,19 +118,9 @@ export function resolveBackingProviderKey(agentDef) {
   if (
     model.startsWith('anthropic/')
     || model.startsWith('claude-')
-    || provider === 'claude'
     || provider === 'anthropic'
   ) {
     return 'anthropic';
-  }
-  if (
-    model.startsWith('golden/')
-    || /\.gguf$/i.test(model)
-    || provider === 'llama'
-    || provider === 'ollama'
-    || provider === 'local-llama'
-  ) {
-    return 'local-llama';
   }
   if (
     model.startsWith('zai-coding-plan/')

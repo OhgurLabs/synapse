@@ -26,6 +26,7 @@ import { attentionPill, button, element, focusBack, getLayout, LIFECYCLE_LABELS,
 import { bindPopover } from './popover.js';
 import { campaignRank, decisionText, groupSpec, projectWork } from './workspace-branch.js';
 import { countLabel } from './workspace-model.js';
+import { LAST_CHANNEL_KEY } from './provider-meta.js';
 
 (function () {
   'use strict';
@@ -359,7 +360,7 @@ import { countLabel } from './workspace-model.js';
     if (locate) locateTreeProject(projectId);
     // Persist for next page load — restored from websocket.js init handler.
     try {
-      localStorage.setItem('synapse_last_channel', JSON.stringify({ project: projectId, channel: channelId }));
+      localStorage.setItem(LAST_CHANNEL_KEY, JSON.stringify({ project: projectId, channel: channelId }));
     } catch { /* localStorage may be disabled — non-fatal */ }
     renderSidebar();
     updateContextLabel();

@@ -1,14 +1,41 @@
 import { spawn } from 'child_process';
 import { backendKeyFor } from '../provider-capabilities.js';
+import {
+  ATTEMPT_ID_ENV,
+  buildOmpDaemonEnv,
+  extractWorktreeAttemptId,
+  prepareContainedSpawn,
+  reapEscapedDescendants,
+} from '../containment.js';
 import globalConfig from '../config.js';
 import { guardedFetch } from '../guarded-fetch.js';
-import { attachProcessAbort, terminateProcessGroup } from './process-abort.js';
+import { ResponseObject, estimateTokensFromText } from './token-parsing.js';
+import { toProviderError } from '../utils/provider-error.js';
+import { attachProcessAbort } from './process-abort.js';
 
 const STOP_GRACE_MS = globalConfig.agents.stopGraceMs;
 
+function _safeGroupKill(child, sig) {
+  const pid = child?.pid;
+  if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) {
+    try { process.kill(-pid, sig); return true; } catch { /* already dead */ }
+  }
+  return false;
+}
+
+function _isGroupAlive(child) {
+  const pid = child?.pid;
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return false;
+  try { process.kill(-pid, 0); return true; } catch { return false; }
+}
+
 export class LlamaAgent {
   constructor(config = {}) {
-    const defaults = globalConfig.agents.defaults.ollama;
+    const normalizedProvider = typeof config.provider === 'string' && config.provider.trim()
+      ? config.provider.trim().toLowerCase()
+      : 'llama';
+    this.provider = normalizedProvider;
+    const defaults = globalConfig.agents.defaults[this.provider] || globalConfig.agents.defaults.ollama;
     this.name = config.name || 'Ollama';
     this.color = config.color || defaults.color;
     this.model = config.model || defaults.model;
@@ -16,7 +43,7 @@ export class LlamaAgent {
     this.projectDir = config.projectDir || process.cwd();
     this.baseUrl = config.baseUrl || config.endpoint || process.env.OLLAMA_HOST || null;
     this.endpoint = this.baseUrl;
-    if (!this.endpoint) throw new Error(`Agent "${this.name}" (ollama) requires an endpoint. Set OLLAMA_HOST in .env or pass endpoint in agent config. (Any OpenAI-compatible server works — llama.cpp, vLLM, LM Studio, the Ollama daemon; OLLAMA_HOST is the legacy name of the variable, not a requirement to run Ollama.)`);
+    if (!this.endpoint) throw new Error(`Agent "${this.name}" (${this.provider}) requires an endpoint. Set OLLAMA_HOST in .env or pass endpoint in agent config. (Any OpenAI-compatible server works — llama.cpp, vLLM, LM Studio, the Ollama daemon; OLLAMA_HOST is the legacy name of the variable, not a requirement to run Ollama.)`);
     // opencode provider prefix — corresponds to a named provider in opencode.json
     this.opencodeProvider = config.opencodeProvider || 'ollama-local';
     this.cliPath = config.cliPath || 'opencode';
@@ -26,6 +53,13 @@ export class LlamaAgent {
     this._defaultCliArgs = [];
     this._defaultHarnessOptions = {};
     this.activeChildren = new Set();
+    this._childMeta = new WeakMap();
+    this._prepareContainedSpawn = config.prepareContainedSpawn || prepareContainedSpawn;
+    this._reapEscapedDescendants = config.reapEscapedDescendants || reapEscapedDescendants;
+    this._spawnImpl = config.spawnImpl || spawn;
+    this._stopGraceMs = Number.isFinite(Number(config.stopGraceMs)) && Number(config.stopGraceMs) >= 0
+      ? Number(config.stopGraceMs)
+      : STOP_GRACE_MS;
     this.sandbox = null; // injected by orchestrator
     this.auditLogger = config.auditLogger || null;
     this.metricsStore = config.metricsStore || null;
@@ -37,7 +71,7 @@ export class LlamaAgent {
     if (!this.metricsStore) return;
     try {
       this.metricsStore.recordProviderLatency({
-        provider: 'llama',
+        provider: this.provider,
         latencyMs: durationMs,
         dispatchId: dispatchId || null,
         agentId: this.name,
@@ -61,7 +95,7 @@ export class LlamaAgent {
         outputSummary: success ? 'dispatch completed' : (error || 'dispatch failed'),
         outcome: success ? 'success' : 'failure',
         contextMetadata: {
-          provider: 'llama',
+          provider: this.provider,
           model: this.model,
           dispatchId: dispatchId || null,
           campaignId: campaignId || null,
@@ -111,7 +145,10 @@ export class LlamaAgent {
       if (!ok) {
         const durationMs = Date.now() - startTime;
         this._logDispatchEvent(dispatchId, false, durationMs, 'llama.cpp unavailable (health check failed)', campaignId).catch(() => {});
-        throw new Error('llama.cpp unavailable (health check failed)');
+        throw toProviderError('llama.cpp unavailable (health check failed)', {
+          provider: this.provider,
+          errorType: 'SERVICE_UNAVAILABLE',
+        });
       }
     }
 
@@ -130,68 +167,169 @@ export class LlamaAgent {
     if (this.sandbox) {
       return this._sendSandboxed(cliPath, args, workingDir, options, dispatchId, campaignId, startTime, message);
     }
+    return this._sendDirect(cliPath, args, workingDir, options, message, dispatchId, campaignId, startTime);
+  }
 
-    let runningChild;
+  _sendDirect(cliPath, args, workingDir, options = {}, message = '', dispatchId = options.dispatchId || null, campaignId = options.campaignId || null, startTime = Date.now()) {
+    const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
+    const execCwd = workingDir || this.projectDir || null;
+    const worktreePath = options?.worktreePath
+      || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
+    const graceMs = this._stopGraceMs;
+    const directEnv = {
+      ...process.env,
+      ...buildOmpDaemonEnv(),
+      ...(attemptId ? { [ATTEMPT_ID_ENV]: attemptId } : {}),
+    };
+
+    let ownedChild = null;
+    let ownedContainment = null;
     const promise = new Promise((resolve, reject) => {
-      const child = spawn(this.cliPath || this._defaultCliPath, args, {
-        cwd: workingDir || this.projectDir,
-        env: process.env,
+      const containment = this._prepareContainedSpawn(cliPath, args, {
+        env: directEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
+        attemptId,
+        worktreePath,
+        graceMs,
+      });
+      ownedContainment = containment;
+
+      const child = this._spawnImpl(containment.cmd, containment.args, {
+        cwd: execCwd,
+        env: containment.env,
+        stdio: containment.stdio,
         detached: true,
       });
-      runningChild = child;
-      child.stdin.write(message);
-      child.stdin.end();
+      containment.attachChild?.(child);
+      ownedChild = child;
+      this._childMeta.set(child, { containment, attemptId, worktreePath });
+      if (child.stdin && typeof child.stdin.write === 'function') {
+        child.stdin.write(message);
+        child.stdin.end?.();
+      }
       this.activeChildren.add(child);
 
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', d => stdout += d);
-      child.stderr.on('data', d => stderr += d);
+      child.stdout?.on('data', d => stdout += d);
+      child.stderr?.on('data', d => stderr += d);
 
-      child.on('close', (code) => {
+      const runTeardownBounded = async (reason) => {
+        if (!containment || typeof containment.teardown !== 'function') return;
+        const waitTimeoutMs = Math.min(Math.max(graceMs + 500, 1000), 5000);
+        await new Promise((done) => {
+          const timer = setTimeout(done, waitTimeoutMs);
+          timer.unref?.();
+          Promise.resolve(containment.teardown({ reason, waitTimeoutMs }))
+            .catch(() => {})
+            .finally(() => { clearTimeout(timer); done(); });
+        });
+      };
+
+      child.on('close', async (code) => {
+        await runTeardownBounded('exit');
         this.activeChildren.delete(child);
         const durationMs = Date.now() - startTime;
+        // Fallback cleanup for orphaned MCP children when not in cgroup/subreaper
+        if (containment.tier === 'proc-reaper' && _isGroupAlive(child)) {
+          _safeGroupKill(child, 'SIGTERM');
+        }
         // opencode run outputs the agent's final text to stdout
         // Strip ANSI escape codes and tool-use log lines (prefixed with |)
         const cleaned = this._cleanOutput(stdout);
-        if (cleaned) {
-          this._recordLatency(dispatchId, durationMs, true, campaignId);
-          this._logDispatchEvent(dispatchId, true, durationMs, null, campaignId).catch(() => {});
-          return resolve(cleaned);
-        }
-        if (code !== 0) {
+        if (code !== 0 && !cleaned) {
           const detail = stderr.trim() ? `\nstderr: ${stderr.trim().slice(0, 500)}` : '';
           const errorMessage = `llama.cpp/opencode error: exit ${code}${detail}`;
           this._recordLatency(dispatchId, durationMs, false, campaignId);
           this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
-          return reject(new Error(errorMessage));
+          return reject(toProviderError(errorMessage, { provider: this.provider }));
         }
+
+        const outputTokens = estimateTokensFromText(cleaned);
         this._recordLatency(dispatchId, durationMs, true, campaignId);
         this._logDispatchEvent(dispatchId, true, durationMs, null, campaignId).catch(() => {});
-        resolve(cleaned);
+        resolve(new ResponseObject({
+          text: cleaned,
+          inputTokens: 0,
+          outputTokens,
+          model: this.model,
+          provider: 'local',
+          confidence: 'estimated',
+        }));
       });
 
-      child.on('error', (err) => {
+      child.on('error', async (err) => {
+        await runTeardownBounded('spawn_error');
         this.activeChildren.delete(child);
         const durationMs = Date.now() - startTime;
         this._recordLatency(dispatchId, durationMs, false, campaignId);
         this._logDispatchEvent(dispatchId, false, durationMs, `llama.cpp/opencode spawn error: ${err.message}`, campaignId).catch(() => {});
-        reject(new Error(`llama.cpp/opencode spawn error: ${err.message}`));
+        reject(toProviderError(`llama.cpp/opencode spawn error: ${err.message}`, {
+          provider: this.provider,
+          errorType: 'NETWORK_ERROR',
+        }));
       });
     });
 
-    return attachProcessAbort(promise, options.signal, () => terminateProcessGroup(runningChild, STOP_GRACE_MS));
+    promise.abort = () => {
+      const child = ownedChild;
+      if (!child) return;
+      if (ownedContainment && typeof ownedContainment.teardown === 'function') {
+        const teardownPromise = Promise.resolve(
+          ownedContainment.teardown({ reason: 'abort', waitTimeoutMs: Math.max(graceMs + 500, 1000) }),
+        ).catch(() => {});
+        if (ownedContainment.tier === 'subreaper') {
+          _safeGroupKill(child, 'SIGTERM');
+          const timer = setTimeout(() => {
+            if (_isGroupAlive(child)) _safeGroupKill(child, 'SIGKILL');
+          }, Math.max(graceMs + 250, 500));
+          timer.unref?.();
+          teardownPromise.finally(() => clearTimeout(timer));
+          return;
+        }
+        if (ownedContainment.tier === 'cgroup-v2') {
+          const timer = setTimeout(() => {
+            if (_isGroupAlive(child)) {
+              _safeGroupKill(child, 'SIGTERM');
+              const hardTimer = setTimeout(() => {
+                if (_isGroupAlive(child)) _safeGroupKill(child, 'SIGKILL');
+              }, graceMs);
+              hardTimer.unref?.();
+            }
+          }, graceMs);
+          timer.unref?.();
+          teardownPromise.finally(() => clearTimeout(timer));
+          return;
+        }
+      }
+      if (_safeGroupKill(child, 'SIGTERM')) {
+        const timer = setTimeout(() => {
+          if (_isGroupAlive(child)) _safeGroupKill(child, 'SIGKILL');
+        }, graceMs);
+        timer.unref?.();
+      }
+    };
+
+    return attachProcessAbort(promise, options.signal, promise.abort);
   }
 
-  async _sendSandboxed(cmd, args, workingDir, options, dispatchId = null, campaignId = null, startTime = Date.now(), stdinMessage = null) {
+  async _sendSandboxed(cmd, args, workingDir, options = {}, dispatchId = null, campaignId = null, startTime = Date.now(), stdinMessage = null) {
+    const execCwd = workingDir || this.projectDir || null;
+    const worktreePath = options?.worktreePath
+      || (execCwd && extractWorktreeAttemptId(execCwd) ? execCwd : null);
+    const attemptId = options?.attemptId ? String(options.attemptId).trim() : null;
     const { child, promise, abort } = this.sandbox.spawn(cmd, args, {
-      cwd: workingDir || this.projectDir, env: process.env,
+      cwd: execCwd, env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     }, {
-      agent: this.name, agentId: options.chatAgentId, provider: 'ollama',
-      backend: backendKeyFor({ provider: 'ollama', model: this.model, backend: this.backend }),
-      taskId: options.taskId, maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
+      agent: this.name,
+      agentId: options.chatAgentId,
+      provider: this.provider,
+      backend: backendKeyFor({ provider: this.provider, model: this.model, backend: this.backend }),
+      taskId: options.taskId,
+      attemptId,
+      worktreePath,
+      maxLifetimeMs: options.maxLifetimeMs ?? options.timeoutMs,
     });
 
     if (child && child.stdin && stdinMessage) {
@@ -210,21 +348,24 @@ export class LlamaAgent {
       this.activeChildren.delete(child);
       const durationMs = Date.now() - startTime;
       const cleaned = this._cleanOutput(stdout.toString());
-      if (cleaned) {
-        this._recordLatency(dispatchId, durationMs, true, campaignId);
-        this._logDispatchEvent(dispatchId, true, durationMs, null, campaignId).catch(() => {});
-        return cleaned;
-      }
-      if (code !== 0) {
+      if (code !== 0 && !cleaned) {
         const detail = stderr.toString().trim();
         const errorMessage = `llama.cpp/opencode error: exit ${code}${detail ? `\nstderr: ${detail.slice(0, 500)}` : ''}`;
         this._recordLatency(dispatchId, durationMs, false, campaignId);
         this._logDispatchEvent(dispatchId, false, durationMs, errorMessage, campaignId).catch(() => {});
-        throw new Error(errorMessage);
+        throw toProviderError(errorMessage, { provider: this.provider });
       }
+      const outputTokens = estimateTokensFromText(cleaned);
       this._recordLatency(dispatchId, durationMs, true, campaignId);
       this._logDispatchEvent(dispatchId, true, durationMs, null, campaignId).catch(() => {});
-      return cleaned;
+      return new ResponseObject({
+        text: cleaned,
+        inputTokens: 0,
+        outputTokens,
+        model: this.model,
+        provider: 'local',
+        confidence: 'estimated',
+      });
     }).catch(err => {
       this.activeChildren.delete(child);
       const durationMs = Date.now() - startTime;
@@ -237,25 +378,64 @@ export class LlamaAgent {
   }
 
   async stop(reason = 'unknown') {
-    if (this.activeChildren.size === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
-    const count = this.activeChildren.size;
+    const snapshot = [...this.activeChildren];
+    if (snapshot.length === 0) return { agent: this.name, reason, cleaned: 0, forced: 0 };
+    const count = snapshot.length;
+    const graceMs = this._stopGraceMs;
 
-    // Phase 1: SIGTERM the process groups
-    for (const child of this.activeChildren) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch (e) { /* already dead */ }
-    }
-
-    // Phase 2: Wait grace period, then SIGKILL survivors
-    await new Promise(r => setTimeout(r, STOP_GRACE_MS));
-    let forced = 0;
-    for (const child of this.activeChildren) {
-      try {
-        process.kill(-child.pid, 0); // check if still alive
-        process.kill(-child.pid, 'SIGKILL');
-        forced++;
-      } catch (e) { /* already dead */ }
-    }
-    this.activeChildren.clear();
+    const results = await Promise.allSettled(snapshot.map(async (child) => {
+      const meta = this._childMeta.get(child) || null;
+      const containment = meta?.containment || child?._containment || null;
+      let forced = false;
+      if (containment && typeof containment.teardown === 'function') {
+        const teardownPromise = Promise.resolve(
+          containment.teardown({ reason, waitTimeoutMs: Math.max(graceMs + 500, 1000) }),
+        ).catch(() => null);
+        if (containment.tier === 'subreaper') {
+          _safeGroupKill(child, 'SIGTERM');
+          await teardownPromise;
+          if (_isGroupAlive(child)) {
+            _safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+        } else if (containment.tier === 'cgroup-v2') {
+          await teardownPromise;
+          if (_isGroupAlive(child)) {
+            _safeGroupKill(child, 'SIGTERM');
+            if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+            if (_isGroupAlive(child)) {
+              _safeGroupKill(child, 'SIGKILL');
+              forced = true;
+            }
+          }
+        } else {
+          _safeGroupKill(child, 'SIGTERM');
+          if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+          if (_isGroupAlive(child)) {
+            _safeGroupKill(child, 'SIGKILL');
+            forced = true;
+          }
+          await teardownPromise;
+        }
+      } else {
+        _safeGroupKill(child, 'SIGTERM');
+        if (graceMs > 0) await new Promise((r) => setTimeout(r, graceMs));
+        if (_isGroupAlive(child)) {
+          _safeGroupKill(child, 'SIGKILL');
+          forced = true;
+        }
+        if (meta?.attemptId || meta?.worktreePath) {
+          await Promise.resolve(this._reapEscapedDescendants({
+            attemptId: meta.attemptId || null,
+            worktreePath: meta.worktreePath || null,
+            graceMs: Math.min(graceMs, 250),
+          })).catch(() => {});
+        }
+      }
+      this.activeChildren.delete(child);
+      return forced;
+    }));
+    const forced = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
     this._healthy = null;
     return { agent: this.name, reason, cleaned: count, forced };
   }

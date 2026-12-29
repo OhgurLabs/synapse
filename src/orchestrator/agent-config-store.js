@@ -81,6 +81,7 @@ export function createAgentConfigStore(deps) {
       endpoint: inst.endpoint || null,
       baseUrl: inst.baseUrl !== undefined ? inst.baseUrl : (inst.endpoint || null),
       apiKeyEnv: inst.apiKeyEnv || null,
+      lastValidationError: inst.lastValidationError || null,
       bypassCodeExecutionCheck: !!inst.bypassCodeExecutionCheck,
       escalationTier: inst.escalationTier || null,
       canConsult: inst.canConsult !== false,
@@ -207,7 +208,7 @@ export function createAgentConfigStore(deps) {
 
     if (backupEntry.name !== undefined) inst.name = backupEntry.name;
     if (backupEntry.model !== undefined) inst.model = backupEntry.model;
-    if (backupEntry.color !== undefined) inst.color = backupEntry.color;
+    inst.color = backupEntry.color;
     inst.harness = backupEntry.harness || null;
     const rawRollbackDesc = getDescriptor(inst.harness || inst.provider);
     if (rawRollbackDesc) {

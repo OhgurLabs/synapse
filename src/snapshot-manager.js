@@ -7,14 +7,23 @@ import { join, dirname, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertSafeProjectId } from './safe-id.js';
 import { assertRegularProjectFile, withProjectLocalDb } from './persistence/project-local-db.js';
+import { openDatabase } from './persistence/sqlite-provider.js';
+import { getCampaignStateVersion, getTaskStateVersion } from './orchestrator/state-db.js';
 import { tmpdir } from 'node:os';
 import { execFileSync, execFile } from 'node:child_process';
 
+// Logical SQLite-backed state entries captured in snapshot envelopes (canonical state.sqlite).
+// Legacy pre-SQLite archive entry names (`campaigns.json` / `tasks.json`) are accepted on restore.
+const MANAGED_STATE_ENTRIES = ['campaigns', 'tasks'];
+const LEGACY_MANAGED_ALIASES = new Map([
+  ['campaigns.json', 'campaigns'],
+  ['tasks.json', 'tasks'],
+]);
 const STATE_FILES = [
-  'config.json', 'campaigns.json', 'campaign-events.jsonl', 'tasks.json', 'task-events.jsonl',
+  'config.json', 'campaign-events.jsonl', 'task-events.jsonl',
   'telemetry.jsonl', 'learnings.jsonl', 'permission-audit.jsonl', 'threads.json',
 ];
-const CORE_STATE_FILES = ['config.json', 'campaigns.json', 'tasks.json', 'threads.json'];
+const CORE_STATE_FILES = ['config.json', 'threads.json'];
 const APPEND_ONLY_LOG_FILES = new Set([
   'campaign-events.jsonl', 'task-events.jsonl', 'learnings.jsonl', 'permission-audit.jsonl',
 ]);
@@ -342,9 +351,30 @@ export function createSnapshotManager({
   const configuredMaxEventLogBytes = normalizeLimit(maxEventLogBytes, DEFAULT_MAX_EVENT_LOG_BYTES, { allowInfinity: true });
   const configuredMaxCaptureTotalBytes = normalizeLimit(maxCaptureTotalBytes, DEFAULT_MAX_CAPTURE_TOTAL_BYTES, { allowInfinity: true });
   const managed = new Map([
-    ['campaigns.json', { manager: campaignManager, key: 'campaigns' }],
-    ['tasks.json', { manager: taskManager, key: 'tasks' }],
+    ['campaigns', { manager: campaignManager, key: 'campaigns' }],
+    ['tasks', { manager: taskManager, key: 'tasks' }],
   ]);
+
+  function resolveManaged(path) {
+    return managed.get(LEGACY_MANAGED_ALIASES.get(path) ?? path);
+  }
+
+  function readSqliteVersions(projDir, projectId) {
+    const dbPath = join(projDir, 'state.sqlite');
+    if (!assertRecoveryFile(dbPath)) return { campaigns: null, tasks: null };
+    let db;
+    try {
+      db = openDatabase(dbPath, { readonly: true });
+      return {
+        campaigns: getCampaignStateVersion(db, projectId),
+        tasks: getTaskStateVersion(db, projectId),
+      };
+    } catch {
+      return { campaigns: null, tasks: null };
+    } finally {
+      db?.close();
+    }
+  }
 
   function projectDir(projectId) {
     return resolve(stateManager.projectsDir, assertSafeProjectId(projectId));
@@ -355,9 +385,9 @@ export function createSnapshotManager({
   }
 
   function assertEntry(projDir, path) {
-    if (typeof path !== 'string' || (!STATE_FILES.includes(path) && !TRANSCRIPT.test(path))) throw unsafeSnapshot();
-    assertRecoveryFile(join(projDir, path));
-    if (managed.get(path)?.manager) assertRecoveryStateDb(projDir);
+    if (typeof path !== 'string' || (!STATE_FILES.includes(path) && !resolveManaged(path) && !TRANSCRIPT.test(path))) throw unsafeSnapshot();
+    if (!managed.has(path)) assertRecoveryFile(join(projDir, path));
+    if (resolveManaged(path)?.manager) assertRecoveryStateDb(projDir);
   }
 
   function discoverTranscripts(projDir) {
@@ -403,7 +433,7 @@ export function createSnapshotManager({
 
     for (const path of orderedPaths) {
       if (skipCacheFiles && CACHE_STATE_FILES.has(path)) continue;
-      const entry = managed.get(path);
+      const entry = resolveManaged(path);
       if (entry?.manager) {
         const current = entry.manager.load(projectId);
         if (current?._loadFailed || !Array.isArray(current?.[entry.key])) {
@@ -499,6 +529,7 @@ export function createSnapshotManager({
     const projDir = projectDir(projectId);
     const regularPaths = [
       ...CORE_STATE_FILES,
+      ...MANAGED_STATE_ENTRIES,
       ...STATE_FILES.filter(path => APPEND_ONLY_LOG_FILES.has(path)),
       ...discoverTranscripts(projDir),
     ];
@@ -530,7 +561,7 @@ export function createSnapshotManager({
     rmSync(blobDir, { recursive: true, force: true });
     let committed = false;
     try {
-      const { data, absentFiles } = captureFiles(projectId, [...STATE_FILES, ...discoverTranscripts(projDir)], { blobDir, blobPrefix });
+      const { data, absentFiles } = captureFiles(projectId, [...STATE_FILES, ...MANAGED_STATE_ENTRIES, ...discoverTranscripts(projDir)], { blobDir, blobPrefix });
       const attachments = [];
       let inlineAttTotal = 0;
       const capture = (name, path) => {
@@ -744,8 +775,8 @@ export function createSnapshotManager({
           content = readText(join(snapshotsDir(projectId), entry.blobPath));
         }
         if (files[i] !== path || entries.has(path) || typeof content !== 'string') throw unsafeSnapshot();
-        const parsed = path.endsWith('.json') ? parseObject(content) : null;
-        const spec = managed.get(path);
+        const spec = resolveManaged(path);
+        const parsed = (path.endsWith('.json') || spec) ? parseObject(content) : null;
         if (spec && !Array.isArray(parsed[spec.key])) throw unsafeSnapshot();
         if (path === 'config.json') {
           const currentText = readText(join(projDir, path));
@@ -758,7 +789,7 @@ export function createSnapshotManager({
       }
       for (const path of absentFiles) {
         assertEntry(projDir, path);
-        if (entries.has(path) || managed.get(path)?.manager) throw unsafeSnapshot();
+        if (entries.has(path) || resolveManaged(path)?.manager) throw unsafeSnapshot();
         entries.set(path, null);
       }
     }
@@ -788,7 +819,7 @@ export function createSnapshotManager({
   function applyEntry(projectId, path, entry) {
     const projDir = projectDir(projectId);
     assertEntry(projDir, path);
-    const manager = managed.get(path)?.manager;
+    const manager = resolveManaged(path)?.manager;
     if (manager) {
       manager.restoreState(projectId, entry.parsed);
       return;
@@ -809,7 +840,7 @@ export function createSnapshotManager({
     const paths = [...entries.keys()];
     const { data, preRestoreSnapshotId } = createPreRestoreSnapshot(projectId, paths, snapshotId);
     const original = new Map(data.map(({ path, content }) => [path, {
-      content, parsed: managed.get(path)?.manager ? parseObject(content) : null,
+      content, parsed: resolveManaged(path)?.manager ? parseObject(content) : null,
     }]));
     const applied = [];
     try {
@@ -833,11 +864,14 @@ export function createSnapshotManager({
       throw Object.assign(recoveryError('RECOVERY_RESTORE_FAILED', rollbackFailed
         ? 'Restore failed and rollback was incomplete' : 'Restore failed and was rolled back', 500), { preRestoreSnapshotId });
     }
+    const sqliteVersions = readSqliteVersions(projectDir(projectId), projectId);
+    const hasCampaigns = entries.has('campaigns') || entries.has('campaigns.json');
+    const hasTasks = entries.has('tasks') || entries.has('tasks.json');
     return {
       restored: paths.length, files: paths,
       versions: {
-        campaigns: entries.get('campaigns.json')?.parsed?.version ?? null,
-        tasks: entries.get('tasks.json')?.parsed?.version ?? null,
+        campaigns: hasCampaigns ? sqliteVersions.campaigns : null,
+        tasks: hasTasks ? sqliteVersions.tasks : null,
       },
       restoredSnapshotId: snapshotId, preRestoreSnapshotId,
     };

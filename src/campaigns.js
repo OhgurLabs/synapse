@@ -949,11 +949,6 @@ export class CampaignManager {
   setAfterSave(fn) { this._afterSave = fn; }
   setCheckpointManager(checkpointManager) { this.checkpointManager = checkpointManager; }
 
-  _campaignsPath(projectId) {
-    assertSafeProjectId(projectId);
-    return join(this.stateManager.projectsDir, projectId, 'campaigns.json');
-  }
-
   _eventsPath(projectId) {
     assertSafeProjectId(projectId);
     return join(this.stateManager.projectsDir, projectId, 'campaign-events.jsonl');
@@ -1636,7 +1631,15 @@ export class CampaignManager {
             const maxParallel = this._resolveMaxParallelMilestones(campaign);
             const activeCount = campaign.milestones.filter(m => m.status === 'active').length;
             const slots = Math.max(0, maxParallel - activeCount);
-            const candidates = this._allUnblockedMilestones(campaign).slice(0, slots);
+            const unblocked = this._allUnblockedMilestones(campaign);
+            let candidates;
+            if (unblocked.length === 0 || slots === 0) {
+              candidates = [];
+            } else if (activeCount === 0 && unblocked[0].exclusiveBranch === true) {
+              candidates = [unblocked[0]];
+            } else {
+              candidates = unblocked.filter(m => m.exclusiveBranch !== true).slice(0, slots);
+            }
             // Identify unapproved before-work gates across the whole candidate batch
             // before activating any milestone: if any candidate holds the campaign in
             // `awaiting_approval`, sibling milestones must remain `pending`.
@@ -3034,7 +3037,7 @@ export class CampaignManager {
     title, description, doneCriteria, contingency, blockedBy, order, requireApproval, priority,
     blastClass = null, autoApproveOnEvidence = false, exactCallDescriptor = null,
     protectedTarget = false, requiredAnchors = null, tasks = [],
-    approvalPoint = 'before_work', tasksDeclared = false,
+    approvalPoint = 'before_work', tasksDeclared = false, exclusiveBranch = false,
   }, userId = null) {
     const milestoneId = `ms_${Date.now()}_${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
@@ -3115,6 +3118,7 @@ export class CampaignManager {
       protectedTarget,
       approvalPoint,
       tasksDeclared,
+      ...(exclusiveBranch === true ? { exclusiveBranch: true } : {}),
       requiredAnchors: requiredAnchors ? [...requiredAnchors] : null,
       tasks: Array.isArray(tasks) ? [...new Set(tasks.filter(t => typeof t === 'string' && t))] : [],
       approvalPolicy: null,          // audit record of a policy approval
@@ -4592,6 +4596,10 @@ export class CampaignManager {
   /** All pending milestones (by order, then age) whose blockers are all completed or skipped. */
   _allUnblockedMilestones(campaign) {
     if (!campaign || !Array.isArray(campaign.milestones)) return [];
+    const activeMilestones = campaign.milestones.filter(m => m.status === 'active');
+    if (activeMilestones.some(m => m.exclusiveBranch === true)) {
+      return [];
+    }
     const completedOrSkipped = new Set(
       campaign.milestones
         .filter(m => m.status === 'completed' || m.status === 'skipped')
@@ -4604,6 +4612,7 @@ export class CampaignManager {
       .sort((a, b) => (a.order - b.order) || (new Date(a.createdAt) - new Date(b.createdAt)));
 
     return pending.filter(ms => {
+      if (activeMilestones.length > 0 && ms.exclusiveBranch === true) return false;
       const blockedBy = Array.isArray(ms.blockedBy) ? ms.blockedBy : [];
       return !blockedBy.some(depId => !completedOrSkipped.has(depId));
     });
@@ -4779,7 +4788,7 @@ export class CampaignManager {
     const queued = data.campaigns.filter(c => c.status === 'queued');
     const completed = data.campaigns.filter(c => c.status === 'completed' || c.status === 'failed');
 
-    const lines = ['# Campaign Progress', '', '*Auto-generated from campaigns.json — do not edit manually.*', ''];
+    const lines = ['# Campaign Progress', '', '*Auto-generated from state.sqlite — do not edit manually.*', ''];
 
     const renderCampaign = (campaign) => {
       const total = campaign.milestones.length;

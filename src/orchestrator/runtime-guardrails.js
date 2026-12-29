@@ -43,11 +43,10 @@ const PROJECT_RUNTIME_FILES = Object.freeze(new Set([
   'TASKS.md',
   'CAMPAIGNS.md',
   'webhooks.json',
-  // state.sqlite became the canonical live read path for campaigns/tasks
-  // in the #18 migration (2026-05-30). campaigns.json/tasks.json are
-  // still dual-written (durable archive) so stay on the list; add the
-  // SQLite triplet alongside so unsynced external writes to either
-  // backend are caught by the same guardrail.
+  // state.sqlite became the canonical store for campaigns/tasks
+  // in the #18 migration (2026-05-30). Legacy campaigns.json/tasks.json
+  // remain listed only so guardrails still catch stray edits to
+  // pre-SQLite archive files alongside the SQLite triplet.
   'state.sqlite',
   'state.sqlite-shm',
   'state.sqlite-wal',

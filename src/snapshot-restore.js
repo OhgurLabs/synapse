@@ -225,7 +225,7 @@
  *     "restored": {
  *       "projectId": "synapse",
  *       "snapshotTimestamp": "2026-02-22T22:11:00.000Z",
- *       "filesRestored": ["config.json", "campaigns.json", "tasks.json", ...],
+ *       "filesRestored": ["config.json", "threads.json", "state.sqlite", ...],
  *       "campaigns": <count>,
  *       "tasks": <count>
  *     }
@@ -268,12 +268,13 @@ const MAX_PAYLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 
 // Files managed by snapshot restore, in write-ahead order (reverse dependency).
 // Optional files are only written if present in the snapshot.
+// Campaigns and tasks are stored canonically in state.sqlite (never written
+// back to campaigns.json/tasks.json); legacy snapshot payloads carrying those
+// sections are validated and imported straight into state.sqlite below.
 const STATE_FILES = [
   { key: 'threads',        filename: 'threads.json',           optional: true,  serialize: JSON.stringify },
   { key: 'campaignEvents', filename: 'campaign-events.jsonl',  optional: true,  serialize: null }, // raw text
   { key: 'taskEvents',     filename: 'task-events.jsonl',      optional: true,  serialize: null }, // raw text
-  { key: 'campaigns',      filename: 'campaigns.json',         optional: false, serialize: JSON.stringify },
-  { key: 'tasks',          filename: 'tasks.json',             optional: false, serialize: JSON.stringify },
   { key: 'projectConfig',  filename: 'config.json',            optional: false, serialize: JSON.stringify },
 ];
 
@@ -629,28 +630,24 @@ function reloadInMemoryState(stateManager, projectId, { taskManager } = {}) {
 }
 
 /**
- * Sync SQLite state from the snapshot after JSON commit.
+ * Restore canonical campaign/task state into state.sqlite from the snapshot.
  *
- * Why this exists: Synapse is currently in a dual-write architecture —
- * campaigns/tasks mutations go to BOTH campaigns.json/tasks.json (the
- * durable source of truth, recoverable via migrate-json-to-sqlite) AND
- * state.sqlite (the hot read path used by managers and several
- * downstream readers). Without this step, snapshot-restore would update
- * JSON but leave SQLite stale, so the live read path would silently
- * keep serving pre-restore state.
+ * state.sqlite is the sole canonical store for campaigns and tasks (pre-SQLite
+ * JSON archives may still supply snapshot.campaigns / snapshot.tasks sections,
+ * which are imported directly into SQLite here rather than written back to
+ * obsolete campaigns.json / tasks.json files).
  *
  * persistCampaigns / persistTasks (from state-db.js) wrap a SQLite
  * transaction that DELETEs all rows for the project then INSERTs from
- * the snapshot — same end state as the JSON write, atomic at the SQLite
- * layer. Both are idempotent: a retry after partial failure produces
+ * the snapshot. Both are idempotent: a retry after partial failure produces
  * the same final state as a clean first run.
  *
  * getDb is cache-shared: every manager in the orchestrator that already
  * holds a getDb reference for this project sees the new state
  * immediately after our call returns. No reload hook needed.
  *
- * Throws on failure. Caller is responsible for rolling back the JSON
- * commit so JSON and SQLite stay in sync.
+ * Throws on failure. Caller is responsible for rolling back the committed
+ * config/thread/event files so state stays consistent.
  */
 function syncSqliteFromSnapshot(projDir, projectId, snapshot) {
   const db = getDb(projDir);
@@ -729,6 +726,7 @@ export function restoreSnapshot({
 
   const projDir = resolve(stateManager.projectsDir, projectId);
   const affectedFiles = [...new Set([...filesToWrite.map(file => file.filename), 'campaign-events.jsonl', 'task-events.jsonl'])];
+  const backupEntries = [...new Set([...affectedFiles, 'campaigns', 'tasks'])];
   for (const path of affectedFiles) assertRecoveryFile(join(projDir, path));
   assertRecoveryStateDb(projDir);
 
@@ -737,7 +735,7 @@ export function restoreSnapshot({
     taskManager: taskManager?.load ? taskManager : new TaskManager(stateManager),
   });
   const restoredSnapshotId = filename ?? snapshot.manifest.timestamp;
-  const { preRestoreSnapshotId } = backups.createPreRestoreSnapshot(projectId, affectedFiles, restoredSnapshotId);
+  const { preRestoreSnapshotId } = backups.createPreRestoreSnapshot(projectId, backupEntries, restoredSnapshotId);
 
   // Step 1: Build rollback buffer (read current state into memory)
   const rollbackBuffer = buildRollbackBuffer(projDir, filesToWrite);
@@ -778,16 +776,13 @@ export function restoreSnapshot({
     throw err;
   }
 
-  // Step 3.5: SQLite sync — mirror restored JSON state into state.sqlite so
-  // the orchestrator's hot read path (managers, alert-monitor,
-  // pattern-detection, cross-project-aggregator, etc.) sees the new state.
-  // Treated as fatal because JSON-only restore is the original bug this
-  // task fixes; better to fail loud and roll JSON back than leave a
-  // silent divergence.
+  // Step 3.5: Canonical SQLite restore for campaigns and tasks.
+  // Treated as fatal: if SQLite restore fails, roll back the committed
+  // config/thread/event files so project state does not partially diverge.
   try {
     syncSqliteFromSnapshot(projDir, projectId, snapshot);
   } catch (sqlErr) {
-    log.error('SQLite sync failed after JSON commit, rolling back JSON', {
+    log.error('SQLite restore failed after file commit, rolling back files', {
       projectId,
       error: sqlErr.message,
     });
@@ -796,7 +791,7 @@ export function restoreSnapshot({
     // unchanged so rollback knows which final paths to touch.
     const rollbackErrors = rollback(tmpFiles, committedPaths, rollbackBuffer);
     const err = new Error(
-      `Restore failed during SQLite sync: ${sqlErr.message}` +
+      `Restore failed during SQLite restore: ${sqlErr.message}` +
       (rollbackErrors.length ? '; rollback errors: ' + rollbackErrors.join('; ') : ''),
     );
     err.code = 'RESTORE_FAILED';
@@ -814,7 +809,7 @@ export function restoreSnapshot({
 
   reloadInMemoryState(stateManager, projectId, { taskManager });
 
-  const filesRestored = filesToWrite.map(f => f.filename);
+  const filesRestored = [...filesToWrite.map(f => f.filename), 'state.sqlite'];
   log.info('Snapshot restored successfully', {
     projectId,
     snapshotTimestamp: snapshot.manifest.timestamp,

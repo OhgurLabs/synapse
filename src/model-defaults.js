@@ -1,16 +1,30 @@
 // Single source of truth for provider default models.
 //
-// Shared by the configuration and the setup wizard. Verify changed defaults
-// through the corresponding provider CLI before updating this table.
-// Keep this module dependency-free so both entry points can import it.
-export const PROVIDER_DEFAULT_MODELS = Object.freeze({
-  claude:   'claude-opus-5',
-  codex:    'gpt-5.6-sol',
-  gemini:   'gemini-3-flash-preview',
-  glm:      'zai-coding-plan/glm-5.2',
-  // opencode/ollama: the model id is whatever the user's config/server
-  // defines — no meaningful global default.
-  opencode: '',
-  ollama:   '',
-  // pi/omp/aider: BYOK across many providers — user supplies provider/model.
+// Derived from src/harnesses/registry.js DESCRIPTORS (zero circular imports:
+// registry.js imports only node builtins, descriptor-schema.js, and
+// provider-inference.js). Shared by config.js and the setup wizard.
+import { DESCRIPTORS } from './harnesses/registry.js';
+
+// BYOK / local harnesses where no meaningful global default exists — the user
+// supplies provider/model or the local server's model id.
+const EMPTY_DEFAULT_PROVIDERS = new Set([
+  'opencode', 'ollama', 'llama', 'llamacpp', 'llama-cpp', 'local', 'pi', 'omp', 'aider',
+]);
+
+// Legacy non-descriptor providers that still carry an explicit default model.
+const LEGACY_PROVIDER_DEFAULTS = Object.freeze({
+  glm: 'zai-coding-plan/glm-5.2',
 });
+
+const derived = {};
+for (const d of DESCRIPTORS) {
+  derived[d.id] = EMPTY_DEFAULT_PROVIDERS.has(d.id) ? '' : (d.defaultModels?.[0] ?? '');
+}
+for (const [provider, model] of Object.entries(LEGACY_PROVIDER_DEFAULTS)) {
+  if (!(provider in derived)) derived[provider] = model;
+}
+for (const provider of EMPTY_DEFAULT_PROVIDERS) {
+  if (!(provider in derived)) derived[provider] = '';
+}
+
+export const PROVIDER_DEFAULT_MODELS = Object.freeze(derived);

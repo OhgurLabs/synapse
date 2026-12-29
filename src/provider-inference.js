@@ -1,27 +1,28 @@
 import { getDescriptor } from './harnesses/registry.js';
 
+// Shared single source of truth for local-inference provider aliases (CORE-20).
+// Imported by config.js, provider-capabilities.js, and downstream routing/pricing tables.
+export const LOCAL_PROVIDER_ALIASES = Object.freeze(['llama', 'llamacpp', 'llama-cpp']);
+
 export const localProviders = new Set(
   (process.env.SYNAPSE_PACE_LOCAL_PROVIDERS ?? 'ollama,llama,llama-cpp,llamacpp,local').split(',').map(s => s.trim()).filter(Boolean)
 );
 
+const LOCAL_STATIC = Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true });
+const CLOUD_DEFAULTS = Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false });
+
 // Static legacy facts the 'ollama' name-checks encode today. Everything not
 // listed here falls back to CLOUD_DEFAULTS — the same treatment core logic
 // gives an unknown provider name today.
-const LEGACY_STATIC = Object.freeze({
-  ollama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  // llama/llamacpp/local ride the same local treatment via
-  // config.pace.localProviders — the one place this was already
-  // capability-shaped (the plan calls it "the good pattern").
-  llama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  llamacpp: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
-  local: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, opaqueModelId: true }),
+export const LEGACY_STATIC = Object.freeze({
+  ollama: LOCAL_STATIC,
+  ...Object.fromEntries(LOCAL_PROVIDER_ALIASES.map(alias => [alias, LOCAL_STATIC])),
+  local: LOCAL_STATIC,
   claude: Object.freeze({ locality: 'cloud', cost: 2, rateLimited: true, opaqueModelId: false }),
-  codex: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
-  gemini: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
-  glm: Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false }),
+  codex: CLOUD_DEFAULTS,
+  gemini: CLOUD_DEFAULTS,
+  glm: CLOUD_DEFAULTS,
 });
-
-const CLOUD_DEFAULTS = Object.freeze({ locality: 'cloud', cost: 1, rateLimited: true, opaqueModelId: false });
 
 export function legacyStaticFor(provider) {
   if (Object.prototype.hasOwnProperty.call(LEGACY_STATIC, provider)) return LEGACY_STATIC[provider];
@@ -144,7 +145,10 @@ export function backendKeyFor(agentOrProvider) {
   if (typeof agent.model === 'string' && /(?:^golden\/|\.gguf)/i.test(agent.model)) return 'local-gpu';
   if (isPrivateInferenceUrl(agent.baseUrl || agent.endpoint)) return 'local-gpu';
   const provider = agent.provider || 'unknown';
-  const { locality = legacyStaticFor(provider).locality } = getDescriptor(provider)?.capabilities ?? {};
+  const desc = getDescriptor(provider);
+  const locality = desc?.providerCapabilities?.[provider]?.locality
+    ?? desc?.capabilities?.locality
+    ?? legacyStaticFor(provider).locality;
   return locality === 'local' ? 'local-gpu' : null;
 }
 

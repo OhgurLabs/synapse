@@ -1,5 +1,6 @@
 // replayFromCheckpoint implementation for CheckpointManager
 // This module exports the replay functionality to be integrated into checkpoint-manager.js
+import { evaluateReviewVerdictGate } from './orchestrator/lifecycle.js';
 import { addSpanEvent, endSpan, startSpan } from './tracing.js';
 
 /**
@@ -142,7 +143,7 @@ export async function replayFromCheckpoint(checkpointManager, campaignManager, t
     for (const task of campaignTasks) {
       taskManager._saveWithRetry(projectId, (data) => {
         const t = data.tasks.find(x => x.id === task.id);
-        if (!t) return data;
+        if (!t || t.status === 'cancelled') return data;
 
         // Check if all subtasks for this task are in completedSubtaskIds
         const allSubtasksComplete = t.subtasks && t.subtasks.length > 0 &&
@@ -151,12 +152,32 @@ export async function replayFromCheckpoint(checkpointManager, campaignManager, t
             return completedSubtaskIds.has(fullId);
           });
 
-        if (allSubtasksComplete) {
-          // Mark task as done
-          t.status = 'done';
+        // Finished rows do not answer a rejection, and an operator hold or
+        // review authorization requirement cannot be promoted to done on replay.
+        // A task already done (including by operator reconcile) is not reopened.
+        if (allSubtasksComplete && t.status === 'awaiting_operator') {
+          t.completedAt = null;
+        } else if (allSubtasksComplete && t.status !== 'done') {
+          const verdictGate = evaluateReviewVerdictGate(t);
+          if (verdictGate.block) {
+            t.status = 'reviewing';
+            t.completedAt = null;
+          } else if (verdictGate.authorizationRequirement) {
+            t.status = 'awaiting_operator';
+            t.completedAt = null;
+          } else {
+            t.status = 'done';
+            if (!t.completedAt) {
+              t.completedAt = new Date().toISOString();
+            }
+          }
+        } else if (allSubtasksComplete) {
           if (!t.completedAt) {
             t.completedAt = new Date().toISOString();
           }
+        } else if (t.status === 'awaiting_operator') {
+          // Preserve explicit operator hold across replay
+          t.completedAt = null;
         } else {
           // Reset task to queued
           t.status = 'queued';

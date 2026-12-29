@@ -217,7 +217,7 @@ export function detectRecurringFailures(normalizedData) {
           project: projectId,
           entity: entry,
           error: task.error,
-          sourceFile: 'tasks.json',
+          sourceFile: 'state.sqlite',
           sourceEntry: task.id
         });
       }
@@ -247,7 +247,7 @@ export function detectRecurringFailures(normalizedData) {
             project: projectId,
             entity: entry,
             error: subtask.error,
-            sourceFile: 'tasks.json',
+            sourceFile: 'state.sqlite',
             sourceEntry: subtask.id
           });
         }
@@ -411,7 +411,7 @@ export function detectStalledProgress(normalizedData) {
             summary: `Campaign "${truncateString(campaign.name || campaign.id, 80)}" is active but has not been updated in ${(timeSinceUpdate / (24 * 60 * 60 * 1000)).toFixed(1)} days with no recent task completions`,
             evidence: [{
               project: projectId,
-              file: 'campaigns.json',
+              file: 'state.sqlite',
               entry: campaign.id,
               metric: {
                 status: campaign.status,
@@ -449,7 +449,7 @@ export function detectStalledProgress(normalizedData) {
             summary: `Milestone "${truncateString(milestone.name || milestone.title || milestone.id, 80)}" in campaign "${campaign.name || campaign.id}" is active but has not been completed or updated in ${(timeSinceActivity / (24 * 60 * 60 * 1000)).toFixed(1)} days`,
             evidence: [{
               project: projectId,
-              file: 'campaigns.json',
+              file: 'state.sqlite',
               entry: milestone.id,
               metric: {
                 status: milestone.status,
@@ -481,7 +481,7 @@ export function detectStalledProgress(normalizedData) {
           summary: `Task "${truncateString(task.title || task.id, 80)}" has been in 'executing' status for ${(timeSinceUpdate / (24 * 60 * 60 * 1000)).toFixed(1)} days without completion`,
           evidence: [{
             project: projectId,
-            file: 'tasks.json',
+            file: 'state.sqlite',
             entry: task.id,
             metric: {
               status: task.status,
@@ -510,7 +510,7 @@ export function detectStalledProgress(normalizedData) {
             summary: `Subtask "${truncateString(subtask.text || subtask.id, 80)}" in task "${task.title || task.id}" has been in 'executing' status for ${(timeSinceUpdate / (24 * 60 * 60 * 1000)).toFixed(1)} days`,
             evidence: [{
               project: projectId,
-              file: 'tasks.json',
+              file: 'state.sqlite',
               entry: subtask.id,
               metric: {
                 status: subtask.status,

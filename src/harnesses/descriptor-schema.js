@@ -261,6 +261,7 @@ export function validateDescriptor(input) {
     supportsBypassPermissions: false,
     baseUrlOverride: null,
     ...(d.capabilities || {}),
+    supportsMaxTurns: Boolean(d.maxTurnsFlag),
   };
   if (!TOKEN_REPORTING.includes(d.capabilities.tokenReporting)) {
     push(`capabilities.tokenReporting: must be one of ${TOKEN_REPORTING.join(', ')}`);
@@ -309,6 +310,12 @@ export function validateDescriptor(input) {
     push('defaultModels: must be string array');
   }
   d.defaultModels = d.defaultModels || [];
+  if (d.modelLabels != null) {
+    if (!isObj(d.modelLabels) || !Object.values(d.modelLabels).every(isStr)) {
+      push('modelLabels: must be an object mapping model IDs to strings');
+    }
+  }
+  d.modelLabels = d.modelLabels || {};
   if (d.baseUrlEnv != null && !isStr(d.baseUrlEnv)) push('baseUrlEnv: must be string or null');
   d.baseUrlEnv = d.baseUrlEnv ?? null;
 

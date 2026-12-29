@@ -16,6 +16,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { escapeHtml } from '../../src/ui/public/js/markdown-sanitize.js';
+import { getProviderMeta } from '../../src/ui/public/js/provider-meta.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ONBOARDING_PATH = resolve(__dirname, '../../src/ui/public/js/onboarding.js');
@@ -155,13 +156,13 @@ function loadRenderValidationPanel(stateOverride) {
     clearInterval,
     console: { ...console, warn() {}, error() {} },
     escapeHtml,
+    getProviderMeta,
   };
-  // Strip the ESM import of escapeHtml (supplied in sandbox from markdown-sanitize.js)
-  // and expose internal state/render hooks inside the VM without touching production code.
-  const withoutImport = onboardingSource.replace(
-    /^import\s*\{\s*escapeHtml\s*\}\s*from\s*['"]\.\/markdown-sanitize\.js['"];?\s*$/m,
-    '',
-  );
+  // Strip ESM imports supplied in the VM sandbox and expose internal state/render hooks
+  // without touching production code.
+  const withoutImport = onboardingSource
+    .replace(/^import\s*\{\s*escapeHtml\s*\}\s*from\s*['"]\.\/markdown-sanitize\.js['"];?\s*$/m, '')
+    .replace(/^import\s*\{\s*getProviderMeta\s*\}\s*from\s*['"]\.\/provider-meta\.js['"];?\s*$/m, '');
   assert.notEqual(withoutImport, onboardingSource, 'expected escapeHtml import from ./markdown-sanitize.js');
   const instrumented = withoutImport.replace(
     'window.SynapseOnboarding = {',

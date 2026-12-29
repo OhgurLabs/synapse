@@ -19,17 +19,17 @@
 import config from './config.js';
 import { getDescriptor } from './harnesses/registry.js';
 import { PROVIDER_COST_TIER } from './tasks.js';
-import { legacyStaticFor } from './provider-inference.js';
+import { backendKeyFor, legacyStaticFor, isLocalInference } from './provider-inference.js';
 
-export { backendKeyFor, isLocalInference } from './provider-inference.js';
+export { backendKeyFor, isLocalInference };
 
 export const COMPLEXITY_LEVELS = Object.freeze(['low', 'medium', 'high']);
 
-// The new descriptor capability fields Phase 1 introduces. Only these are
-// lifted from descriptor.capabilities — the pre-existing harness-mechanics
-// fields (execution, streaming, tokenReporting, …) are a different axis.
-const DESCRIPTOR_CAPABILITY_FIELDS = Object.freeze([
-  'locality', 'cost', 'rateLimited', 'concurrency', 'maxComplexity', 'defaultTimeoutMs', 'opaqueModelId',
+// The descriptor capability fields Phase 1 introduces. Only these are lifted
+// from descriptor.capabilities — harness-mechanics fields (execution,
+// streaming, tokenReporting, …) stay on the harness descriptor axis.
+const STATIC_DESCRIPTOR_CAPABILITY_FIELDS = Object.freeze([
+  'locality', 'cost', 'rateLimited', 'opaqueModelId',
 ]);
 
 /**
@@ -47,6 +47,13 @@ export function capabilitiesFor(agentOrProvider) {
   const provider = agent.provider || 'unknown';
 
   const legacy = legacyStaticFor(provider);
+  const descriptor = getDescriptor(provider);
+  const descCaps = descriptor?.capabilities
+    ? { ...descriptor.capabilities, ...(descriptor.providerCapabilities?.[provider] || {}) }
+    : null;
+  const configConcurrency = config.sandbox?.maxPerProvider?.[provider];
+  const configMaxComplexity = config.tasks?.complexityGate?.[provider];
+  const configTimeoutMs = config.agents?.timeouts?.[provider];
   const caps = {
     provider,
     ...legacy,
@@ -55,18 +62,29 @@ export function capabilitiesFor(agentOrProvider) {
     // characterization suite pins (a 0 cap currently DISABLES the cap at the
     // sandbox; whether to fix that is a deliberate Phase 2 decision, not a
     // side effect of this resolver).
-    concurrency: config.sandbox?.maxPerProvider?.[provider] ?? null, // null ⇒ unlimited (today's behavior for everything but ollama)
-    maxComplexity: config.tasks?.complexityGate?.[provider] ?? 'high',
-    defaultTimeoutMs: config.agents?.timeouts?.[provider] ?? config.agents?.timeouts?.claude ?? 900000,
+    concurrency: configConcurrency ?? null, // null ⇒ unlimited (today's behavior for everything but ollama)
+    maxComplexity: configMaxComplexity ?? 'high',
+    defaultTimeoutMs: configTimeoutMs ?? config.agents?.timeouts?.claude ?? 900000,
   };
 
   // Descriptor capability fields override legacy defaults (a descriptor that
   // declares locality/cost/… is the BYOH acceptance path: new local harness
-  // = descriptor, not core edits).
-  const descriptor = getDescriptor(provider);
-  if (descriptor?.capabilities) {
-    for (const f of DESCRIPTOR_CAPABILITY_FIELDS) {
-      if (descriptor.capabilities[f] !== undefined) caps[f] = descriptor.capabilities[f];
+  // = descriptor, not core edits). Multi-provider descriptors like opencode
+  // supply per-provider overrides via descriptor.providerCapabilities.
+  // Config-backed fields only fall back to descriptor defaults when config has
+  // no explicit entry for this provider, so operator env overrides stay authoritative.
+  if (descCaps) {
+    for (const f of STATIC_DESCRIPTOR_CAPABILITY_FIELDS) {
+      if (descCaps[f] !== undefined) caps[f] = descCaps[f];
+    }
+    if (descCaps.concurrency !== undefined && configConcurrency === undefined) {
+      caps.concurrency = descCaps.concurrency;
+    }
+    if (descCaps.maxComplexity !== undefined && configMaxComplexity === undefined) {
+      caps.maxComplexity = descCaps.maxComplexity;
+    }
+    if (descCaps.defaultTimeoutMs !== undefined && configTimeoutMs === undefined) {
+      caps.defaultTimeoutMs = descCaps.defaultTimeoutMs;
     }
   }
 
@@ -94,9 +112,54 @@ export function isRateLimited(agentOrProvider) {
  * getAgentCostTier's fallback.
  */
 export function costTier(agentOrProvider) {
+  if (isLocalInference(agentOrProvider)) return 0;
   const caps = capabilitiesFor(agentOrProvider);
   if (Object.prototype.hasOwnProperty.call(PROVIDER_COST_TIER, caps.provider)) {
     return PROVIDER_COST_TIER[caps.provider];
   }
-  return caps.locality === 'local' ? 0 : 1;
+  return typeof caps.cost === 'number' ? caps.cost : (caps.locality === 'local' ? 0 : 1);
+}
+
+/**
+ * Resolve the effective per-provider and per-backend concurrency caps for an agent.
+ * Single source of truth for CORE-21 / ORCH-19:
+ *   - Local inference agents gate on sandbox.maxPerProvider, agent/descriptor
+ *     capabilities.concurrency, and shared backendKeyFor() sandbox.maxPerBackend.
+ *   - Non-local agents gate on sandbox.maxPerProvider, tasks.maxConcurrentPerProvider
+ *     (for non-local cloud caps like claude/glm), and agent/descriptor capabilities.concurrency.
+ *
+ * @param {Object|string} agentOrProvider
+ * @param {Object} [cfg=config]
+ * @returns {{ providerCap: number|null, backendKey: string|null, backendCap: number|null }}
+ */
+export function concurrencyLimitsFor(agentOrProvider, cfg = config) {
+  const agent = typeof agentOrProvider === 'string' ? { provider: agentOrProvider } : (agentOrProvider || {});
+  const provider = agent.provider || 'unknown';
+  const local = isLocalInference(agent);
+  const backendKey = local ? backendKeyFor(agent) : null;
+  const caps = capabilitiesFor(agent);
+
+  let providerCap = null;
+  if (agent.maxConcurrent !== undefined && agent.maxConcurrent !== null) {
+    providerCap = agent.maxConcurrent;
+  } else if (cfg?.sandbox?.maxPerProvider?.[provider] !== undefined && cfg.sandbox.maxPerProvider[provider] !== null) {
+    providerCap = cfg.sandbox.maxPerProvider[provider];
+  } else if (!local && cfg?.tasks?.maxConcurrentPerProvider?.[provider] !== undefined && cfg.tasks.maxConcurrentPerProvider[provider] !== null) {
+    providerCap = cfg.tasks.maxConcurrentPerProvider[provider];
+  } else if (caps.concurrency !== undefined && caps.concurrency !== null) {
+    providerCap = caps.concurrency;
+  }
+
+  let backendCap = null;
+  if (backendKey) {
+    if (cfg?.sandbox?.maxPerBackend && Object.hasOwn(cfg.sandbox.maxPerBackend, backendKey)) {
+      backendCap = cfg.sandbox.maxPerBackend[backendKey];
+    } else if (caps.concurrency !== undefined && caps.concurrency !== null) {
+      backendCap = caps.concurrency;
+    } else if (cfg?.sandbox?.maxPerBackend && Object.hasOwn(cfg.sandbox.maxPerBackend, 'local-gpu')) {
+      backendCap = cfg.sandbox.maxPerBackend['local-gpu'];
+    }
+  }
+
+  return { providerCap, backendKey, backendCap };
 }

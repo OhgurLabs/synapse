@@ -1,14 +1,16 @@
 /**
  * @module health.js
  * @domain Health Panel & Monitoring
- * @description System health metrics, agent health cards, circuit breaker state,
- *   alerts, routing weights, error history, SSE error stream. Also hosts shared
+ * @description System health fetch cache, shared pools helpers, alerts,
+ *   routing weights, error history, SSE error stream. Also hosts shared
  *   formatting utilities (escapeHtml, formatDuration, formatTimestamp) used by
  *   tasks.js, campaigns.js, and modals.js.
  *
  * @namespace window.SynapseHealth
  * @exports {
- *   renderHealthPanel(force?: boolean): void,
+ *   fetchHealth(force?: boolean): Promise<Object|null>,
+ *   buildSharedPoolsSectionHtml(sharedPools: Object): string,
+ *   wireSharedPoolActions(panel: Element, onCleared?: Function): void,
  *   refreshAlerts(): void,
  *   renderAlerts(): void,
  *   fetchRoutingWeights(): void,
@@ -30,7 +32,6 @@
   'use strict';
 
   // --- State ---
-  let healthPanel = null;
   let alertsPanel = null;
   let routingWeightsData = null;
   let routingWeightsSortCol = 'computed_weight';
@@ -119,113 +120,6 @@
       });
     _healthInflight = promise;
     return promise;
-  }
-
-  function renderHealthPanel(force) {
-    const panel = healthPanel || document.getElementById('health-panel');
-    if (!panel) return;
-
-    const authFetch = window.SynapseWebSocket && window.SynapseWebSocket.authFetch;
-    if (!authFetch) return;
-
-    fetchHealth(force).then(function (data) {
-      if (!data) return;
-      const agents = data.agents || {};
-      const cb = data.circuitBreaker || {};
-      const mem = data.memory || {};
-      const metrics = data.metrics || {};
-      const uptime = (data.uptime && data.uptime.human) || '';
-
-      // Group agents by provider
-      const byProvider = {};
-      const agentNames = Object.keys(agents);
-      for (let i = 0; i < agentNames.length; i++) {
-        const name = agentNames[i];
-        const agent = agents[name];
-        const prov = agent.provider || 'unknown';
-        if (!byProvider[prov]) byProvider[prov] = [];
-        if (name.toLowerCase().startsWith('governor') || agent.role === 'governor') continue;
-        byProvider[prov].push({ name: name, status: agent.status, model: agent.model, _status: agent._status, provider: prov });
-      }
-
-      let html = '<div class="health-panel-header">\u26A1 Health';
-      if (uptime) html += ' <span style="font-weight:400;opacity:0.5">' + escapeHtml(uptime) + '</span>';
-      html += '</div>';
-
-      // Metrics grid
-      const memVal = mem.heapUsed || 0;
-      const taskVal = (metrics.activeTasks != null) ? metrics.activeTasks : 0;
-      const queueVal = (metrics.queueDepth != null) ? metrics.queueDepth : 0;
-      const agentCount = data.agentCount || agentNames.length;
-      html += '<div class="metrics-grid">';
-      html += metricCardHtml('Tasks', taskVal, taskVal > 20 ? 'danger' : taskVal > 10 ? 'warning' : 'good');
-      html += metricCardHtml('Queue', queueVal, queueVal > 50 ? 'danger' : queueVal > 20 ? 'warning' : '');
-      html += metricCardHtml('Mem MB', memVal, memVal > 400 ? 'danger' : memVal > 200 ? 'warning' : '');
-      html += metricCardHtml('Agents', agentCount, '');
-      html += '</div>';
-
-      // Agent cards grouped by provider
-      const providerNames = Object.keys(byProvider);
-      if (providerNames.length > 0) {
-        html += '<div class="health-section">';
-        html += '<div class="health-section-title"><span class="section-icon">\uD83E\uDD16</span>Agents</div>';
-        for (let pi = 0; pi < providerNames.length; pi++) {
-          const prov = providerNames[pi];
-          const provAgents = byProvider[prov];
-          const cbState = (cb[prov] && cb[prov].state) ? cb[prov].state : 'closed';
-          html += '<div class="provider-group">';
-          html += '<div class="provider-header">';
-          html += '<span class="provider-name">' + escapeHtml(prov) + ' <span class="provider-agent-count">(' + provAgents.length + ')</span></span>';
-          html += '<span class="circuit-breaker-badge ' + escapeHtml(cbState) + '">' + escapeHtml(cbState) + '</span>';
-          html += '</div>';
-          html += '<div class="agent-grid">';
-          for (let ai = 0; ai < provAgents.length; ai++) {
-            const a = provAgents[ai];
-            const rawStatus = a.status || 'idle';
-            const statusKey = rawStatus.split(' ')[0];
-            const isUnavailable = a._status === 'inactive' || a._status === 'disabled';
-            html += '<div class="agent-card provider-' + escapeHtml(prov) + (isUnavailable ? ' unavailable' : '') + '">';
-            html += '<div class="agent-card-name">' + escapeHtml(a.name) + '</div>';
-            html += '<div class="agent-card-model">' + escapeHtml(a.model || '') + '</div>';
-            html += '<div class="agent-card-status">';
-            html += '<span class="agent-status-dot ' + escapeHtml(statusKey) + '"></span>';
-            html += '<span class="agent-status-label">' + escapeHtml(rawStatus) + '</span>';
-            html += '</div></div>';
-          }
-          html += '</div></div>';
-        }
-        html += '</div>';
-      }
-
-      // Shared Pools section (rendered when backend includes sharedPools snapshot)
-      if (data.sharedPools && typeof data.sharedPools === 'object') {
-        html += buildSharedPoolsSectionHtml(data.sharedPools);
-      }
-
-      // Routing weights section (rendered inline when data is available)
-      if (routingWeightsData && routingWeightsData.length > 0) {
-        html += '<div class="health-section" id="routing-weights-section">';
-        html += '<div class="health-section-title"><span class="section-icon">\u2696\uFE0F</span>Routing Weights</div>';
-        html += buildRoutingWeightsTableHtml();
-        html += '</div>';
-      }
-
-      panel.innerHTML = html;
-      wireSharedPoolActions(panel);
-      wireRoutingWeightsSorting(panel);
-    }).catch(function (e) {
-      console.warn('[health] renderHealthPanel failed:', e.message);
-      if (!panel.hasChildNodes()) {
-        panel.innerHTML = '<div class="health-empty">Health unavailable</div>';
-      }
-    });
-  }
-
-  function metricCardHtml(label, value, cls) {
-    return '<div class="metric-card">' +
-      '<div class="metric-label">' + escapeHtml(label) + '</div>' +
-      '<div class="metric-value' + (cls ? ' ' + cls : '') + '">' + escapeHtml(String(value)) + '</div>' +
-      '</div>';
   }
 
   // --- Shared Pools ---
@@ -358,8 +252,6 @@
               }
               if (typeof onCleared === 'function') {
                 onCleared(poolKey);
-              } else {
-                renderHealthPanel(true);
               }
             })
             .catch(function (err) {
@@ -439,11 +331,7 @@
 
   function renderRoutingWeightsTable() {
     const section = document.getElementById('routing-weights-section');
-    if (!section) {
-      // Section doesn't exist yet — trigger a full panel re-render which will include it
-      renderHealthPanel();
-      return;
-    }
+    if (!section) return;
     // Preserve the section title, replace only the table content
     const title = section.querySelector('.health-section-title');
     section.innerHTML = '';
@@ -635,14 +523,12 @@
   }
 
   function init() {
-    healthPanel = document.getElementById('health-panel');
     alertsPanel = document.getElementById('alerts-panel');
   }
 
   // --- Public API ---
   window.SynapseHealth = {
     fetchHealth,
-    renderHealthPanel,
     buildSharedPoolsSectionHtml,
     wireSharedPoolActions,
     refreshAlerts,

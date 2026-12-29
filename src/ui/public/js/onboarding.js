@@ -6,6 +6,7 @@
  */
 
 import { escapeHtml } from './markdown-sanitize.js';
+import { getProviderMeta } from './provider-meta.js';
 
 (function () {
   'use strict';
@@ -28,6 +29,7 @@ import { escapeHtml } from './markdown-sanitize.js';
   ];
 
   const STORAGE_KEY = 'synapse_onboarding_progress';
+  const DISMISSED_KEY = 'synapse_onboarding_dismissed';
 
   function authHeaders(extra) {
     const h = Object.assign({}, extra || {});
@@ -146,7 +148,6 @@ import { escapeHtml } from './markdown-sanitize.js';
     cacheElements();
     loadProgress();
     bindEvents();
-    const DISMISSED_KEY = 'synapse_onboarding_dismissed';
     if (localStorage.getItem(DISMISSED_KEY)) return;
     // Auto-launch policy:
     //   0 agents  → show the wizard as a FIRST-AGENT BUILDER: it lists the
@@ -370,7 +371,7 @@ import { escapeHtml } from './markdown-sanitize.js';
     dom.closeBtn = document.getElementById('onboarding-close-btn');
     dom.progressBar = document.getElementById('onboarding-progress-bar');
     dom.content = document.getElementById('onboarding-wizard-content');
-    dom.footer = document.getElementById('onboarding-wizard-footer');
+    dom.footer = document.querySelector('.onboarding-wizard-footer');
     dom.footerProgress = document.getElementById('onboarding-footer-progress');
     dom.prevBtn = document.getElementById('onboarding-prev-btn');
     dom.nextBtn = document.getElementById('onboarding-next-btn');
@@ -585,8 +586,8 @@ import { escapeHtml } from './markdown-sanitize.js';
               <div style="margin-bottom:6px"><strong>Detected on this machine:</strong></div>
               ${found.map(h => `<div>✓ ${esc(h.label)} <span style="opacity:.6">(${esc(h.path)})</span></div>`).join('')}
             ` : `
-              <div><strong>No coding-agent CLIs detected.</strong> Install and authenticate one
-              (Claude Code, Codex, opencode, Pi, Aider, …), then come back — Synapse connects
+              <div><strong>No coding-agent CLIs detected.</strong> Install and authenticate any
+              supported coding-agent CLI, then come back — Synapse connects
               to the agents you already have; it doesn't install them for you.</div>
             `}
             ${missing.length > 0 && found.length > 0 ? `
@@ -806,6 +807,14 @@ Test Dispatch
         ? testResult.routingDecision
         : { reason: testResult.routingDecision || null };
 
+      const providerMeta = agent.provider
+        ? ((typeof window !== 'undefined' && window.SynapseProviderMeta?.getProviderMeta?.(agent.provider)) || getProviderMeta(agent.provider))
+        : null;
+      const rawProviderColor = agent.color || providerMeta?.defaultColor || 'var(--outline)';
+      const providerColor = (typeof rawProviderColor === 'string' && /^[#a-zA-Z0-9(),.%\s-]+$/.test(rawProviderColor.trim()))
+        ? rawProviderColor.trim()
+        : 'var(--outline)';
+
       auditDetailsHtml = `
         <div class="onboarding-audit-section">
           <h4 class="onboarding-audit-title">Dispatch Audit Record</h4>
@@ -814,7 +823,7 @@ Test Dispatch
             <div class="audit-label">Selected Agent:</div>
             <div class="audit-value">
               <strong>${escapeHtml(agent.name || agent.id)}</strong>
-              ${agent.provider ? `<span class="agent-provider-badge">${escapeHtml(agent.provider)}</span>` : ''}
+              ${agent.provider ? `<span class="agent-provider-badge" style="--provider: ${escapeHtml(providerColor)}">${escapeHtml(agent.provider)}</span>` : ''}
               ${agent.model ? `<span class="audit-model">(${escapeHtml(agent.model)})</span>` : ''}
             </div>
           </div>
@@ -1617,7 +1626,7 @@ Test Dispatch Result
     // Persist dismissal so wizard does not reappear on next page load.
     // Escape passes persist:false — an accidental keypress must not
     // permanently bury the wizard (there is no re-opener in the header).
-    if (persist) localStorage.setItem('synapse_onboarding_dismissed', '1');
+    if (persist) localStorage.setItem(DISMISSED_KEY, '1');
   }
 
   /**
@@ -1626,7 +1635,7 @@ Test Dispatch Result
   function reset() {
     resetProgress();
     // A reset is an explicit "start over" — un-bury the wizard too.
-    localStorage.removeItem('synapse_onboarding_dismissed');
+    localStorage.removeItem(DISMISSED_KEY);
     currentState.currentStep = 0;
     render();
   }
@@ -1722,7 +1731,22 @@ Test Dispatch Result
       showToast('Select at least one agent to create', 'error');
       return;
     }
-    const NAME_BY_PROVIDER = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', gemini: 'Gem', glm: 'Glm', opencode: 'Local', pi: 'Pi', omp: 'Omp' };
+    // Derive suggested agent names from /api/providers metadata (label, locality)
+    // and offer.harness rather than a hardcoded provider table.
+    const providerMeta = new Map();
+    try {
+      const providers = await fetch('/api/providers', { headers: authHeaders() }).then(r => r.json());
+      if (Array.isArray(providers)) {
+        for (const p of providers) {
+          if (p && typeof p.id === 'string') providerMeta.set(p.id, p);
+        }
+      }
+    } catch { /* fallback to offer.harness / offer.provider */ }
+    const sanitizeAgentBase = (raw) => {
+      const cleaned = String(raw || '').trim().split(/\s+/)[0].replace(/[^a-zA-Z0-9_-]/g, '');
+      const base = (cleaned || 'Agent').slice(0, 10);
+      return base.charAt(0).toUpperCase() + base.slice(1);
+    };
     // Seed with the EXISTING roster — offers can be used with agents already
     // present (wizard re-run, partial rosters); without this every suggested
     // name collides with its previous incarnation and all creates 400.
@@ -1736,7 +1760,11 @@ Test Dispatch Result
     } catch { /* best-effort; the server still rejects true duplicates */ }
     let created = 0, failed = 0;
     for (const offer of checked) {
-      let base = NAME_BY_PROVIDER[offer.provider] || offer.provider.slice(0, 10);
+      const meta = providerMeta.get(offer.provider);
+      const rawBase = meta?.locality === 'local'
+        ? 'Local'
+        : (meta?.label || offer.harness || offer.provider);
+      let base = sanitizeAgentBase(rawBase);
       let name = base, n = 2;
       while (used.has(name.toLowerCase())) name = `${base}${n++}`;
       used.add(name.toLowerCase());

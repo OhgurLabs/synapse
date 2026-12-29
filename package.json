@@ -1,6 +1,6 @@
 {
   "name": "synapse",
-  "version": "0.1.0-beta.29",
+  "version": "0.1.0-beta.30",
   "description": "The nervous system between AI agent ecosystems — any harness, any provider, subscription or API, local or cloud. Agent-agnostic multi-agent orchestrator.",
   "homepage": "https://github.com/ohgurlabs/synapse#readme",
   "repository": {
@@ -45,6 +45,9 @@
     "!src/**/*.sqlite-wal",
     "!src/**/__fixtures__",
     "!src/**/__snapshots__",
+    "!src/**/__pycache__",
+    "!src/**/*.pyc",
+    "!src/**/*.pyo",
     "!src/designs",
     "!src/orchestrator/pattern-detection-schema.md",
     "!src/orchestrator/api-tools-invoke-design.md",
@@ -55,7 +58,6 @@
     "!src/orchestrator/api-test-helpers.js",
     "!src/orchestrator/stress-validation.cjs",
     "!src/ui/services/ROUTING_STORAGE_FEATURES.md",
-    "!src/test.mjs",
     "!src/test-utils",
     "!src/ui/test-harness.js",
     "!src/ui/public/js/CAUSAL_DRILL_THROUGH_TEST.md",

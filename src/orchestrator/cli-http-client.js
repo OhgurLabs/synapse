@@ -9,8 +9,11 @@ const log = createLogger('cli-http-client');
  * provider failover, weight overrides, and circuit breaker management.
  */
 export class CLIHttpClient {
-  constructor(baseUrl = process.env.SYNAPSE_SERVER_URL || 'http://localhost:8080') {
+  constructor(baseUrl = process.env.SYNAPSE_SERVER_URL || 'http://localhost:8080', options = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, ''); // Remove trailing slash
+    this.authToken = options?.authToken !== undefined
+      ? (options.authToken || null)
+      : (process.env.SYNAPSE_AUTH_TOKEN || null);
   }
 
   /**
@@ -35,11 +38,15 @@ export class CLIHttpClient {
    */
   async _request(method, path, body = null) {
     const url = `${this.baseUrl}${path}`;
+    const headers = {
+      'Content-Type': 'application/json',
+    };
+    if (this.authToken) {
+      headers.Authorization = `Bearer ${this.authToken}`;
+    }
     const options = {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers,
     };
 
     if (body !== null) {

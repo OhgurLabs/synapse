@@ -125,26 +125,14 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     return threadColorMap[threadId];
   }
 
-  function shortModel(model) {
-    return model
-      .replace('claude-opus-4-6', 'Opus 4.6')
-      .replace('claude-sonnet-4-6', 'Sonnet 4.6')
-      .replace('claude-sonnet-4-5-20250929', 'Sonnet 4.5')
-      .replace('claude-sonnet-4-5', 'Sonnet 4.5')
-      .replace('claude-', 'Claude ')
-      .replace('gpt-5.4-codex', 'gpt-5.4c')
-      .replace('gpt-5.3-codex-spark', 'gpt-5.3-spark')
-      .replace('gpt-5.2-codex', 'gpt-5.2c')
-      .replace('gpt-5.1-codex-max', 'gpt-5.1-max')
-      .replace('gpt-5.1-codex-mini', 'gpt-5.1m')
-      .replace('gemini-3-auto', 'gem-3-auto')
-      .replace('gemini-3-flash-preview', 'gem-3-flash')
-      .replace('gemini-3-pro-preview', 'gem-3-pro')
-      .replace('gemini-2.5-flash', 'gem-2.5-f')
-      .replace('gemini-2.5-pro', 'gem-2.5-pro')
-      .replace(/Qwen[\d.]*-(\d+B)(?:-[A-Z0-9]+)?-UD-.*\.gguf/i, 'Qwen3.5-$1')
-      .replace(/\.gguf$/i, '')
-      .replace('qwen3-72b', 'Qwen3 72B');
+  function formatModelLabel(model, displayModel, provider) {
+    const pm = window.SynapseProviderMeta;
+    if (pm && typeof pm.shortModel === 'function') return pm.shortModel(model, displayModel, provider);
+    if (displayModel != null) {
+      const dm = String(displayModel).trim();
+      if (dm) return dm;
+    }
+    return model ? String(model).trim() : '';
   }
 
   function renderMarkdown(text) {
@@ -195,12 +183,8 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     const sp = String(speaker || '');
     if (colors[sp]) return colors[sp];
     if (colors[sp.toLowerCase()]) return colors[sp.toLowerCase()];
-    const key = String(provider || '').toLowerCase();
-    if (key === 'claude' || key === 'anthropic') return 'var(--provider-claude, #d97757)';
-    if (key === 'codex' || key === 'openai') return 'var(--provider-codex, #10a37f)';
-    if (key === 'gemini' || key === 'google' || key === 'antigravity') return 'var(--provider-gemini, #4285f4)';
-    if (key === 'grok' || key === 'xai') return 'var(--provider-opencode, #a855f7)';
-    if (key === 'local' || key === 'llama' || key === 'llamacpp' || key === 'ollama') return 'var(--provider-llama, #10b981)';
+    const meta = window.SynapseProviderMeta?.getProviderMeta?.(provider);
+    if (meta?.defaultColor) return meta.defaultColor;
     return 'var(--accent)';
   }
 
@@ -392,7 +376,7 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
     if (provider) div.dataset.speakerProvider = String(provider).toLowerCase();
     const model = msg.model || '';
     const fallbackTag = msg.fallback ? ` <span class="fallback-tag" title="Fallback from ${escapeHtml(msg.fallbackFrom || 'primary')}">fallback</span>` : '';
-    const pill = [provider, model ? shortModel(model) : ''].filter(Boolean).join(' · ');
+    const pill = [provider, (model || msg.displayModel) ? formatModelLabel(model, msg.displayModel, provider) : ''].filter(Boolean).join(' · ');
     const modelTag = (!isUser && pill) ? `<span class="model-tag">${escapeHtml(pill)}</span>${fallbackTag}` : '';
     const ts = formatTimestamp(msg.timestamp);
     const parsedTs = msg.timestamp ? new Date(msg.timestamp) : null;
@@ -905,8 +889,11 @@ import { escapeHtml as localEscapeHtml, renderMarkdown as renderSafeMarkdown } f
       }
     } catch (_) {}
 
-    // Closed until the operator opens it: the labelled tab carries the unread count.
-    // Viewports <= 1024px always start closed and never overwrite desktop's persisted state.
+    // Closed by default on desktop since commit 119475612 (superseding Round 2 #2 in
+    // vault/design/v7-plan/vault-decision-alignment.md): alerts, logs, and reviewer
+    // metrics live inside Activity behind the labelled tab carrying the unread badge.
+    // Open only when SYS_COL_HIDDEN_KEY === '0'. Viewports <= 1024px always start closed
+    // and never overwrite desktop's persisted state.
     const syncSystemColumnForViewport = () => {
       try {
         if (window.innerWidth <= 1024) {

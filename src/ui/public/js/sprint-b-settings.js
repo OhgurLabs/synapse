@@ -429,8 +429,6 @@ function isAdminSession() {
   return !(auth?.userId && auth.userId !== 'default' && auth.userRole !== 'admin');
 }
 
-const HARNESS_PIN_TOOLS = ['omp', 'claude', 'codex', 'grok', 'opencode', 'agy'];
-
 function renderHarnessVersionsCard() {
   const statusEl = element('p', { class: 'settings-hint', text: 'Check installed harness binaries or preview a dry-run update plan (read-only).' });
   const output = element('div', { id: 'harness-versions-output', 'aria-live': 'polite' });
@@ -438,13 +436,28 @@ function renderHarnessVersionsCard() {
   const dryRunBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-dryrun-btn', text: 'Dry-run preview' });
   const pinStatus = element('p', { class: 'settings-hint', id: 'harness-pins-status', 'aria-live': 'polite', text: 'Loading reviewed pins…' });
   const pinList = element('div', { id: 'harness-pins-list' });
-  const pinTool = element('select', { id: 'harness-pin-tool' }, ...HARNESS_PIN_TOOLS.map(tool => option(tool, tool)));
+  const pinTool = element('select', { id: 'harness-pin-tool', disabled: true }, option('Loading tools…', ''));
   const pinVersion = element('input', { id: 'harness-pin-version', placeholder: 'e.g. 1.2.3', autocomplete: 'off' });
   const pinSha = element('input', { id: 'harness-pin-sha256', placeholder: '64 hex characters', autocomplete: 'off' });
-  const pinAsset = element('input', { id: 'harness-pin-asset', placeholder: 'optional, e.g. omp-linux-x64', autocomplete: 'off' });
+  const pinAsset = element('input', { id: 'harness-pin-asset', placeholder: 'optional asset name', autocomplete: 'off' });
   const pinSaveBtn = element('button', { type: 'button', class: 'pace-save-btn', id: 'harness-pin-save-btn', text: 'Save reviewed pin', disabled: true });
   let pinsLoadedOk = false;
   let pinEntries = [];
+  let supportedTools = [];
+
+  const syncToolOptions = (tools) => {
+    const next = Array.isArray(tools) ? tools.filter(t => typeof t === 'string' && t.trim()) : [];
+    if (next.length) supportedTools = next;
+    const prev = pinTool.value;
+    if (!supportedTools.length) {
+      pinTool.replaceChildren(option('No tools available', ''));
+      pinTool.disabled = true;
+      return;
+    }
+    pinTool.replaceChildren(...supportedTools.map(tool => option(tool, tool)));
+    pinTool.value = supportedTools.includes(prev) ? prev : supportedTools[0];
+    pinTool.disabled = false;
+  };
 
   const renderTable = (data) => {
     const rows = Array.isArray(data?.harnesses) ? data.harnesses : [];
@@ -532,6 +545,7 @@ function renderHarnessVersionsCard() {
     try {
       const data = await settingsRequest('/api/admin/harnesses/pins');
       pinEntries = Array.isArray(data?.entries) ? data.entries : [];
+      syncToolOptions(data?.supportedTools);
       if (data?.available === false) {
         pinsLoadedOk = false;
         pinSaveBtn.disabled = true;
@@ -539,8 +553,8 @@ function renderHarnessVersionsCard() {
         pinStatus.textContent = data.reason || 'Harness updater script is not installed in this environment.';
         return;
       }
-      pinsLoadedOk = true;
-      pinSaveBtn.disabled = false;
+      pinsLoadedOk = supportedTools.length > 0;
+      pinSaveBtn.disabled = !pinsLoadedOk;
       renderPinList();
       pinStatus.textContent = pinEntries.length
         ? `${pinEntries.length} reviewed pin${pinEntries.length === 1 ? '' : 's'} loaded${data?.exists === false ? ' (no pin file yet)' : ''}.`
@@ -556,7 +570,7 @@ function renderHarnessVersionsCard() {
     const version = pinVersion.value.trim();
     const sha256 = pinSha.value.trim();
     const asset = pinAsset.value.trim();
-    if (!HARNESS_PIN_TOOLS.includes(tool)) {
+    if (!supportedTools.length || !supportedTools.includes(tool)) {
       pinStatus.textContent = 'Choose an allowlisted harness tool.';
       return;
     }
@@ -622,16 +636,27 @@ export async function renderProviders(mount) {
     Array.from(article.querySelectorAll(':scope > details'), detail => detail.open));
   mount.textContent = 'Loading providers…';
   try {
-    const [quotas, schedules] = await Promise.all([
-      settingsRequest('/api/provider-quotas'), settingsRequest('/api/provider-windows'),
+    const [quotas, schedules, registry] = await Promise.all([
+      settingsRequest('/api/provider-quotas'),
+      settingsRequest('/api/provider-windows'),
+      settingsRequest('/api/providers').catch(() => []),
     ]);
     const gaugeMounts = new Map();
     const reload = () => renderProviders(mount);
     const configured = new Set([...Object.keys(quotas.budgets), ...Object.keys(schedules.providers)]);
+    const registryList = Array.isArray(registry) ? registry.filter(p => p && typeof p.id === 'string' && p.id.trim()) : [];
+    const seenIds = new Set();
+    const datalist = element('datalist', { id: 'provider-registry-datalist' });
+    for (const entry of registryList) {
+      const id = entry.id.trim();
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      datalist.append(element('option', { value: id, text: entry.label || id }));
+    }
     mount.replaceChildren(element('h3', { text: 'Providers & Quotas' }));
-    const provider = element('input', { required: true, placeholder: 'e.g. codex' });
+    const provider = element('input', { required: true, list: 'provider-registry-datalist', placeholder: 'provider or provider:pool' });
     const feedback = alert();
-    const form = element('form', {}, field('Provider or bucket ID', provider), submit('Add provider'), feedback);
+    const form = element('form', {}, field('Provider or bucket ID', provider), datalist, submit('Add provider'), feedback);
     bindForm(form, () => settingsRequest('/api/provider-quotas/' + encodeURIComponent(provider.value), 'PUT', {}), feedback, reload);
     mount.append(form);
     for (const id of configured) {

@@ -6,7 +6,7 @@ import { execFile, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { STATES } from './circuit-breaker.js';
-import { rateLimitBreakerKey } from './agent-interaction.js';
+import { breakerKeyForAgent, breakerProviderForAgent } from './agent-interaction.js';
 import { ragConfigured } from '../rag/embedding.js';
 
 /**
@@ -41,10 +41,10 @@ export async function computeSubsystemStatuses(deps) {
 }
 
 function isAgentCircuitOpen(circuitBreaker, id, agent) {
-  const provider = agent?.provider || null;
+  const provider = breakerProviderForAgent(agent);
   if (provider && typeof circuitBreaker.getStateProvider === 'function') {
     if (circuitBreaker.getStateProvider(provider) === STATES.OPEN) return true;
-    const bucketKey = rateLimitBreakerKey(provider, agent?.model || null);
+    const bucketKey = breakerKeyForAgent(agent);
     if (bucketKey && bucketKey !== String(provider).toLowerCase() && circuitBreaker.getStateProvider(bucketKey) === STATES.OPEN) {
       return true;
     }

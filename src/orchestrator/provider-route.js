@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { isLocalInference } from '../provider-inference.js';
+import { getDescriptor } from '../harnesses/registry.js';
+import { LOCAL_PROVIDER_ALIASES, isLocalInference, legacyStaticFor } from '../provider-inference.js';
 
 // The offline Loop evidence verifier imports the Loop engine, so route checks
 // here must remain safe to import without config.js.
@@ -16,6 +17,12 @@ import { isLocalInference } from '../provider-inference.js';
 // This prevents 10-minute cloud blips (timeout/empty_response) from triggering
 // the 5-hour quota-reset cooldown reserved for actual parsed rate-limit messages.
 // fallbackCooldownMs: kept for backward compat when reason is missing/unknown.
+const LOCAL_RATE_SEMANTICS = Object.freeze({
+  propagate: 'none',
+  noRateLimits: true,
+  description: 'Local inference — no provider rate limits, errors are local capacity/timeouts',
+});
+
 export const RATE_LIMIT_SEMANTICS = Object.freeze({
   codex: {
     propagate: 'provider',
@@ -49,16 +56,9 @@ export const RATE_LIMIT_SEMANTICS = Object.freeze({
     naiveTimestampUtcOffsetMin: 480,
     description: 'Shared bucket — all GLM agents share 5h and weekly limits',
   },
-  ollama: {
-    propagate: 'none',
-    noRateLimits: true,
-    description: 'Local inference — no provider rate limits, errors are local capacity/timeouts'
-  },
-  llama: {
-    propagate: 'none',
-    noRateLimits: true,
-    description: 'Local llama-server inference — no provider rate limits (capacity/timeouts are local)'
-  },
+  ollama: LOCAL_RATE_SEMANTICS,
+  ...Object.fromEntries(LOCAL_PROVIDER_ALIASES.map(alias => [alias, LOCAL_RATE_SEMANTICS])),
+  local: LOCAL_RATE_SEMANTICS,
   antigravity: {
     propagate: 'bucket',
     fallbackCooldownMs: 60 * 60 * 1000,
@@ -106,6 +106,11 @@ export function quotaBucketKey(provider, model = null) {
   if (!p) return null;
   const sem = RATE_LIMIT_SEMANTICS[p];
   if (sem?.noRateLimits || sem?.propagate === 'none') return null;
+  const desc = getDescriptor(p);
+  const rateLimited = desc?.providerCapabilities?.[p]?.rateLimited
+    ?? desc?.capabilities?.rateLimited
+    ?? legacyStaticFor(p).rateLimited;
+  if (rateLimited === false || isLocalInference({ provider: p, model })) return null;
   if (p === 'antigravity') {
     const m = String(model || '').toLowerCase();
     if (/argon/.test(m)) return 'antigravity:argon';
@@ -126,6 +131,34 @@ export function quotaKeyForAgent(agent) {
   if (/^[a-z0-9][a-z0-9._:/@+-]{0,127}$/.test(key)) return key;
   const clean = provider.replace(/[^a-z0-9]/g, '').slice(0, 24) || 'provider';
   return clean + ':' + createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+/**
+ * Provider-wide circuit-breaker key for an agent (ORCH-10/D17). A local agent
+ * hosted on a cloud provider name (GGUF model, private endpoint, explicit
+ * backend) gets '<provider>:local', so cloud failures never gate it and its
+ * failures never gate cloud peers. Cloud agents and natively local providers
+ * (llama, ollama) keep the bare provider key.
+ */
+export function breakerProviderForAgent(agent, fallbackProvider = null) {
+  const provider = agent?.provider || fallbackProvider;
+  if (!provider) return null;
+  return isLocalInference(agent) && !isLocalInference(String(provider).toLowerCase())
+    ? `${String(provider).toLowerCase()}:local`
+    : provider;
+}
+
+/** Rate-limit breaker key: the quota bucket for cloud agents, else the key above. */
+export function breakerKeyForAgent(agent, fallbackProvider = null) {
+  const provider = agent?.provider || fallbackProvider;
+  const cloudBucket = isLocalInference(agent) ? null : quotaBucketKey(provider, agent?.model || null);
+  return cloudBucket || String(breakerProviderForAgent(agent, fallbackProvider) || 'unknown').toLowerCase();
+}
+
+/** Whether a breaker opening under `key` should put `agent` on cooldown. Never for local inference. */
+export function breakerOpenCoolsAgent(key, agent) {
+  if (!agent || isLocalInference(agent)) return false;
+  return key.includes(':') ? quotaBucketKey(agent.provider, agent.model) === key : agent.provider === key;
 }
 
 export function providerRouteAllowed(stateManager, projectId, agent, intent = 'autonomous') {

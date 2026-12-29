@@ -11,14 +11,15 @@
  *   updateAgentStatus(speaker: string, status: string, taskLabels?: object): void,
  *   TASK_PILL_MS: 3750,
  *   updateBadgeModel(agentName: string, newModel: string): void,
- *   shortModel(model: string): string,
+ *   shortModel(model: string, displayModel?: string): string,
  *   openAgentSettings(agent: Object): void,
  *   closeAgentSettings(): void,
  *   saveAgentSettings(): void
  * }
  * @depends window.SynapseWebSocket.authFetch
  *          window.SynapseModals.openModal, closeModal
- *          window.SynapseHealth.escapeHtml, inferProviderFromAgent
+ *          window.SynapseHealth.escapeHtml
+ *          window.SynapseProviderMeta
  *          window.SynapseMessages.appendSystem, showToast
  * @init init() — call after DOMContentLoaded
  */
@@ -30,10 +31,51 @@
   const getOpenModal = () => window.SynapseModals?.openModal;
   const getCloseModal = () => window.SynapseModals?.closeModal;
   const getEscapeHtml = () => window.SynapseHealth?.escapeHtml;
-  const getInferProvider = () => window.SynapseHealth?.inferProviderFromAgent;
+  const getProviderMetaApi = () => window.SynapseProviderMeta || null;
   const getAppendSystem = () => window.SynapseMessages?.appendSystem;
   const getDismissSystem = () => window.SynapseMessages?.dismissSystem;
   const getShowToast = () => window.SynapseMessages?.showToast;
+
+  function formatShortModel(model, displayModel, provider) {
+    const pm = getProviderMetaApi();
+    if (pm && typeof pm.shortModel === 'function') return pm.shortModel(model, displayModel, provider);
+    if (displayModel != null) {
+      const dm = String(displayModel).trim();
+      if (dm) return dm;
+    }
+    return model ? String(model).trim() : '';
+  }
+
+  function setCssVar(el, name, value) {
+    if (!el || !el.style) return;
+    if (typeof el.style.setProperty === 'function') el.style.setProperty(name, value);
+    else el.style[name] = value;
+  }
+
+  function resolveProviderColor(agentColor, provider) {
+    if (agentColor != null && String(agentColor).trim()) return String(agentColor).trim();
+    const meta = getProviderMetaApi()?.getProviderMeta?.(provider);
+    if (meta?.defaultColor) return meta.defaultColor;
+    return 'var(--outline)';
+  }
+
+  function toColorInputValue(color, fallback = '#888888') {
+    const pm = getProviderMetaApi();
+    let normalized = null;
+    if (pm && typeof pm.normalizeHexColor === 'function') {
+      normalized = pm.normalizeHexColor(color);
+    } else if (typeof color === 'string') {
+      const trimmed = color.trim();
+      const shortHex = trimmed.match(/^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/);
+      normalized = shortHex
+        ? `#${shortHex[1]}${shortHex[1]}${shortHex[2]}${shortHex[2]}${shortHex[3]}${shortHex[3]}`.toLowerCase()
+        : trimmed;
+    }
+    if (normalized && /^#[0-9a-fA-F]{6}$/.test(normalized)) {
+      return normalized.toLowerCase();
+    }
+    return fallback;
+  }
 
   // Single transport for agent lifecycle actions (pause/resume/activate/
   // deactivate). Three surfaces used to each hand-roll this fetch with three
@@ -62,6 +104,7 @@
 
   // --- State ---
   let agentColors = {};
+  let agentColorsById = {};
   let agentBadges = {};
   let agentModels = {};
   let agentDisplayModels = {};
@@ -82,16 +125,6 @@
   let availableRoles = [];
 
   // --- Constants ---
-  const PROVIDER_COLORS = {
-    antigravity: 'provider-antigravity',
-    claude: 'provider-claude',
-    codex: 'provider-codex',
-    gemini: 'provider-gemini',
-    ollama: 'provider-ollama',
-    llama: 'provider-llama',
-    opencode: 'provider-ollama'  // opencode mapped to ollama styling
-  };
-
   // Only actions with real enforcement behind them. conversation:respond
   // (mapped to "any agent"), research:web, and research:codebase had zero
   // enforcement sites — checkboxes for them were decorative and were removed
@@ -111,32 +144,44 @@
     // iterable" — making every successful delete report as a failure.
     if (!Array.isArray(agentList)) agentList = agentsList || [];
     agentsList = agentList || [];
-    const inferProviderFromAgent = getInferProvider();
+    const currentListRef = agentsList;
+    const pm = getProviderMetaApi();
+    const snapshot = pm?.getProvidersSnapshot?.() || { map: {}, order: [], loaded: false };
+    const providerMap = snapshot.map || {};
+    const providerOrder = Array.isArray(snapshot.order) ? snapshot.order : [];
 
-    const LOCAL_FALLBACK_PROVIDERS = new Set(['llama', 'ollama', 'llama-cpp', 'llamacpp', 'local', 'vllm', 'lmstudio']);
-    const PREFERRED_CLOUD_ORDER = ['claude', 'codex', 'antigravity', 'gemini', 'grok', 'glm'];
-    const badgeProvider = a => String(a.provider || inferProviderFromAgent?.(a.id, a.model) || '').trim().toLowerCase();
+    // Warm the /api/providers cache once so ordering and defaultColor fallbacks
+    // stay synchronized with the backend registry without blocking first paint.
+    if (pm && !snapshot.loaded && typeof pm.loadProviders === 'function' && getAuthFetch()) {
+      pm.loadProviders({ authFetch: getAuthFetch() }).then((next) => {
+        if (next?.loaded && next.order?.length > 0 && agentsList === currentListRef && agentsList.length > 0) {
+          initAgentBadges(agentsList);
+        }
+      }).catch(() => {});
+    }
+
+    const badgeProvider = a => String(a.provider || '').trim().toLowerCase();
     const badgeHarness = a => String(a.harness || '').trim().toLowerCase();
     const cmpStr = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
 
     const badgeSortMeta = (a, index) => {
       const provider = badgeProvider(a);
       const harness = badgeHarness(a);
-      const hasBackend = Boolean(typeof a.backend === 'string' ? a.backend.trim() : a.backend);
-      const isLocal = a.isLocal === true || hasBackend || LOCAL_FALLBACK_PROVIDERS.has(provider);
-      const preferredIdx = PREFERRED_CLOUD_ORDER.indexOf(provider);
+      const meta = providerMap[provider] || null;
+      const isLocal = a.isLocal === true || meta?.locality === 'local';
+      const preferredIdx = providerOrder.indexOf(provider);
       return {
         agent: a,
         index,
         provider,
         harness,
         bucket: isLocal ? 0 : 1,
-        preferredRank: isLocal ? 0 : (preferredIdx === -1 ? PREFERRED_CLOUD_ORDER.length : preferredIdx),
+        preferredRank: isLocal ? 0 : (preferredIdx === -1 ? providerOrder.length : preferredIdx),
       };
     };
 
     agentList = [...agentList]
-      .filter(a => !(a.id || '').toLowerCase().startsWith('governor') && a.role !== 'governor')
+      .filter(a => a.role !== 'governor')
       .map(badgeSortMeta)
       .sort((a, b) => (
         a.bucket - b.bucket
@@ -161,7 +206,9 @@
     badgesEl.classList.toggle('very-dense', n > 72);
 
     const focusedId = document.activeElement?.closest?.('.agent-badge')?.dataset.agentId ?? null;
-    // Drop the previous interval before the nodes it painted are replaced.
+    // Drop transient UI before the nodes it belongs to are replaced.
+    hideBadgeTooltip();
+    badgeWithSuspendedFocus = null;
     stopPillTimer();
     badgesEl.replaceChildren();
 
@@ -169,18 +216,20 @@
       const provider = badgeProvider(a);
       const badge = document.createElement('button');
       badge.type = 'button';
-      badge.className = `agent-badge ${PROVIDER_COLORS[provider] || ''}`.trim();
+      badge.className = 'agent-badge';
       badge.id = `badge-${a.id}`;
       badge.dataset.agentId = a.id;
       badge.dataset.provider = provider;
+      setCssVar(badge, '--provider', resolveProviderColor(a.color, provider));
       badge.setAttribute('aria-haspopup', 'menu');
       const text = badgePart('badge-text');
       text.append(badgePart('badge-name', a.name), badgePart('status-bar'),
-        badgePart('badge-model', shortModel(a.model, a.provider, a.displayModel)));
+        badgePart('badge-model', formatShortModel(a.model, a.displayModel, provider)));
       badge.append(text);
       writeTaskLabels(badge, a);
       bindPillHold(badge);
-      // First paint: /api/agents.status is the lifecycle _status (api.js:1578).
+      bindBadgeTooltip(badge);
+      // First paint: /api/agents.status is the lifecycle _status.
       // paintBadgeState() is the only classifier, so the next health tick agrees.
       paintBadgeState(badge, a, { _status: a.paused === true ? 'paused' : a.status, status: 'idle', model: a.model, lastValidationError: a.lastValidationError });
 
@@ -205,9 +254,14 @@
       agentProviders[a.id] = a.provider || null;
       agentColors[a.name] = a.color;
       agentColors[a.name.toLowerCase()] = a.color;
+      agentColorsById[a.id] = a.color || null;
     }
     // A roster refresh must not drop the operator's place in the strip.
-    if (focusedId) document.getElementById(`badge-${focusedId}`)?.focus({ preventScroll: true });
+    if (focusedId) {
+      document.getElementById(`badge-${focusedId}`)?.focus({ preventScroll: true });
+      // Restoring the operator's place is not a fresh tooltip interaction.
+      hideBadgeTooltip();
+    }
     ensurePillTimer();
     updateStripOverflow();
     updateAgentsSummaryPill(agentList);
@@ -267,12 +321,6 @@
     describeBadge(badge, agent.name || agent.id);
   }
 
-  // Hover and assistive text carry everything the small tiers cannot show.
-  // aria-label always names the model (U03), even while the pill shows a task.
-  function describeBadge(badge, name) {
-    syncBadgeTitle(badge, name);
-  }
-
   function hasOwn(obj, key) {
     return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
   }
@@ -309,7 +357,7 @@
       || agentDisplayModels[who]
       || agentDisplayModels[String(who).toLowerCase()]
       || null;
-    return shortModel(model, provider, displayModel);
+    return formatShortModel(model, displayModel, provider);
   }
 
   function isBusyRuntime(badge) {
@@ -375,19 +423,112 @@
     setTextIfChanged(span, badge._pillShowTask ? labels.shortname : modelText);
   }
 
-  function syncBadgeTitle(badge, name) {
+  const badgeDetails = new WeakMap();
+  let badgeTooltip = null;
+  let tooltipBadge = null;
+  let tooltipRemovalObserver = null;
+  let badgeWithSuspendedFocus = null;
+  let restingPointer = null; // where the pointer last was, and on which agent
+
+  // aria-label always names the model (U03), even while the pill shows a task.
+  function describeBadge(badge, name) {
     const { model = '', provider = '', spoken = '', lifecycle = 'active' } = badge.dataset;
     const who = name || badge.querySelector('.badge-name')?.textContent || badge.dataset.agentId || '';
     const modelText = modelLabelFor(badge, who);
     const labels = readTaskLabels(badge);
-    if (isBusyRuntime(badge) && labels.title) {
-      badge.title = `${modelText} - ${labels.title}`;
-    } else {
-      badge.title = `${who} — ${model} — ${spoken}`;
+    const detail = isBusyRuntime(badge) && labels.title
+      ? `${modelText} - ${labels.title}`
+      : `${who} — ${model} — ${spoken}`;
+    badgeDetails.set(badge, detail);
+    badge.removeAttribute('title');
+    if (badge === tooltipBadge && badgeTooltip.textContent !== detail) {
+      badgeTooltip.textContent = detail;
+      positionBadgeTooltip();
     }
     const ariaModel = modelText && modelText !== model ? `${modelText} (${model})` : model;
     badge.setAttribute('aria-label', [who, provider, ariaModel, spoken, `lifecycle ${lifecycle}`].filter(Boolean).join(', '));
   }
+
+  function positionBadgeTooltip() {
+    const anchor = tooltipBadge.getBoundingClientRect();
+    const { width, height } = badgeTooltip.getBoundingClientRect();
+    const inset = 8;
+    const below = anchor.bottom + 4;
+    const above = anchor.top - height - 4;
+    const top = below + height > window.innerHeight - inset && above >= inset ? above : below;
+    badgeTooltip.style.top = `${Math.max(inset, Math.min(top, window.innerHeight - height - inset))}px`;
+    badgeTooltip.style.left = `${Math.max(inset, Math.min(anchor.left, window.innerWidth - width - inset))}px`;
+  }
+
+  // The strip, the phone roster panel and the window can all move the anchor.
+  function followTooltipBadge() {
+    if (tooltipBadge) positionBadgeTooltip();
+  }
+
+  function hideBadgeTooltip() {
+    if (!tooltipBadge) return;
+    tooltipBadge.removeAttribute('aria-describedby');
+    tooltipBadge = null;
+    badgeTooltip.hidden = true;
+    tooltipRemovalObserver.disconnect();
+  }
+
+  function showBadgeTooltip(badge) {
+    if (isDocHidden() || activeMenu || badge === tooltipBadge) return;
+    hideBadgeTooltip();
+    if (!badgeTooltip) {
+      badgeTooltip = document.createElement('div');
+      badgeTooltip.id = 'agent-badge-tooltip';
+      badgeTooltip.className = 'agent-badge-tooltip';
+      badgeTooltip.setAttribute('role', 'tooltip');
+      document.body.appendChild(badgeTooltip);
+      tooltipRemovalObserver = new MutationObserver(() => {
+        if (tooltipBadge && tooltipBadge.parentElement !== badgesEl) hideBadgeTooltip();
+      });
+    }
+    tooltipBadge = badge;
+    badgeTooltip.textContent = badgeDetails.get(badge);
+    badgeTooltip.hidden = false;
+    positionBadgeTooltip();
+    badge.setAttribute('aria-describedby', badgeTooltip.id);
+    tooltipRemovalObserver.observe(badgesEl, { childList: true });
+  }
+
+  function onBadgeWindowBlur() {
+    const focused = document.activeElement;
+    badgeWithSuspendedFocus = badgeDetails.has(focused) ? focused : null;
+    hideBadgeTooltip();
+  }
+
+  function bindBadgeTooltip(badge) {
+    const dismiss = () => { if (badge === tooltipBadge) hideBadgeTooltip(); };
+    const trackPointer = e => { restingPointer = { agentId: badge.dataset.agentId, x: e.clientX, y: e.clientY }; };
+    badge.addEventListener('pointerenter', e => {
+      // A roster re-render puts a new node under a pointer that never moved, and
+      // Chromium enters it with no leave. That must not undo an Escape.
+      const unmoved = restingPointer?.agentId === badge.dataset.agentId
+        && restingPointer.x === e.clientX && restingPointer.y === e.clientY;
+      trackPointer(e);
+      if (!unmoved && e.pointerType !== 'touch') showBadgeTooltip(badge);
+    });
+    badge.addEventListener('pointermove', trackPointer);
+    badge.addEventListener('pointerleave', () => { restingPointer = null; dismiss(); });
+    badge.addEventListener('focusin', () => {
+      // Chromium re-emits focusin for the retained element on tab/window return.
+      const restoringFocus = badge === badgeWithSuspendedFocus;
+      badgeWithSuspendedFocus = null;
+      // Closing a dialog by pointer also returns focus here; only visible focus
+      // is a request for details, otherwise the tooltip opens with no hover.
+      if (!restoringFocus && badge.matches(':focus-visible')) showBadgeTooltip(badge);
+    });
+    badge.addEventListener('focusout', dismiss);
+  }
+
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') hideBadgeTooltip(); }, true);
+  // A badge rebuilt just before the pointer left it never saw an enter or leave.
+  document.addEventListener('pointerover', e => {
+    if (e.target.closest?.('.agent-badge')?.dataset.agentId !== restingPointer?.agentId) restingPointer = null;
+  }, true);
 
   function motionQuery() {
     if (motionList) return motionList;
@@ -492,7 +633,7 @@
   let lastPillList = null;
   let lastPillBreaker = null;
 
-  const isGovernor = (id, a) => String(id || '').toLowerCase().startsWith('governor') || a?.role === 'governor';
+  const isGovernor = (_id, a) => a?.role === 'governor';
 
   function updateAgentsSummaryPill(entriesOrList, circuitBreaker) {
     lastPillList = entriesOrList;
@@ -542,6 +683,7 @@
   document.addEventListener('click', () => closeBadgeMenu());
 
   function showBadgeMenu(e, agent) {
+    hideBadgeTooltip();
     closeBadgeMenu();
     const af = getAuthFetch();
     if (!af) return;
@@ -685,45 +827,12 @@
     }
   }
 
-  function shortModel(model, provider, displayModel) {
-    if (displayModel) return displayModel;
-    if (!model) return '';
-    if (model === 'auto' && provider === 'gemini') return 'gem-3-auto';
-    return model
-      .replace('claude-opus-4-6', 'Opus 4.6')
-      .replace('claude-sonnet-4-6', 'Sonnet 4.6')
-      .replace('claude-sonnet-4-5-20250929', 'Sonnet 4.5')
-      .replace('claude-sonnet-4-5', 'Sonnet 4.5')
-      .replace('claude-', 'Claude ')
-      .replace('gpt-5.4-codex', 'gpt-5.4c')
-      .replace('gpt-5.3-codex-spark', 'gpt-5.3-spark')
-      .replace('gpt-5.2-codex', 'gpt-5.2c')
-      .replace('gpt-5.1-codex-max', 'gpt-5.1-max')
-      .replace('gpt-5.1-codex-mini', 'gpt-5.1m')
-      .replace('gemini-3-auto', 'gem-3-auto')
-      .replace('gemini-3-flash-preview', 'gem-3-flash')
-      .replace('gemini-3-pro-preview', 'gem-3-pro')
-      .replace('gemini-2.5-flash', 'gem-2.5-f')
-      .replace('gemini-2.5-pro', 'gem-2.5-pro')
-      .replace(/Qwen[\d.]*-(\d+B)(?:-[A-Z0-9]+)?-UD-.*\.gguf/i, 'Qwen 3.5 $1')
-      .replace(/\.gguf$/i, '')
-      .replace('gemini-', 'gem-')
-      .replace('llama-3.3-70b', 'Llama 3.3 70B')
-      .replace('qwen2.5-coder-32b', 'Qwen2.5 32B')
-      .replace('deepseek-r1:70b', 'DeepSeek R1 70B')
-      .replace('deepseek-r1:32b', 'DeepSeek R1 32B')
-      .replace('deepseek-r1:14b', 'DeepSeek R1 14B')
-      .replace('deepseek-r1:8b', 'DeepSeek R1 8B')
-      .replace('deepseek-r1:7b', 'DeepSeek R1 7B')
-      .replace('deepseek-r1:1.5b', 'DeepSeek R1 1.5B');
-  }
-
   function updateBadgeModel(agentName, newModel, newProvider, newDisplayModel) {
     const badge = agentBadges[agentName] || agentBadges[agentName.toLowerCase()];
     if (!badge) return;
     // Routing events pass (agentName, model) only. Leave a cached displayModel
     // override ("MyLocal-27B") in place unless the caller sent a new one —
-    // otherwise the raw-model regex chain clobbers the pill on every routing tick.
+    // otherwise the raw-model fallback clobbers the pill on every routing tick.
     const provider = newProvider ?? agentProviders[agentName] ?? agentProviders[agentName.toLowerCase()] ?? null;
     if (newDisplayModel !== undefined) {
       const shown = newDisplayModel || null;
@@ -732,9 +841,13 @@
       if (badge.dataset.agentId) agentDisplayModels[badge.dataset.agentId] = shown;
     }
     if (provider) {
-      badge.classList.remove(...Object.values(PROVIDER_COLORS));
-      if (PROVIDER_COLORS[provider]) badge.classList.add(PROVIDER_COLORS[provider]);
-      badge.dataset.provider = provider;
+      const normProvider = String(provider).trim().toLowerCase();
+      badge.dataset.provider = normProvider;
+      const customColor = agentColorsById[badge.dataset.agentId]
+        ?? agentColors[agentName]
+        ?? agentColors[agentName.toLowerCase()]
+        ?? null;
+      setCssVar(badge, '--provider', resolveProviderColor(customColor, normProvider));
     }
     badge.dataset.model = newModel || '';
     agentModels[agentName] = newModel;
@@ -787,6 +900,7 @@
   // --- Agent Settings Modal Functions ---
 
   async function openAgentSettings(agent) {
+    hideBadgeTooltip();
     const authFetch = getAuthFetch();
     const openModal = getOpenModal();
     const showToast = getShowToast();
@@ -934,42 +1048,59 @@
 
     // Set header info
     const header = document.getElementById('agent-settings-header');
-    if (header) {
-      if (isCreateMode) {
-        header.className = 'agent-settings-header provider-new';
-      } else {
-        header.className = `agent-settings-header provider-${agent.provider}`;
-      }
-    }
-
     const nameEl = document.getElementById('agent-settings-name');
     const providerEl = document.getElementById('agent-settings-provider');
     const modelEl = document.getElementById('agent-settings-model');
+
+    if (header) {
+      if (isCreateMode) {
+        header.className = 'agent-settings-header provider-new';
+        setCssVar(header, '--provider', 'var(--outline)');
+      } else {
+        header.className = 'agent-settings-header';
+        setCssVar(header, '--provider', resolveProviderColor(agent.color, agent.provider));
+      }
+    }
 
     if (nameEl) nameEl.textContent = isCreateMode ? 'Create New Agent' : agent.name;
     if (providerEl) {
       if (isCreateMode) {
         providerEl.textContent = 'New Agent';
         providerEl.className = 'provider-badge provider-new';
+        setCssVar(providerEl, '--provider', 'var(--outline)');
       } else {
         providerEl.textContent = agent.provider;
-        providerEl.className = `provider-badge provider-${agent.provider}`;
+        providerEl.className = 'provider-badge';
+        setCssVar(providerEl, '--provider', resolveProviderColor(agent.color, agent.provider));
       }
     }
     if (modelEl) modelEl.textContent = isCreateMode ? 'Select Model' : (agent.model || 'Default');
 
-    // Fetch providers and roles
+    // Fetch providers (cached via SynapseProviderMeta when available) and roles
     try {
-      const [providersRes, rolesRes] = await Promise.all([
-        authFetch('/api/providers'),
+      const pm = getProviderMetaApi();
+      const providersPromise = (pm && typeof pm.loadProviders === 'function')
+        ? pm.loadProviders({ authFetch }).then((snap) => snap.list)
+        : authFetch('/api/providers').then((r) => {
+            if (!r.ok) throw new Error('Failed to fetch providers');
+            return r.json();
+          });
+
+      const [providers, rolesRes] = await Promise.all([
+        providersPromise,
         authFetch('/api/roles'),
       ]);
 
-      if (!providersRes.ok) throw new Error('Failed to fetch providers');
-      const providers = await providersRes.json();
-
       if (!rolesRes.ok) throw new Error('Failed to fetch roles');
       const roles = await rolesRes.json();
+
+      // Re-apply modal header/badge --provider now that /api/providers is loaded
+      // so cold-cache edit opens still receive descriptor defaultColor.
+      if (!isCreateMode && agent) {
+        const resolvedColor = resolveProviderColor(agent.color, agent.provider);
+        setCssVar(header, '--provider', resolvedColor);
+        setCssVar(providerEl, '--provider', resolvedColor);
+      }
 
       // Populate provider dropdown
       const providerField = document.getElementById('agent-field-provider');
@@ -1070,7 +1201,7 @@
             modelField.value = selected.defaultModel;
           }
           if (selected?.defaultColor && colorField) {
-            colorField.value = selected.defaultColor;
+            colorField.value = toColorInputValue(selected.defaultColor);
           }
         };
         providerField.onchange = onHarnessChange;
@@ -1090,7 +1221,11 @@
         providerField.onchange = null;
       }
     }
-    if (colorField) colorField.value = config.color || '#888888';
+    const selectedProviderMeta = providers.find((p) => p.id === (config.provider || providerField?.value)) || null;
+    if (colorField) {
+      colorField.defaultValue = toColorInputValue(config.color || selectedProviderMeta?.defaultColor);
+      colorField.value = colorField.defaultValue;
+    }
 
     // Role
     const roleSelect = document.getElementById('agent-field-role');
@@ -1218,7 +1353,6 @@
 
     // Harness & CLI
     const cliPathField = document.getElementById('agent-field-clipath');
-    const endpointField = document.getElementById('agent-field-endpoint');
     const baseUrlField = document.getElementById('agent-field-baseurl');
     const apiKeyEnvField = document.getElementById('agent-field-apikeyenv');
     const cliArgsField = document.getElementById('agent-field-cliargs');
@@ -1231,11 +1365,6 @@
       el.disabled = !visible;
     };
     if (cliPathField) cliPathField.value = config.cliPath || '';
-    // Phase 1B.3: deprecated `endpoint` is migrated into `baseUrl` and no longer rendered
-    if (endpointField) {
-      endpointField.value = '';
-      setFieldVisible(endpointField, false);
-    }
     if (baseUrlField) {
       baseUrlField.value = config.baseUrl || '';
       setFieldVisible(baseUrlField, caps.supportsBaseUrl !== false);
@@ -1265,7 +1394,7 @@
      'agent-field-provider',
      'agent-field-persona', 'agent-field-personafile',
      'agent-field-timeout', 'agent-field-sandboxlimits',
-     'agent-field-clipath', 'agent-field-endpoint', 'agent-field-baseurl', 'agent-field-apikeyenv',
+     'agent-field-clipath', 'agent-field-baseurl', 'agent-field-apikeyenv',
      'agent-field-cliargs', 'agent-field-harnessoptions'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.oninput = updateSaveButtonState;
@@ -1319,13 +1448,21 @@
     // Not needed in current implementation - form data is read on-demand
   }
 
+  function isAgentColorChanged(color) {
+    return color !== document.getElementById('agent-field-color')?.defaultValue;
+  }
+
   function getChangedFields() {
     if (!originalAgentConfig) return {};
     const formData = getAgentSettingsFormData();
     const changes = {};
 
     for (const key in formData) {
-      if (JSON.stringify(formData[key]) !== JSON.stringify(originalAgentConfig[key])) {
+      // The color input displays the inherited swatch even without an override.
+      const changed = key === 'color'
+        ? isAgentColorChanged(formData.color)
+        : JSON.stringify(formData[key]) !== JSON.stringify(originalAgentConfig[key]);
+      if (changed) {
         changes[key] = formData[key];
       }
     }
@@ -1399,7 +1536,6 @@
       sandboxLimits,
       bypassCodeExecutionCheck: document.getElementById('agent-bypass-checkbox')?.checked || false,
       cliPath: document.getElementById('agent-field-clipath')?.value.trim() || null,
-      endpoint: document.getElementById('agent-field-endpoint')?.value.trim() || null,
       baseUrl: document.getElementById('agent-field-baseurl')?.value.trim() || null,
       apiKeyEnv: document.getElementById('agent-field-apikeyenv')?.value.trim() || null,
       cliArgs: (document.getElementById('agent-field-cliargs')?.value.trim() || '').split(',').map(s => s.trim()).filter(Boolean),
@@ -1511,7 +1647,8 @@
           return;
         }
       } else {
-        // Update existing agent config
+        // Keep inherited colors out of unrelated edits.
+        if (!isAgentColorChanged(formData.color)) delete formData.color;
         const resp = await authFetch(`/api/agents/${currentAgentId}/config`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1869,6 +2006,9 @@
   function init() {
     badgesEl = document.getElementById('agent-badges');
     contextLabel = document.getElementById('context-label');
+    window.addEventListener('blur', onBadgeWindowBlur);
+    window.addEventListener('resize', followTooltipBadge);
+    document.addEventListener('scroll', followTooltipBadge, { capture: true, passive: true });
     initMobileRoster();
     initStripOverflow();
     initHeaderMenu();
@@ -1929,10 +2069,11 @@
     get agentModels() { return agentModels; },
     get agentProviders() { return agentProviders; },
     initAgentBadges,
+    hideBadgeTooltip,
     refreshAgentHealth,
     requestAgentAction,
     resetAgentModalState,
-    shortModel,
+    shortModel: (model, displayModel, provider) => formatShortModel(model, displayModel, provider),
     updateBadgeModel,
     updateAgentStatus,
     TASK_PILL_MS,

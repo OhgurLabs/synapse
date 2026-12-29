@@ -18,7 +18,7 @@ export function initSettings() {
     escalation: 'Who is consulted and when work escalates.',
     selfheal: 'Bounded remediation, daily heal budget, cooldowns, and Tier-1/Tier-2 merge policy.',
     providers: 'Provider health and remaining quota.',
-    apikeys: 'Scoped keys for automation.',
+    apikeys: 'Deprecated — manage scoped API keys in Access Control.',
     access: 'Users, roles and permissions. Admins only.',
     chat: 'Composer and conversation behaviour.',
     timezone: 'Time zone used in schedules and timestamps.',
@@ -589,14 +589,20 @@ export function initSettings() {
     if (!container) return;
     container.innerHTML = '<div class="settings-loading">Loading...</div>';
     try {
-      const res = await af('/api/settings/pace');
+      const [res, providersRes] = await Promise.all([
+        af('/api/settings/pace'),
+        Promise.resolve().then(() => af('/api/providers')).catch(() => null),
+      ]);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      renderPacing(data, container);
+      const providers = providersRes && providersRes.ok
+        ? await providersRes.json().catch(() => [])
+        : [];
+      renderPacing(data, container, providers);
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
   }
 
-  function renderPacing(data, container) {
+  function renderPacing(data, container, providers = []) {
     const defaults = data.defaults || {};
     const dailyDefaults = data.dailyDefaults || {};
     const pace = data.pace || {};
@@ -607,7 +613,10 @@ export function initSettings() {
     let html = `<div class="settings-section-title">Per-Bucket Dispatch Caps (rolling ${windowLabel} &amp; 24h windows)</div>`;
     html += '<div class="settings-hint">Caps spread weekly quotas across 7 days so buckets cannot burn out in 2 days. Local providers are unlimited.</div>';
     html += `<table class="settings-pace-table settings-table"><thead><tr><th>Bucket</th><th>${windowLabel} Usage</th><th>Max / ${windowLabel}</th><th>24h Usage</th><th>Max / 24h</th><th>Status</th><th></th></tr></thead><tbody>`;
-    const provSet = new Set(['claude', 'codex', 'gemini', 'glm', 'grok', 'antigravity:gemini', 'antigravity:claude-gpt', 'antigravity:argon', 'ollama', 'llama']);
+    const provSet = new Set();
+    if (Array.isArray(providers)) {
+      providers.forEach(p => { if (p && typeof p.id === 'string' && p.id.trim()) provSet.add(p.id.trim()); });
+    }
     Object.keys(defaults).forEach(p => provSet.add(p));
     Object.keys(dailyDefaults).forEach(p => provSet.add(p));
     Object.keys(pace).forEach(p => provSet.add(p));
@@ -793,12 +802,26 @@ export function initSettings() {
         ? `Default cap across shared provider pools (could not load: ${esc(poolsError)}).`
         : 'Default cap across shared provider pools (leave blank to keep current value).';
 
+      const formatDuration = (ms) => {
+        if (!Number.isFinite(ms) || ms <= 0) return null;
+        const mins = Math.round(ms / 60000);
+        return mins >= 1 ? `${mins} min` : `${Math.round(ms / 1000)} s`;
+      };
+      const localStuckLabel = formatDuration(data.localStuckTimeoutMs);
+      const localExecLabel = formatDuration(data.localExecutionTimeoutMs);
+      const localParts = [];
+      if (localStuckLabel) localParts.push(`stuck: ${localStuckLabel}`);
+      if (localExecLabel) localParts.push(`execution: ${localExecLabel}`);
+      const localTimeoutHint = localParts.length
+        ? `Local inference uses a separate timeout override (${esc(localParts.join(', '))}) — this value applies to cloud providers.`
+        : 'Local inference uses a separate configurable timeout override — this value applies to cloud providers.';
+
       container.innerHTML = `
         <div class="settings-section-title">Tasks & Lifecycle</div>
         <div class="settings-hint">Controls task execution concurrency and timeouts.</div>
         <table class="settings-pace-table settings-table"><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>
         <tr><td>Pickup Slots (concurrent)</td><td><input type="number" class="pace-input" id="task-slots" value="${esc(pickupSlots)}" min="1" max="20" step="1" style="width:70px"></td><td rowspan="4"><button class="pace-save-btn" id="task-save">Save</button></td></tr>
-        <tr><td>Stuck Timeout (seconds)<div class="settings-hint" style="margin:2px 0 0">Local OpenAI-compatible servers use a longer built-in override (30 min) — this value applies to cloud providers.</div></td><td><input type="number" class="pace-input" id="task-stuck" value="${esc(stuckTimeout)}" min="60" max="3600" step="30" style="width:70px"></td></tr>
+        <tr><td>Stuck Timeout (seconds)<div class="settings-hint" style="margin:2px 0 0">${localTimeoutHint}</div></td><td><input type="number" class="pace-input" id="task-stuck" value="${esc(stuckTimeout)}" min="60" max="3600" step="30" style="width:70px"></td></tr>
         <tr><td>Max Requeues</td><td><input type="number" class="pace-input" id="task-requeues" value="${esc(maxRequeues)}" min="0" max="5" step="1" style="width:70px"></td></tr>
         <tr><td>Max Concurrent Pool Sessions<div class="settings-hint" style="margin:2px 0 0">${poolHint}</div><div class="field-error" id="task-pool-error" role="alert" hidden></div></td><td><input type="number" class="pace-input" id="task-pool-sessions" value="${esc(initialPoolValue)}" min="1" max="64" step="1" placeholder="Unchanged" style="width:70px"></td></tr>
         </tbody></table>`;
@@ -1388,65 +1411,20 @@ export function initSettings() {
     } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
   }
 
-  // ── API keys — bearer credentials for external harnesses ──────────────
+  // ── API keys — consolidated onto Access Control (/api/api-keys) ───────
   async function loadApiKeys() {
-    const af = authFetch();
-    if (!af) return;
     const container = document.getElementById('settings-panel-apikeys');
     if (!container) return;
-    container.innerHTML = '<div class="settings-loading">Loading...</div>';
-    try {
-      const res = await af('/api/keys');
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const keys = await res.json();
-      let html = '<div class="settings-section-title">API Keys</div>';
-      html += '<div class="settings-hint">Feed a key to an external harness (Hermes, OpenClaw, scripts) as <code>Authorization: Bearer syn_…</code> — it can drive everything this UI can, scoped by role. Keys are shown once at creation.</div>';
-      html += '<div class="settings-hint">This panel manages role-only keys. For per-action allow/deny overrides and project scope, use the <button type="button" class="pace-save-btn" id="apikey-open-access-control">Access Control</button> tab.</div>';
-      html += '<div class="settings-inline-form">';
-      html += '<input type="text" class="pace-input" id="apikey-name" placeholder="key name (e.g. hermes-laptop)">';
-      html += '<select class="settings-select" id="apikey-role"><option value="operator">operator — full control</option><option value="reviewer">reviewer — approvals only</option><option value="viewer">viewer — read only</option></select>';
-      html += '<button class="pace-save-btn" id="apikey-create-btn">Create Key</button></div>';
-      if (keys.length === 0) {
-        html += '<div class="settings-hint">No keys yet.</div>';
-      } else {
-        html += '<table class="settings-pace-table settings-table"><thead><tr><th>Name</th><th>Role</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>';
-        for (const k of keys) {
-          const created = k.createdAt ? new Date(k.createdAt).toLocaleDateString() : '';
-          const used = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : 'never';
-          html += `<tr${k.revokedAt ? ' style="opacity:.45"' : ''}><td>${esc(k.name)}</td><td>${esc(k.role)}</td><td><code>${esc(k.prefix)}…</code></td><td>${esc(created)}</td><td>${esc(used)}</td>`;
-          html += `<td>${k.revokedAt ? 'revoked' : `<button class="pace-save-btn apikey-revoke-btn" data-id="${esc(k.id)}" data-name="${esc(k.name)}">Revoke</button>`}</td></tr>`;
-        }
-        html += '</tbody></table>';
-      }
-      container.innerHTML = html;
-      document.getElementById('apikey-open-access-control')?.addEventListener('click', () => openTo('access'));
-
-      document.getElementById('apikey-create-btn')?.addEventListener('click', async () => {
-        const name = document.getElementById('apikey-name')?.value.trim();
-        const role = document.getElementById('apikey-role')?.value || 'operator';
-        if (!name) { toast('Key name required', 'error'); return; }
-        try {
-          const cres = await af('/api/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, role }) });
-          const data = await cres.json().catch(() => ({}));
-          if (!cres.ok || data.error) throw new Error(data.error || 'HTTP ' + cres.status);
-          // Shown exactly once — copyable prompt, same pattern as webhook secrets.
-          window.prompt(`API key "${name}" (${role}) — copy it now, it is shown only once:`, data.key);
-          toast(`Key "${name}" created`, 'success');
-          loadApiKeys();
-        } catch (e) { toast('Key create failed: ' + e.message, 'error'); }
-      });
-      container.querySelectorAll('.apikey-revoke-btn').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          if (!confirm(`Revoke key "${btn.dataset.name}"? Harnesses using it lose access immediately.`)) return;
-          try {
-            const rres = await af(`/api/keys/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
-            if (!rres.ok) throw new Error('HTTP ' + rres.status);
-            toast('Key revoked', 'success');
-            loadApiKeys();
-          } catch (e) { toast('Revoke failed: ' + e.message, 'error'); }
-        });
-      });
-    } catch (e) { container.innerHTML = `<div class="settings-error">Failed: ${esc(e.message)}</div>`; }
+    const isNonAdmin = sessionIsNonAdmin();
+    let html = '<div class="settings-section-title">API Keys</div>';
+    html += '<div class="settings-hint">API key management has moved to <strong>Access Control</strong>, which uses RBAC-scoped keys (<code>/api/api-keys</code>) with per-action allow/deny rules and project scope.</div>';
+    if (isNonAdmin) {
+      html += '<div class="settings-hint">Administrator access is required to open Access Control and manage scoped API keys.</div>';
+    } else {
+      html += '<div class="settings-inline-form"><button type="button" class="pace-save-btn" id="apikey-open-access-control">Open Access Control</button></div>';
+    }
+    container.innerHTML = html;
+    document.getElementById('apikey-open-access-control')?.addEventListener('click', () => openTo('access'));
   }
 
   async function toggleAllPause(pause) {
@@ -1484,7 +1462,6 @@ export function initSettings() {
 
   document.getElementById('btn-settings')?.addEventListener('click', () => openSettingsModal());
   document.getElementById('activity-escalations')?.addEventListener('click', () => openTo('escalation'));
-  document.getElementById('btn-access-control')?.addEventListener('click', () => openTo('access'));
   document.getElementById('settings-back-btn')?.addEventListener('click', () => {
     // Back returns to the nav list and to the tab that was just open.
     const tab = document.querySelector('.settings-tab.active');

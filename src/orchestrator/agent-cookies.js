@@ -20,6 +20,7 @@
 import { randomUUID } from 'crypto';
 import { createLogger } from '../logger.js';
 import { logHeartbeat } from './routine-log.js';
+import { isLocalInference } from '../provider-capabilities.js';
 import { getAgentCostTier } from '../tasks.js';
 
 const log = createLogger('agent-cookies');
@@ -46,10 +47,12 @@ const log = createLogger('agent-cookies');
  * @param {Object} deps.sandbox - ProcessSandbox instance
  * @param {Object} deps.agents - agent map { id: agentObj }
  * @param {Object} deps.config
+ * @param {Function} [deps.onCheckin] - called with agentId once a cookie is
+ *   released; its failure is logged and never propagated
  * @returns {Object} cookies API
  */
 export function createAgentCookies(deps) {
-  const { taskManager, stateManager, sandbox, agents, config } = deps;
+  const { taskManager, stateManager, sandbox, agents, config, onCheckin = null } = deps;
 
   /** @type {Map<string, Cookie>} agentId → cookie */
   const cookies = new Map();
@@ -74,9 +77,10 @@ export function createAgentCookies(deps) {
    * Check out a cookie — agent is picking up work.
    * Called inline at dispatch time for immediate mutual exclusion.
    */
-  function checkout(agentId, { type = 'executing', projectId = null, taskId = null, subtaskId = null, pid = null } = {}) {
+  function checkout(agentId, { type = 'executing', projectId = null, taskId = null, subtaskId = null, pid = null, timeoutMs = null } = {}) {
     const token = randomUUID();
     const now = Date.now();
+    const numericTimeoutMs = Number(timeoutMs);
     cookies.set(agentId, {
       type,
       projectId,
@@ -87,9 +91,19 @@ export function createAgentCookies(deps) {
       lastLiveAt: null,
       pid,
       phase: (type === 'executing' || type === 'reviewing') ? 'preparing' : 'running',
+      ...(Number.isFinite(numericTimeoutMs) && numericTimeoutMs > 0 ? { timeoutMs: numericTimeoutMs } : {}),
     });
     log.info('Cookie checked out', { agentId, type, projectId, taskId, subtaskId });
     return token;
+  }
+
+  /**
+   * Atomically check out a cookie ONLY if the agent does not already hold one.
+   * Returns the checkout token on success, or null if the agent is already busy.
+   */
+  function tryCheckout(agentId, opts = {}) {
+    if (!agentId || cookies.has(agentId)) return null;
+    return checkout(agentId, opts);
   }
 
   /**
@@ -189,6 +203,7 @@ export function createAgentCookies(deps) {
   /**
    * Return a cookie — agent is done with work.
    * Called in finally block after execution completes.
+   * @returns {boolean} true if a cookie was released
    */
   function checkin(agentId, expectedToken = null) {
     const cookie = cookies.get(agentId);
@@ -197,6 +212,13 @@ export function createAgentCookies(deps) {
     const durationMs = Date.now() - cookie.since;
     log.info('Cookie returned', { agentId, type: cookie.type, durationMs, taskId: cookie.taskId, subtaskId: cookie.subtaskId });
     cookies.delete(agentId);
+    if (typeof onCheckin === 'function') {
+      try {
+        onCheckin(agentId);
+      } catch (err) {
+        log.warn('Cookie checkin hook failed', { agentId, error: err?.message || String(err) });
+      }
+    }
     return true;
   }
 
@@ -267,7 +289,7 @@ export function createAgentCookies(deps) {
     // Check if slot available
     if (pickupSlots.size >= maxPickupSlots()) {
       // No slots available - check if we should preempt a more expensive agent
-      const agentCostTier = getAgentCostTier(agentId, agent.provider);
+      const agentCostTier = getAgentCostTier(agentId, agent);
       const mostExpensiveSlot = getMostExpensivePickupSlot();
 
       if (mostExpensiveSlot && agentCostTier < mostExpensiveSlot.costTier) {
@@ -290,7 +312,7 @@ export function createAgentCookies(deps) {
     }
 
     // Acquire slot
-    const costTier = getAgentCostTier(agentId, agent.provider);
+    const costTier = getAgentCostTier(agentId, agent);
     pickupSlots.set(agentId, {
       since: Date.now(),
       costTier,
@@ -365,7 +387,9 @@ export function createAgentCookies(deps) {
   function getProviderTimeout(agentId, st = null, cachedCookie = null) {
     const agent = agents[agentId];
     const provider = agent?.provider || agentId;
-    const stuckConfigured = config.tasks?.stuckSubtaskTimeoutMsByProvider?.[provider]
+    const local = isLocalInference(agent ?? provider);
+    const stuckConfigured = (local ? config.tasks?.localStuckTimeoutMs : null)
+      ?? config.tasks?.stuckSubtaskTimeoutMsByProvider?.[provider]
       ?? config.tasks?.stuckSubtaskTimeoutMs
       ?? 600_000; // 10min default
     const complexityScale = { low: 1, medium: 1.5, high: 2 }[st?.complexity] || 1;
@@ -373,9 +397,8 @@ export function createAgentCookies(deps) {
       .map(v => Number(v))
       .find(v => Number.isFinite(v) && v > 0) ?? null;
     const hasExecutionTimeouts = Boolean(config.tasks?.executionTimeouts);
-    const execBase = hasExecutionTimeouts
-      ? (Number(config.tasks.executionTimeouts[provider]) || 600_000)
-      : null;
+    const execBase = (local ? config.tasks?.localExecutionTimeoutMs : null)
+      ?? (hasExecutionTimeouts ? (Number(config.tasks.executionTimeouts[provider]) || 600_000) : null);
     const derivedExecTimeout = agentConfigured
       ?? (Number.isFinite(execBase) && execBase > 0 ? Math.round(execBase * complexityScale) : null);
     const cookieTimeout = Number(cachedCookie?.timeoutMs);
@@ -658,7 +681,12 @@ export function createAgentCookies(deps) {
           // PR review dispatchers (pr-review-dispatcher.js) hold an in-memory 'reviewing'
           // cookie with no backing subtask row. Preserve while alive within review timeout,
           // and kill only if genuinely stuck past timeout.
-          const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
+          const cookieTimeoutMs = Number(cachedReviewCookie?.timeoutMs);
+          const reviewTimeout = Math.max(
+            getProviderTimeout(agentId),
+            config?.pr?.reviewTimeoutMs || 0,
+            Number.isFinite(cookieTimeoutMs) && cookieTimeoutMs > 0 ? cookieTimeoutMs : 0,
+          );
           const reviewAge = proc.runningMs ?? (now - (cachedReviewCookie.since || now));
           if (reviewAge > reviewTimeout) {
             log.error('Reconcile: stuck PR review process, killing', {
@@ -711,7 +739,12 @@ export function createAgentCookies(deps) {
       if (fresh.has(agentId)) continue;
       const hasLiveProc = liveProcesses.has(agentId.toLowerCase());
       if (cached?.type === 'reviewing' && !hasLiveProc) {
-        const reviewTimeout = Math.max(getProviderTimeout(agentId), config?.pr?.reviewTimeoutMs || 0);
+        const cookieTimeoutMs = Number(cached?.timeoutMs);
+        const reviewTimeout = Math.max(
+          getProviderTimeout(agentId),
+          config?.pr?.reviewTimeoutMs || 0,
+          Number.isFinite(cookieTimeoutMs) && cookieTimeoutMs > 0 ? cookieTimeoutMs : 0,
+        );
         const preparingGraceMs = Math.min(
           reviewTimeout,
           config.pr?.reviewPreparingGraceMs ?? config.tasks?.preparingGraceMs ?? 60_000,
@@ -770,6 +803,7 @@ export function createAgentCookies(deps) {
   return {
     // Inline operations (hot path)
     checkout,
+    tryCheckout,
     markDispatchStarted,
     markConsulting,
     markFinalizing,

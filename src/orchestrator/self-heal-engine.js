@@ -18,7 +18,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   GOVERNANCE_GLOBS,
@@ -1121,108 +1121,209 @@ const NORMALIZED_GOVERNANCE_SOURCE_FILES = new Set(
   GOVERNANCE_SOURCE_FILES.map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()),
 );
 
-const EXPLICIT_GOVERNANCE_FILES = new Set([
-  'agents.md',
-  'claude.md',
-  'docs/design_decisions.md',
-  'package.json',
-  'package-lock.json',
-  'src/auto-approval-policy.js',
-  'src/exact-call-consent.js',
-  'src/guardrail-chain.js',
-  'src/guardrail-rules.js',
-  'src/guardrails.js',
-  'src/orchestrator/api-route-policy.js',
-  'src/orchestrator/approval-timeout-watcher.js',
-  'src/orchestrator/cross-provider-review.js',
-  'src/orchestrator/git-branches.js',
-  'src/orchestrator/git-worktrees.js',
-  'src/orchestrator/governance-workflow.js',
-  'src/orchestrator/milestone-auto-approver.js',
-  'src/orchestrator/policy.js',
-  'src/orchestrator/pr-merge-dispatcher.js',
-  'src/orchestrator/runtime-guardrails.js',
-  'src/orchestrator/self-heal-engine.js',
-  'src/orchestrator/self-heal-findings-store.js',
-  'src/orchestrator/verify-bug-findings.js',
-  'src/orchestrator/webhook-approval-handler.js',
+const CONTROL_SOURCE_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
+const TIER2_TEST_FILE_RE = /^(?:src|tests?)\/(?:[a-zA-Z0-9._-]+\/)*([a-zA-Z0-9._-]+)\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx|jsx)$/i;
+
+const EXPLICIT_CONTROL_TEST_FILES = new Set([
+  'src/orchestrator/admin-restart.test.js',
+  'src/orchestrator/api-escalation-policy-fence.test.js',
+  'src/orchestrator/drain-and-pr-diff-3bugs.test.js',
+  'src/orchestrator/drain-restart-wait.test.js',
+  'src/orchestrator/git-branches-merge-dirty.test.js',
+  'src/orchestrator/git-branches-prebranch-nondestructive.test.js',
+  'src/orchestrator/git-worktrees-async-lock.test.js',
+  'src/orchestrator/graceful-drain.test.js',
+  'src/orchestrator/lifecycle-escalation-plan.test.js',
+  'src/orchestrator/lifecycle-escalation-requeue.test.js',
+  'src/orchestrator/lifecycle-escalation-review.test.js',
+  'src/orchestrator/lifecycle-missing-verdict-recovery.test.js',
+  'src/orchestrator/loop-auto-approval.test.js',
+  'src/orchestrator/noop-coding-guard.test.js',
+  'src/orchestrator/opt3-review-nondrop.test.js',
+  'src/orchestrator/plan-empty-delta-verdict-gate.test.js',
+  'src/orchestrator/pr-risk-api.test.js',
+  'src/orchestrator/repair-chain-review.test.js',
+  'src/orchestrator/phase2-and-3-standards-pr.test.js',
+  'src/orchestrator/recovery-promotion.test.js',
+  'src/orchestrator/review-rejection-promotion.test.js',
+  'src/orchestrator/review-verdict-gate.test.js',
+  'src/orchestrator/reviewer-shell-and-nofix-guard.test.js',
+  'src/orchestrator/strategist-approval-and-race.test.js',
+  'src/orchestrator/strategist-verbatim-merge-gate.test.js',
+  'src/reviewtask.test.js',
+  'test/integration/approval-gate-e2e.test.js',
+  'test/integration/approval-timeout.test.js',
+  'test/integration/approve-command-audit-logging.test.js',
+  'test/integration/campaign-approval-cross-project.test.js',
+  'test/integration/webhook-approval-flow.test.js',
+  'test/orchestrator/approve-command.test.js',
+  'test/reviewer-selection.test.js',
+  'test/unit/approval-audit-trail.test.js',
+  'test/unit/approval-timeout-real-manager.test.js',
+  'test/unit/approval-timeout-scenarios.test.js',
+  'test/unit/approval-timeout-watcher-edge-cases.test.js',
+  'test/unit/milestone-auto-approval.test.js',
 ]);
 
-const EXPLICIT_GOVERNANCE_PREFIXES = [
-  '.synapse/',
-  '.git/',
-  '.github/',
-  'scripts/hooks/',
-  'scripts/pre-push',
-  'src/orchestrator/self-heal',
-  'src/orchestrator/self-audit',
-];
+const controlSourceStemsCache = new WeakMap();
 
-const EXPLICIT_AUTH_FILES = new Set([
-  'src/auth.js',
-  'src/mcp-server.js',
-  'src/mcp/auth.js',
-  'src/orchestrator/agent-cookies.js',
-  'src/orchestrator/api-key-store.js',
-  'src/orchestrator/mcp-server.js',
-  'src/orchestrator/user-store.js',
-  'src/ui/public/js/auth.js',
-]);
+function getControlSourceStems(rules) {
+  let cached = controlSourceStemsCache.get(rules);
+  if (cached) return cached;
+  const lists = rules?.lists || {};
+  cached = new Set(
+    [
+      ...NORMALIZED_GOVERNANCE_SOURCE_FILES,
+      ...(lists.governanceSourceFiles || []),
+      ...(lists.explicitGovernanceFiles || []),
+    ]
+      .filter((p) => CONTROL_SOURCE_EXT_RE.test(p))
+      .map((p) => p.slice(p.lastIndexOf('/') + 1).replace(CONTROL_SOURCE_EXT_RE, '').toLowerCase()),
+  );
+  controlSourceStemsCache.set(rules, cached);
+  return cached;
+}
 
-const EXPLICIT_RBAC_FILES = new Set([
-  'src/orchestrator/access-routes.js',
-  'src/orchestrator/api-route-policy.js',
-  'src/orchestrator/mcp-server.js',
-  'src/orchestrator/permissions.js',
-  'src/orchestrator/role-config-schema.js',
-  'src/ui/public/css/access-control.css',
-  'src/ui/public/js/access-control.js',
-]);
-
-const EXPLICIT_SANDBOX_FILES = new Set([
-  'src/bind-host.js',
-  'src/containment.js',
-  'src/dangerous-command-detector.js',
-  'src/guarded-fetch.js',
-  'src/mcp/native-vault-fs.mjs',
-  'src/orchestrator/dangerous-command-detector.js',
-  'src/orchestrator/write-interception.js',
-  'src/safe-id.js',
-  'src/sandbox.js',
-  'src/ssrf-config-store.js',
-  'src/ssrf-filter.js',
-  'src/verified-exec.js',
-]);
-
-const EXPLICIT_SANDBOX_PREFIXES = [
-  'src/containment/',
-];
-
-const EXPLICIT_CONFIG_SECRETS_FILES = new Set([
-  'src/config.js',
-  'src/credentials.js',
-  'src/harnesses/config-scan.js',
-  'src/model-defaults.js',
-  'src/orchestrator/agent-config-schema.js',
-  'src/orchestrator/agent-config-store.js',
-  'src/orchestrator/self-audit-harvester.js',
-  'src/orchestrator/settings-overrides-store.js',
-  'src/ssrf-config-store.js',
-]);
-
+// Input validation, not policy: stays in code so no rules file can relax it.
 const AMBIGUOUS_PATH_RE = /[*?[\]{}]|%(?:2e|2f|5c)|^~/i;
-const GOVERNANCE_PATTERN_RE = /(?:^|[\/._-])(?:governance|auto-approval-policy|exact-call-consent|guardrails?|self[-_]?heal|self[-_]?audit)(?:[._/-]|$)/i;
-const AUTH_PATTERN_RE = /(?:^|[\/._-])(?:auth|oauth|oidc|jwt|saml|sso|login|logout|password|passwd|sessions?|cookies?|csrf|passkey|api-?keys?|user-store|token-?auth)(?:[._/-]|$)/i;
-const RBAC_PATTERN_RE = /(?:^|[\/._-])(?:rbac|permissions?|access-?control|access-?routes?|role-?config|acl|privileges?|authz)(?:[._/-]|$)/i;
-const SANDBOX_PATTERN_RE = /(?:^|[\/._-])(?:sandbox|containment|subreaper|isolation|seccomp|chroot|ssrf|command-detector|write-interception|guarded-fetch|verified-exec|bind-host|safe-id)(?:[._/-]|$)/i;
-const CONFIG_SECRETS_PATTERN_RE = /(?:^|[\/._-])(?:config|configs|secrets?|credentials?|keystore|keychain|settings-overrides|agent-config|role-config|private[-_]?key|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._/-]|$)/i;
-const DOTENV_FILE_RE = /(?:^|\/)\.env(?:\.[^/]+)?$/i;
-const SECRET_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|env|secret|secrets|tfvars|htpasswd|netrc|npmrc|pypirc)$/i;
 
-const TIER1_UI_RE = /^(?:src\/ui\/public\/(?:js|css)\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.(?:js|mjs|css)|src\/ui\/public\/index\.html|src\/ui\/(?:services|types)\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.(?:js|ts|tsx))$/;
-const TIER1_TEST_PATH_RE = /^tests?\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
-const TIER1_INLINE_TEST_RE = /^src\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.(?:test|spec)\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
-const TIER1_CODE_RE = /^src\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.(?:js|mjs|cjs|ts|tsx|jsx)$/;
+// ─── Blast-Radius Rules (data) ───────────────────────────────────────────────
+// The rules live in blast-radius-rules.json so they can also be read from a git
+// commit. An unknown key is rejected: ignoring a list this code does not know
+// would silently drop protection. New keys need a new schemaVersion.
+
+const BLAST_RADIUS_RULES_SCHEMA_VERSION = 1;
+const BLAST_RADIUS_RULE_LISTS = [
+  'governanceGlobs',
+  'governancePrefixes',
+  'governanceSourceFiles',
+  'explicitGovernanceFiles',
+  'explicitGovernancePrefixes',
+  'explicitAuthFiles',
+  'explicitRbacFiles',
+  'explicitSandboxFiles',
+  'explicitSandboxPrefixes',
+  'explicitConfigSecretsFiles',
+];
+const BLAST_RADIUS_RULE_PATTERNS = [
+  'governance',
+  'auth',
+  'rbac',
+  'sandbox',
+  'configSecrets',
+  'dotenvFile',
+  'secretExtension',
+  'protectedVault',
+  'tier1Ui',
+  'tier1TestPath',
+  'tier1InlineTest',
+  'tier1Code',
+];
+
+/** Only objects built by parseBlastRadiusRules are accepted by the classifier. */
+const parsedBlastRadiusRules = new WeakSet();
+
+function rejectRules(message) {
+  throw new SelfHealEngineError(`Invalid blast-radius rules: ${message}`, 'INVALID_BLAST_RADIUS_RULES');
+}
+
+function assertExactKeys(value, keys, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    rejectRules(`${label} must be an object`);
+  }
+  const missing = keys.filter((key) => !Object.hasOwn(value, key));
+  const unknown = Object.keys(value).filter((key) => !keys.includes(key));
+  if (missing.length > 0 || unknown.length > 0) {
+    rejectRules(`${label} has ${missing.length} missing and ${unknown.length} unknown keys`);
+  }
+}
+
+function parseRuleList(value, label) {
+  if (!Array.isArray(value) || value.length === 0) {
+    rejectRules(`${label} must be a non-empty array`);
+  }
+  return Object.freeze(value.map((entry) => {
+    // Paths are matched lowercased, so an unnormalized entry would never match.
+    const normalized = typeof entry === 'string'
+      ? entry.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+      : '';
+    if (!normalized || normalized !== normalized.trim()) {
+      rejectRules(`${label} entries must be non-empty strings without surrounding whitespace`);
+    }
+    return normalized;
+  }));
+}
+
+function parseRulePattern(value, label) {
+  assertExactKeys(value, ['source', 'flags'], label);
+  if (typeof value.source !== 'string' || !value.source) {
+    rejectRules(`${label}.source must be a non-empty string`);
+  }
+  // "g" and "y" would make test() stateful between paths.
+  if (value.flags !== '' && value.flags !== 'i') {
+    rejectRules(`${label}.flags must be "" or "i"`);
+  }
+  try {
+    return new RegExp(value.source, value.flags);
+  } catch {
+    return rejectRules(`${label}.source is not a valid regular expression`);
+  }
+}
+
+/**
+ * Strictly parse the text of a blast-radius rules file. Throws
+ * `SelfHealEngineError` (`INVALID_BLAST_RADIUS_RULES`) on any defect.
+ *
+ * @param {string} text
+ * @returns {Object} Parsed rules for `classifyBlastRadius(paths, { rules })`.
+ */
+export function parseBlastRadiusRules(text) {
+  if (typeof text !== 'string') rejectRules('text must be a string');
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    rejectRules('text is not valid JSON');
+  }
+  assertExactKeys(raw, ['schemaVersion', 'lists', 'patterns'], 'rules');
+  if (raw.schemaVersion !== BLAST_RADIUS_RULES_SCHEMA_VERSION) {
+    rejectRules('unknown schemaVersion');
+  }
+  assertExactKeys(raw.lists, BLAST_RADIUS_RULE_LISTS, 'lists');
+  assertExactKeys(raw.patterns, BLAST_RADIUS_RULE_PATTERNS, 'patterns');
+
+  const lists = {};
+  for (const key of BLAST_RADIUS_RULE_LISTS) {
+    lists[key] = parseRuleList(raw.lists[key], `lists.${key}`);
+  }
+  const patterns = {};
+  for (const key of BLAST_RADIUS_RULE_PATTERNS) {
+    patterns[key] = parseRulePattern(raw.patterns[key], `patterns.${key}`);
+  }
+  const rules = Object.freeze({
+    schemaVersion: raw.schemaVersion,
+    lists: Object.freeze(lists),
+    patterns: Object.freeze(patterns),
+  });
+  parsedBlastRadiusRules.add(rules);
+  return rules;
+}
+
+/**
+ * Read once at load so the rules match the running code. A defect must not stop
+ * the server from booting: null rules classify every path as Tier 2.
+ */
+function loadBundledBlastRadiusRules() {
+  try {
+    return parseBlastRadiusRules(
+      readFileSync(new URL('./blast-radius-rules.json', import.meta.url), 'utf8'),
+    );
+  } catch {
+    return null;
+  }
+}
+
+const BUNDLED_BLAST_RADIUS_RULES = loadBundledBlastRadiusRules();
 
 function safePathLabel(raw) {
   if (typeof raw === 'string') return raw;
@@ -1235,7 +1336,7 @@ function safePathLabel(raw) {
   }
 }
 
-function classifySinglePath(rawPath, baseDir) {
+function classifySinglePath(rawPath, baseDir, rules) {
   const norm = normalizeRepoRelativePath(rawPath);
   if (!norm.ok) {
     return {
@@ -1249,6 +1350,8 @@ function classifySinglePath(rawPath, baseDir) {
 
   const file = norm.file;
   const lower = file.toLowerCase();
+  const { lists, patterns } = rules;
+  const hasPrefix = (prefixes) => prefixes.some((prefix) => lower.startsWith(prefix));
 
   if (AMBIGUOUS_PATH_RE.test(file)) {
     return {
@@ -1268,56 +1371,68 @@ function classifySinglePath(rawPath, baseDir) {
   };
 
   // Governance globs, prefixes, source files, and isGovernancePath() check.
+  // The running code's own lists are a floor that `rules` can add to, not remove.
   if (isGovernancePath(resolve(baseDir, file), baseDir)) {
     addReason('governance', 'governance_path');
   }
-  if (NORMALIZED_GOVERNANCE_GLOBS.has(lower)) {
+  if (NORMALIZED_GOVERNANCE_GLOBS.has(lower) || lists.governanceGlobs.includes(lower)) {
     addReason('governance', 'governance_glob');
   }
-  if (NORMALIZED_GOVERNANCE_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+  if (hasPrefix(NORMALIZED_GOVERNANCE_PREFIXES) || hasPrefix(lists.governancePrefixes)) {
     addReason('governance', 'governance_prefix');
   }
-  if (NORMALIZED_GOVERNANCE_SOURCE_FILES.has(lower)) {
+  if (NORMALIZED_GOVERNANCE_SOURCE_FILES.has(lower) || lists.governanceSourceFiles.includes(lower)) {
     addReason('governance', 'governance_source_file');
   }
   if (
-    EXPLICIT_GOVERNANCE_FILES.has(lower)
-    || EXPLICIT_GOVERNANCE_PREFIXES.some((prefix) => lower.startsWith(prefix))
-    || GOVERNANCE_PATTERN_RE.test(lower)
+    lists.explicitGovernanceFiles.includes(lower)
+    || hasPrefix(lists.explicitGovernancePrefixes)
+    || patterns.governance.test(lower)
   ) {
     addReason('governance', 'governance');
   }
+  const controlTestMatch = TIER2_TEST_FILE_RE.exec(lower);
+  if (
+    EXPLICIT_CONTROL_TEST_FILES.has(lower)
+    || (controlTestMatch && getControlSourceStems(rules).has(controlTestMatch[1]))
+  ) {
+    addReason('governance', 'governance_control_test');
+  }
 
   // Protected vault paths (reuse git-worktrees.js helper; also check lowercased).
-  if (findProtectedVaultPaths([file]).length > 0 || findProtectedVaultPaths([lower]).length > 0) {
+  if (
+    findProtectedVaultPaths([file, lower]).length > 0
+    || patterns.protectedVault.test(file)
+    || patterns.protectedVault.test(lower)
+  ) {
     addReason('protected_vault', 'protected_vault_path');
   }
 
   // Auth paths.
-  if (EXPLICIT_AUTH_FILES.has(lower) || AUTH_PATTERN_RE.test(lower)) {
+  if (lists.explicitAuthFiles.includes(lower) || patterns.auth.test(lower)) {
     addReason('auth', 'auth');
   }
 
   // RBAC paths.
-  if (EXPLICIT_RBAC_FILES.has(lower) || RBAC_PATTERN_RE.test(lower)) {
+  if (lists.explicitRbacFiles.includes(lower) || patterns.rbac.test(lower)) {
     addReason('rbac', 'rbac');
   }
 
   // Sandbox / containment paths.
   if (
-    EXPLICIT_SANDBOX_FILES.has(lower)
-    || EXPLICIT_SANDBOX_PREFIXES.some((prefix) => lower.startsWith(prefix))
-    || SANDBOX_PATTERN_RE.test(lower)
+    lists.explicitSandboxFiles.includes(lower)
+    || hasPrefix(lists.explicitSandboxPrefixes)
+    || patterns.sandbox.test(lower)
   ) {
     addReason('sandbox_containment', 'sandbox_containment');
   }
 
   // Config / secrets paths.
   if (
-    EXPLICIT_CONFIG_SECRETS_FILES.has(lower)
-    || CONFIG_SECRETS_PATTERN_RE.test(lower)
-    || DOTENV_FILE_RE.test(lower)
-    || SECRET_EXT_RE.test(lower)
+    lists.explicitConfigSecretsFiles.includes(lower)
+    || patterns.configSecrets.test(lower)
+    || patterns.dotenvFile.test(lower)
+    || patterns.secretExtension.test(lower)
   ) {
     addReason('config_secrets', 'config_secrets');
   }
@@ -1333,7 +1448,7 @@ function classifySinglePath(rawPath, baseDir) {
   }
 
   // Explicit Tier-1 allowlist: isolated non-auth/non-governance code, UI, and tests.
-  if (TIER1_TEST_PATH_RE.test(file) || TIER1_INLINE_TEST_RE.test(file)) {
+  if (patterns.tier1TestPath.test(file) || patterns.tier1InlineTest.test(file)) {
     return {
       input: rawPath,
       normalizedPath: file,
@@ -1342,7 +1457,7 @@ function classifySinglePath(rawPath, baseDir) {
       reasons: ['tier1_test'],
     };
   }
-  if (TIER1_UI_RE.test(file)) {
+  if (patterns.tier1Ui.test(file)) {
     return {
       input: rawPath,
       normalizedPath: file,
@@ -1351,7 +1466,7 @@ function classifySinglePath(rawPath, baseDir) {
       reasons: ['tier1_ui'],
     };
   }
-  if (TIER1_CODE_RE.test(file)) {
+  if (patterns.tier1Code.test(file)) {
     return {
       input: rawPath,
       normalizedPath: file,
@@ -1384,9 +1499,11 @@ function classifySinglePath(rawPath, baseDir) {
  *   as Tier 2 (`autoMergeAllowed: false`, `requiresOperatorApproval: true`).
  * - Classifies isolated non-protected code, UI, and test files as Tier 1
  *   (auto-merge remains gated separately by `tier1AutoMergeEnabled`).
+ * - Uses the bundled blast-radius-rules.json unless `rules` from
+ *   `parseBlastRadiusRules` is given. Any other `rules` value is Tier 2.
  *
  * @param {string[]} paths
- * @param {{ baseDir?: string }} [options]
+ * @param {{ baseDir?: string, rules?: Object }} [options]
  * @returns {{
  *   tier: 1 | 2,
  *   classification: 'tier1' | 'tier2',
@@ -1434,6 +1551,21 @@ export function classifyBlastRadius(paths, options = {}) {
     };
   }
 
+  const rules = options?.rules === undefined ? BUNDLED_BLAST_RADIUS_RULES : options.rules;
+  if (!parsedBlastRadiusRules.has(rules)) {
+    return {
+      tier: 2,
+      classification: 'tier2',
+      autoMergeAllowed: false,
+      requiresOperatorApproval: true,
+      reasons: ['invalid_rules'],
+      normalizedPaths: [],
+      tier1Paths: [],
+      tier2Paths: paths.map(safePathLabel),
+      pathResults: [],
+    };
+  }
+
   const pathResults = [];
   const normalizedPaths = [];
   const tier1Paths = [];
@@ -1443,7 +1575,7 @@ export function classifyBlastRadius(paths, options = {}) {
   let hasTier2 = false;
 
   for (const rawPath of paths) {
-    const res = classifySinglePath(rawPath, baseDir);
+    const res = classifySinglePath(rawPath, baseDir, rules);
     pathResults.push(res);
     if (res.normalizedPath !== null) {
       normalizedPaths.push(res.normalizedPath);
@@ -1548,9 +1680,11 @@ export function canAutoPromoteFinding(findingOrClassification, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const config = opts.config && typeof opts.config === 'object' ? opts.config : opts;
   const tier1AutoMergeEnabled = config?.tier1AutoMergeEnabled === true;
+  // Promotion is always judged by the bundled rules, never by caller-supplied ones.
+  const classifyOptions = { baseDir: opts.baseDir };
 
   if (!findingOrClassification || typeof findingOrClassification !== 'object' || Array.isArray(findingOrClassification)) {
-    const classification = classifyBlastRadius(null, opts);
+    const classification = classifyBlastRadius(null, classifyOptions);
     return {
       allowed: false,
       code: 'INVALID_PROMOTION_TARGET',
@@ -1569,8 +1703,8 @@ export function canAutoPromoteFinding(findingOrClassification, options = {}) {
     || findingOrClassification.remediation?.blastRadiusTier === 2;
 
   const classification = hasInvalidContainer
-    ? classifyBlastRadius(null, opts)
-    : classifyBlastRadius(collected, opts);
+    ? classifyBlastRadius(null, classifyOptions)
+    : classifyBlastRadius(collected, classifyOptions);
 
   if (preclassifiedTier2) {
     const existingReasons = Array.isArray(findingOrClassification.reasons)

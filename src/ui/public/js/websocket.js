@@ -17,8 +17,7 @@
  *          window.SynapseAgents.initAgentBadges, updateAgentStatus, updateBadgeModel
  *          window.SynapseTasks.refreshTasks, markConversationUnread
  *          window.SynapseCampaigns.refreshCampaigns
- *          window.SynapseHealth.renderHealthPanel, refreshAlerts
- *          window.SynapseBudget.updateBudgetDisplay
+ *          window.SynapseHealth.refreshAlerts
  *          window.SynapseInput.updateContextLabel, renderSidebar
  *          window.SynapseOnboarding.handleValidationComplete
  *          window.SynapseGuardrails.handleViolation
@@ -110,7 +109,7 @@ import { renderDrainBanner } from './drain-banner.js';
       }
       window.SynapseConversation?.refetchIfOpen?.();
     } else if (activeView === 'fleet') {
-      window.SynapseHealth?.renderHealthPanel?.();
+      window.SynapseAgents?.refreshAgentHealth?.();
     }
     // Single coalesced /api/health refresh (2s TTL + inflight dedup).
     window.SynapseAgents?.refreshAgentHealth?.();
@@ -125,6 +124,7 @@ import { renderDrainBanner } from './drain-banner.js';
 
   function handleVisibilityChange() {
     if (isDocHidden()) {
+      window.SynapseAgents?.hideBadgeTooltip?.();
       if (hiddenAt === null) hiddenAt = Date.now();
       if (visibilityResumeTimer) {
         clearTimeout(visibilityResumeTimer);
@@ -259,8 +259,8 @@ import { renderDrainBanner } from './drain-banner.js';
         //   1. tab-local activeProject + activeChannel if they still exist
         //      server-side (prevents another tab writing localStorage from
         //      hijacking a reconnecting tab)
-        //   2. localStorage 'synapse_last_channel' if it still references
-        //      a project + channel that exist server-side
+        //   2. localStorage via SynapseProviderMeta.LAST_CHANNEL_KEY if it
+        //      still references a project + channel that exist server-side
         //   3. server-suggested activeProject + activeChannel from init
         //   4. first project's 'general' channel as a final fallback so
         //      the user always lands on something rather than empty chat
@@ -273,7 +273,8 @@ import { renderDrainBanner } from './drain-banner.js';
           proj = msg.activeProject || null;
           chan = msg.activeChannel || null;
           try {
-            const saved = JSON.parse(localStorage.getItem('synapse_last_channel') || 'null');
+            const lastChannelKey = window.SynapseProviderMeta?.LAST_CHANNEL_KEY;
+            const saved = lastChannelKey ? JSON.parse(localStorage.getItem(lastChannelKey) || 'null') : null;
             if (saved && hasServerChannel(saved.project, saved.channel)) {
               proj = saved.project;
               chan = saved.channel;
@@ -301,7 +302,6 @@ import { renderDrainBanner } from './drain-banner.js';
         }
       }
       if (window.SynapseHealth) {
-        window.SynapseHealth.renderHealthPanel();
         window.SynapseHealth.refreshAlerts?.();
       }
       if (window.SynapseTasks) window.SynapseTasks.refreshTasks();
@@ -379,8 +379,6 @@ import { renderDrainBanner } from './drain-banner.js';
           projectId,
         });
       }
-    } else if (type === 'vote_result') {
-      if (window.SynapseMessages) window.SynapseMessages.appendVoteResult(msg);
     } else if (type === 'deadlock') {
       const input = window.SynapseInput;
       const { projectId, channelId } = normalizeTarget(msg);
@@ -506,14 +504,12 @@ import { renderDrainBanner } from './drain-banner.js';
       }
     } else if (type && type.startsWith('campaign_')) {
       if (window.SynapseCampaigns) window.SynapseCampaigns.refreshCampaigns({ force: true, projectId: msg.projectId || null });
-    } else if (type === 'health:update' || type === 'health:agents_updated' || type === 'health:circuit_breaker_updated') {
-      if (window.SynapseHealth) window.SynapseHealth.renderHealthPanel();
+    } else if (type === 'health:agents_updated' || type === 'health:circuit_breaker_updated') {
+      window.SynapseAgents?.refreshAgentHealth?.();
     } else if (type === 'health:alerts_updated') {
       window.SynapseHealth?.refreshAlerts?.();
     } else if (type === 'health:routing_weights_updated') {
       window.SynapseHealth?.fetchRoutingWeights?.();
-    } else if (type === 'budget_updated') {
-      if (window.SynapseBudget) window.SynapseBudget.updateBudgetDisplay(msg.data);
     } else if (type === 'unread') {
       if (window.SynapseInput) {
         window.SynapseInput.updateUnreadBadge(msg.projectId, msg.channelId);
@@ -521,11 +517,6 @@ import { renderDrainBanner } from './drain-banner.js';
     } else if (type === 'validation:complete') {
       if (window.SynapseOnboarding) {
         window.SynapseOnboarding.handleValidationComplete(msg);
-      }
-    } else if (type === 'reviewer_accuracy_update') {
-      // Reviewer accuracy metrics updated (e.g., after rejection overturn)
-      if (window.SynapseReviewerMetrics) {
-        window.SynapseReviewerMetrics.handleReviewerAccuracyUpdate(msg.data);
       }
     } else if (type === 'guardrail:blocked' || type === 'guardrail:advisory') {
       if (window.SynapseGuardrails) {
@@ -556,18 +547,8 @@ import { renderDrainBanner } from './drain-banner.js';
       window.SynapseSteering?.onSteeringUpdated?.(msg);
     } else if (type === 'steering:action') {
       // Steering action events (replay, weight override, CB hold/reset, alert ack)
-    } else if (type === 'analytics-refresh' || type === 'analytics:refresh') {
-      // Analytics signals updated, refresh dashboard
     } else if (type === 'deliberation_request' || type === 'deliberation_feedback' || type === 'deliberation_revision') {
       // Deliberation events from timeline
-    } else if (type === 'ws:disconnect') {
-      // WebSocket disconnected, notify modules
-      if (window.SynapseCheckpoints) {
-        window.SynapseCheckpoints.handleConnectionLost();
-      }
-      if (window.SynapseGuardrails) {
-        // Guardrails also handles connection state
-      }
     }
   }
 

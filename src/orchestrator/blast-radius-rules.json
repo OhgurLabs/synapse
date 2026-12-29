@@ -1,0 +1,186 @@
+{
+  "schemaVersion": 1,
+  "lists": {
+    "governanceGlobs": [
+      ".synapse/agents.json",
+      ".synapse/config.json",
+      ".synapse/auth.json",
+      ".env"
+    ],
+    "governancePrefixes": [
+      ".synapse/agents/"
+    ],
+    "governanceSourceFiles": [
+      "src/orchestrator.js",
+      "src/governance.js",
+      "src/sandbox.js",
+      "src/config.js",
+      "src/orchestrator/lifecycle.js",
+      "src/orchestrator/api.js",
+      "src/orchestrator/permissions.js",
+      "src/orchestrator/circuit-breaker.js",
+      "src/orchestrator/alert-monitor.js",
+      "src/orchestrator/shutdown.js",
+      "src/orchestrator/watchdog.js",
+      "src/orchestrator/strategist.js",
+      "src/orchestrator/campaigns.js",
+      "src/orchestrator/workflows.js"
+    ],
+    "explicitGovernanceFiles": [
+      "agents.md",
+      "claude.md",
+      "docs/design_decisions.md",
+      "package-lock.json",
+      "package.json",
+      "src/agents/routing-policy.js",
+      "src/auto-approval-policy.js",
+      "src/campaigns.js",
+      "src/exact-call-consent.js",
+      "src/guardrail-chain.js",
+      "src/guardrail-rules.js",
+      "src/guardrails.js",
+      "src/loop-drain-phases.js",
+      "src/loop-evidence.js",
+      "src/loop-service.js",
+      "src/mcp/client.js",
+      "src/orchestrator/api-route-policy.js",
+      "src/orchestrator/approval-timeout-watcher.js",
+      "src/orchestrator/blast-radius-rules.json",
+      "src/orchestrator/code-validation.js",
+      "src/orchestrator/consult-protocol.js",
+      "src/orchestrator/cross-provider-review.js",
+      "src/orchestrator/dispatch-replay-service.js",
+      "src/orchestrator/drain.js",
+      "src/orchestrator/escalation-policy.js",
+      "src/orchestrator/execution-contract.js",
+      "src/orchestrator/execution.js",
+      "src/orchestrator/git-branches.js",
+      "src/orchestrator/git-remotes.js",
+      "src/orchestrator/git-worktrees.js",
+      "src/orchestrator/governance-workflow.js",
+      "src/orchestrator/graceful-degradation.js",
+      "src/orchestrator/milestone-auto-approver.js",
+      "src/orchestrator/policy.js",
+      "src/orchestrator/pr-merge-dispatcher.js",
+      "src/orchestrator/pr-review-dispatcher.js",
+      "src/orchestrator/pr-risk.js",
+      "src/orchestrator/restart-handoff.js",
+      "src/orchestrator/runtime-guardrails.js",
+      "src/orchestrator/self-heal-engine.js",
+      "src/orchestrator/self-heal-findings-store.js",
+      "src/orchestrator/trust-score.js",
+      "src/orchestrator/verify-bug-findings.js",
+      "src/orchestrator/webhook-approval-handler.js",
+      "src/orchestrator/worktree-resume.js",
+      "src/pr-store.js",
+      "src/repo-precondition.js",
+      "src/state.js"
+    ],
+    "explicitGovernancePrefixes": [
+      ".synapse/",
+      ".git/",
+      ".github/",
+      "scripts/hooks/",
+      "scripts/pre-push",
+      "src/orchestrator/self-heal",
+      "src/orchestrator/self-audit"
+    ],
+    "explicitAuthFiles": [
+      "src/auth.js",
+      "src/mcp-server.js",
+      "src/mcp/auth.js",
+      "src/orchestrator/agent-cookies.js",
+      "src/orchestrator/api-key-store.js",
+      "src/orchestrator/mcp-server.js",
+      "src/orchestrator/user-store.js",
+      "src/ui/public/js/auth.js"
+    ],
+    "explicitRbacFiles": [
+      "src/orchestrator/access-routes.js",
+      "src/orchestrator/api-route-policy.js",
+      "src/orchestrator/mcp-server.js",
+      "src/orchestrator/permissions.js",
+      "src/orchestrator/role-config-schema.js",
+      "src/ui/public/css/access-control.css",
+      "src/ui/public/js/access-control.js"
+    ],
+    "explicitSandboxFiles": [
+      "src/bind-host.js",
+      "src/containment.js",
+      "src/dangerous-command-detector.js",
+      "src/guarded-fetch.js",
+      "src/mcp/native-vault-fs.mjs",
+      "src/orchestrator/dangerous-command-detector.js",
+      "src/orchestrator/write-interception.js",
+      "src/safe-id.js",
+      "src/sandbox.js",
+      "src/ssrf-config-store.js",
+      "src/ssrf-filter.js",
+      "src/verified-exec.js"
+    ],
+    "explicitSandboxPrefixes": [
+      "src/containment/"
+    ],
+    "explicitConfigSecretsFiles": [
+      "src/config.js",
+      "src/credentials.js",
+      "src/harnesses/config-scan.js",
+      "src/model-defaults.js",
+      "src/orchestrator/agent-config-schema.js",
+      "src/orchestrator/agent-config-store.js",
+      "src/orchestrator/self-audit-harvester.js",
+      "src/orchestrator/settings-overrides-store.js",
+      "src/ssrf-config-store.js"
+    ]
+  },
+  "patterns": {
+    "governance": {
+      "source": "(?:^|[\\/._-])(?:governance|auto-approval-policy|exact-call-consent|guardrails?|self[-_]?heal|self[-_]?audit)(?:[._/-]|$)",
+      "flags": "i"
+    },
+    "auth": {
+      "source": "(?:^|[\\/._-])(?:auth|oauth|oidc|jwt|saml|sso|login|logout|password|passwd|sessions?|cookies?|csrf|passkey|api-?keys?|user-store|token-?auth)(?:[._/-]|$)",
+      "flags": "i"
+    },
+    "rbac": {
+      "source": "(?:^|[\\/._-])(?:rbac|permissions?|access-?control|access-?routes?|role-?config|acl|privileges?|authz)(?:[._/-]|$)",
+      "flags": "i"
+    },
+    "sandbox": {
+      "source": "(?:^|[\\/._-])(?:sandbox|containment|subreaper|isolation|seccomp|chroot|ssrf|command-detector|write-interception|guarded-fetch|verified-exec|bind-host|safe-id)(?:[._/-]|$)",
+      "flags": "i"
+    },
+    "configSecrets": {
+      "source": "(?:^|[\\/._-])(?:config|configs|secrets?|credentials?|keystore|keychain|settings-overrides|agent-config|role-config|private[-_]?key|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._/-]|$)",
+      "flags": "i"
+    },
+    "dotenvFile": {
+      "source": "(?:^|\\/)\\.env(?:\\.[^/]+)?$",
+      "flags": "i"
+    },
+    "secretExtension": {
+      "source": "\\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|env|secret|secrets|tfvars|htpasswd|netrc|npmrc|pypirc)$",
+      "flags": "i"
+    },
+    "protectedVault": {
+      "source": "^vault\\/(?:maintenance|design|audit)\\/",
+      "flags": ""
+    },
+    "tier1Ui": {
+      "source": "^(?:src\\/ui\\/public\\/(?:js|css)\\/(?:[a-zA-Z0-9._-]+\\/)*[a-zA-Z0-9._-]+\\.(?:js|mjs|css)|src\\/ui\\/public\\/index\\.html|src\\/ui\\/(?:services|types)\\/(?:[a-zA-Z0-9._-]+\\/)*[a-zA-Z0-9._-]+\\.(?:js|ts|tsx))$",
+      "flags": ""
+    },
+    "tier1TestPath": {
+      "source": "^tests?\\/(?:[a-zA-Z0-9._-]+\\/)*[a-zA-Z0-9._-]+\\.(?:js|mjs|cjs|ts|tsx|jsx)$",
+      "flags": ""
+    },
+    "tier1InlineTest": {
+      "source": "^src\\/(?:[a-zA-Z0-9._-]+\\/)*[a-zA-Z0-9._-]+\\.(?:test|spec)\\.(?:js|mjs|cjs|ts|tsx|jsx)$",
+      "flags": ""
+    },
+    "tier1Code": {
+      "source": "^src\\/(?:[a-zA-Z0-9._-]+\\/)*[a-zA-Z0-9._-]+\\.(?:js|mjs|cjs|ts|tsx|jsx)$",
+      "flags": ""
+    }
+  }
+}

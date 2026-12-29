@@ -1,6 +1,6 @@
 #!/bin/bash
 # ExecStartPre: free ONLY the Synapse listen port, and only if the listener
-# is this orchestrator. Host-wide pgrep of opencode / mcp-server.js /
+# is this orchestrator. Host-wide pgrep of provider CLIs / mcp-server.js /
 # test-api-server is intentionally absent — those patterns kill unrelated
 # tooling and any other listener on the box.
 

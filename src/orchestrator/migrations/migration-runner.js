@@ -27,6 +27,9 @@ const log = createLogger('migration-runner');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
+/** Directory holding the canonical versioned SQL files (this module's own directory). */
+export const DEFAULT_MIGRATIONS_DIR = __dirname;
+
 /** Regex to match versioned SQL migration files like 001_some_name.sql */
 const MIGRATION_FILE_RE = /^(\d{3})_[\w-]+\.sql$/;
 
@@ -111,6 +114,21 @@ function applyMigration(db, migration) {
 }
 
 /**
+ * Validate an optional target version. Versions are compared as strings, so
+ * anything other than three digits would silently select the wrong set.
+ * @param {string|null|undefined} version
+ * @returns {string|null}
+ */
+function resolveTargetVersion(version) {
+  if (version == null) return null;
+  const normalized = String(version).trim();
+  if (!/^\d{3}$/.test(normalized)) {
+    throw new TypeError(`Invalid migration version: ${version}`);
+  }
+  return normalized;
+}
+
+/**
  * Run all pending migrations against the provided database.
  *
  * @param {import('better-sqlite3').Database|null} db
@@ -119,9 +137,11 @@ function applyMigration(db, migration) {
  * @param {object} [options]
  * @param {string} [options.dbPath]       - Path for a new db connection (used when db is null)
  * @param {string} [options.migrationsDir] - Override the directory to scan for SQL files
+ * @param {string} [options.toVersion]    - Highest version to apply (e.g. '003'); later ones stay pending
  * @returns {{ applied: string[], skipped: string[], errors: Array<{ version: string, error: string }> }}
  */
 export function runMigrations(db = null, options = {}) {
+  const toVersion = resolveTargetVersion(options.toVersion);
   const ownConnection = db === null;
   let connection = db;
 
@@ -142,6 +162,9 @@ export function runMigrations(db = null, options = {}) {
   const result = { applied: [], skipped: [], errors: [] };
 
   for (const migration of migrations) {
+    // Sorted ascending, so everything from here on is past the target.
+    if (toVersion && migration.version > toVersion) break;
+
     if (appliedVersions.has(migration.version)) {
       log.debug('Skipping already-applied migration', { version: migration.version });
       result.skipped.push(migration.version);
@@ -217,4 +240,4 @@ export function getMigrationStatus(db = null, options = {}) {
   }
 }
 
-export default { runMigrations, getMigrationStatus, discoverMigrations };
+export default { DEFAULT_MIGRATIONS_DIR, runMigrations, getMigrationStatus, discoverMigrations };

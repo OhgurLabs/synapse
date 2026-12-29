@@ -1,8 +1,8 @@
 /**
  * @module modals.js
  * @domain Modal Management & Overlay System
- * @description Modal open/close infrastructure, webhooks, credentials,
- *   workflows, project/channel/agent creation forms.
+ * @description Modal open/close infrastructure, webhooks,
+ *   project/channel/agent creation forms.
  *
  * @namespace window.SynapseModals
  * @exports {
@@ -11,11 +11,7 @@
  *   openCommentModal(options: Object): HTMLElement|null,
  *   closeCommentModal(): void,
  *   initWebhookEventsGrid(): void,
- *   refreshWebhookList(): void,
- *   refreshCredentialList(): void,
- *   deleteCredential(name: string): void,
- *   refreshWorkflowList(): void,
- *   loadWorkflowRuns(workflowId: string): void
+ *   refreshWebhookList(): void
  * }
  * @depends window.SynapseWebSocket.authFetch, wsSend
  *          window.SynapseInput.activeProject
@@ -218,164 +214,6 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       });
     } catch (e) {
       container.innerHTML = '<div class="wh-empty">Failed to load webhooks</div>';
-    }
-  }
-
-  async function refreshCredentialList() {
-    const activeProject = window.SynapseInput?.activeProject;
-    if (!activeProject) return;
-    const container = document.getElementById('cred-list-container');
-    if (!container) return;
-
-    const authFetch = window.SynapseWebSocket?.authFetch;
-    const escapeHtml = window.SynapseHealth?.escapeHtml;
-    if (!authFetch || !escapeHtml) return;
-
-    try {
-      const res = await authFetch(`/api/projects/${activeProject}/credentials`);
-      const creds = await res.json();
-      if (!Array.isArray(creds) || !creds.length) {
-        container.innerHTML = '<div class="wh-empty">No credentials stored</div>';
-        return;
-      }
-      container.innerHTML = '';
-      for (const c of creds) {
-        const item = document.createElement('div');
-        item.className = 'wh-item';
-        item.innerHTML = `
-          <span class="wh-url">${escapeHtml(c.name)}</span>
-          <span class="wh-events">${escapeHtml(c.description || '')}</span>
-          <div class="wh-actions">
-            <button class="wh-btn danger" data-action="delete" data-name="${escapeHtml(c.name)}">delete</button>
-          </div>`;
-        container.appendChild(item);
-      }
-      container.querySelectorAll('.wh-btn[data-action="delete"]').forEach(btn => {
-        btn.onclick = async (e) => {
-          e.stopPropagation();
-          await deleteCredential(btn.dataset.name);
-        };
-      });
-    } catch (e) {
-      container.innerHTML = '<div class="wh-empty">Failed to load credentials</div>';
-    }
-  }
-
-  async function deleteCredential(name) {
-    const activeProject = window.SynapseInput?.activeProject;
-    const authFetch = window.SynapseWebSocket?.authFetch;
-    if (!activeProject || !authFetch) return;
-    if (!confirm(`Delete credential "${name}"? Workflows that reference it will fail.`)) return;
-    try {
-      const r = await authFetch(`/api/projects/${activeProject}/credentials/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      refreshCredentialList();
-    } catch (e) {
-      const appendSystem = window.SynapseMessages?.appendSystem;
-      if (appendSystem) appendSystem(`Failed to delete credential: ${name} (${e.message})`);
-    }
-  }
-
-  async function refreshWorkflowList() {
-    const activeProject = window.SynapseInput?.activeProject;
-    const authFetch = window.SynapseWebSocket?.authFetch;
-    const escapeHtml = window.SynapseHealth?.escapeHtml;
-    const container = document.getElementById('wfl-list-container');
-    if (!activeProject || !authFetch || !escapeHtml || !container) return;
-
-    try {
-      const resp = await authFetch(`/api/projects/${encodeURIComponent(activeProject)}/workflows`);
-      if (!resp.ok) {
-        container.innerHTML = '<div style="color:var(--text-faint);font-size:12px">Failed to load</div>';
-        return;
-      }
-      const workflows = await resp.json();
-      if (workflows.length === 0) {
-        container.innerHTML = '<div style="color:var(--text-faint);font-size:12px">No workflows. Create via /workflow CLI or REST API.</div>';
-        return;
-      }
-      let html = '';
-      for (const wf of workflows) {
-        const nodeCount = wf.nodes?.length || 0;
-        const statusClass = wf.status === 'active' ? 'active' : 'paused';
-        const isPaused = wf.status === 'paused';
-        html += `<div class="wfl-item" data-wfid="${escapeHtml(wf.id)}">
-          <div class="wfl-header">
-            <span class="wfl-title">${escapeHtml(wf.title)}</span>
-            <span class="wfl-status ${statusClass}">${escapeHtml(wf.status)}</span>
-          </div>
-          <div class="wfl-nodes">${nodeCount} node${nodeCount !== 1 ? 's' : ''}</div>
-          <div class="wh-actions" style="margin:4px 0">
-            <button class="wh-btn" data-wfaction="run" data-wfid="${escapeHtml(wf.id)}">run</button>
-            <button class="wh-btn" data-wfaction="${isPaused ? 'resume' : 'pause'}" data-wfid="${escapeHtml(wf.id)}">${isPaused ? 'resume' : 'pause'}</button>
-          </div>
-          <div class="wfl-runs" id="wfl-runs-${escapeHtml(wf.id)}">Loading runs...</div>
-        </div>`;
-      }
-      container.innerHTML = html;
-      // Workflow actions (P5): run/pause/resume routes existed with no UI —
-      // the panel told operators to use the CLI for everything.
-      container.querySelectorAll('.wh-btn[data-wfaction]').forEach(btn => {
-        btn.onclick = async (e) => {
-          e.stopPropagation();
-          const wfId = btn.dataset.wfid;
-          const action = btn.dataset.wfaction;
-          btn.disabled = true;
-          try {
-            const r = await authFetch(`/api/projects/${encodeURIComponent(activeProject)}/workflows/${encodeURIComponent(wfId)}/${action}`, { method: 'POST' });
-            const d = await r.json().catch(() => ({}));
-            if (!r.ok || d.error) throw new Error(d.error || 'HTTP ' + r.status);
-            window.SynapseMessages?.showToast?.(`Workflow ${action} ok`, 'success');
-            refreshWorkflowList();
-          } catch (err) {
-            window.SynapseMessages?.showToast?.(`Workflow ${action} failed: ${err.message}`, 'error');
-            btn.disabled = false;
-          }
-        };
-      });
-      // Load runs for each workflow
-      for (const wf of workflows) {
-        loadWorkflowRuns(activeProject, authFetch, escapeHtml, wf.id);
-      }
-    } catch {
-      container.innerHTML = '<div style="color:var(--text-faint);font-size:12px">Error loading workflows</div>';
-    }
-  }
-
-  async function loadWorkflowRuns(activeProject, authFetch, escapeHtml, workflowId) {
-    if (!activeProject || !authFetch || !escapeHtml) return;
-    const el = document.getElementById(`wfl-runs-${workflowId}`);
-    if (!el) return;
-    try {
-      const resp = await authFetch(`/api/projects/${encodeURIComponent(activeProject)}/workflows/${encodeURIComponent(workflowId)}/runs`);
-      if (!resp.ok) {
-        el.textContent = 'Failed to load runs';
-        return;
-      }
-      const runs = await resp.json();
-      if (runs.length === 0) {
-        el.innerHTML = '<div style="font-size:10px;color:var(--text-faint)">No runs yet</div>';
-        return;
-      }
-      // Show last 5 runs
-      const recent = runs.slice(-5).reverse();
-      el.innerHTML = recent.map(r => {
-        const dotClass = r.status || 'running';
-        const shortId = r.id.slice(0, 20) + '...';
-        const time = r.startedAt ? new Date(r.startedAt).toLocaleString() : '';
-        const nodes = r.nodeStates ? Object.values(r.nodeStates) : [];
-        const done = nodes.filter(n => n.status === 'completed').length;
-        const fail = nodes.filter(n => n.status === 'failed').length;
-        const total = nodes.length;
-        return `<div class="wfl-run">
-          <span class="wfl-run-dot ${dotClass}"></span>
-          <span class="wfl-run-id" title="${escapeHtml(r.id)}">${escapeHtml(shortId)}</span>
-          <span style="font-size:10px;color:var(--text-faint)">${done}/${total}${fail ? ` (${fail} failed)` : ''}</span>
-          <span class="wfl-run-time">${escapeHtml(time)}</span>
-        </div>`;
-      }).join('');
-    } catch {
-      el.textContent = 'Error loading runs';
     }
   }
 
@@ -678,9 +516,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     // the panels themselves were stripped in the dashboard consolidation.)
     const buttonModalMap = {
       'btn-add-agent': 'modal-agent-settings',
-      'btn-webhooks': 'modal-webhooks',
-      'btn-credentials': 'modal-credentials',
-      'btn-workflows': 'modal-workflows'
+      'btn-webhooks': 'modal-webhooks'
     };
 
     Object.entries(buttonModalMap).forEach(([buttonId, modalId]) => {
@@ -703,14 +539,6 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
           if (modalId === 'modal-webhooks') {
             initWebhookEventsGrid();
             refreshWebhookList();
-          }
-          // Refresh credential list when opening credentials modal
-          if (modalId === 'modal-credentials') {
-            refreshCredentialList();
-          }
-          // Refresh workflow list when opening workflows modal
-          if (modalId === 'modal-workflows') {
-            refreshWorkflowList();
           }
         });
       }
@@ -850,40 +678,6 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
       });
     }
 
-    // Bind form submit: credential creation
-    const credCreateBtn = document.getElementById('cred-create-btn');
-    if (credCreateBtn) {
-      credCreateBtn.addEventListener('click', async () => {
-        const name = document.getElementById('cred-name')?.value.trim();
-        const value = document.getElementById('cred-value')?.value.trim();
-        const description = document.getElementById('cred-desc')?.value.trim();
-        if (!name || !value) return;
-        const activeProject = window.SynapseInput?.activeProject;
-        const authFetch = window.SynapseWebSocket?.authFetch;
-        const appendSystem = window.SynapseMessages?.appendSystem;
-        if (!activeProject || !authFetch) return;
-        try {
-          const res = await authFetch(`/api/projects/${activeProject}/credentials`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, value, description: description || undefined }),
-          });
-          const result = await res.json();
-          if (result.error) {
-            if (appendSystem) appendSystem(`Credential error: ${result.error}`);
-            return;
-          }
-          document.getElementById('cred-name').value = '';
-          document.getElementById('cred-value').value = '';
-          document.getElementById('cred-desc').value = '';
-          refreshCredentialList();
-        } catch (e) {
-          const appendSystem = window.SynapseMessages?.appendSystem;
-          if (appendSystem) appendSystem('Failed to create credential');
-        }
-      });
-    }
-
     // Bind webhook create button handler
     const whCreateBtn = document.getElementById('wh-create-btn');
     if (whCreateBtn) {
@@ -948,11 +742,6 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     closeCommentModal,
     initWebhookEventsGrid,
     refreshWebhookList,
-    refreshCredentialList,
-    deleteCredential,
-
-    refreshWorkflowList,
-    loadWorkflowRuns,
     init,
     focusTrap: handleModalFocusTrap,
   };

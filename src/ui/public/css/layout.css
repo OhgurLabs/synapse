@@ -146,10 +146,11 @@ header h1 { font-size: 20px; font-weight: 650; letter-spacing: -0.03em; color: v
 .is-overflowing .agent-overflow-count { display: inline; flex: none; min-width: 26px; font-size: 11px; font-weight: 650; color: var(--text-soft); font-variant-numeric: tabular-nums; }
 
 .agent-badge {
+  --provider: var(--outline);
   display: flex; align-items: center; justify-content: center; flex: 1 1 72px; min-width: 70px; max-width: 90px;
   height: 44px; min-height: 44px; padding: 3px 4px 3px 5px;
   border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-  border-left: 3px solid var(--border-strong);
+  border-left: 3px solid var(--provider, var(--outline));
   border-radius: 12px;
   background: var(--surface-2);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--text-strong) 4%, transparent);
@@ -165,17 +166,12 @@ header h1 { font-size: 20px; font-weight: 650; letter-spacing: -0.03em; color: v
 }
 .agent-badge:active { transform: translateY(0); }
 .agent-badge:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 12px; }
-.agent-badge.provider-antigravity { --provider: var(--provider-antigravity); }
-.agent-badge.provider-claude { --provider: var(--provider-claude); }
-.agent-badge.provider-codex { --provider: var(--provider-codex); }
-.agent-badge.provider-gemini { --provider: var(--provider-gemini); }
-.agent-badge.provider-opencode { --provider: var(--provider-opencode); }
-.agent-badge.provider-ollama { --provider: var(--provider-ollama); }
-.agent-badge.provider-llama { --provider: var(--provider-llama); }
-.agent-badge[class*='provider-'] { border-left-color: var(--provider); }
 .badge-text { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; min-width: 0; gap: 1px; line-height: 1.15; }
 .badge-text .badge-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 12px; font-weight: 600; letter-spacing: -0.025em; line-height: 14px; color: var(--text-strong); }
-.badge-text .badge-model { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; width: 100%; font-size: 11px; font-weight: 550; letter-spacing: -0.025em; line-height: 12px; color: color-mix(in srgb, var(--provider, var(--text-soft)) 78%, var(--text-strong)); }
+/* Derive theme-aware model text from the descriptor-driven --provider accent
+   so WCAG AA (>= 4.5:1) holds in both themes across arbitrary registry/custom
+   colors and tinted/hover badge surfaces without altering the accent rail. */
+.badge-text .badge-model { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; width: 100%; font-size: 11px; font-weight: 550; letter-spacing: -0.025em; line-height: 12px; color: color-mix(in srgb, var(--provider, var(--text-soft)) 34%, var(--text-strong)); }
 /* Amber and orange have no mid-tone token that holds 3:1 in light, so they are
    mixed from the warning token. Label cues repeat the state without colour. */
 /* Fixed 9px slot keeps every card the exact same height across state changes. */

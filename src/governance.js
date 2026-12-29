@@ -6,7 +6,7 @@ import { basename, dirname, join, relative, resolve } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { createLogger } from './logger.js';
 import { assertSafeProjectId } from './safe-id.js';
-import { capabilitiesFor } from './provider-capabilities.js';
+import { capabilitiesFor, isLocalInference } from './provider-capabilities.js';
 
 const log = createLogger('governance');
 const SCHEMA_VERSION = '1';
@@ -588,9 +588,15 @@ export function checkInvariants(filePath, proposedContent, currentContent, baseD
     if (currentContent?.agents) {
       const currentMap = new Map((currentContent.agents || []).map(a => [a.id, a]));
       for (const agent of proposedAgents) {
-        if (!capabilitiesFor(agent).opaqueModelId) continue;
         const current = currentMap.get(agent.id);
         if (!current) continue;
+        // CORE-11: BYOH harnesses (opencode/pi/omp) can also run local models. Judge
+        // them by the current id too, since a display name no longer looks local.
+        // Moving to another provider is judged by that provider's own rules.
+        const isByohHarness = ['opencode', 'pi', 'omp'].includes(String(agent.provider || '').toLowerCase());
+        const replacesLocalModelId = String(current.provider || '').toLowerCase() === String(agent.provider || '').toLowerCase()
+          && /(?:^golden\/|\.gguf$)/i.test(current.model || '');
+        if (!capabilitiesFor(agent).opaqueModelId && !(isByohHarness && isLocalInference(agent)) && !replacesLocalModelId) continue;
         if (current.model && agent.model && current.model !== agent.model) {
           // Model field changed — reject if new value doesn't look like a GGUF filename
           // or a known model ID pattern (provider/model:tag)

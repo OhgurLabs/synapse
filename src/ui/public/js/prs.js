@@ -5,6 +5,72 @@
   const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
   const DIGEST = /^[a-f0-9]{64}$/;
   const PUBLIC_WEB = 'https://github.com';
+  const REVIEW_STATES = new Map(Object.entries({
+    waiting: { label: 'Waiting for a reviewer', tone: 'warning' },
+    claimed: { label: 'Review in progress', tone: '' },
+    exhausted: { label: 'Review paused after failures', tone: 'warning' },
+    impossible: { label: 'No eligible reviewer', tone: 'warning' },
+  }));
+  // One label per REVIEW_DISPATCH_REASONS code in src/pr-store.js.
+  const REVIEW_REASONS = new Map(Object.entries({
+    project_held: 'The project is on hold',
+    draining: 'Synapse is preparing to restart',
+    no_reviewer: 'No reviewer is available right now',
+    quota_exhausted: 'The reviewer has reached its usage limit',
+    pace_limited: 'The reviewer is slowing down to stay within its usage limit',
+    reviewer_busy: 'The reviewer is busy with other work',
+    reviewer_cooldown: 'The reviewer is in a cooldown period',
+    reviewer_paused: 'The reviewer is paused',
+    breaker_open: 'The reviewer\'s provider is failing',
+    reviewers_backed_off: 'Reviewers are backing off after recent failures',
+    restart_reclaimed: 'The previous review was interrupted by a restart',
+    timeout: 'The reviewer did not respond in time',
+    send_failed: 'The review request could not be sent',
+    parse_failed: 'The reviewer\'s answer could not be read',
+    sha_resolution_failed: 'The source branch could not be read',
+    diff_failed: 'The diff could not be read',
+    reviewers_exhausted: 'Every available reviewer has failed',
+    no_eligible_reviewer: 'No agent in this project\'s roster can review this pull request',
+  }));
+  const MAX_RISK_PATHS = 10;
+  // Reason codes from classifyBlastRadius and computePrRisk. Unlisted codes are shown as sent.
+  const RISK_REASONS = new Map(Object.entries({
+    governance_control_test: 'Changes a test for a protected control',
+    tier1_code: 'Changes ordinary code',
+    tier1_ui: 'Changes the user interface',
+    tier1_test: 'Changes tests',
+    governance: 'Changes a governance file',
+    governance_path: 'Changes a protected governance path',
+    governance_glob: 'Changes a protected control file',
+    governance_prefix: 'Changes a protected governance folder',
+    governance_source_file: 'Changes a governance source file',
+    protected_vault_path: 'Changes a protected vault path',
+    auth: 'Changes authentication',
+    rbac: 'Changes roles or permissions',
+    sandbox_containment: 'Changes sandbox containment',
+    config_secrets: 'Changes configuration or secrets',
+    ambiguous_path: 'Contains a path that cannot be read unambiguously',
+    unmapped_path: 'Changes a file that no Tier 1 rule covers',
+    invalid_rules: 'The risk rules are invalid',
+    project_dir_invalid: 'The project folder is not available',
+    target_ref_invalid: 'The target branch name is invalid',
+    target_ref_missing: 'The target branch does not exist',
+    source_ref_invalid: 'The source branch name is invalid',
+    source_ref_missing: 'The source branch does not exist',
+    head_sha_invalid: 'The head SHA is invalid',
+    head_commit_missing: 'The head commit is missing from the repository',
+    no_merge_base: 'The branches share no history',
+    ambiguous_merge_base: 'The branches have more than one merge base',
+    empty_diff: 'The diff is empty',
+    git_error: 'The diff could not be read',
+    git_timeout: 'Reading the diff timed out',
+    git_output_too_large: 'The diff is too large to read',
+    target_rules_missing: 'The target branch has no risk rules file',
+    target_rules_unreadable: 'The risk rules on the target branch cannot be read',
+    target_rules_malformed: 'The risk rules on the target branch are malformed',
+    risk_result_invalid: 'The risk check returned an invalid result',
+    risk_computation_failed: 'The risk check failed',
+  }));
   const config = {};
   let projectId = null;
   let selectedId = null;
@@ -302,6 +368,56 @@
     return approved ? 'Current approval' : 'Awaiting approval';
   }
 
+  /** Automatic-review state to show, or null when there is nothing to say. */
+  function reviewWait(pr) {
+    const record = pr.reviewDispatch;
+    const state = REVIEW_STATES.get(record?.state);
+    if (!state || ['merged', 'closed'].includes(pr.state ?? pr.status)) return null;
+    const reason = record.state === 'claimed' ? null : REVIEW_REASONS.get(record.reason) ?? 'Reason not recorded';
+    return { ...state, reason, nextCheck: record.state === 'waiting' ? nextCheckLabel(record.nextWakeAt) : null };
+  }
+
+  function nextCheckLabel(value) {
+    const when = new Date(value ?? NaN);
+    if (Number.isNaN(when.getTime())) return 'Not scheduled';
+    if (when.getTime() <= Date.now()) return 'Due now';
+    return when.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+  }
+
+  function renderReviewWait(pr, panel) {
+    const wait = reviewWait(pr);
+    if (!wait) return;
+    const section = element('section', null, 'prs-section prs-review-wait');
+    section.append(element('h3', 'Automatic review'), line('Status', wait.label));
+    if (wait.reason) section.append(line('Reason', wait.reason));
+    if (wait.nextCheck) section.append(line('Next check', wait.nextCheck));
+    panel.append(section);
+  }
+
+  /** `risk` is set only while the tier is valid and not known to cover another HEAD. */
+  function riskState(pr) {
+    const risk = pr.risk;
+    const reasonsValid = Array.isArray(risk?.reasons) && risk.reasons.every((reason) => typeof reason === 'string');
+    const hasHead = typeof risk?.headSha === 'string' && SHA.test(risk.headSha);
+    // A failed check is Tier 2 without a head. It still needs an operator.
+    const failed = risk?.tier === 2 && risk.headSha == null;
+    if (!reasonsValid || ![1, 2].includes(risk.tier) || !(hasHead || failed)) {
+      return { label: 'Not classified', tone: '', risk: null };
+    }
+    // An unknown HEAD is not a moved one: the index has none for a PR opened without a headSha.
+    const head = currentHead(pr);
+    if (hasHead && SHA.test(head ?? '') && risk.headSha !== head) {
+      return { label: 'Not classified for current HEAD', tone: 'warning', risk: null, staleHead: risk.headSha };
+    }
+    return risk.tier === 1 ? { label: 'Tier 1', tone: '', risk } :
+      { label: 'Tier 2 · operator approval', tone: 'warning', risk };
+  }
+
+  function riskBadge(pr) {
+    const { label, tone } = riskState(pr);
+    return badge(label, tone);
+  }
+
   function proofRequired(pr) {
     return pr.requiresProof === true || pr.proofRequired === true || pr.evidenceRequired === true || pr.loopManaged === true ||
       Boolean(pr.loopRunId || pr.evidence?.runId || pr.verificationProof?.kind === 'loop-evidence-v1');
@@ -408,6 +524,36 @@
     } finally {
       if (downloadRequest === request) downloadRequest = null;
     }
+  }
+
+  function renderRisk(pr, panel) {
+    const { label, risk, staleHead } = riskState(pr);
+    const section = element('section', null, 'prs-section prs-risk');
+    section.append(element('h3', 'Risk'), line('Tier', label));
+    panel.append(section);
+    if (!risk) {
+      if (staleHead) section.append(line('Classified HEAD', staleHead, true));
+      section.append(element('p', staleHead ? 'The recorded tier covers a different commit.' :
+        'No valid risk tier is recorded for this pull request.'));
+      return;
+    }
+    section.append(line('Reasons', risk.reasons.map((reason) => RISK_REASONS.get(reason) ?? reason).join('; ') || 'None given'));
+    const paths = Array.isArray(risk.tier2Paths) ? risk.tier2Paths : [];
+    if (paths.length) {
+      const list = element('ul', null, 'prs-risk-paths');
+      for (const path of paths.slice(0, MAX_RISK_PATHS)) {
+        const item = element('li');
+        item.append(element('code', path));
+        list.append(item);
+      }
+      if (paths.length > MAX_RISK_PATHS) list.append(element('li', `and ${paths.length - MAX_RISK_PATHS} more`));
+      const row = element('div', null, 'prs-field');
+      row.append(element('span', 'Protected paths', 'prs-label'), list);
+      section.append(row);
+    }
+    const source = risk.rulesSource === 'target' ? 'Target branch' :
+      risk.rulesSource === 'bundled' ? 'Built-in Synapse rules' : 'Not available';
+    section.append(line('Classified HEAD', risk.headSha ?? 'Not verified', true), line('Rules source', source));
   }
 
   function renderEvidence(pr, panel) {
@@ -740,7 +886,13 @@
       item.setAttribute('aria-pressed', String(id === selectedId));
       item.append(element('code', id, 'prs-id'),
         element('span', (pr.sourceRef ?? pr.sourceBranch ?? '—') + ' → ' + (pr.targetRef ?? pr.targetBranch ?? '—')),
-        badge(pr.state ?? pr.status ?? 'Unknown'), badge(freshness(pr)));
+        badge(pr.state ?? pr.status ?? 'Unknown'), badge(freshness(pr)), riskBadge(pr));
+      const wait = reviewWait(pr);
+      if (wait) {
+        item.append(badge(wait.label, wait.tone));
+        const why = [wait.reason, wait.nextCheck && 'Next check: ' + wait.nextCheck].filter(Boolean).join(' · ');
+        if (why) item.append(element('span', why, 'prs-wait-reason'));
+      }
       list.append(item);
     }
     const panel = element('section', null, 'prs-detail');
@@ -750,9 +902,11 @@
       hasPanelContent = true;
     } else if (detail) {
       panel.append(element('h2', detail.title || selectedId), badge(freshness(detail),
-        freshness(detail) === 'Current approval' ? 'success' : 'warning'));
+        freshness(detail) === 'Current approval' ? 'success' : 'warning'), riskBadge(detail));
       panel.append(line('Approved source SHA', approvedSha(detail) ? formatPublicSha(approvedSha(detail), true) : '—', true),
         line('Current HEAD', formatPublicSha(currentHead(detail), true), true));
+      renderReviewWait(detail, panel);
+      renderRisk(detail, panel);
       renderEvidence(detail, panel);
       renderReviews(detail, panel);
       renderDraft(detail, panel);

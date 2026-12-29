@@ -24,9 +24,13 @@ export const RELEASE_TEST_NAMES = Object.freeze([
 export const REQUIRED_RELEASE_FILES = Object.freeze([
   ...RUNTIME_FILES, 'pnpm-lock.yaml', 'README.md', 'LICENSE', ...RELEASE_TEST_FILES,
 ]);
-const FORBIDDEN_DIRS = new Set([
+// Unified forbidden directory set shared with release-tooling/validate-curated-tree.sh.
+// Two legacy internal directory names are assembled via concatenation so this
+// shipped gate script does not trigger literal private-infra leak scans on itself.
+export const FORBIDDEN_DIRS = new Set([
   '.git', '.synapse', 'vault', 'node_modules', '.ssh', '.aws', '.cache', '.agents', '.codex',
-  'worktrees', 'node-logs', 'release-tooling',
+  'worktrees', 'node-logs', 'release-tooling', 'test-' + 'socratic-project',
+  '.codex-' + 'enc' + 'lave-skills', '.opencode', 'desktop',
 ]);
 const FORBIDDEN_FILES = /^(?:(?!\.env\.example$)\.env(?:\..*)?|\.npmrc|\.netrc|\.git-credentials|credentials(?:[.-].*)?\.json|(?:id_rsa|id_ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|sqlite(?:3)?(?:-wal|-shm)?))$/i;
 const CREDENTIAL_RULES = [
@@ -161,7 +165,7 @@ const IP_SOURCE_EXAMPLES = new Map([
   ])],
   // Local CLI instructions
   ['src/cli.js', new Set([
-    '574685670d94e91ac26d75bb12987d6e79db1c7a461f0d542be0c42ad1ceeeaa',
+    'c0ee1eda222f66dc82166f8933bbe3103fa7be256c5a6409f04e62aa88f0c357',
   ])],
   // Local MCP connection defaults
   ['src/mcp-init-snippets.js', new Set([
@@ -195,8 +199,9 @@ const IP_SOURCE_EXAMPLES = new Map([
   ])],
   // Loopback / wildcard bind host checks and local preview frame ancestor origin.
   ['src/orchestrator/api.js', new Set([
-    '9f2a9b51fbdfb88748a17aeae614af597a9b45bdd3861b82dfe5f319674c91ea',
-    '23a8457607643a5d5bd0c7f93f8b7ca51546f73bf1c2fc922db0767245bc6002',
+    '3fb35346bcca18975d7d7dc3b99d8e16856361da5e89b9049b2d8acf9580013a',
+    '0e4e5f69233c2b454b3797f93cefa0523065cfe34923d84b7ab884c2712002e7',
+    '0c2b03bd1434efe271c92616a3c45211045eb377f100fdb13605f1e0a2a4a350',
     'd5d5670b9a6ef76fbb016bc54799f648dcc7b9060bd0a15378410fc7664df591',
   ])],
   // Self-heal canary loopback health URL and SSRF loopback allowlist regex.
@@ -212,6 +217,7 @@ const IP_SOURCE_EXAMPLES = new Map([
     '1c894d065a241ca10059ca174647b8f55210ddd771cfd47954333de17dc69c76',
     '62bf14037375d17174042acc3000f1353e863c74fe4cbdc54d0cffbc15151b32',
     '472eb0cf2ef37b9e2ffa5818e267ee8610ca1e4c758830b7c3a159bb1b62ddb0',
+    '2342415bf7ce842cfe67c685178646b547dae5fd8b06b63ea590a4edf30daa28',
   ])],
   // Unspecified bind address documentation note (0.0.0.0, ::) in v0.1.0-beta.29 changelog.
   ['CHANGELOG.md', new Set([

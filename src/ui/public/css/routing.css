@@ -6,31 +6,8 @@
  * - Routing decisions section and table
  * - Active constraints list panel
  * - Routing decisions panel
- * - Scroll containers and pagination (duplicate definitions preserved for compatibility)
+ * - Scroll containers
  */
-
-/* New row highlight animation */
-@keyframes rdHighlight {
-  0% { background: rgba(96, 165, 250, 0.25); }
-  100% { background: transparent; }
-}
-.rd-row-new { animation: rdHighlight 1.5s ease-out; }
-
-#rd-truncation-note { font-size: 11px; color: var(--text-muted); text-align: center; display: block; margin-bottom: 8px; }
-
-/* Routing decisions scroll container */
-.rd-scroll-container { max-height: 300px; overflow-y: auto; margin-bottom: 8px; }
-.rd-scroll-container::-webkit-scrollbar { width: 6px; }
-.rd-scroll-container::-webkit-scrollbar-track { background: var(--surface-2); border-radius: 3px; }
-.rd-scroll-container::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
-.rd-scroll-container::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
-
-/* Routing decisions pagination */
-.rd-pagination { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 11px; }
-.rd-showing { color: var(--text-muted); }
-.rd-load-more { padding: 6px 12px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-soft); border-radius: 4px; font-size: 11px; cursor: pointer; transition: background 0.15s, color 0.15s; }
-.rd-load-more:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
-.rd-load-more:disabled { opacity: 0.6; cursor: not-allowed; }
 
 /* Routing decision detail panel */
 .rd-detail-panel { overflow: hidden; max-height: 0; transition: max-height 0.25s ease, padding 0.25s ease; padding: 0 8px; }
@@ -52,14 +29,7 @@
 /* Active constraints list panel */
 .ac-panel { margin-top: 16px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 .ac-panel .ac-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-dim); margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
-.ac-list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
 .ac-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--text-soft); }
-.ac-type-icon { flex-shrink: 0; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; font-size: 14px; background: var(--surface-3); border-radius: 4px; border: 1px solid var(--border); }
-.ac-type-icon.exclude_agents { color: var(--danger); }
-.ac-type-icon.require_provider { color: var(--accent); }
-.ac-type-icon.priority_override { color: var(--warning); }
-.ac-type-icon.max_concurrent { color: var(--provider-opencode); }
-.ac-type-icon.time_window { color: var(--success); }
 .ac-details { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ac-detail-primary { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ac-detail-secondary { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -82,12 +52,6 @@
 .rd-table td { padding: 6px 10px; color: var(--text-muted); border-bottom: 1px solid var(--surface-3); white-space: nowrap; }
 .rd-table tr:hover td { background: var(--surface-3); }
 .rd-table tr:last-child td { border-bottom: none; }
-.rd-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px; background: var(--surface-3); border: 1px solid var(--border); font-size: 10px; color: var(--text-soft); white-space: nowrap; }
-.rd-chip.priority_override { border-color: var(--warning); color: var(--warning); background: rgba(245,158,11,0.08); }
-.rd-chip.exclude_agents { border-color: var(--danger); color: var(--danger); background: rgba(239,68,68,0.08); }
-.rd-chip.require_provider { border-color: var(--accent); color: var(--accent); background: rgba(96,165,250,0.08); }
-.rd-chip.max_concurrent { border-color: var(--provider-opencode); color: var(--provider-opencode); background: rgba(167,139,250,0.08); }
-.rd-chip.time_window { border-color: var(--success); color: var(--success); background: rgba(34,197,94,0.08); }
 .rd-selected-agent { font-weight: 500; color: var(--accent); }
 .rd-empty { text-align: center; padding: 24px 16px; color: var(--text-faint); font-size: 12px; }
 .rd-loading { text-align: center; padding: 24px 16px; color: var(--text-muted); font-size: 12px; }
@@ -100,14 +64,6 @@
 .rd-scroll-container::-webkit-scrollbar-track { background: var(--surface-2); border-radius: 3px; }
 .rd-scroll-container::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
 .rd-scroll-container::-webkit-scrollbar-thumb:hover { background: var(--border-focus); }
-
-/* Routing decisions pagination */
-.rd-pagination { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
-.rd-pagination-info { font-size: 11px; color: var(--text-muted); }
-.rd-load-more-btn { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-soft); font-size: 11px; font-family: inherit; cursor: pointer; transition: background 0.15s, border-color 0.15s, color 0.15s; }
-.rd-load-more-btn:hover { background: var(--surface-3); border-color: var(--border-focus); color: var(--text); }
-.rd-load-more-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.rd-load-more-btn:disabled:hover { background: var(--surface-2); border-color: var(--border-strong); color: var(--text-soft); }
 
 /* Routing decisions error state */
 .rd-error { text-align: center; padding: 16px; color: var(--text-muted); font-size: 12px; background: rgba(239,68,68,0.05); border: 1px solid rgba(239,68,68,0.2); border-radius: 6px; margin-top: 8px; }
@@ -127,12 +83,6 @@
 .routing-rationale-panel .rr-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-dim); }
 .routing-rationale-panel .rr-empty { text-align: center; padding: 10px 8px; font-size: 11px; color: var(--text-faint); }
 
-.routing-rationale-panel .rr-candidate-table { width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 10px; }
-.routing-rationale-panel .rr-candidate-table th { text-align: left; padding: 4px 8px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-dim); border-bottom: 1px solid var(--border); white-space: nowrap; }
-.routing-rationale-panel .rr-candidate-table td { padding: 4px 8px; color: var(--text-muted); border-bottom: 1px solid var(--surface-3); white-space: nowrap; }
-.routing-rationale-panel .rr-candidate-row:hover td { background: var(--surface-3); }
-.routing-rationale-panel .rr-candidate-row.selected td { background: rgba(96,165,250,0.15); color: var(--accent); font-weight: 500; }
-.routing-rationale-panel .rr-candidate-row.filtered td { opacity: 0.5; text-decoration: line-through; color: var(--text-faint); }
 .routing-rationale-panel .rr-weight-bar { display: inline-block; height: 6px; background: var(--accent); border-radius: 3px; vertical-align: middle; margin-right: 6px; min-width: 2px; }
 .routing-rationale-panel .rr-weight-value { font-size: 10px; color: var(--text-soft); }
 
@@ -150,7 +100,7 @@
 .routing-rationale-panel .rr-constraint-badge.exclude_agents { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.4); color: var(--danger); }
 .routing-rationale-panel .rr-constraint-badge.require_provider { background: rgba(96,165,250,0.12); border-color: rgba(96,165,250,0.4); color: var(--accent); }
 .routing-rationale-panel .rr-constraint-badge.priority_override { background: rgba(245,158,11,0.12); border-color: rgba(245,158,11,0.4); color: var(--warning); }
-.routing-rationale-panel .rr-constraint-badge.max_concurrent { background: rgba(167,139,250,0.12); border-color: rgba(167,139,250,0.4); color: var(--provider-opencode); }
+.routing-rationale-panel .rr-constraint-badge.max_concurrent { background: color-mix(in srgb, var(--info) 12%, transparent); border-color: color-mix(in srgb, var(--info) 40%, transparent); color: var(--info); }
 .routing-rationale-panel .rr-constraint-badge.time_window { background: rgba(34,197,94,0.12); border-color: rgba(34,197,94,0.4); color: var(--success); }
 .routing-rationale-panel .rr-constraint-agents { color: var(--text-muted); }
 

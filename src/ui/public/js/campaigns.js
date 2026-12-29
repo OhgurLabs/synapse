@@ -807,6 +807,8 @@ import { isSafeHref } from './markdown-sanitize.js';
         : signoff ? signoffActions
           : camp.status === 'paused' ? (!isViewerRole ? action('resume', 'Resume', '', WORK_PRIMARY_CLASS) : '')
             : camp.status === 'awaiting_approval' || (ms.some(isGate) && camp.status !== 'failed') ? action('open', 'Review approval', '', WORK_PRIMARY_CLASS) : '';
+      // Keep approval and recovery actions visible alongside the active control.
+      const pause = !isViewerRole && camp.status === 'active' ? action('pause', 'Pause') : '';
       // A failed campaign stays a decision until acknowledged; Retire remains the deliberate close.
       const ackPrimary = !next ? ' ' + WORK_PRIMARY_CLASS : '';
       const acknowledge = !isViewerRole && camp.status === 'failed' && !failedAcknowledged
@@ -815,7 +817,7 @@ import { isSafeHref } from './markdown-sanitize.js';
       const cardPreviewBtn = previewable
         ? `<button type="button" class="task-btn camp-btn camp-preview-btn" data-preview-project="${esc(camp._projId)}" aria-controls="project-viewer-pane" aria-pressed="${previewActive}" aria-expanded="${previewActive}" aria-label="Preview ${esc(group.displayName)}" title="Preview ${esc(group.displayName)}">Preview</button>`
         : '';
-      html += '<div class="camp-actions">' + next + acknowledge + cardPreviewBtn +
+      html += '<div class="camp-actions">' + next + pause + acknowledge + cardPreviewBtn +
         action('scope', isScoped ? 'Show all tasks' : 'Show tasks', ` aria-pressed="${isScoped}"`) +
         (!isViewerRole && isRetirableStatus(camp.status) ? campRetireActionHtml('retire', camp._projId, camp.id, camp.title, esc) : '') + '</div>';
       if (signoff && !isViewerRole) {

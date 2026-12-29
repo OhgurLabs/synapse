@@ -93,6 +93,32 @@ export function isTaskAwaitingOperator(task) {
   return task?.status === 'awaiting_operator';
 }
 
+/**
+ * Text for a task parked because no reviewer can take its owed re-review, or
+ * '' for any other hard stop. `autoResume` true means a rostered reviewer is
+ * only blocked for now; false means nobody on the roster can ever qualify.
+ */
+function reviewerHardStopSummary(hardStop) {
+  if (!hardStop?.rereviewOf || typeof hardStop.autoResume !== 'boolean') return '';
+  const tier = hardStop.tierFloor || hardStop.tier || '';
+  if (!hardStop.autoResume) {
+    const problem = typeof hardStop.rosterProblem === 'string' ? hardStop.rosterProblem.trim().replace(/\s+/g, ' ') : '';
+    return 'Roster problem: ' + (problem || `no reviewer can meet tier floor ${tier}`.trim());
+  }
+  const waitingFor = hardStop.waitingFor && typeof hardStop.waitingFor === 'object' ? hardStop.waitingFor : {};
+  const who = Object.entries(waitingFor).map(([id, reasons]) => {
+    const why = [].concat(reasons || []).join(', ').replace(/_/g, ' ');
+    return why ? `${id} (${why})` : id;
+  }).join(', ');
+  if (hardStop.autoUnparkExhausted === true) {
+    const count = Number.isInteger(hardStop.autoUnparkCount) && hardStop.autoUnparkCount > 0
+      ? ` (${hardStop.autoUnparkCount} ${hardStop.autoUnparkCount === 1 ? 'attempt' : 'attempts'})`
+      : '';
+    return `Auto-resume limit reached${count} — operator action needed for ${tier ? tier + ' ' : ''}reviewer${who ? ': ' + who : ''}`;
+  }
+  return `Waiting for ${tier ? tier + ' ' : ''}reviewer${who ? ': ' + who : ''}`;
+}
+
 /** A failure the operator acknowledged: bound to the failure it acknowledged (status + completion time), so a re-run that fails again counts again. */
 export function isTaskDismissed(task) {
   return Boolean(task?.dismissed) && task.dismissed.status === task.status
@@ -573,13 +599,16 @@ export function createWorkspaceModel() {
       } else if (projectActive && isTaskAwaitingOperator(entry.task)) {
         total.awaitingOperatorTasks++;
         const decision = { kind: 'awaiting-operator-task', key, label };
-        const rawSummary = typeof entry.task.errorSummary === 'string' && entry.task.errorSummary.trim()
+        // The reviewer stop is why the task waits now; errorSummary may be left
+        // over from an earlier failed attempt.
+        const reviewerStop = reviewerHardStopSummary(entry.task.metadata?.hardStop);
+        const rawSummary = reviewerStop || (typeof entry.task.errorSummary === 'string' && entry.task.errorSummary.trim()
           ? entry.task.errorSummary.trim()
           : (typeof entry.task.metadata?.hardStop?.reason === 'string' && entry.task.metadata.hardStop.reason.trim()
               ? entry.task.metadata.hardStop.reason.trim().replace(/\s+/g, ' ')
               : (typeof entry.task.failureReason === 'string' && entry.task.failureReason.trim()
                   ? entry.task.failureReason.trim().replace(/\s+/g, ' ')
-                  : ''));
+                  : '')));
         if (rawSummary) {
           decision.errorSummary = rawSummary.length > 140 ? rawSummary.slice(0, 139).trimEnd() + '…' : rawSummary;
         }

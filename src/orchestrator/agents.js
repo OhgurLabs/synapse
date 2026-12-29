@@ -7,6 +7,7 @@ import { commitPaths, withRepoIntegrationLock } from './git-branches.js';
 import { withGovernanceWrite } from '../governance.js';
 import { createLogger } from '../logger.js';
 import { wrapAgentWithPoolArbiter } from './execution-contract.js';
+import { breakerProviderForAgent } from './provider-route.js';
 const log = createLogger('agents');
 // First boot calls loadAgentsConfig from many request paths before agents.json
 // exists. Warn once per missing path, not once per call.
@@ -71,6 +72,7 @@ import { LlamaAgent } from '../agents/llama.js';
 import { CliAgent } from '../agents/cli-runner.js';
 import { DESCRIPTORS, getDescriptor, getHarness, detectHarness } from '../harnesses/registry.js';
 import { validateDescriptor } from '../harnesses/descriptor-schema.js';
+import { localProviders, LOCAL_PROVIDER_ALIASES } from '../provider-inference.js';
 
 // Exported agent registry and execution capability set
 export const agents = {}; // populated on init
@@ -148,15 +150,16 @@ export function resolveAgentProviderClass(provider, harness = null) {
   return PROVIDERS[provider];
 }
 
-// Provider names that participate in execution capability. Includes the
-// existing bespoke 4 plus glm/ollama (wrapper-HTTP) plus any descriptor
-// providers whose capabilities.execution is true.
+// Provider names that participate in execution capability, derived purely from
+// DESCRIPTORS (capabilities.execution !== false) plus local inference aliases
+// for direct HTTP-wrapper entries (ORCH-17).
 const _executionCapableFromDescriptors = DESCRIPTORS
   .filter(d => d.capabilities?.execution !== false)
   .flatMap(d => d.identity?.providers || [d.id]);
 export const EXECUTION_CAPABLE_PROVIDERS = new Set([
-  'claude', 'codex', 'gemini', 'opencode', 'glm', 'ollama',
   ..._executionCapableFromDescriptors,
+  ...LOCAL_PROVIDER_ALIASES,
+  ...localProviders,
 ]);
 
 // Default role permissions — ensure execution-capable roles get code:execute
@@ -586,6 +589,7 @@ export function initAgents(config, operatorAuditStore = null, metricsStore = nul
 
     const inst = new ProviderClass({
       name: agentDef.name,
+      provider: agentDef.provider,
       model: agentDef.model,
       color: agentDef.color,
       persona: agentDef.persona,
@@ -820,8 +824,9 @@ export function addAgent(config, def) {
 
   const inst = new ProviderClass({
     name: name || id,
+    provider,
     model: model || undefined,
-    color: color || '#888888',
+    color,
     persona: persona || null,
     projectDir: config.server.projectDir,
     cliPath: cliPath || undefined,
@@ -1035,6 +1040,7 @@ export function rollbackAgentConfig(config, agentId) {
     if (!ProviderClass) throw new Error(`Unknown provider/harness "${backupAgent.provider}/${backupAgent.harness || ''}" for agent "${agentId}" in backup`);
     agent = new ProviderClass({
       name: backupAgent.name,
+      provider: backupAgent.provider,
       model: backupAgent.model,
       color: backupAgent.color,
       projectDir: config.server.projectDir,
@@ -1140,7 +1146,7 @@ export async function recoverStaleFailedAgents({
       skipped.push({ id, reason: 'paused' });
       continue;
     }
-    if (circuitBreaker && typeof circuitBreaker.canRequest === 'function' && !circuitBreaker.canRequest(agent.provider, agent.model)) {
+    if (circuitBreaker && typeof circuitBreaker.canRequest === 'function' && !circuitBreaker.canRequest(breakerProviderForAgent(agent))) {
       skipped.push({ id, reason: 'circuit_open' });
       continue;
     }

@@ -4,8 +4,10 @@ import { quotaWorkDemand } from './provider-quota-store.js';
 import { readChatSettings, validateChatSettings } from './chat-settings.js';
 import { isRepoIntegrationBusy, withRepoIntegrationLock } from './git-worktrees.js';
 import { ADMIN_RESTART_EXIT_CODE } from './shutdown.js';
+import { DEFAULT_RESTART_DRAIN_TIMEOUT_MS, MAX_RESTART_DRAIN_TIMEOUT_MS } from '../config.js';
 import { withGovernanceWrite } from '../governance.js';
 import { capabilitiesFor, isLocalInference } from '../provider-capabilities.js';
+import { LOCAL_PROVIDER_ALIASES } from '../provider-inference.js';
 import { canRoleHandleSuggestedRole } from './lifecycle.js';
 import { summarizeChatLatency } from './chat-latency.js';
 import { detectSandboxCapabilities, validateSandboxLimits } from '../sandbox.js';
@@ -23,15 +25,25 @@ import { performance } from 'perf_hooks';
 import { createLogger } from '../logger.js';
 import { computeRoutingWeights, ROUTING_MATRIX, validateSteerTarget } from '../router.js';
 import {
+  checkProofIntegrity,
+  computeMergeTreeShaAsync,
+  computePolicyDigest,
+  computeProofDigest,
   evaluateMergePolicy,
+  isProofRequired,
+  latestApprovedSourceSha,
   MERGE_REASONS_ALLOWED_WITHOUT_FORCE,
   MERGE_REASONS_REQUIRING_FORCE,
+  NEVER_WEAKENABLE_REASONS,
+  resolveAutoMergeBlock,
+  verifyAuthorizationWithService,
 } from './pr-merge-dispatcher.js';
+import { createPrRiskResolver } from './pr-risk.js';
 import { registerPersonaHash, setAgentPaused, isAgentPaused, loadAgentsConfig as _loadAgentsConfig, invalidateAgentsConfigCache, getEffectiveRoles } from './agents.js';
 import { resolveActiveTaskLabel } from './agent-task-label.js';
 // BYOH Phase 1+: descriptor registry for create-flow exposure.
 import { DESCRIPTORS, getDescriptor, detectAllHarnesses, HARNESSES } from '../harnesses/registry.js';
-import { HarnessUpdaterError, runHarnessUpdater, readHarnessPins, saveHarnessPins } from './harness-updater.js';
+import { ALLOWED_HARNESS_NAMES, HarnessUpdaterError, runHarnessUpdater, readHarnessPins, saveHarnessPins } from './harness-updater.js';
 import { scanHarnessConfigs } from '../harnesses/config-scan.js';
 import { queryHarnessModels } from '../harnesses/model-query.js';
 import { ONBOARDING_TEMPLATES } from './onboarding-templates.js';
@@ -42,14 +54,15 @@ import { restoreSnapshot } from '../snapshot-restore.js';
 import { listProjectRecoveryAttempts } from '../snapshot-manager.js';
 import { createResumeQualificationStore, qualifyHarnessResume } from './resume-qualification.js';
 import { collectSnapshot, listSnapshots } from '../snapshots.js';
-import { mergeCampaignBranch, rollbackLastMerge, commitPaths, promoteToOrigin } from './git-branches.js';
+import { mergeCampaignBranch, resolveGitWorkDir, rollbackLastMerge, commitPaths, promoteToOrigin } from './git-branches.js';
 import { prepareRepoConfigPatch, GitRemoteError, isSafeBranchRef } from './git-remotes.js';
 import { createMcpServer, checkMcpCsrf } from './mcp-server.js';
 import { parseConversationOptions } from './chat-protocol.js';
 import { createLoopService, projectAttemptLineage } from '../loop-service.js';
 import { explainWait } from './wait-explainer.js';
 import { resolveAgentPoolKey } from './execution-contract.js';
-import { abortChatTurns, quotaBucketKey, quotaKeyForAgent, rateLimitBreakerKey } from './agent-interaction.js';
+import { abortChatTurns, breakerKeyForAgent, breakerProviderForAgent, quotaBucketKey, quotaKeyForAgent } from './agent-interaction.js';
+import { STATES } from './circuit-breaker.js';
 import { providerRouteAllowed } from './provider-route.js';
 import {
   validateConsultPacket,
@@ -70,6 +83,7 @@ import { ProjectPreviewError } from './project-preview.js';
 import { PREVIEW_CODES, mintPreviewToken, tryHandleProjectPreview } from './project-preview-static.js';
 import { createPreviewServer } from './preview-server.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
+import { publicPr } from '../pr-store.js';
 import { GitHubBridgeError, readGitHubWebhookBody } from './github-bridge.js';
 import { listLoopTemplates, instantiateLoopFromTemplate, createMemoryTemplateIdempotencyStore, createFileTemplateIdempotencyStore, createSqliteTemplateIdempotencyStore, createTemplateRegistries, readLoopArtifact } from '../templates/loop-templates.js';
 import { createMetaAutonomyOperations, createLiveSelfAuditSources } from '../templates/meta-autonomy-operations.js';
@@ -382,6 +396,18 @@ function cloneReviewerAccuracyResult(result) {
     teamWideAccuracy: result.teamWideAccuracy,
   };
 }
+
+const LOCAL_PROVIDER_LABEL = 'OpenAI-compatible server';
+
+// Display-name overrides for provider keys whose internal id misleads.
+// 'ollama'/'llama'/'llamacpp'/'llama-cpp'/'local' are legacy keys for ANY local
+// OpenAI-compatible server reached over /v1 — the serving stack is the user's
+// choice, so the label names the connection type, not one daemon (ORCH-18).
+export const PROVIDER_DISPLAY = Object.freeze(
+  Object.fromEntries(
+    ['ollama', ...LOCAL_PROVIDER_ALIASES, 'local'].map(alias => [alias, LOCAL_PROVIDER_LABEL])
+  )
+);
 
 export function clearReviewerAccuracyAcrossProjectsCache(stateManager = null) {
   if (stateManager && (typeof stateManager === 'object' || typeof stateManager === 'function')) {
@@ -1601,7 +1627,7 @@ export function applySecurityHeaders(res, nonce, secure = false) {
 // were 95% of a 7 MB task-list response, while the list views that fetch it use
 // only scalars like title and status. `?view=summary` drops them and returns
 // counts instead; the per-task detail route still serves the full record.
-const TASK_HEAVY_FIELDS = ['subtasks', 'gitBaseline', 'plan', 'reviewFindings'];
+const TASK_HEAVY_FIELDS = ['subtasks', 'gitBaseline', 'plan', 'reviewFindings', 'reviewFeedbackHistory', 'findingLedger'];
 
 // Terminal states. 'completed' is not in TASK_TRANSITIONS but appears in older
 // records and the UI still tests for it, so it is treated as finished too.
@@ -1617,15 +1643,10 @@ function formatErrorSummary(raw) {
   return cleaned.slice(0, ERROR_SUMMARY_MAX - 1).trimEnd() + '…';
 }
 
-export function summarizeTask(task) {
-  const out = {};
-  for (const [k, v] of Object.entries(task)) {
-    if (!TASK_HEAVY_FIELDS.includes(k) && k !== 'failureReason') out[k] = v;
-  }
+export function computeTaskErrorSummary(task) {
+  if (!task || typeof task !== 'object') return null;
+  if (task.status === 'done' || task.status === 'completed') return null;
   const subs = Array.isArray(task.subtasks) ? task.subtasks : [];
-  out.subtaskCount = subs.length;
-  out.subtasksDone = subs.filter(s => s && s.status === 'done').length;
-  out.reviewFindingCount = Array.isArray(task.reviewFindings) ? task.reviewFindings.length : 0;
   const failedSubs = subs.filter(s => s && s.status === 'failed' && typeof s.error === 'string' && s.error.trim());
   const fallbackSubError = (
     failedSubs.find(s => !s.error.startsWith('Auto-terminalized: parent task marked '))
@@ -1635,6 +1656,29 @@ export function summarizeTask(task) {
     ? task.failureReason
     : (task.status === 'failed' ? fallbackSubError : '');
   const summary = formatErrorSummary(rawErr);
+  return summary || null;
+}
+
+export function hydrateTaskForApi(task) {
+  if (!task || typeof task !== 'object') return task;
+  const errorSummary = computeTaskErrorSummary(task);
+  return { ...task, errorSummary };
+}
+
+export function summarizeTask(task) {
+  const out = {};
+  for (const [k, v] of Object.entries(task)) {
+    if (!TASK_HEAVY_FIELDS.includes(k) && k !== 'failureReason') out[k] = v;
+  }
+  if (out.metadata && typeof out.metadata === 'object' && !Array.isArray(out.metadata) && 'findingLedger' in out.metadata) {
+    const { findingLedger: _omitted, ...compactMeta } = out.metadata;
+    out.metadata = compactMeta;
+  }
+  const subs = Array.isArray(task.subtasks) ? task.subtasks : [];
+  out.subtaskCount = subs.length;
+  out.subtasksDone = subs.filter(s => s && s.status === 'done').length;
+  out.reviewFindingCount = Array.isArray(task.reviewFindings) ? task.reviewFindings.length : 0;
+  const summary = computeTaskErrorSummary(task);
   if (summary) out.errorSummary = summary;
   return out;
 }
@@ -2206,7 +2250,7 @@ export function createHandleApi(deps) {
     prefsManager, agendaManager, getSessionMessageCount,
     strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
     addMessage, SERVER_START_TIME, auth, webhookDispatcher,
-    getCloudBudgetStatus, getPaceGateStatus, setPaceOverride, getVectorStore, sandbox, rateLimiter, credentialVault,
+    getCloudBudgetStatus, getPaceGateStatus, isPaceBucketListed, setPaceOverride, getVectorStore, sandbox, rateLimiter, credentialVault,
     wakeIdleAgents = null, triggerPlanningPass = null,
     events, telemetryStore, WS_EVENT_MAP,
     circuitBreaker, circuitBreakerHistoryStore, alertMonitor, performanceStore, anomalyDetector, dispatchLog, snapshotManager, timelineStore,
@@ -2216,6 +2260,8 @@ export function createHandleApi(deps) {
     recordIntent, getPending,
     vaultWriter,
     prStore,                                          // BYOH PR workflow Phase 1
+    wakeReviewEligibility = null,
+    authorizationService = null,                      // Optional merge authorization grant verifier
     githubBridge = null,                              // Phase 4 GitHub bridge
     templateIdempotencyStore = null,                  // Phase 4 template publish store
     sharedStateStore,
@@ -2739,7 +2785,33 @@ export function createHandleApi(deps) {
     reason: null,
     drainTimeoutMs: null,
     error: null,
+    // Pre-teardown wait: null | 'waiting' | 'idle' | 'expired' | 'cancelled'.
+    drainOutcome: null,
+    drainDeadlineAt: null,
+    interrupted: null,
   };
+  // Aborts the wait of the current restart. Set only while state is 'draining'.
+  let restartWaitAbort = null;
+  // Wait used when the caller gives no time. Not every caller passes this config section.
+  const defaultRestartDrainMs = config?.executionContract?.restartDrainTimeoutMs ?? DEFAULT_RESTART_DRAIN_TIMEOUT_MS;
+  function drainDeadlineIso(timeoutMs) {
+    const deadline = new Date(Date.now() + timeoutMs);
+    return Number.isNaN(deadline.getTime()) ? null : deadline.toISOString();
+  }
+  /** Return to 'idle' so a new restart is accepted. The old wait can no longer act. */
+  function abandonRestartWait() {
+    restartWaitAbort?.abort();
+    restartWaitAbort = null;
+    Object.assign(restartState, {
+      state: 'idle',
+      mode: null,
+      startedAt: null,
+      reason: null,
+      drainTimeoutMs: null,
+      error: null,
+      drainOutcome: 'cancelled',
+    });
+  }
   const SELF_RESTART_DISABLED_ERROR =
     'Self-restart is disabled: requires INVOCATION_ID (systemd unit with Restart=always; Restart=on-failure also restarts via exit 75) or SYNAPSE_ALLOW_SELF_RESTART=1';
   const SELF_RESTART_POLICY_NOTE =
@@ -2773,6 +2845,10 @@ export function createHandleApi(deps) {
         mode: restartState.mode,
         startedAt: restartState.startedAt,
         error: restartState.error,
+        drainTimeoutMs: restartState.drainTimeoutMs,
+        drainOutcome: restartState.drainOutcome,
+        drainDeadlineAt: restartState.drainDeadlineAt,
+        interrupted: restartState.interrupted,
       },
     };
   }
@@ -2831,7 +2907,7 @@ export function createHandleApi(deps) {
     const effectiveMode = mode === 'checkpoint' ? 'checkpoint' : 'drain';
     const effectiveTimeoutMs = effectiveMode === 'checkpoint'
       ? 0
-      : (drainTimeoutMs !== undefined ? drainTimeoutMs : null);
+      : (drainTimeoutMs ?? defaultRestartDrainMs);
     const cleanedReason = cleanRestartReason(reason);
     const startedAt = new Date().toISOString();
 
@@ -2841,22 +2917,50 @@ export function createHandleApi(deps) {
     restartState.reason = cleanedReason;
     restartState.drainTimeoutMs = effectiveTimeoutMs;
     restartState.error = null;
+    const waitAbort = effectiveMode === 'drain' ? new AbortController() : null;
+    restartWaitAbort = waitAbort;
+    restartState.drainOutcome = waitAbort ? 'waiting' : null;
+    restartState.drainDeadlineAt = waitAbort ? drainDeadlineIso(effectiveTimeoutMs) : null;
+    restartState.interrupted = null;
 
     setImmediate(() => {
       void (async () => {
         let startedDrain = false;
         try {
-          if (effectiveMode === 'drain') {
+          if (waitAbort) {
+            // Cancelled between the 202 and this tick: never start the drain.
+            if (waitAbort.signal.aborted) return;
             const wasDraining = typeof drainController.isDraining === 'function'
               ? Boolean(drainController.isDraining())
               : Boolean(drainController.status?.()?.draining);
             startedDrain = !wasDraining;
             drainController.start({ reason: cleanedReason || 'admin-restart' });
+            // Wait here, not in shutdownFn: teardown latches lifecycle shutdown
+            // (late results are discarded) and caps its own wait at 22 s for
+            // systemd. SIGTERM can still start a normal shutdown meanwhile.
+            const { outcome, ...counts } = await drainController.waitForIdle({
+              timeoutMs: effectiveTimeoutMs,
+              signal: waitAbort.signal,
+            });
+            // No await between this check and shutdownFn, so a cancel is either
+            // seen here or refused because the state is already 'restarting'.
+            if (waitAbort.signal.aborted) return;
+            if (outcome === 'cancelled') {
+              abandonRestartWait();
+              return;
+            }
+            restartWaitAbort = null;
+            restartState.drainOutcome = outcome;
+            if (outcome === 'expired') {
+              restartState.interrupted = counts;
+              log.warn('Restart drain expired; interrupting active work', { ...counts, drainTimeoutMs: effectiveTimeoutMs });
+            }
             restartState.state = 'restarting';
           }
+          // The requested time is already spent, so teardown must not wait again.
           await shutdownFn('ADMIN_RESTART', {
             mode: effectiveMode,
-            ...(effectiveTimeoutMs !== null ? { drainTimeoutMs: effectiveTimeoutMs } : {}),
+            drainTimeoutMs: 0,
             reason: cleanedReason,
           });
         } catch (err) {
@@ -2868,12 +2972,16 @@ export function createHandleApi(deps) {
           if (startedDrain && typeof drainController.cancel === 'function') {
             try {
               drainController.cancel();
+              // The drain this request started is rolled back: reviews that
+              // waited on it re-evaluate now that work is admitted again.
+              try { wakeReviewEligibility?.(null); } catch { /* eligibility wake is best-effort */ }
             } catch (cancelErr) {
               log.error('Admin restart failed to cancel drain', {
                 error: cancelErr?.message || String(cancelErr),
               });
             }
           }
+          restartWaitAbort = null;
           restartState.state = 'failed';
           restartState.error = errorMessage;
         }
@@ -2997,8 +3105,8 @@ export function createHandleApi(deps) {
       },
       isCircuitOpen: agent => {
         if (!circuitBreaker?.peekProviderWait) return false;
-        const key = rateLimitBreakerKey(agent.provider, agent.model);
-        return Boolean(circuitBreaker.peekProviderWait(key) || circuitBreaker.peekProviderWait(agent.provider));
+        const key = breakerKeyForAgent(agent);
+        return Boolean(circuitBreaker.peekProviderWait(key) || circuitBreaker.peekProviderWait(breakerProviderForAgent(agent)));
       },
     });
   }
@@ -3262,9 +3370,24 @@ export function createHandleApi(deps) {
   });
   queueMicrotask(() => { try { swarmService.drainPendingWakeups?.(); } catch {} });
 
+  const resolvePrRisk = createPrRiskResolver({ stateManager });
+  const safeResolvePrRisk = (prRecord, headSha = null) => {
+    try {
+      return resolvePrRisk({ ...prRecord, ...(headSha ? { headSha } : {}) });
+    } catch {
+      return { tier: 2, reasons: ['risk_computation_failed'] };
+    }
+  };
+  const GRANT_DISPATCH_REASONS = new Set([
+    'missing_grant', 'grant_revoked', 'grant_expired', 'grant_invalid', 'grant_binding_mismatch',
+  ]);
+  const MERGE_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  const runWithRepoLock = (dir, fn) => (dir ? withRepoIntegrationLock(dir, fn) : Promise.resolve().then(fn));
+
   // ─── MCP Server ─────────────────────────────────────────────────
   const mcpServer = createMcpServer({
     credentialVault, stateManager, campaignManager, taskManager,
+    prStore, authorizationService,
     addMessage, agents, config, auth,
     mergeCampaignBranch, rollbackLastMerge,
     // chat.send routes through the real dispatch pipeline so agents respond
@@ -3357,6 +3480,7 @@ export function createHandleApi(deps) {
       deps.wakePacedAgents?.(bucketKey);
       log.info('Provider reset ledger updated', { bucketKey, kind: reset.kind, id: reset.id });
       sprintNotify({ type: 'provider_quota_reset', bucketKey, reset }, { unscopedOnly: true });
+      try { wakeReviewEligibility?.(null, { bucketKey }); } catch { /* eligibility wake is best-effort */ }
     };
     providerQuotas.tickAutoClaims = () => {
       const ids = Object.entries(providerQuotas.store.value.buckets)
@@ -3394,6 +3518,7 @@ export function createHandleApi(deps) {
       const project = stateManager.getProject(projectId);
       const changes = { allocation: projectLifecycle.isHeld(projectId) ? 0 : project.allocation ?? 100, retired: project.retired ?? null, mode: project.mode };
       sprintNotify({ type: 'project_updated', projectId, lifecycle, ...changes, changes });
+      try { wakeReviewEligibility?.(projectId); } catch { /* eligibility wake is best-effort */ }
     },
     onError(projectId, error) { log.warn('Project lifecycle operation could not advance', { projectId, error: error.message }); },
   });
@@ -3429,9 +3554,9 @@ export function createHandleApi(deps) {
           evicted: Boolean(eviction), cooldownUntil: eviction?.cooldownUntil };
       },
       getCooldown(id, agent) {
-        const key = rateLimitBreakerKey(agent.provider, agent.model);
+        const key = breakerKeyForAgent(agent);
         const provider = circuitBreaker?.peekProviderWait?.(key, now)
-          || circuitBreaker?.peekProviderWait?.(agent.provider, now);
+          || circuitBreaker?.peekProviderWait?.(breakerProviderForAgent(agent), now);
         if (provider) return provider;
         const cooldown = agentCooldowns?.get(id);
         const until = Number.isFinite(cooldown?.until) && cooldown.until > now ? cooldown.until : cooldown?.cooldownUntil;
@@ -3642,6 +3767,10 @@ export function createHandleApi(deps) {
             json(res, { error: 'Invalid drainTimeoutMs: expected a non-negative finite number' }, 400);
             return;
           }
+          if (body.drainTimeoutMs > MAX_RESTART_DRAIN_TIMEOUT_MS) {
+            json(res, { error: `Invalid drainTimeoutMs: the maximum is ${MAX_RESTART_DRAIN_TIMEOUT_MS} ms` }, 400);
+            return;
+          }
           drainTimeoutMs = Math.floor(body.drainTimeoutMs);
         }
         const outcome = requestRestart({ mode, drainTimeoutMs, reason: body.reason });
@@ -3730,7 +3859,19 @@ export function createHandleApi(deps) {
         return true;
       }
       if (path === '/api/admin/drain/cancel' && req.method === 'POST') {
-        json(res, drainController.cancel(), 200);
+        if (restartState.state === 'restarting') {
+          json(res, {
+            error: 'Restart teardown has already started and cannot be cancelled',
+            code: 'restart_teardown_started',
+            state: restartState.state,
+          }, 409);
+          return true;
+        }
+        if (restartState.state === 'draining') abandonRestartWait();
+        const wasDraining = drainController.isDraining?.() === true;
+        const snapshot = enrichDrainSnapshot(drainController.cancel());
+        if (wasDraining) { try { wakeReviewEligibility?.(null); } catch { /* eligibility wake is best-effort */ } }
+        json(res, snapshot, 200);
         return true;
       }
       json(res, { error: 'Method not allowed' }, 405);
@@ -3747,11 +3888,12 @@ export function createHandleApi(deps) {
       }
       if (path === '/api/admin/harnesses/pins') {
         if (req.method === 'GET') {
+          const supportedTools = [...ALLOWED_HARNESS_NAMES];
           Promise.resolve(readHarnessPins())
-            .then(result => json(res, { exists: result.exists, entries: result.entries }, 200))
+            .then(result => json(res, { exists: result.exists, entries: result.entries, supportedTools }, 200))
             .catch(err => {
               if (err?.code === 'HARNESS_UPDATER_UNAVAILABLE') {
-                json(res, { available: false, exists: false, entries: [], reason: err.message }, 200);
+                json(res, { available: false, exists: false, entries: [], supportedTools, reason: err.message }, 200);
               } else if (err instanceof HarnessUpdaterError || (err?.statusCode && err?.code)) {
                 json(res, { error: err.message, code: err.code }, err.statusCode);
               } else {
@@ -4331,6 +4473,7 @@ export function createHandleApi(deps) {
         const id = windowProjectId(projectWindowMatch[1]);
         requireSprintStore(executionWindows).setProject(id, body);
         sprintNotify({ type: 'project_window_changed', projectId: id });
+        try { wakeReviewEligibility?.(id); } catch { /* eligibility wake is best-effort */ }
         return readProjectWindow(id);
       });
     }
@@ -4340,6 +4483,7 @@ export function createHandleApi(deps) {
         const id = windowProjectId(projectWindowOverrideMatch[1]);
         requireSprintStore(executionWindows).overrideProject(id, body.action);
         sprintNotify({ type: 'project_window_changed', projectId: id });
+        try { wakeReviewEligibility?.(id); } catch { /* eligibility wake is best-effort */ }
         return readProjectWindow(id);
       });
     }
@@ -4356,15 +4500,17 @@ export function createHandleApi(deps) {
       return sprintRoute('execution_windows', body => {
         const providers = requireSprintStore(executionWindows).setProviders(body.providers);
         deps.wakePacedAgents?.();
+        try { wakeReviewEligibility?.(null); } catch { /* eligibility wake is best-effort */ }
         return { providers };
       });
     }
     const providerWindowOverrideMatch = path.match(/^\/api\/provider-windows\/([^/]+)\/override$/);
     if (providerWindowOverrideMatch && req.method === 'POST') {
       return sprintRoute('execution_windows', body => {
-        const result = requireSprintStore(executionWindows)
-          .overrideProvider(providerId(decodeURIComponent(providerWindowOverrideMatch[1])), body.action);
+        const provider = providerId(decodeURIComponent(providerWindowOverrideMatch[1]));
+        const result = requireSprintStore(executionWindows).overrideProvider(provider, body.action);
         deps.wakePacedAgents?.();
+        try { wakeReviewEligibility?.(null, { provider }); } catch { /* eligibility wake is best-effort */ }
         return result;
       });
     }
@@ -4378,6 +4524,7 @@ export function createHandleApi(deps) {
         const id = providerId(decodeURIComponent(providerQuotaMatch[1]));
         store.put(id, body);
         deps.wakePacedAgents?.(id);
+        try { wakeReviewEligibility?.(null, { provider: id }); } catch { /* eligibility wake is best-effort */ }
         const telemetry = store.telemetry(id);
         return { budget: structuredClone(store.read(id).budget), telemetry };
       });
@@ -4388,6 +4535,7 @@ export function createHandleApi(deps) {
         const id = providerId(decodeURIComponent(quotaCalibrateMatch[1]));
         const result = requireSprintStore(providerQuotas).calibrate(id, body);
         deps.wakePacedAgents?.(id);
+        try { wakeReviewEligibility?.(null, { provider: id }); } catch { /* eligibility wake is best-effort */ }
         return result;
       });
     }
@@ -4900,6 +5048,7 @@ export function createHandleApi(deps) {
             restartState: restartOutcome.state,
             mode: restartOutcome.mode,
             startedAt: restartOutcome.startedAt,
+            drainTimeoutMs: restartOutcome.drainTimeoutMs,
             restartExitCode: ADMIN_RESTART_EXIT_CODE,
             restartNote: SELF_RESTART_POLICY_NOTE,
           });
@@ -5123,6 +5272,9 @@ export function createHandleApi(deps) {
           log.info('Agent probe succeeded: cleared soft cooldown', { agent: agentId });
         }
         saveAgentsConfig();
+        if (result.ok) {
+          try { wakeReviewEligibility?.(null, { agentId }); } catch { /* eligibility wake is best-effort */ }
+        }
         json(res, {
           id: agentId,
           status: agents[agentId]._status,
@@ -5513,6 +5665,11 @@ export function createHandleApi(deps) {
           const reason = auditReason || `Paused by operator ${operatorId}`;
           setAgentPaused(agentId, true, reason);
           abortChatTurns(agents[agentId]);
+          if (events && typeof events.emit === 'function') {
+            events.emit('agents:updated', { action: 'agent_paused', agentId }).catch(err => {
+              log.warn('Event listener failed', { event: 'agents:updated', action: 'agent_paused', error: err.message });
+            });
+          }
 
           operatorAuditStore.append({
             action: 'agent_pause',
@@ -5561,6 +5718,11 @@ export function createHandleApi(deps) {
 
           const reason = auditReason || `Resumed by operator ${operatorId}`;
           setAgentPaused(agentId, false, reason);
+          if (events && typeof events.emit === 'function') {
+            events.emit('agents:updated', { action: 'agent_resumed', agentId }).catch(err => {
+              log.warn('Event listener failed', { event: 'agents:updated', action: 'agent_resumed', error: err.message });
+            });
+          }
 
           const agent = agents[agentId];
           // RFC §3.6: unpause does not change lifecycle status, so a resumed
@@ -5578,7 +5740,9 @@ export function createHandleApi(deps) {
               agent._status = probeResult?.ok ? 'active' : 'failed';
               saveAgentsConfig();
               broadcastAgents(agents);
-              if (agent._status !== 'active') {
+              if (agent._status === 'active') {
+                try { wakeReviewEligibility?.(null, { agentId }); } catch { /* eligibility wake is best-effort */ }
+              } else {
                 probeFailure = {
                   probeResponse: typeof probeResult?.response === 'string'
                     ? probeResult.response.slice(0, 500)
@@ -5656,8 +5820,8 @@ export function createHandleApi(deps) {
           if (typeof triggerPlanningPass === 'function') triggerPlanningPass();
 
           const cooldown = agentCooldowns?.get(agentId);
-          const providerWait = circuitBreaker?.peekProviderWait?.(rateLimitBreakerKey(agent.provider, agent.model))
-            || circuitBreaker?.peekProviderWait?.(agent.provider);
+          const providerWait = circuitBreaker?.peekProviderWait?.(breakerKeyForAgent(agent))
+            || circuitBreaker?.peekProviderWait?.(breakerProviderForAgent(agent));
           const activeCooldown = [cooldown, providerWait].map(entry => {
             const until = entry?.until ?? entry?.cooldownUntil;
             const expires = typeof until === 'string' ? Date.parse(until) : until;
@@ -6034,7 +6198,7 @@ export function createHandleApi(deps) {
         }, forbidden ? 403 : (err?.statusCode || 400));
         return true;
       }
-      json(res, { projectId: found.projectId, task: found.task });
+      json(res, { projectId: found.projectId, task: hydrateTaskForApi(found.task) });
       return true;
     }
 
@@ -6559,10 +6723,24 @@ export function createHandleApi(deps) {
       const defaults = {};
       const dailyDefaults = {};
       const weeklyDefaults = {};
+      // Sub-bucket defaults (e.g. antigravity:argon) are only listed while their
+      // provider is in use so clean installs never expose phantom rows (U11, A02).
+      // Active buckets backed by config.pace.bucketFallbacks still surface their
+      // authored default alongside any live status or operator override.
+      const listed = isPaceBucketListed || (() => true);
       if (config.pace) {
-        for (const [prov, val] of Object.entries(config.pace.maxPerProvider || {})) defaults[prov] = val;
-        for (const [prov, val] of Object.entries(config.pace.maxPerDay || {})) dailyDefaults[prov] = val;
-        for (const [prov, val] of Object.entries(config.pace.maxPerWeek || {})) weeklyDefaults[prov] = val;
+        for (const [prov, val] of Object.entries(config.pace.maxPerProvider || {})) if (listed(prov)) defaults[prov] = val;
+        for (const [prov, val] of Object.entries(config.pace.maxPerDay || {})) if (listed(prov)) dailyDefaults[prov] = val;
+        for (const [prov, val] of Object.entries(config.pace.maxPerWeek || {})) if (listed(prov)) weeklyDefaults[prov] = val;
+        const fb = config.pace.bucketFallbacks;
+        if (fb) {
+          for (const key of Object.keys(paceStatus || {})) {
+            if (!listed(key)) continue;
+            if (!(key in defaults) && key in (fb.maxPerProvider || {})) defaults[key] = fb.maxPerProvider[key];
+            if (!(key in dailyDefaults) && key in (fb.maxPerDay || {})) dailyDefaults[key] = fb.maxPerDay[key];
+            if (!(key in weeklyDefaults) && key in (fb.maxPerWeek || {})) weeklyDefaults[key] = fb.maxPerWeek[key];
+          }
+        }
       }
       json(res, {
         pace: paceStatus,
@@ -6622,6 +6800,8 @@ export function createHandleApi(deps) {
           setPaceOverride(provider, persistedVal === null ? null : liveOverride);
           persistSettingsSection('pace', { [provider]: persistedVal });
           log.info('Pace override applied', { provider, override: persistedVal, operator: requestUserId });
+          // A raised or cleared cap can free a reviewer a PR is waiting on; the re-check is local.
+          try { wakeReviewEligibility?.(null, { provider }); } catch { /* eligibility wake is best-effort */ }
           json(res, { ok: true, provider, maxPerWindow, maxPerDay, maxPerWeek });
         } catch (e) { respondApiError(res, e, { status: 400 }); }
       });
@@ -6756,6 +6936,14 @@ export function createHandleApi(deps) {
     }
     if (path === '/api/settings/tasks' && req.method === 'GET') {
       const t = config.tasks || {};
+      const localStuckTimeoutMs = t.localStuckTimeoutMs
+        ?? t.stuckSubtaskTimeoutMsByProvider?.llama
+        ?? t.stuckSubtaskTimeoutMsByProvider?.ollama
+        ?? null;
+      const localExecutionTimeoutMs = t.localExecutionTimeoutMs
+        ?? t.executionTimeouts?.llama
+        ?? t.executionTimeouts?.ollama
+        ?? null;
       // heartbeatIntervalMs/agentIdlePollMs deliberately not exposed: they are
       // captured at startup and not PATCHable — advertising them here implied
       // an editability that never existed.
@@ -6765,6 +6953,8 @@ export function createHandleApi(deps) {
         maxRequeues: t.maxRequeues,
         planningTimeoutMs: t.planningTimeoutMs,
         planningThinking: t.planningThinking,
+        localStuckTimeoutMs,
+        localExecutionTimeoutMs,
       });
       return true;
     }
@@ -8149,6 +8339,11 @@ export function createHandleApi(deps) {
 
           const safeSelfHeal = redactAuditValue(selfHealSummary, selfHealRedactOptions);
           broadcastAgents(agents);
+          if (events && typeof events.emit === 'function') {
+            events.emit('agents:updated', { action: 'agents_paused', agentIds: results.filter(r => r.paused).map(r => r.agentId) }).catch(err => {
+              log.warn('Event listener failed', { event: 'agents:updated', action: 'agents_paused', error: err.message });
+            });
+          }
           log.info('All agents paused', {
             operator: actor,
             reason,
@@ -8185,6 +8380,11 @@ export function createHandleApi(deps) {
         }
       }
       broadcastAgents(agents);
+      if (events && typeof events.emit === 'function') {
+        events.emit('agents:updated', { action: 'agents_resumed', agentIds: resumedIds }).catch(err => {
+          log.warn('Event listener failed', { event: 'agents:updated', action: 'agents_resumed', error: err.message });
+        });
+      }
       if (resumedIds.length > 0) {
         if (typeof wakeIdleAgents === 'function') wakeIdleAgents({ agentIds: resumedIds });
         if (typeof triggerPlanningPass === 'function') triggerPlanningPass();
@@ -8211,27 +8411,20 @@ export function createHandleApi(deps) {
           .filter(d => d.identity?.mode === 'routable')
           .flatMap(d => d.identity?.providers || [d.id]),
       ]);
-      // Display-name overrides for provider keys whose internal id misleads.
-      // 'ollama'/'llama' are legacy keys for ANY local OpenAI-compatible
-      // server (Ollama daemon, llama.cpp, vLLM, LM Studio) reached over the
-      // plain /v1 protocol — the serving stack is the user's choice, so the
-      // label names the connection type, not one daemon. The internal key
-      // stays 'ollama' because routing, governance, and GPU limits rely on it.
-      const PROVIDER_DISPLAY = {
-        ollama: 'OpenAI-compatible server',
-        llama: 'OpenAI-compatible server',
-      };
       json(res, Object.keys(PROVIDERS)
         .filter(p => CREATABLE.has(p))
         .map(p => {
           const desc = getDescriptor(p);
-          const d = config.agents.defaults[p] || (desc ? { model: desc.defaultModels?.[0], color: '#888' } : null);
+          const caps = capabilitiesFor(p);
+          const d = config.agents.defaults[p] || (desc ? { model: desc.defaultModels?.[0], color: '#888888' } : null);
           return {
             id: p,
             defaultModel: d?.model,
             defaultColor: d?.color,
-            label: PROVIDER_DISPLAY[p] || desc?.label || p,
-            locality: capabilitiesFor(p).locality,
+            label: PROVIDER_DISPLAY[p] || (caps.locality === 'local' ? LOCAL_PROVIDER_LABEL : (desc?.label || p)),
+            locality: caps.locality,
+            supportsMaxTurns: Boolean(desc?.capabilities?.supportsMaxTurns ?? desc?.maxTurnsFlag),
+            modelLabels: desc?.modelLabels || {},
           };
         }));
       return true;
@@ -9648,6 +9841,7 @@ export function createHandleApi(deps) {
               { type: 'project_updated', projectId: projId, agents: updatedAgents.agents },
               requestUserId ? { userId: requestUserId } : {}
             );
+            try { wakeReviewEligibility?.(projId); } catch { /* eligibility wake is best-effort */ }
           }
           if (mode !== undefined) {
             // 'continuous' = strategist builds campaigns from the vision;
@@ -9682,6 +9876,7 @@ export function createHandleApi(deps) {
             // class as the post-wizard kick, b83c0aa7).
             if (allocation > 0 && (priorAllocation === 0 || priorAllocation === undefined)) {
               kickStrategist(`allocation unpaused: ${projId} → ${allocation}%`);
+              try { wakeReviewEligibility?.(projId); } catch { /* eligibility wake is best-effort */ }
             }
           }
           if (repoConfig !== undefined) {
@@ -9716,6 +9911,14 @@ export function createHandleApi(deps) {
             }
             const updatedRepo = stateManager.setProjectRepoConfig(projId, repoConfig);
             response.repoConfig = updatedRepo;
+            if (events && typeof events.emit === 'function') {
+              Promise.resolve(events.emit('project:repo-config-updated', {
+                projectId: projId,
+                repoConfig: updatedRepo,
+              })).catch(err => {
+                log.warn('Failed to emit project:repo-config-updated', { projectId: projId, error: err?.message });
+              });
+            }
             broadcast(
               { type: 'project_updated', projectId: projId, repoConfig: updatedRepo },
               requestUserId ? { userId: requestUserId } : {}
@@ -12156,7 +12359,7 @@ export function createHandleApi(deps) {
              const agent = agents[agentId];
              if (!agent) continue;
              const agentProvider = String(agent.provider || '').trim().toLowerCase();
-             const breakerKey = rateLimitBreakerKey(agent.provider, agent.model)?.toLowerCase() || null;
+             const breakerKey = breakerKeyForAgent(agent)?.toLowerCase() || null;
              const bucketKey = quotaBucketKey(agent.provider, agent.model)?.toLowerCase() || null;
              if (targetKey && (targetKey === agentProvider || targetKey === breakerKey || targetKey === bucketKey)) {
                agentCooldowns.delete(agentId);
@@ -12167,6 +12370,9 @@ export function createHandleApi(deps) {
            if (clearedCooldowns.length > 0) {
              persistCooldowns?.();
              log.info('Circuit breaker reset cleared soft cooldowns', { provider, agents: clearedCooldowns });
+             // A closed breaker emits no transition on reset, so the cooldown
+             // clear itself is what makes these reviewers eligible again.
+             try { wakeReviewEligibility?.(null, { agentIds: clearedCooldowns }); } catch { /* eligibility wake is best-effort */ }
            }
          }
          log.info('Circuit breaker reset via API', { provider, clearedCooldowns });
@@ -18744,7 +18950,7 @@ export function createHandleApi(deps) {
           .filter(t => t.status === 'done' || t.status === 'completed')
           .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')));
         const capped = completed.length > limit ? completed.slice(0, limit) : completed;
-        byProject[proj.id] = wantFull ? capped : capped.map(summarizeTask);
+        byProject[proj.id] = wantFull ? capped.map(hydrateTaskForApi) : capped.map(summarizeTask);
       }
       json(res, byProject);
       return true;
@@ -18800,7 +19006,7 @@ export function createHandleApi(deps) {
         total += tasks.length;
         const capped = tasks.length > limit ? tasks.slice(0, limit) : tasks;
         returned += capped.length;
-        byProject[proj.id] = wantFull ? capped : capped.map(summarizeTask);
+        byProject[proj.id] = wantFull ? capped.map(hydrateTaskForApi) : capped.map(summarizeTask);
       }
 
       // Truncation is reported in HEADERS, not the body: the body is a bare
@@ -18843,7 +19049,7 @@ export function createHandleApi(deps) {
                 .filter(t => TASK_FINISHED_STATUSES.has(t.status))
                 .sort((a, b) => String(b.completedAt || b.updatedAt || b.createdAt || '').localeCompare(String(a.completedAt || a.updatedAt || a.createdAt || '')))
             : readTasks(projId, statusParam);
-      json(res, url.searchParams.get('view') === 'summary' ? tasks.map(summarizeTask) : tasks);
+      json(res, url.searchParams.get('view') === 'summary' ? tasks.map(summarizeTask) : tasks.map(hydrateTaskForApi));
       return true;
     }
     if (tasksMatch && req.method === 'POST') {
@@ -18898,7 +19104,7 @@ export function createHandleApi(deps) {
     const taskDetailMatch = path.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)$/);
     if (taskDetailMatch && req.method === 'GET') {
       const task = readTask(decodeURIComponent(taskDetailMatch[1]), decodeURIComponent(taskDetailMatch[2]));
-      json(res, task || { error: 'Task not found' }, task ? 200 : 404);
+      json(res, task ? hydrateTaskForApi(task) : { error: 'Task not found' }, task ? 200 : 404);
       return true;
     }
     if (taskDetailMatch && req.method === 'PATCH') {
@@ -19720,7 +19926,8 @@ export function createHandleApi(deps) {
       const lastError = errorData.errors.length > 0 ? errorData.errors[0] : null;
 
       const cbStatus = circuitBreaker?.getStatus() || {};
-      const providerCbStatus = cbStatus[agent.provider] || { state: 'closed', failures: 0, recoveryAt: null };
+      const breakerKey = breakerKeyForAgent(agent);
+      const providerCbStatus = cbStatus.providers?.[breakerKey] || cbStatus.providers?.[breakerProviderForAgent(agent)] || { state: 'closed', failures: 0, recoveryAt: null };
       const cooldownEntry = agentCooldowns?.get(agentId);
       const isCoolingDown = isAgentCoolingDown?.(agentId);
 
@@ -19729,7 +19936,7 @@ export function createHandleApi(deps) {
         agentUnavailable: agent._status === 'failed',
         hasPersistentError: lastError && PERSISTENT_CATEGORIES.has(lastError.category),
         isRateLimited: isCoolingDown,
-        isHalfOpen: providerCbStatus.state === 'half-open',
+        isHalfOpen: providerCbStatus.state === STATES.HALF_OPEN,
       });
 
       const healthCard = {
@@ -19810,7 +20017,8 @@ export function createHandleApi(deps) {
         const errorData = errorRegistry.getForAgent(agentId, { limit: 1 });
         const lastError = errorData.errors.length > 0 ? errorData.errors[0] : null;
 
-        const providerCbStatus = cbStatus[agent.provider] || { state: 'closed', failures: 0, recoveryAt: null };
+        const breakerKey = breakerKeyForAgent(agent);
+        const providerCbStatus = cbStatus.providers?.[breakerKey] || cbStatus.providers?.[breakerProviderForAgent(agent)] || { state: 'closed', failures: 0, recoveryAt: null };
         const isCoolingDown = isAgentCoolingDown?.(agentId);
         const cooldownEntry = agentCooldowns?.get(agentId);
 
@@ -19819,7 +20027,7 @@ export function createHandleApi(deps) {
           agentUnavailable: agent._status === 'failed',
           hasPersistentError: lastError && PERSISTENT_CATEGORIES.has(lastError.category),
           isRateLimited: isCoolingDown,
-          isHalfOpen: providerCbStatus.state === 'half-open',
+          isHalfOpen: providerCbStatus.state === STATES.HALF_OPEN,
         });
 
         const currentTask = agentCurrentTasks.get(agentId) || null;
@@ -20377,14 +20585,22 @@ export function createHandleApi(deps) {
       if (!pr) { json(res, { error: 'PR not found' }, 404); return true; }
       (async () => {
         try {
-          const out = { ...pr };
+          const out = { ...publicPr(pr) };
           const projDir = stateManager?.getProject?.(projId)?.projectDir || null;
           let currentHeadSha = pr.headSha || null;
           if (projDir && pr.sourceBranch) {
             const resolved = resolveExactBranchHead(projDir, pr.sourceBranch);
-            if (resolved) currentHeadSha = resolved;
+            if (resolved) {
+              currentHeadSha = resolved;
+              // A wait recorded for an older revision says nothing about this one.
+              if (out.reviewDispatch && out.reviewDispatch.sourceSha !== resolved) delete out.reviewDispatch;
+            }
           }
           out.currentHeadSha = currentHeadSha;
+          out.risk = prStore.currentRisk?.(pr, {
+            headSha: currentHeadSha,
+            targetSha: resolveExactBranchHead(projDir, pr.targetBranch),
+          }) ?? null;
           const activeApprovedSha = pr.approvedSourceSha || [...(pr.reviews || [])].reverse().find(r => r.status === 'approved' && r.approvedSourceSha)?.approvedSourceSha || null;
           if (activeApprovedSha && !out.approvedSourceSha) out.approvedSourceSha = activeApprovedSha;
           out.approvalFreshness = !activeApprovedSha ? 'unapproved' : (currentHeadSha && activeApprovedSha === currentHeadSha ? 'current' : 'stale');
@@ -20439,7 +20655,7 @@ export function createHandleApi(deps) {
             repoConfig: repoCfg,
             operatorPinned: payload.operatorPinned === true,
           });
-          json(res, pr, 201);
+          json(res, publicPr(pr), 201);
         } catch (err) {
           respondApiError(res, err, { status: 400 });
         }
@@ -20480,13 +20696,18 @@ export function createHandleApi(deps) {
             // The review has been published even if a later cleanup fails.
             try { prStore.deleteDraft(...key); }
             catch { log.warn('Published review draft cleanup failed', { projId, prId }); }
-            json(res, updated);
+            json(res, publicPr(updated));
             return;
           }
           if (payload.status === 'approved') {
             assertCurrentReviewHead(getDraftContext(projId, prId), payload.approvedSourceSha);
           }
-          json(res, prStore.addReview(projId, prId, payload));
+          const { reviewerRole: _ignoredRole, ...reviewPayload } = payload;
+          if (Object.hasOwn(reviewPayload, 'authorizationRequirement')) {
+            // Never trust client-supplied reviewerRole; derive from the authenticated credential.
+            reviewPayload.reviewerRole = requestUserRole || (authResult?.authenticated && !authResult?.granular ? 'operator' : 'untrusted');
+          }
+          json(res, publicPr(prStore.addReview(projId, prId, reviewPayload)));
         } catch (err) {
           if (err instanceof LoopError) sendLoopErr(err);
           else respondApiError(res, err, { status: 400 });
@@ -20516,173 +20737,388 @@ export function createHandleApi(deps) {
       if (!requireOperatorRole('pr_merge', { action: 'pr_merge' })) return true;
       const projId = decodeURIComponent(prsMergeMatch[1]);
       const prId = decodeURIComponent(prsMergeMatch[2]);
-      handleBody(req, res, body => {
+      handleBody(req, res, async (body) => {
         try {
           const payload = body && body.trim() ? JSON.parse(body) : {};
           const force = payload.force === true;
 
-          // Re-evaluate merge policy against the current PR and project configuration.
-          const pr = prStore.getPR(projId, prId);
-          if (!pr) { json(res, { error: `PR ${prId} not found` }, 404); return; }
-          const repoConfig = stateManager?.getProjectRepoConfig?.(projId) || {};
-          // R3 Change: pass projectDir for the resolveAutoMergeBlock
-          // path-containment check (computed default + stored override).
+          // Look up projectDir so we can serialize under the per-repo integration lock.
+          const initialPr = prStore.getPR(projId, prId);
+          if (!initialPr) { json(res, { error: `PR ${prId} not found` }, 404); return; }
           const projectDir = stateManager?.getProject?.(projId)?.projectDir || null;
-          const decision = evaluateMergePolicy(pr, repoConfig, projectDir);
-          // Phase 4 exact-SHA & proof integrity hard-block (cannot be bypassed even with force:true)
-          const SHA_RE = /^[a-f0-9]{40}$/i;
-          const DIGEST_RE = /^[a-f0-9]{64}$/i;
-          const proofPacketDir = pr.verificationProof?.evidencePacketDir || pr.evidencePacketDir || null;
-          const isProofRequired = Boolean(pr.requiresProof || proofPacketDir);
-          if (payload.expectedHeadSha && payload.currentSourceSha && payload.expectedHeadSha !== payload.currentSourceSha) {
-            json(res, {
-              error: 'Merge hard-blocked: expectedHeadSha and currentSourceSha disagree.',
-              code: 'HEAD_SHA_MISMATCH',
-              reason: 'head_sha_mismatch',
-              forceAllowed: false,
-            }, 409);
-            return;
-          }
-          const requestedSha = payload.expectedHeadSha ?? payload.currentSourceSha ?? null;
-          const isGitRepo = Boolean(projectDir && existsSync(join(projectDir, '.git')));
-          if (requestedSha !== null && !SHA_RE.test(String(requestedSha))) {
-            json(res, {
-              error: 'Merge hard-blocked: expectedHeadSha must be a 40-hex commit SHA.',
-              code: 'HEAD_SHA_INVALID',
-              reason: 'head_sha_invalid',
-              forceAllowed: false,
-            }, 409);
-            return;
-          }
-          if ((isProofRequired || isGitRepo) && !requestedSha) {
-            json(res, {
-              error: 'Merge hard-blocked: expectedHeadSha is required.',
-              code: 'HEAD_SHA_REQUIRED',
-              reason: 'head_sha_required',
-              forceAllowed: false,
-            }, 409);
-            return;
-          }
-          let resolvedHeadSha = null;
-          if (isGitRepo && pr.sourceBranch) {
-            resolvedHeadSha = resolveExactBranchHead(projectDir, pr.sourceBranch);
-          } else if (!isGitRepo && !isProofRequired) {
-            resolvedHeadSha = SHA_RE.test(String(pr.headSha || '')) ? pr.headSha : null;
-          }
-          if ((isGitRepo || isProofRequired) && !resolvedHeadSha) {
-            json(res, {
-              error: 'Merge hard-blocked: unable to resolve live Git branch refs/heads HEAD SHA.',
-              code: 'HEAD_SHA_UNRESOLVABLE',
-              reason: 'head_sha_unresolvable',
-              forceAllowed: false,
-            }, 409);
-            return;
-          }
-          if (requestedSha && resolvedHeadSha && requestedSha !== resolvedHeadSha) {
-            json(res, {
-              error: `Merge hard-blocked: expectedHeadSha (${requestedSha}) does not match live source HEAD (${resolvedHeadSha}).`,
-              code: 'HEAD_SHA_MISMATCH',
-              reason: 'head_sha_mismatch',
-              forceAllowed: false,
-              currentHeadSha: resolvedHeadSha,
-            }, 409);
-            return;
-          }
-          if (isProofRequired) {
-            const storedPacketSha = pr.verificationProof?.evidencePacketSha256 || null;
-            const storedSumsSha = pr.verificationProof?.checksumManifestSha256 || null;
-            const expectedRunId = pr.verificationProof?.loopRunId || pr.loopRunId || null;
-            if (!proofPacketDir || !existsSync(proofPacketDir) || !DIGEST_RE.test(String(storedPacketSha || '')) || !DIGEST_RE.test(String(storedSumsSha || '')) || !expectedRunId) {
-              json(res, { error: 'Merge hard-blocked: verified evidence packet, runId, and both pinned digests are required.', code: 'PROOF_MISSING', reason: 'proof_missing', forceAllowed: false }, 409);
-              return;
-            }
-            // Authoritative persisted operator approval from loopStore (never accept cached/superseded PR proof without durable approval!)
-            const persistedApproval = deps.loopStore?.getLatestApprovalForRun?.(expectedRunId) || null;
-            if (!persistedApproval || persistedApproval.principalKind !== 'operator'
-              || typeof persistedApproval.eventId !== 'string' || !persistedApproval.eventId
-              || persistedApproval.runId !== expectedRunId
-              || persistedApproval.approvedSourceSha !== resolvedHeadSha
-              || !DIGEST_RE.test(String(persistedApproval.reviewSha256 || ''))
-              || !DIGEST_RE.test(String(persistedApproval.anchorSetSha256 || ''))) {
-              json(res, { error: 'Merge hard-blocked: authoritative persisted operator approval is missing or does not match live HEAD.', code: 'PROOF_APPROVAL_MISSING_OR_STALE', reason: 'proof_approval_missing_or_stale', forceAllowed: false, currentHeadSha: resolvedHeadSha }, 409);
-              return;
-            }
-            const expectedProofSha = pr.approvedSourceSha || [...(pr.reviews || [])].reverse().find(r => r.status === 'approved' && r.approvedSourceSha)?.approvedSourceSha || null;
-            if (!expectedProofSha || expectedProofSha !== resolvedHeadSha || requestedSha !== resolvedHeadSha) {
-              json(res, { error: 'Merge hard-blocked: active approval SHA does not match live source HEAD.', code: 'PROOF_STALE', reason: 'proof_stale', forceAllowed: false, currentHeadSha: resolvedHeadSha }, 409);
-              return;
-            }
-            try {
-              const snap = captureAuthorizedPacketSnapshot({ projId, prId, pr, packetDir: proofPacketDir });
-              if (snap.actualPacketSha !== storedPacketSha || snap.actualSumsSha !== storedSumsSha) {
-                json(res, { error: 'Merge hard-blocked: evidence packet or checksum manifest digest mismatch.', code: 'PROOF_DIGEST_MISMATCH', reason: 'proof_digest_mismatch', forceAllowed: false }, 409);
-                return;
-              }
-              const pkt = snap.packetJson;
-              const bindingOk =
-                pkt?.schemaVersion === 1
-                && pkt?.run?.verdict === 'passed'
-                && pkt?.run?.runId === persistedApproval.runId
-                && pkt?.pr?.projectId === projId
-                && pkt?.pr?.prId === prId
-                && pkt?.pr?.approvedSourceSha === resolvedHeadSha
-                && pkt?.pr?.approval?.principalKind === 'operator'
-                && pkt?.pr?.approval?.eventId === persistedApproval.eventId
-                && (!pkt?.pr?.approval?.runId || pkt.pr.approval.runId === persistedApproval.runId)
-                && pkt?.pr?.approval?.approvedSourceSha === persistedApproval.approvedSourceSha
-                && pkt?.pr?.approval?.reviewSha256 === persistedApproval.reviewSha256
-                && pkt?.pr?.approval?.anchorSetSha256 === persistedApproval.anchorSetSha256
-                && pkt?.pr?.review?.report?.sha256 === persistedApproval.reviewSha256;
-              if (!bindingOk) {
-                json(res, { error: 'Merge hard-blocked: evidence packet does not bind to this PR, run, and active persisted operator approval.', code: 'PROOF_BINDING_MISMATCH', reason: 'proof_binding_mismatch', forceAllowed: false }, 409);
-                return;
-              }
-            } catch (err) {
-              const code = err?.code === 'EVIDENCE_DIGEST_MISMATCH'
-                ? 'PROOF_DIGEST_MISMATCH'
-                : (err?.code === 'EVIDENCE_PACKET_SCOPE_DENIED' ? 'PROOF_SCOPE_DENIED' : 'PROOF_TAMPERED');
-              json(res, { error: 'Merge hard-blocked: evidence packet integrity verification failed.', code, reason: code.toLowerCase(), forceAllowed: false }, 409);
-              return;
-            }
-          }
 
-          if (decision.action !== 'merge') {
-            if (MERGE_REASONS_REQUIRING_FORCE.includes(decision.reason) && !force) {
-              const isHardStale = decision.reason === 'stale_approval' && Boolean(pr.requiresProof || proofPacketDir);
+          await runWithRepoLock(projectDir, async () => {
+            // Re-read PR and project config inside the integration lock (no TOCTOU).
+            const pr = prStore.getPR(projId, prId);
+            if (!pr) { json(res, { error: `PR ${prId} not found` }, 404); return; }
+            const repoConfig = stateManager?.getProjectRepoConfig?.(projId) || {};
+            const liveProjectDir = stateManager?.getProject?.(projId)?.projectDir || projectDir;
+            const selfModifying = !repoConfig || repoConfig.selfModifying === true || stateManager?.getProject?.(projId)?.selfModifying === true;
+            // Phase 4 exact-SHA & proof integrity hard-block (cannot be bypassed even with force:true)
+            const SHA_RE = MERGE_SHA_RE;
+            const DIGEST_RE = /^[a-f0-9]{64}$/i;
+            const proofPacketDir = pr.verificationProof?.evidencePacketDir || pr.evidencePacketDir || null;
+            const isProofRequired = Boolean(pr.requiresProof || proofPacketDir);
+            if (payload.expectedHeadSha && payload.currentSourceSha && payload.expectedHeadSha !== payload.currentSourceSha) {
               json(res, {
-                error: `Merge refused: ${decision.reason}. ` +
-                       `This reason requires explicit { "force": true } in the request body. ` +
-                       `Operator review the active safety gate before forcing.`,
-                code: decision.reason,
-                reason: decision.reason,
-                forceAllowed: !isHardStale,
-              }, 403);
+                error: 'Merge hard-blocked: expectedHeadSha and currentSourceSha disagree.',
+                code: 'HEAD_SHA_MISMATCH',
+                reason: 'head_sha_mismatch',
+                forceAllowed: false,
+              }, 409);
               return;
             }
-            // Otherwise (allowed-without-force OR force-flag set): proceed.
-            // The endpoint is the canonical exit for operator/external merges.
-          }
+            const requestedSha = payload.expectedHeadSha ?? payload.currentSourceSha ?? null;
+            const isGitRepo = Boolean(liveProjectDir && existsSync(join(liveProjectDir, '.git')));
+            if (requestedSha !== null && !SHA_RE.test(String(requestedSha))) {
+              json(res, {
+                error: 'Merge hard-blocked: expectedHeadSha must be a 40- or 64-hex commit SHA.',
+                code: 'HEAD_SHA_INVALID',
+                reason: 'head_sha_invalid',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+            if ((isProofRequired || isGitRepo) && !requestedSha) {
+              json(res, {
+                error: 'Merge hard-blocked: expectedHeadSha is required.',
+                code: 'HEAD_SHA_REQUIRED',
+                reason: 'head_sha_required',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+            let resolvedHeadSha = null;
+            if (isGitRepo && pr.sourceBranch) {
+              resolvedHeadSha = resolveExactBranchHead(liveProjectDir, pr.sourceBranch);
+            } else if (!isGitRepo && !isProofRequired) {
+              resolvedHeadSha = SHA_RE.test(String(pr.headSha || '')) ? pr.headSha : null;
+            }
+            if ((isGitRepo || isProofRequired) && !resolvedHeadSha) {
+              json(res, {
+                error: 'Merge hard-blocked: unable to resolve live Git branch refs/heads HEAD SHA.',
+                code: 'HEAD_SHA_UNRESOLVABLE',
+                reason: 'head_sha_unresolvable',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+            if (requestedSha && resolvedHeadSha && requestedSha !== resolvedHeadSha) {
+              json(res, {
+                error: `Merge hard-blocked: expectedHeadSha (${requestedSha}) does not match live source HEAD (${resolvedHeadSha}).`,
+                code: 'HEAD_SHA_MISMATCH',
+                reason: 'head_sha_mismatch',
+                forceAllowed: false,
+                currentHeadSha: resolvedHeadSha,
+              }, 409);
+              return;
+            }
 
-          const updated = prStore.markMerged(projId, prId, {
-            mergeCommit: payload.mergeCommit,
-            currentSourceSha: resolvedHeadSha || requestedSha,
+            // Active approved SHA check (cannot be bypassed with force:true).
+            const activeApprovedSha = latestApprovedSourceSha(pr);
+            if (activeApprovedSha && resolvedHeadSha && activeApprovedSha !== resolvedHeadSha) {
+              json(res, {
+                error: 'Merge hard-blocked: active approved source SHA does not match live source HEAD.',
+                code: 'STALE_APPROVAL',
+                reason: 'stale_approval',
+                forceAllowed: false,
+                currentHeadSha: resolvedHeadSha,
+              }, 409);
+              return;
+            }
+
+            // Target ref resolution + drift hard-block (cannot be bypassed with force:true).
+            const liveTargetSha = (isGitRepo && pr.targetBranch)
+              ? resolveExactBranchHead(liveProjectDir, pr.targetBranch)
+              : null;
+            const requestedTargetSha = payload.expectedTargetSha ?? null;
+            if (requestedTargetSha !== null) {
+              if (!SHA_RE.test(String(requestedTargetSha))) {
+                json(res, {
+                  error: 'Merge hard-blocked: expectedTargetSha must be a 40- or 64-hex commit SHA.',
+                  code: 'TARGET_SHA_INVALID',
+                  reason: 'target_moved',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              if (!liveTargetSha || liveTargetSha !== requestedTargetSha) {
+                json(res, {
+                  error: 'Merge hard-blocked: target branch ref moved from expectedTargetSha.',
+                  code: 'TARGET_SHA_MISMATCH',
+                  reason: 'target_moved',
+                  forceAllowed: false,
+                  currentTargetSha: liveTargetSha,
+                }, 409);
+                return;
+              }
+            }
+            if (pr.mergeDispatch?.targetSha && liveTargetSha && pr.mergeDispatch.targetSha !== liveTargetSha) {
+              json(res, {
+                error: 'Merge hard-blocked: target branch ref moved after durable evidence was recorded.',
+                code: 'TARGET_SHA_MISMATCH',
+                reason: 'target_moved',
+                forceAllowed: false,
+                currentTargetSha: liveTargetSha,
+              }, 409);
+              return;
+            }
+
+            // Always recompute live risk (never trust stored pr.risk).
+            const liveRisk = isGitRepo
+              ? safeResolvePrRisk(pr, resolvedHeadSha || pr.headSha)
+              : null;
+            const prForPolicy = liveRisk ? { ...pr, risk: liveRisk } : { ...pr, risk: null };
+            const decision = evaluateMergePolicy(prForPolicy, repoConfig, liveProjectDir);
+            const policyDigest = computePolicyDigest({ repoConfig, risk: liveRisk, selfModifying });
+
+            // Optional expectedPolicyDigest verification (cannot be bypassed with force:true).
+            const requestedPolicyDigest = payload.expectedPolicyDigest ?? null;
+            if (requestedPolicyDigest !== null) {
+              if (typeof requestedPolicyDigest !== 'string' || !DIGEST_RE.test(requestedPolicyDigest)) {
+                json(res, {
+                  error: 'Merge hard-blocked: expectedPolicyDigest is invalid.',
+                  code: 'POLICY_DIGEST_INVALID',
+                  reason: 'policy_changed',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              if (requestedPolicyDigest !== policyDigest) {
+                json(res, {
+                  error: 'Merge hard-blocked: policy digest changed since evidence was recorded.',
+                  code: 'POLICY_DIGEST_MISMATCH',
+                  reason: 'policy_changed',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+            }
+
+            // Optional expectedMergeTreeSha verification (cannot be bypassed with force:true).
+            const requestedMergeTreeSha = payload.expectedMergeTreeSha ?? null;
+            let computedMergeTreeSha = null;
+            if (requestedMergeTreeSha !== null) {
+              if (!SHA_RE.test(String(requestedMergeTreeSha))) {
+                json(res, {
+                  error: 'Merge hard-blocked: expectedMergeTreeSha is invalid.',
+                  code: 'MERGE_TREE_INVALID',
+                  reason: 'merge_tree_mismatch',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              if (!isGitRepo || !resolvedHeadSha || !liveTargetSha) {
+                json(res, {
+                  error: 'Merge hard-blocked: unable to compute live merge tree SHA.',
+                  code: 'MERGE_TREE_UNRESOLVABLE',
+                  reason: 'merge_tree_mismatch',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              const treeRes = await computeMergeTreeShaAsync(liveProjectDir, {
+                targetSha: liveTargetSha,
+                sourceSha: resolvedHeadSha,
+              });
+              if (!treeRes.ok || treeRes.mergeTreeSha !== requestedMergeTreeSha) {
+                json(res, {
+                  error: 'Merge hard-blocked: live merge tree SHA does not match expectedMergeTreeSha.',
+                  code: 'MERGE_TREE_MISMATCH',
+                  reason: 'merge_tree_mismatch',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              computedMergeTreeSha = treeRes.mergeTreeSha;
+            }
+
+            // Proof integrity check for non-packet verificationProof PRs or bound mergeDispatch.proofDigest.
+            // When `isProofRequired` is true, the stricter on-disk evidence packet verification below
+            // runs first and returns exact PROOF_MISSING / PROOF_DIGEST_MISMATCH / PROOF_BINDING_MISMATCH / PROOF_SCOPE_DENIED codes.
+            const proofShaTarget = resolvedHeadSha || activeApprovedSha || requestedSha;
+            let proofDigest = null;
+            if (!isProofRequired && (pr.verificationProof || pr.mergeDispatch?.proofDigest)) {
+              const proofCheck = checkProofIntegrity(pr, proofShaTarget, pr.mergeDispatch);
+              if (!proofCheck.ok) {
+                json(res, {
+                  error: `Merge hard-blocked: verification proof check failed (${proofCheck.reason}).`,
+                  code: proofCheck.reason.toUpperCase(),
+                  reason: proofCheck.reason,
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+              proofDigest = proofCheck.proofDigest;
+            }
+
+            if (isProofRequired) {
+              const storedPacketSha = pr.verificationProof?.evidencePacketSha256 || null;
+              const storedSumsSha = pr.verificationProof?.checksumManifestSha256 || null;
+              const expectedRunId = pr.verificationProof?.loopRunId || pr.loopRunId || null;
+              if (!proofPacketDir || !existsSync(proofPacketDir) || !DIGEST_RE.test(String(storedPacketSha || '')) || !DIGEST_RE.test(String(storedSumsSha || '')) || !expectedRunId) {
+                json(res, { error: 'Merge hard-blocked: verified evidence packet, runId, and both pinned digests are required.', code: 'PROOF_MISSING', reason: 'proof_missing', forceAllowed: false }, 409);
+                return;
+              }
+              // Authoritative persisted operator approval from loopStore (never accept cached/superseded PR proof without durable approval!)
+              const persistedApproval = deps.loopStore?.getLatestApprovalForRun?.(expectedRunId) || null;
+              if (!persistedApproval || persistedApproval.principalKind !== 'operator'
+                || typeof persistedApproval.eventId !== 'string' || !persistedApproval.eventId
+                || persistedApproval.runId !== expectedRunId
+                || persistedApproval.approvedSourceSha !== resolvedHeadSha
+                || !DIGEST_RE.test(String(persistedApproval.reviewSha256 || ''))
+                || !DIGEST_RE.test(String(persistedApproval.anchorSetSha256 || ''))) {
+                json(res, { error: 'Merge hard-blocked: authoritative persisted operator approval is missing or does not match live HEAD.', code: 'PROOF_APPROVAL_MISSING_OR_STALE', reason: 'proof_approval_missing_or_stale', forceAllowed: false, currentHeadSha: resolvedHeadSha }, 409);
+                return;
+              }
+              const expectedProofSha = pr.approvedSourceSha || [...(pr.reviews || [])].reverse().find(r => r.status === 'approved' && r.approvedSourceSha)?.approvedSourceSha || null;
+              if (!expectedProofSha || expectedProofSha !== resolvedHeadSha || requestedSha !== resolvedHeadSha) {
+                json(res, { error: 'Merge hard-blocked: active approval SHA does not match live source HEAD.', code: 'PROOF_STALE', reason: 'proof_stale', forceAllowed: false, currentHeadSha: resolvedHeadSha }, 409);
+                return;
+              }
+              try {
+                const snap = captureAuthorizedPacketSnapshot({ projId, prId, pr, packetDir: proofPacketDir });
+                if (snap.actualPacketSha !== storedPacketSha || snap.actualSumsSha !== storedSumsSha) {
+                  json(res, { error: 'Merge hard-blocked: evidence packet or checksum manifest digest mismatch.', code: 'PROOF_DIGEST_MISMATCH', reason: 'proof_digest_mismatch', forceAllowed: false }, 409);
+                  return;
+                }
+                const pkt = snap.packetJson;
+                const bindingOk =
+                  pkt?.schemaVersion === 1
+                  && pkt?.run?.verdict === 'passed'
+                  && pkt?.run?.runId === persistedApproval.runId
+                  && pkt?.pr?.projectId === projId
+                  && pkt?.pr?.prId === prId
+                  && pkt?.pr?.approvedSourceSha === resolvedHeadSha
+                  && pkt?.pr?.approval?.principalKind === 'operator'
+                  && pkt?.pr?.approval?.eventId === persistedApproval.eventId
+                  && (!pkt?.pr?.approval?.runId || pkt.pr.approval.runId === persistedApproval.runId)
+                  && pkt?.pr?.approval?.approvedSourceSha === persistedApproval.approvedSourceSha
+                  && pkt?.pr?.approval?.reviewSha256 === persistedApproval.reviewSha256
+                  && pkt?.pr?.approval?.anchorSetSha256 === persistedApproval.anchorSetSha256
+                  && pkt?.pr?.review?.report?.sha256 === persistedApproval.reviewSha256;
+                if (!bindingOk) {
+                  json(res, { error: 'Merge hard-blocked: evidence packet does not bind to this PR, run, and active persisted operator approval.', code: 'PROOF_BINDING_MISMATCH', reason: 'proof_binding_mismatch', forceAllowed: false }, 409);
+                  return;
+                }
+              } catch (err) {
+                const code = err?.code === 'EVIDENCE_DIGEST_MISMATCH'
+                  ? 'PROOF_DIGEST_MISMATCH'
+                  : (err?.code === 'EVIDENCE_PACKET_SCOPE_DENIED' ? 'PROOF_SCOPE_DENIED' : 'PROOF_TAMPERED');
+                json(res, { error: 'Merge hard-blocked: evidence packet integrity verification failed.', code, reason: code.toLowerCase(), forceAllowed: false }, 409);
+                return;
+              }
+              if (pr.verificationProof?.stale === true) {
+                json(res, { error: 'Merge hard-blocked: verification proof is marked stale.', code: 'PROOF_STALE', reason: 'proof_stale', forceAllowed: false }, 409);
+                return;
+              }
+              proofDigest = computeProofDigest(pr);
+              if (pr.mergeDispatch?.approvedSourceSha === proofShaTarget
+                && pr.mergeDispatch?.proofDigest
+                && pr.mergeDispatch.proofDigest !== proofDigest) {
+                json(res, { error: 'Merge hard-blocked: verification proof digest no longer matches bound merge dispatch.', code: 'PROOF_INVALID', reason: 'proof_invalid', forceAllowed: false }, 409);
+                return;
+              }
+            }
+
+            // Hard-block stale or SHA-less approvals even with force:true.
+            if (decision.reason === 'stale_approval' || decision.reason === 'no_approved_source_sha') {
+              json(res, {
+                error: `Merge hard-blocked: ${decision.reason}. Force override is not allowed.`,
+                code: decision.reason.toUpperCase(),
+                reason: decision.reason,
+                forceAllowed: false,
+                ...(resolvedHeadSha ? { currentHeadSha: resolvedHeadSha } : {}),
+              }, 409);
+              return;
+            }
+
+            // Authorization grant verification when a grant/authority applies.
+            // Approval alone never satisfies or creates a grant; revoked/expired/invalid
+            // grants hard-block (HTTP 409 forceAllowed:false) even with force:true.
+            const explicitGrantId = typeof payload.grantId === 'string' && payload.grantId.trim()
+              ? payload.grantId.trim()
+              : (pr.mergeDispatch?.grantId || null);
+            const grantApplies = Boolean(
+              explicitGrantId
+              || GRANT_DISPATCH_REASONS.has(pr.mergeDispatch?.reason)
+              || (authorizationService && (
+                decision.reason === 'requires_operator_approval'
+                || Boolean(pr.authorizationRequirement)
+              )),
+            );
+            if (grantApplies) {
+              if (!computedMergeTreeSha && isGitRepo && resolvedHeadSha && liveTargetSha) {
+                const treeRes = await computeMergeTreeShaAsync(liveProjectDir, {
+                  targetSha: liveTargetSha,
+                  sourceSha: resolvedHeadSha,
+                });
+                if (treeRes.ok) computedMergeTreeSha = treeRes.mergeTreeSha;
+              }
+              const authCheck = await verifyAuthorizationWithService(authorizationService, {
+                projectId: projId,
+                pr,
+                action: 'merge',
+                approvedSourceSha: resolvedHeadSha || activeApprovedSha || requestedSha,
+                targetBranch: pr.targetBranch,
+                targetSha: liveTargetSha,
+                mergeTreeSha: computedMergeTreeSha,
+                policyDigest,
+                proofDigest,
+                expectedGrantId: explicitGrantId,
+              });
+              if (!authCheck.ok) {
+                json(res, {
+                  error: `Merge hard-blocked: authorization grant verification failed (${authCheck.reason}).`,
+                  code: authCheck.reason.toUpperCase(),
+                  reason: authCheck.reason,
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+            }
+
+            if (decision.action !== 'merge') {
+              if (MERGE_REASONS_REQUIRING_FORCE.includes(decision.reason) && !force) {
+                json(res, {
+                  error: `Merge refused: ${decision.reason}. ` +
+                         `This reason requires explicit { "force": true } in the request body. ` +
+                         `Operator review the active safety gate before forcing.`,
+                  code: decision.reason,
+                  reason: decision.reason,
+                  forceAllowed: true,
+                }, 403);
+                return;
+              }
+              // Otherwise (allowed-without-force OR force-flag set): proceed.
+              // The endpoint is the canonical exit for operator/external merges.
+            }
+
+            const markOpts = {
+              mergeCommit: payload.mergeCommit,
+              currentSourceSha: resolvedHeadSha || requestedSha,
+            };
+            if (requestedTargetSha) markOpts.expectedTargetSha = requestedTargetSha;
+            if (computedMergeTreeSha && requestedMergeTreeSha) markOpts.mergeTreeSha = computedMergeTreeSha;
+            if (requestedPolicyDigest) markOpts.policyDigest = requestedPolicyDigest;
+            const updated = prStore.markMerged(projId, prId, markOpts);
+
+            // Record the caller in the merge audit trail.
+            const operatorId = requestUserId || 'external-api';
+            const userAgent = req.headers['user-agent'] || null;
+            try {
+              prStore.recordOperatorAction(projId, prId,
+                force ? 'force-merge' : 'merge',
+                { by: operatorId, note: userAgent });
+            } catch (auditErr) {
+              log.warn('Merge audit write failed (non-blocking)', { prId, error: auditErr.message });
+            }
+
+            json(res, updated);
           });
-
-          // Record the caller in the merge audit trail.
-          const operatorId = requestUserId || 'external-api';
-          const userAgent = req.headers['user-agent'] || null;
-          try {
-            prStore.recordOperatorAction(projId, prId,
-              force ? 'force-merge' : 'merge',
-              { by: operatorId, note: userAgent });
-          } catch (auditErr) {
-            log.warn('Merge audit write failed (non-blocking)', { prId, error: auditErr.message });
-          }
-
-          json(res, updated);
         } catch (err) {
-          // 409 for SHA mismatch (approval-integrity invariant from Codex R2)
-          const status = /approved SHA/.test(err.message) ? 409 : 400;
+          // 409 for SHA/binding mismatch (approval-integrity invariant from Codex R2)
+          const status = /approved SHA|binding mismatch|invalid .* binding/.test(err.message) ? 409 : 400;
           respondApiError(res, err, { status });
         }
       }).catch(err => respondApiError(res, err));
@@ -20715,48 +21151,365 @@ export function createHandleApi(deps) {
       const projId = decodeURIComponent(campaignMergeMatch[1]);
       const campId = decodeURIComponent(campaignMergeMatch[2]);
       if (!requireOperatorRole('campaign_merge', { projectId: projId, campaignId: campId })) return true;
-      try {
-        const campaign = campaignManager.getCampaign(projId, campId);
-        if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return true; }
-        if (!campaign.branch) { json(res, { error: 'Campaign has no branch to merge' }, 400); return true; }
-        const projectDir = stateManager.getProject(projId)?.projectDir;
-        if (!projectDir) { json(res, { error: 'Project directory not found' }, 400); return true; }
-        const repoConfig = stateManager.getProjectRepoConfig?.(projId);
-        Promise.resolve(mergeCampaignBranch(projectDir, campId, campaign.title, repoConfig))
-          .then((result) => {
-            try {
-              if (!result.success) { json(res, { error: result.error }, 400); return; }
-              // Reconcile any tracked open/approved PR for this campaign branch so PrStore never drifts
-              let reconciledPrId = null;
-              if (prStore) {
-                try {
-                  const openPr = prStore.findOpenPRForBranch(projId, campaign.branch);
-                  if (openPr) {
-                    reconciledPrId = openPr.id;
-                    if (openPr.status === 'approved') {
-                      prStore.markMerged(projId, openPr.id, {
-                        mergeCommit: result.mergeCommit || null,
-                        currentSourceSha: result.currentSourceSha || resolveExactBranchHead(projectDir, campaign.branch) || null,
-                      });
-                    } else {
-                      prStore.closePR(projId, openPr.id, { reason: 'Merged via operator campaign merge endpoint', by: requestUserId || 'operator' });
-                    }
-                  }
-                } catch (prErr) {
-                  log.warn('Campaign merge PR reconciliation warning', { projId, campId, error: prErr.message });
+      handleBody(req, res, async (body) => {
+        try {
+          const payload = body && body.trim() ? JSON.parse(body) : {};
+          const initialCampaign = campaignManager.getCampaign(projId, campId);
+          if (!initialCampaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+          if (!initialCampaign.branch) { json(res, { error: 'Campaign has no branch to merge' }, 400); return; }
+          const initialProjectDir = stateManager.getProject(projId)?.projectDir;
+          if (!initialProjectDir) { json(res, { error: 'Project directory not found' }, 400); return; }
+          const initialRepoConfig = stateManager.getProjectRepoConfig?.(projId) || {};
+          const normalizeDir = (d) => {
+            try { return realpathSync(d); } catch { return resolve(String(d || '')); }
+          };
+          const lockDir = initialRepoConfig.mode === 'none'
+            ? initialProjectDir
+            : resolveGitWorkDir(initialProjectDir, initialRepoConfig, 'merge a campaign branch');
+          const lockKey = normalizeDir(lockDir);
+
+          let mergedOutcome = null;
+          await runWithRepoLock(lockDir, async () => {
+            // Re-read campaign, projectDir, repoConfig, and PR inside the single
+            // non-reentrant repo integration lock so checks, merge, and markMerged
+            // share one atomic critical section (no TOCTOU window).
+            const campaign = campaignManager.getCampaign(projId, campId);
+            if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return; }
+            if (!campaign.branch) { json(res, { error: 'Campaign has no branch to merge' }, 400); return; }
+            const projectDir = stateManager.getProject(projId)?.projectDir;
+            if (!projectDir) { json(res, { error: 'Project directory not found' }, 400); return; }
+            const repoConfig = stateManager.getProjectRepoConfig?.(projId) || {};
+            const workDir = repoConfig.mode === 'none'
+              ? projectDir
+              : resolveGitWorkDir(projectDir, repoConfig, 'merge a campaign branch');
+            if (normalizeDir(workDir) !== lockKey) {
+              json(res, {
+                error: 'Campaign merge blocked: repository working directory changed while waiting for integration lock.',
+                code: 'REPO_WORKDIR_CHANGED',
+                reason: 'lock_busy',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+            const selfModifying = !repoConfig || repoConfig.selfModifying === true || stateManager?.getProject?.(projId)?.selfModifying === true;
+            const openPr = prStore ? prStore.findOpenPRForBranch(projId, campaign.branch) : null;
+            const targetBranch = openPr?.targetBranch || repoConfig.branch || repoConfig.defaultBranch || 'main';
+            const liveSourceSha = resolveExactBranchHead(workDir, campaign.branch);
+            const liveTargetSha = resolveExactBranchHead(workDir, targetBranch);
+
+            if (payload.expectedSourceSha && (!MERGE_SHA_RE.test(String(payload.expectedSourceSha)) || !liveSourceSha || liveSourceSha !== payload.expectedSourceSha)) {
+              json(res, {
+                error: 'Campaign merge blocked: source branch ref moved from expectedSourceSha.',
+                code: 'SOURCE_SHA_MISMATCH',
+                reason: 'source_moved',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+            if (payload.expectedTargetSha && (!MERGE_SHA_RE.test(String(payload.expectedTargetSha)) || !liveTargetSha || liveTargetSha !== payload.expectedTargetSha)) {
+              json(res, {
+                error: 'Campaign merge blocked: target branch ref moved from expectedTargetSha.',
+                code: 'TARGET_SHA_MISMATCH',
+                reason: 'target_moved',
+                forceAllowed: false,
+              }, 409);
+              return;
+            }
+
+            let mergeBinding = null;
+            if (openPr) {
+              if (openPr.status !== 'approved') {
+                json(res, {
+                  error: `Campaign merge blocked: tracked PR ${openPr.id} is ${openPr.status}, not approved.`,
+                  code: 'PR_NOT_APPROVED',
+                  reason: 'not_approved',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              if (openPr.mergeDispatch?.state === 'claimed') {
+                json(res, {
+                  error: `Campaign merge blocked: tracked PR ${openPr.id} has an active claimed merge dispatch.`,
+                  code: 'MERGE_DISPATCH_CLAIMED',
+                  reason: 'lock_busy',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              if (openPr.mergeDispatch?.state === 'stale' || openPr.mergeDispatch?.state === 'blocked') {
+                const dispatchReason = openPr.mergeDispatch.reason
+                  || (openPr.mergeDispatch.state === 'stale' ? 'stale_approval' : 'merge_failed');
+                json(res, {
+                  error: `Campaign merge blocked: tracked PR ${openPr.id} merge dispatch is ${openPr.mergeDispatch.state} (${dispatchReason}).`,
+                  code: openPr.mergeDispatch.state === 'stale' ? 'MERGE_DISPATCH_STALE' : 'MERGE_DISPATCH_BLOCKED',
+                  reason: dispatchReason,
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              const approvedSha = latestApprovedSourceSha(openPr);
+              if (!approvedSha || !liveSourceSha || approvedSha !== liveSourceSha) {
+                json(res, {
+                  error: 'Campaign merge blocked: source branch SHA does not match approved PR revision.',
+                  code: 'STALE_APPROVAL',
+                  reason: 'stale_approval',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              if (openPr.mergeDispatch?.targetSha && (!liveTargetSha || openPr.mergeDispatch.targetSha !== liveTargetSha)) {
+                json(res, {
+                  error: 'Campaign merge blocked: target branch moved after durable evidence was recorded.',
+                  code: 'TARGET_SHA_MISMATCH',
+                  reason: 'target_moved',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              const liveRisk = safeResolvePrRisk(openPr, liveSourceSha);
+              const baseDecision = evaluateMergePolicy({ ...openPr, risk: null }, repoConfig, workDir);
+              const decision = evaluateMergePolicy({ ...openPr, risk: liveRisk }, repoConfig, workDir);
+              const policyDigest = computePolicyDigest({ repoConfig, risk: liveRisk, selfModifying });
+
+              if (payload.expectedPolicyDigest && payload.expectedPolicyDigest !== policyDigest) {
+                json(res, {
+                  error: 'Campaign merge blocked: policy digest mismatch.',
+                  code: 'POLICY_DIGEST_MISMATCH',
+                  reason: 'policy_changed',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              if (openPr.mergeDispatch?.policyDigest && openPr.mergeDispatch.policyDigest !== policyDigest) {
+                json(res, {
+                  error: 'Campaign merge blocked: policy digest changed since durable evidence was recorded.',
+                  code: 'POLICY_DIGEST_MISMATCH',
+                  reason: 'policy_changed',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+
+              let proofDigest = null;
+              if (isProofRequired(openPr) || openPr.verificationProof || openPr.mergeDispatch?.proofDigest) {
+                const proofCheck = checkProofIntegrity(openPr, approvedSha, openPr.mergeDispatch);
+                if (!proofCheck.ok) {
+                  json(res, {
+                    error: `Campaign merge blocked: verification proof failed (${proofCheck.reason}).`,
+                    code: proofCheck.reason.toUpperCase(),
+                    reason: proofCheck.reason,
+                    forceAllowed: false,
+                    prId: openPr.id,
+                  }, 409);
+                  return;
+                }
+                proofDigest = proofCheck.proofDigest;
+              }
+
+              let mergeTreeSha = null;
+              const needTree = Boolean(
+                payload.expectedMergeTreeSha
+                || openPr.mergeDispatch?.mergeTreeSha
+                || authorizationService
+                || payload.grantId
+                || openPr.mergeDispatch?.grantId,
+              );
+              if (needTree && liveSourceSha && liveTargetSha) {
+                const treeRes = await computeMergeTreeShaAsync(workDir, {
+                  targetSha: liveTargetSha,
+                  sourceSha: liveSourceSha,
+                });
+                if (!treeRes.ok) {
+                  json(res, {
+                    error: `Campaign merge blocked: merge tree failed (${treeRes.reason}).`,
+                    code: treeRes.reason.toUpperCase(),
+                    reason: treeRes.reason,
+                    forceAllowed: false,
+                    prId: openPr.id,
+                  }, 409);
+                  return;
+                }
+                mergeTreeSha = treeRes.mergeTreeSha;
+              }
+              if (payload.expectedMergeTreeSha && payload.expectedMergeTreeSha !== mergeTreeSha) {
+                json(res, {
+                  error: 'Campaign merge blocked: merge tree SHA mismatch.',
+                  code: 'MERGE_TREE_MISMATCH',
+                  reason: 'merge_tree_mismatch',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+              if (openPr.mergeDispatch?.mergeTreeSha && openPr.mergeDispatch.mergeTreeSha !== mergeTreeSha) {
+                json(res, {
+                  error: 'Campaign merge blocked: merge tree SHA changed since durable evidence was recorded.',
+                  code: 'MERGE_TREE_MISMATCH',
+                  reason: 'merge_tree_mismatch',
+                  forceAllowed: false,
+                  prId: openPr.id,
+                }, 409);
+                return;
+              }
+
+              if (decision.action !== 'merge') {
+                const canTryGrant = Boolean(
+                  authorizationService
+                  && !NEVER_WEAKENABLE_REASONS.has(decision.reason)
+                  && !NEVER_WEAKENABLE_REASONS.has(baseDecision.reason),
+                );
+                if (!canTryGrant) {
+                  json(res, {
+                    error: `Campaign merge blocked by merge policy (${decision.reason}).`,
+                    code: decision.reason.toUpperCase(),
+                    reason: decision.reason,
+                    forceAllowed: false,
+                    prId: openPr.id,
+                  }, 409);
+                  return;
+                }
+                const explicitGrantId = typeof payload.grantId === 'string' && payload.grantId.trim()
+                  ? payload.grantId.trim()
+                  : (openPr.mergeDispatch?.grantId || null);
+                const authCheck = await verifyAuthorizationWithService(authorizationService, {
+                  projectId: projId,
+                  pr: openPr,
+                  action: 'merge',
+                  approvedSourceSha: approvedSha,
+                  targetBranch,
+                  targetSha: liveTargetSha,
+                  mergeTreeSha,
+                  policyDigest,
+                  proofDigest,
+                  expectedGrantId: explicitGrantId,
+                });
+                if (!authCheck.ok) {
+                  json(res, {
+                    error: `Campaign merge blocked: authorization grant failed (${authCheck.reason}).`,
+                    code: authCheck.reason.toUpperCase(),
+                    reason: authCheck.reason,
+                    forceAllowed: false,
+                    prId: openPr.id,
+                  }, 409);
+                  return;
+                }
+              } else if (payload.grantId || openPr.mergeDispatch?.grantId || GRANT_DISPATCH_REASONS.has(openPr.mergeDispatch?.reason)) {
+                const authCheck = await verifyAuthorizationWithService(authorizationService, {
+                  projectId: projId,
+                  pr: openPr,
+                  action: 'merge',
+                  approvedSourceSha: approvedSha,
+                  targetBranch,
+                  targetSha: liveTargetSha,
+                  mergeTreeSha,
+                  policyDigest,
+                  proofDigest,
+                  expectedGrantId: (typeof payload.grantId === 'string' && payload.grantId.trim()) ? payload.grantId.trim() : (openPr.mergeDispatch?.grantId || null),
+                });
+                if (!authCheck.ok) {
+                  json(res, {
+                    error: `Campaign merge blocked: authorization grant failed (${authCheck.reason}).`,
+                    code: authCheck.reason.toUpperCase(),
+                    reason: authCheck.reason,
+                    forceAllowed: false,
+                    prId: openPr.id,
+                  }, 409);
+                  return;
                 }
               }
-              // If pr:merged already completed the campaign via finalizeCampaignCompletion, skip duplicate status update
-              const freshAfterMerge = campaignManager.getCampaign(projId, campId);
-              if (freshAfterMerge && freshAfterMerge.status !== 'completed') {
-                campaignManager.updateCampaignStatus(projId, campId, 'completed', 'Merged via approval gate');
+              mergeBinding = {
+                expectedTargetSha: liveTargetSha,
+                ...(mergeTreeSha ? { mergeTreeSha } : {}),
+                policyDigest,
+              };
+            } else {
+              // Even without a tracked PR, refuse bypassing explicit repo merge gates or Tier-2 diffs.
+              const block = resolveAutoMergeBlock(repoConfig, workDir);
+              const policy = repoConfig.autoMergePolicy || 'operator';
+              const liveRisk = liveSourceSha
+                ? safeResolvePrRisk({ projectId: projId, sourceBranch: campaign.branch, targetBranch, headSha: liveSourceSha })
+                : null;
+              const gateReason = block.blocked
+                ? 'auto_merge_blocked'
+                : (repoConfig.selfModifying === true || selfModifying || repoConfig.requireOperatorApprovalAlways === true || repoConfig.enforcePRForAllWrites === true)
+                  ? 'requires_operator_approval'
+                  : policy === 'never'
+                    ? 'policy_never'
+                    : policy === 'operator'
+                      ? 'policy_operator'
+                      : policy === 'external'
+                        ? 'policy_external'
+                        : /^n-approvals:[1-9]\d*$/i.test(policy)
+                          ? 'needs_more_approvals'
+                          : (policy !== 'auto' && policy !== 'n-approvals:0' ? 'policy_unknown' : null);
+              if (gateReason) {
+                json(res, {
+                  error: `Campaign merge blocked by merge policy (${gateReason}).`,
+                  code: gateReason.toUpperCase(),
+                  reason: gateReason,
+                  forceAllowed: false,
+                }, 409);
+                return;
               }
-              json(res, { ok: true, merged: true, branch: campaign.branch, prId: reconciledPrId });
-            } catch (err) { respondApiError(res, err, { status: 400 }); }
-          })
-          .catch((err) => { respondApiError(res, err, { status: 400 }); });
-        return true;
-      } catch (err) { respondApiError(res, err, { status: 400 }); }
+              if (!liveRisk || liveRisk.tier !== 1) {
+                json(res, {
+                  error: 'Campaign merge blocked: live diff risk is not Tier 1.',
+                  code: 'REQUIRES_OPERATOR_APPROVAL',
+                  reason: 'requires_operator_approval',
+                  forceAllowed: false,
+                }, 409);
+                return;
+              }
+            }
+
+            const result = await mergeCampaignBranch(
+              projectDir,
+              campId,
+              campaign.title,
+              repoConfig,
+              {
+                ...(liveSourceSha ? { expectedSourceSha: liveSourceSha } : {}),
+                ...(liveTargetSha ? { expectedTargetSha: liveTargetSha } : {}),
+                skipLock: true,
+              },
+            );
+            if (!result.success) {
+              const status = (result.reason === 'source_moved' || result.reason === 'target_moved') ? 409 : 400;
+              json(res, {
+                error: result.error,
+                ...(result.reason ? { reason: result.reason, forceAllowed: false } : {}),
+              }, status);
+              return;
+            }
+            // Reconcile the approved PR with binding verification so PrStore never drifts.
+            let reconciledPrId = null;
+            if (prStore && openPr) {
+              reconciledPrId = openPr.id;
+              prStore.markMerged(projId, openPr.id, {
+                mergeCommit: result.mergeCommit || null,
+                currentSourceSha: result.currentSourceSha || liveSourceSha || null,
+                ...(mergeBinding || {}),
+              });
+            }
+            mergedOutcome = { branch: campaign.branch, prId: reconciledPrId };
+          });
+
+          if (!mergedOutcome) return;
+          // If pr:merged already completed the campaign via finalizeCampaignCompletion, skip duplicate status update
+          const freshAfterMerge = campaignManager.getCampaign(projId, campId);
+          if (freshAfterMerge && freshAfterMerge.status !== 'completed') {
+            campaignManager.updateCampaignStatus(projId, campId, 'completed', 'Merged via approval gate');
+          }
+          json(res, { ok: true, merged: true, branch: mergedOutcome.branch, prId: mergedOutcome.prId });
+        } catch (err) { respondApiError(res, err, { status: 400 }); }
+      }).catch((err) => { respondApiError(res, err, { status: 400 }); });
       return true;
     }
 
@@ -22092,10 +22845,10 @@ export function createHandleApi(deps) {
        if (!campaign) { json(res, { error: 'Campaign not found' }, 404); return true; }
        handleBody(req, res, body => {
          try {
-           const { title, description, doneCriteria, contingency, blockedBy, order, requireApproval } = JSON.parse(body);
+           const { title, description, doneCriteria, contingency, blockedBy, order, requireApproval, exclusiveBranch } = JSON.parse(body);
            if (!title) { json(res, { error: 'title required' }, 400); return; }
            const milestone = campaignManager.addMilestone(projId, campId,
-             { title, description, doneCriteria, contingency, blockedBy: blockedBy || [], order, requireApproval },
+             { title, description, doneCriteria, contingency, blockedBy: blockedBy || [], order, requireApproval, exclusiveBranch: exclusiveBranch === true },
              requestUserId || 'system');
            json(res, milestone, 201);
          } catch (err) { respondApiError(res, err, { status: 400 }); }
@@ -24615,6 +25368,7 @@ export function createApiServer(deps) {
             provider: v.provider,
             harness: v.harness || cfg?.harness || null,
             isLocal: agentIsLocal(v, cfg),
+            role: v.role || cfg?.role || null,
             ...activeTaskLabelsFor(k, wsPrincipal),
           };
         }),

@@ -262,11 +262,43 @@ export function normalizeProjectOverride(input) {
   return Object.keys(cleaned).length ? cleaned : null;
 }
 
+const TIER_RANKS = Object.freeze({ L1: 1, L2: 2, L3: 3 });
+
+export function tierRank(tier) {
+  return TIER_RANKS[tier] || 0;
+}
+
 export function tierForAgent(agent, policy = DEFAULT_ESCALATION_POLICY) {
   if (agent?.escalationTier && AGENT_TIERS.includes(agent.escalationTier)) return agent.escalationTier;
   const role = agent?.role;
   const mapped = policy?.defaultTierByRole?.[role];
   return AGENT_TIERS.includes(mapped) ? mapped : 'L1';
+}
+
+/**
+ * Floor check: true when an agent's tier is >= the required tier floor.
+ * Prevents exact-equality (`===`) deadlocks when an L3 architect/developer is
+ * available for an L2-escalated subtask.
+ */
+export function meetsTierFloor(agent, requiredTier, policy = DEFAULT_ESCALATION_POLICY) {
+  if (!requiredTier) return true;
+  const reqRank = tierRank(requiredTier);
+  if (!reqRank) return false;
+  return tierRank(tierForAgent(agent, policy)) >= reqRank;
+}
+
+/**
+ * Clamp a desired escalation tier down to the highest tier structurally present
+ * on the project's eligible implementer roster (prevents deadlocks on L1-only rosters).
+ */
+export function clampTierToCeiling(desiredTier, maxStructuralTier) {
+  if (!desiredTier) return null;
+  if (!maxStructuralTier) return desiredTier;
+  const desiredRank = tierRank(desiredTier);
+  const ceilRank = tierRank(maxStructuralTier);
+  if (!desiredRank) return null;
+  if (!ceilRank) return desiredTier;
+  return desiredRank <= ceilRank ? desiredTier : maxStructuralTier;
 }
 
 /**

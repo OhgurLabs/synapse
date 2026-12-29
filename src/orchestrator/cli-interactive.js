@@ -6,6 +6,8 @@ import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { CLIHttpClient } from './cli-http-client.js';
+import { knownProviderIds } from '../harnesses/registry.js';
+import { localProviders } from '../provider-inference.js';
 
 const log = createLogger('cli-interactive');
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -31,7 +33,14 @@ const WELCOME_BANNER = `
 ╚═══════════════════════════════════════════════════════╝
 `;
 
-const HELP_TEXT = `
+export function getValidProviders() {
+  return [...new Set([...knownProviderIds(), ...localProviders])];
+}
+
+export const VALID_PROVIDERS = Object.freeze(getValidProviders());
+
+export function formatHelpText() {
+  return `
 Available Commands:
   pause <agent>          Pause an agent (e.g., pause alice)
   resume <agent>         Resume a paused agent (e.g., resume alice)
@@ -50,10 +59,9 @@ Examples:
   > weight alice 0.5
   > reset-cb claude
 
-Valid providers: claude, codex, gemini, ollama
+Valid providers: ${getValidProviders().join(', ')}
 `;
-
-const VALID_PROVIDERS = ['claude', 'codex', 'gemini', 'ollama'];
+}
 
 // ANSI color codes for terminal formatting
 const COLORS = {
@@ -171,7 +179,7 @@ export class InteractiveCLI {
    */
   displayWelcome() {
     console.log(WELCOME_BANNER);
-    console.log(HELP_TEXT);
+    console.log(formatHelpText());
   }
 
   /**
@@ -225,7 +233,7 @@ export class InteractiveCLI {
       }
 
       if (trimmed === 'help') {
-        console.log(HELP_TEXT);
+        console.log(formatHelpText());
         this.rl.prompt();
         return;
       }
@@ -460,9 +468,9 @@ export class InteractiveCLI {
       };
     }
 
-    const projectId = parts[1].trim();
-    const campaignId = parts[2].trim();
-    const milestoneId = parts[3].trim();
+    let projectId = parts[1].trim();
+    let campaignId = parts[2].trim();
+    let milestoneId = parts[3].trim();
 
     // Strip quotes from IDs if present, as split might preserve them for empty strings like '""'
     if (projectId.startsWith('"') && projectId.endsWith('"')) {
@@ -529,8 +537,9 @@ export class InteractiveCLI {
    * @returns {string|null} Error message or null if valid
    */
   validateProvider(provider) {
-    if (!VALID_PROVIDERS.includes(provider)) {
-      return `Unknown provider: ${provider}. Valid providers: ${VALID_PROVIDERS.join(', ')}`;
+    const validProviders = getValidProviders();
+    if (!validProviders.includes(provider)) {
+      return `Unknown provider: ${provider}. Valid providers: ${validProviders.join(', ')}`;
     }
     return null;
   }

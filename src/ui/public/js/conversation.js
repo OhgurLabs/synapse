@@ -41,27 +41,14 @@
 
   // --- Utilities ---
 
-  function shortModel(model) {
-    if (!model) return '';
-    return model
-      .replace('claude-opus-4-6', 'Opus 4.6')
-      .replace('claude-sonnet-4-6', 'Sonnet 4.6')
-      .replace('claude-sonnet-4-5-20250929', 'Sonnet 4.5')
-      .replace('claude-sonnet-4-5', 'Sonnet 4.5')
-      .replace('claude-', 'Claude ')
-      .replace('gpt-5.4-codex', 'gpt-5.4c')
-      .replace('gpt-5.3-codex-spark', 'gpt-5.3-spark')
-      .replace('gpt-5.2-codex', 'gpt-5.1c')
-      .replace('gpt-5.1-codex-max', 'gpt-5.1-max')
-      .replace('gpt-5.1-codex-mini', 'gpt-5.1m')
-      .replace('gemini-3-auto', 'gem-3-auto')
-      .replace('gemini-3-flash-preview', 'gem-3-flash')
-      .replace('gemini-3-pro-preview', 'gem-3-pro')
-      .replace('gemini-2.5-flash', 'gem-2.5-f')
-      .replace('gemini-2.5-pro', 'gem-2.5-pro')
-      .replace(/Qwen[\d.]*-(\d+B)(?:-[A-Z0-9]+)?-UD-.*\.gguf/i, 'Qwen3.5-$1')
-      .replace(/\.gguf$/i, '')
-      .replace('qwen3-72b', 'Qwen3 72B');
+  function formatModelLabel(model, displayModel, provider) {
+    const pm = window.SynapseProviderMeta;
+    if (pm && typeof pm.shortModel === 'function') return pm.shortModel(model, displayModel, provider);
+    if (displayModel != null) {
+      const dm = String(displayModel).trim();
+      if (dm) return dm;
+    }
+    return model ? String(model).trim() : '';
   }
 
   function esc(str) {
@@ -469,7 +456,9 @@
     var timestamp = fmt(msg.timestamp);
     var tsHtml = timestamp ? '<span class="conv-msg-ts">' + esc(timestamp) + '</span>' : '';
     var model = msg.model || '';
-    var modelHtml = model ? '<span class="conv-msg-model">' + esc(shortModel(model)) + '</span>' : '';
+    var provider = msg.provider || (window.SynapseAgents && window.SynapseAgents.agentProviders && window.SynapseAgents.agentProviders[speaker]) || '';
+    var modelLabel = formatModelLabel(model, msg.displayModel, provider);
+    var modelHtml = modelLabel ? '<span class="conv-msg-model">' + esc(modelLabel) + '</span>' : '';
     var bodyHtml = md(msg.content || '');
 
     return '<div class="conv-message" data-msg-id="' + esc(msg.id || '') + '">' +

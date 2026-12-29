@@ -30,6 +30,68 @@ import { createLogger } from './logger.js';
 import { assertSafeProjectId, assertSafeId } from './safe-id.js';
 import { assertRegularProjectFile, withProjectLocalDb } from './persistence/project-local-db.js';
 import { AUTO_APPROVAL_PRINCIPAL } from './auto-approval-policy.js';
+import { validateReviewAuthorizationItems } from './orchestrator/lifecycle.js';
+
+const AUTHORIZATION_REVIEWER_ROLES = new Set([
+  'reviewer', 'verifier', 'auditor', 'architect', 'operator', 'admin', 'owner',
+]);
+
+/**
+ * Validate and SHA-pin a review's authorizationRequirement (D06/A10/A13).
+ * Prevents workers, the policy principal, or clearing payloads from setting or
+ * removing operator promotion requirements.
+ */
+function normalizeAuthorizationRequirement(review, approvedSourceSha) {
+  if (!Object.hasOwn(review, 'authorizationRequirement') || review.authorizationRequirement === undefined) {
+    return null;
+  }
+  if (review.reviewer === AUTO_APPROVAL_PRINCIPAL) {
+    throw new Error(`addReview: policy principal "${AUTO_APPROVAL_PRINCIPAL}" cannot set or clear authorizationRequirement`);
+  }
+  if (Object.hasOwn(review, 'reviewerRole') && review.reviewerRole !== undefined) {
+    const role = typeof review.reviewerRole === 'string' ? review.reviewerRole.trim().toLowerCase() : '';
+    if (!AUTHORIZATION_REVIEWER_ROLES.has(role)) {
+      throw new Error(`addReview: non-reviewer role "${review.reviewerRole}" cannot set or clear authorizationRequirement`);
+    }
+  }
+  const raw = review.authorizationRequirement;
+  if (raw === null || raw === false || (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.required === false)) {
+    throw new Error('addReview: cannot clear authorizationRequirement; operator promotion is required');
+  }
+  if (review.status !== 'approved') {
+    throw new Error(`addReview: authorizationRequirement can only be recorded on approved reviews (got "${review.status}")`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.items)) {
+    throw new Error('addReview: invalid authorizationRequirement (expected { approvedSourceSha?, items: [...] })');
+  }
+  if (raw.approvedSourceSha !== undefined && raw.approvedSourceSha !== null) {
+    if (typeof raw.approvedSourceSha !== 'string' || raw.approvedSourceSha.trim() !== approvedSourceSha) {
+      throw new Error(`addReview: authorizationRequirement.approvedSourceSha must match review approvedSourceSha "${approvedSourceSha}"`);
+    }
+  }
+  const validation = validateReviewAuthorizationItems(raw.items);
+  if (!validation.valid || validation.items.length === 0) {
+    throw new Error(`addReview: invalid authorizationRequirement (${validation.errors.join(', ') || 'empty_items'})`);
+  }
+  const items = validation.items.map(item => ({
+    file: item.file.trim(),
+    authority: item.authority.trim(),
+    ...(item.reason !== undefined && item.reason !== null ? { reason: item.reason } : {}),
+  }));
+  return { approvedSourceSha, items };
+}
+
+function mergeAuthorizationItems(existingItems, incomingItems) {
+  const seen = new Set();
+  const merged = [];
+  for (const item of [...existingItems, ...incomingItems]) {
+    const key = JSON.stringify([item.file, item.authority, item.reason ?? null]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...item });
+  }
+  return merged;
+}
 
 const log = createLogger('pr-store');
 
@@ -58,6 +120,44 @@ export const AUTO_MERGE_POLICIES = Object.freeze([
   'n-approvals:2',    // auto-merge after 2 reviewer approvals
   'never',            // never auto-merge (operator-only, no shortcuts)
 ]);
+
+// Automatic-review state for one PR revision (pr.reviewDispatch).
+export const REVIEW_DISPATCH_STATES = Object.freeze(['waiting', 'claimed', 'exhausted', 'impossible']);
+
+// Reason codes only: a raw provider error may contain a secret (A08). Each code
+// needs a plain-language label in src/ui/public/js/prs.js; pr-store.test.js checks.
+export const REVIEW_DISPATCH_REASONS = Object.freeze([
+  // Temporary: the review can start once this clears.
+  'project_held', 'draining', 'no_reviewer', 'quota_exhausted', 'pace_limited', 'reviewer_busy',
+  'reviewer_cooldown', 'reviewer_paused', 'breaker_open', 'reviewers_backed_off', 'restart_reclaimed',
+  // Real failures that used up the attempt limit.
+  'timeout', 'send_failed', 'parse_failed', 'sha_resolution_failed', 'diff_failed', 'reviewers_exhausted',
+  // No agent in the roster could ever qualify.
+  'no_eligible_reviewer',
+]);
+
+// Automatic-merge durable wait/claim state for one PR revision (pr.mergeDispatch).
+export const MERGE_DISPATCH_STATES = Object.freeze(['waiting', 'claimed', 'stale', 'blocked']);
+
+// Secret-free reason codes only: raw errors, tokens, or provider text must
+// never reach disk or API responses (A08).
+export const MERGE_DISPATCH_REASONS = Object.freeze([
+  // Policy / authority wait states (recoverable when a valid grant/policy arrives).
+  'policy_operator', 'policy_external', 'policy_never', 'auto_merge_blocked',
+  'requires_operator_approval', 'review_authorization_required', 'needs_more_approvals',
+  'missing_grant', 'authorization_unavailable', 'grant_expired', 'grant_revoked',
+  'grant_invalid', 'grant_binding_mismatch',
+  // Policy / config / proof state.
+  'policy_unknown', 'policy_changed', 'proof_missing', 'proof_invalid', 'proof_stale',
+  // Drift / git integration outcomes.
+  'not_approved', 'no_approved_source_sha', 'stale_approval', 'source_sha_missing',
+  'source_moved', 'target_moved', 'conflict', 'merge_failed', 'mark_merged_failed',
+  // Transient lock / runtime waits.
+  'lock_busy', 'draining', 'project_held',
+]);
+
+const DISPATCH_SHA = /^[A-Za-z0-9]{1,64}$/;
+const DISPATCH_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const MAX_DRAFT_BODY_BYTES = 64 * 1024;
 const MAX_DRAFT_INLINE_BYTES = 64 * 1024;
@@ -101,6 +201,223 @@ function readDraft(db, key) {
   } : null;
 }
 
+function dispatchCount(value, field, prefix = 'setReviewDispatch') {
+  if (value == null) return 0;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${prefix}: invalid ${field}`);
+  return value;
+}
+
+function dispatchTime(value, field, prefix = 'setReviewDispatch') {
+  const ms = typeof value === 'string' || typeof value === 'number' ? new Date(value).getTime() : NaN;
+  if (!Number.isFinite(ms)) throw new Error(`${prefix}: invalid ${field}`);
+  return new Date(ms).toISOString();
+}
+
+function optionalDispatchField(value, pattern, field, prefix) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || !pattern.test(value)) {
+    throw new Error(`${prefix}: invalid ${field}`);
+  }
+  return value;
+}
+
+/** Validate and copy known fields only, so nothing unexpected reaches disk. */
+function normalizeMergeDispatch(input) {
+  const prefix = 'setMergeDispatch';
+  const {
+    approvedSourceSha,
+    targetBranch = null,
+    targetSha = null,
+    mergeTreeSha = null,
+    policyDigest = null,
+    proofDigest = null,
+    grantId = null,
+    idempotencyKey = null,
+    state,
+    reason = null,
+    nextWakeAt = null,
+    claim = null,
+  } = input || {};
+  if (typeof approvedSourceSha !== 'string' || !DISPATCH_SHA.test(approvedSourceSha)) {
+    throw new Error(`${prefix}: approvedSourceSha is required`);
+  }
+  let normalizedTargetBranch = null;
+  if (targetBranch !== null && targetBranch !== undefined) {
+    try {
+      normalizedTargetBranch = PrStore.assertValidBranchName(targetBranch, 'targetBranch');
+    } catch {
+      throw new Error(`${prefix}: invalid targetBranch`);
+    }
+  }
+  if (!MERGE_DISPATCH_STATES.includes(state)) throw new Error(`${prefix}: invalid state`);
+  // Never echo the rejected value: it may be a raw provider error or credential (A08).
+  if (reason === null ? state !== 'claimed' : !MERGE_DISPATCH_REASONS.includes(reason)) {
+    throw new Error(`${prefix}: a known reason code is required`);
+  }
+  if ((state === 'claimed') !== (claim !== null)) {
+    throw new Error(`${prefix}: claim is required for, and only allowed in, the claimed state`);
+  }
+  let storedClaim = null;
+  if (claim) {
+    for (const field of ['token', 'bootId']) {
+      if (typeof claim[field] !== 'string' || !claim[field]) {
+        throw new Error(`${prefix}: invalid claim ${field}`);
+      }
+    }
+    storedClaim = {
+      token: claim.token,
+      bootId: claim.bootId,
+      startedAt: dispatchTime(claim.startedAt, 'claim startedAt', prefix),
+    };
+  }
+  return {
+    approvedSourceSha,
+    targetBranch: normalizedTargetBranch,
+    targetSha: optionalDispatchField(targetSha, DISPATCH_SHA, 'targetSha', prefix),
+    mergeTreeSha: optionalDispatchField(mergeTreeSha, DISPATCH_SHA, 'mergeTreeSha', prefix),
+    policyDigest: optionalDispatchField(policyDigest, DISPATCH_TOKEN, 'policyDigest', prefix),
+    proofDigest: optionalDispatchField(proofDigest, DISPATCH_TOKEN, 'proofDigest', prefix),
+    grantId: optionalDispatchField(grantId, DISPATCH_TOKEN, 'grantId', prefix),
+    idempotencyKey: optionalDispatchField(idempotencyKey, DISPATCH_TOKEN, 'idempotencyKey', prefix),
+    state,
+    reason,
+    nextWakeAt: nextWakeAt === null ? null : dispatchTime(nextWakeAt, 'nextWakeAt', prefix),
+    waitCount: dispatchCount(input.waitCount, 'waitCount', prefix),
+    claim: storedClaim,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * The part of pr.mergeDispatch that may leave the server or enter index.json.
+ * Internal claim (token, bootId, startedAt), grantId, and idempotencyKey stay
+ * in the PR file only (A08).
+ */
+export function publicMergeDispatch(record) {
+  if (!record || !MERGE_DISPATCH_STATES.includes(record.state)) return null;
+  return {
+    approvedSourceSha: record.approvedSourceSha ?? null,
+    targetBranch: record.targetBranch ?? null,
+    targetSha: record.targetSha ?? null,
+    mergeTreeSha: record.mergeTreeSha ?? null,
+    policyDigest: record.policyDigest ?? null,
+    proofDigest: record.proofDigest ?? null,
+    state: record.state,
+    reason: MERGE_DISPATCH_REASONS.includes(record.reason) ? record.reason : null,
+    nextWakeAt: record.nextWakeAt ?? null,
+    waitCount: record.waitCount ?? 0,
+    updatedAt: record.updatedAt ?? null,
+  };
+}
+
+/** Validate and copy known fields only, so nothing unexpected reaches disk. */
+function normalizeReviewDispatch(input) {
+  const {
+    sourceSha, state, reason = null, nextWakeAt = null, failureBackoffUntil = null,
+    claim = null, attemptsByReviewer, shaAttempts, eligibilityFingerprint = null, explicitReview = false,
+  } = input || {};
+  if (typeof sourceSha !== 'string' || !/^[A-Za-z0-9]{1,64}$/.test(sourceSha)) {
+    throw new Error('setReviewDispatch: sourceSha is required');
+  }
+  if (!REVIEW_DISPATCH_STATES.includes(state)) throw new Error('setReviewDispatch: invalid state');
+  // The rejected value is not echoed: it may be a raw provider error.
+  if (reason === null ? state !== 'claimed' : !REVIEW_DISPATCH_REASONS.includes(reason)) {
+    throw new Error('setReviewDispatch: a known reason code is required');
+  }
+  if ((state === 'claimed') !== (claim !== null)) {
+    throw new Error('setReviewDispatch: claim is required for, and only allowed in, the claimed state');
+  }
+  let storedClaim = null;
+  if (claim) {
+    for (const field of ['token', 'bootId', 'reviewer']) {
+      if (typeof claim[field] !== 'string' || !claim[field]) throw new Error(`setReviewDispatch: invalid claim ${field}`);
+    }
+    storedClaim = {
+      token: claim.token, bootId: claim.bootId, reviewer: claim.reviewer,
+      ...(typeof claim.sourceSha === 'string' && claim.sourceSha.trim() ? { sourceSha: claim.sourceSha.trim() } : {}),
+      startedAt: dispatchTime(claim.startedAt, 'claim startedAt'),
+    };
+  }
+  const normalizedShaAttempts = (shaAttempts === undefined || shaAttempts === null)
+    ? 0
+    : dispatchCount(shaAttempts, 'shaAttempts');
+  if (eligibilityFingerprint !== null && (typeof eligibilityFingerprint !== 'string' || eligibilityFingerprint.length > 8192)) {
+    throw new Error('setReviewDispatch: invalid eligibilityFingerprint');
+  }
+  if (typeof explicitReview !== 'boolean') throw new Error('setReviewDispatch: invalid explicitReview');
+  return {
+    sourceSha,
+    state,
+    reason,
+    nextWakeAt: nextWakeAt === null ? null : dispatchTime(nextWakeAt, 'nextWakeAt'),
+    ...(failureBackoffUntil !== null && failureBackoffUntil !== undefined
+      ? { failureBackoffUntil: dispatchTime(failureBackoffUntil, 'failureBackoffUntil') }
+      : {}),
+    waitCount: dispatchCount(input.waitCount, 'waitCount'),
+    reclaimCount: dispatchCount(input.reclaimCount, 'reclaimCount'),
+    claim: storedClaim,
+    attemptsByReviewer: Object.fromEntries(Object.entries(attemptsByReviewer || {})
+      .map(([reviewer, count]) => [reviewer, dispatchCount(count, 'attemptsByReviewer')])),
+    ...(normalizedShaAttempts > 0 ? { shaAttempts: normalizedShaAttempts } : {}),
+    recoveryRounds: dispatchCount(input.recoveryRounds, 'recoveryRounds'),
+    ...(eligibilityFingerprint ? { eligibilityFingerprint } : {}),
+    // Private: the record exists because of an explicit new-review request, so later
+    // wakes and a restart keep honoring it. Never projected (A08); absent means false.
+    ...(explicitReview ? { explicitReview: true } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * The part of pr.reviewDispatch that may leave the server. The claim (token,
+ * boot ID), per-reviewer attempts, and pre-review shaAttempts stay in the PR file (A08).
+ */
+export function publicReviewDispatch(record) {
+  if (!record || !REVIEW_DISPATCH_STATES.includes(record.state)) return null;
+  return {
+    sourceSha: record.sourceSha,
+    state: record.state,
+    reason: REVIEW_DISPATCH_REASONS.includes(record.reason) ? record.reason : null,
+    nextWakeAt: record.nextWakeAt ?? null,
+    waitCount: record.waitCount ?? 0,
+    updatedAt: record.updatedAt ?? null,
+  };
+}
+
+/** Copy of a PR for an API response, with dispatch records reduced to their public parts. */
+export function publicPr(pr) {
+  if (!pr) return pr;
+  const hasReview = Object.hasOwn(pr, 'reviewDispatch');
+  const hasMerge = Object.hasOwn(pr, 'mergeDispatch');
+  if (!hasReview && !hasMerge) return pr;
+  const { reviewDispatch, mergeDispatch, ...rest } = pr;
+  const out = { ...rest };
+  if (hasReview) {
+    const dispatch = publicReviewDispatch(reviewDispatch);
+    if (dispatch) out.reviewDispatch = dispatch;
+  }
+  if (hasMerge) {
+    const dispatch = publicMergeDispatch(mergeDispatch);
+    if (dispatch) out.mergeDispatch = dispatch;
+  }
+  return out;
+}
+
+/** True for a risk result usable as-is. Tier 1 must name the exact commit it covers. */
+function isValidRisk(risk) {
+  if (!risk || !Array.isArray(risk.reasons) || !risk.reasons.every(r => typeof r === 'string')) return false;
+  return risk.tier === 2 || (risk.tier === 1 && typeof risk.headSha === 'string' && HEAD_SHA.test(risk.headSha));
+}
+
+/** Tier 2 with a reason code only: resolver errors can contain git output (A08). */
+function failedRisk(pr, reason) {
+  return {
+    tier: 2, reasons: [reason], tier2Paths: [], changedPathCount: null,
+    headSha: pr.headSha || null, targetSha: null, mergeBaseSha: null,
+    rulesSource: null, rulesSha: null, computedAt: new Date().toISOString(),
+  };
+}
+
 /**
  * Cheap index.json projection. Shared by rebuildIndex and _upsertIndexEntry so
  * a later rebuild cannot strip fields an upsert wrote. index.json stays a hint;
@@ -122,6 +439,13 @@ function indexEntryFromPr(pr) {
   };
   if (pr.title != null) entry.title = pr.title;
   if (typeof pr.headSha === 'string' && HEAD_SHA.test(pr.headSha)) entry.headSha = pr.headSha;
+  const dispatch = publicReviewDispatch(pr.reviewDispatch);
+  if (dispatch) entry.reviewDispatch = dispatch;
+  const mergeDispatch = publicMergeDispatch(pr.mergeDispatch);
+  if (mergeDispatch) entry.mergeDispatch = mergeDispatch;
+  if (isValidRisk(pr.risk)) {
+    entry.risk = { tier: pr.risk.tier, reasons: pr.risk.reasons, headSha: pr.risk.headSha ?? null };
+  }
   if (pr.mergedAt != null) entry.mergedAt = pr.mergedAt;
   if (pr.mergeCommit != null) entry.mergeCommit = pr.mergeCommit;
   const reviews = Array.isArray(pr.reviews) ? pr.reviews : [];
@@ -163,11 +487,15 @@ export class PrStore {
    * @param {object} [opts.events]  EventBus instance for emitting pr:opened
    *                                etc. If null, events are silently no-oped
    *                                (keeps Phase 1 unit tests free of bus dep).
+   * @param {(pr: object) => object} [opts.computeRisk]  Synchronous risk-tier
+   *                                resolver (see orchestrator/pr-risk.js). If
+   *                                null, PRs are stored without a risk tier.
    */
   constructor(synapseDir, opts = {}) {
     this.synapseDir = synapseDir;
     this.projectsDir = join(synapseDir, 'projects');
     this.events = opts.events || null;
+    this.computeRisk = opts.computeRisk || null;
   }
 
   _emit(name, payload) {
@@ -175,6 +503,42 @@ export class PrStore {
       try { this.events.emit(name, payload); }
       catch (err) { log.warn('event emit failed', { event: name, error: err.message }); }
     }
+  }
+
+  // ─── Risk tier ────────────────────────────────────────────────────────────
+
+  /** Classify `pr` at pr.headSha. Never throws; any failure is Tier 2. */
+  _classifyRisk(pr) {
+    let reason = 'risk_result_invalid';
+    try {
+      const risk = this.computeRisk(pr);
+      const coversHead = risk?.tier !== 1 || !pr.headSha || risk.headSha === pr.headSha;
+      if (isValidRisk(risk) && coversHead) return risk;
+    } catch {
+      reason = 'risk_computation_failed';
+    }
+    log.warn('PR risk resolver failed; using Tier 2', { prId: pr.id, reason });
+    return failedRisk(pr, reason);
+  }
+
+  /** Set pr.risk unless it already covers pr.headSha. Call before persisting a new head. */
+  _refreshRisk(pr) {
+    if (!this.computeRisk) return;
+    if (pr.headSha && isValidRisk(pr.risk) && pr.risk.headSha === pr.headSha) return;
+    pr.risk = this._classifyRisk(pr);
+  }
+
+  /**
+   * Risk for the live branch heads, without writing. Returns the stored result
+   * while it is still current, and null (not classified) if there is none and
+   * no resolver. A merged PR keeps its stored result: its diff is now empty.
+   */
+  currentRisk(pr, { headSha = null, targetSha = null } = {}) {
+    const stored = isValidRisk(pr.risk) ? pr.risk : null;
+    if (pr.status === 'merged') return stored;
+    // rulesSource is only set once classification finished, so failures are retried.
+    if (stored?.rulesSource && stored.headSha === headSha && stored.targetSha === targetSha) return stored;
+    return this.computeRisk ? this._classifyRisk({ ...pr, headSha }) : null;
   }
 
   // ─── Internals ────────────────────────────────────────────────────────────
@@ -268,14 +632,16 @@ export class PrStore {
    * rename. NOT lock-protected — readers tolerate stale index (it's a hint,
    * the PR file is the source of truth). If two writers race, last-write-wins;
    * `rebuildIndex` recovers any miss. Both paths use indexEntryFromPr so a
-   * rebuild cannot strip fields this upsert wrote.
+   * rebuild cannot strip fields this upsert wrote. The entry moves to the front
+   * unless keepPosition is set.
    */
-  _upsertIndexEntry(projectId, pr) {
+  _upsertIndexEntry(projectId, pr, { keepPosition = false } = {}) {
     this._ensureDir(projectId);
     const idxPath = this._indexPath(projectId);
     const idx = this._readJson(idxPath, { prs: [] });
+    const position = keepPosition ? (idx.prs || []).findIndex(e => e.id === pr.id) : 0;
     const existing = (idx.prs || []).filter(e => e.id !== pr.id);
-    existing.unshift(indexEntryFromPr(pr));
+    existing.splice(Math.max(position, 0), 0, indexEntryFromPr(pr));
     this._atomicWrite(idxPath, JSON.stringify({ prs: existing }, null, 2));
   }
 
@@ -381,6 +747,7 @@ export class PrStore {
       mergedAt: null,
       mergeCommit: null,
     };
+    this._refreshRisk(pr);
 
     this._ensureDir(projectId);
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
@@ -414,6 +781,136 @@ export class PrStore {
   getPR(projectId, prId) {
     const path = this._prPath(projectId, prId);
     return this._readJson(path, null);
+  }
+
+  // ─── Automatic-review state ───────────────────────────────────────────────
+
+  /** Full record, including the private claim. API responses use publicPr(). */
+  getReviewDispatch(projectId, prId) {
+    return this.getPR(projectId, prId)?.reviewDispatch ?? null;
+  }
+
+  /**
+   * Replace the record for one source revision. Bookkeeping, not PR activity:
+   * reviews, updatedAt and list order are unchanged and no event is emitted.
+   */
+  setReviewDispatch(projectId, prId, record) {
+    const reviewDispatch = normalizeReviewDispatch(record);
+    const pr = this.getPR(projectId, prId);
+    if (!pr) throw new Error(`setReviewDispatch: PR ${prId} not found`);
+    if (pr.status === 'merged' || pr.status === 'closed') {
+      throw new Error(`setReviewDispatch: PR ${prId} is ${pr.status}`);
+    }
+    pr.reviewDispatch = reviewDispatch;
+    this._writeReviewDispatch(projectId, pr);
+    return reviewDispatch;
+  }
+
+  /** Remove the record. Returns false if there was none. */
+  clearReviewDispatch(projectId, prId) {
+    const pr = this.getPR(projectId, prId);
+    if (!pr?.reviewDispatch) return false;
+    delete pr.reviewDispatch;
+    this._writeReviewDispatch(projectId, pr);
+    return true;
+  }
+
+  _writeReviewDispatch(projectId, pr) {
+    this._writeDispatch(projectId, pr, 'reviewDispatch');
+  }
+
+  _writeDispatch(projectId, pr, field) {
+    const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
+    if (!ok) throw new Error(`${field}: atomic write failed for ${pr.id}`);
+    this._upsertIndexEntry(projectId, pr, { keepPosition: true });
+  }
+
+  // ─── Durable merge-wait state ─────────────────────────────────────────────
+
+  /** Full record, including private claim/grantId/idempotencyKey. API responses use publicPr(). */
+  getMergeDispatch(projectId, prId) {
+    return this.getPR(projectId, prId)?.mergeDispatch ?? null;
+  }
+
+  /**
+   * Replace the durable mergeDispatch record for one approved PR revision.
+   * Bookkeeping only: reviews, status, updatedAt, and list order are unchanged
+   * and no event is emitted (preserving valid review records when only a grant
+   * is missing).
+   */
+  setMergeDispatch(projectId, prId, record) {
+    const pr = this.getPR(projectId, prId);
+    if (!pr) throw new Error(`setMergeDispatch: PR ${prId} not found`);
+    if (pr.status === 'merged' || pr.status === 'closed') {
+      throw new Error(`setMergeDispatch: PR ${prId} is ${pr.status}`);
+    }
+    const input = record && typeof record === 'object' && record.targetBranch === undefined
+      ? { ...record, targetBranch: pr.targetBranch }
+      : record;
+    const mergeDispatch = normalizeMergeDispatch(input);
+    pr.mergeDispatch = mergeDispatch;
+    this._writeDispatch(projectId, pr, 'mergeDispatch');
+    return mergeDispatch;
+  }
+
+  /** Remove the durable mergeDispatch record. Returns false if there was none. */
+  clearMergeDispatch(projectId, prId) {
+    const pr = this.getPR(projectId, prId);
+    if (!pr?.mergeDispatch) return false;
+    delete pr.mergeDispatch;
+    this._writeDispatch(projectId, pr, 'mergeDispatch');
+    return true;
+  }
+
+  /**
+   * List full durable mergeDispatch records (including claim/grantId/idempotencyKey)
+   * across one project or all projects when projectId is null/undefined.
+   * Skips merged and closed PRs.
+   */
+  listMergeDispatches(projectId = null, { state = null, states = null } = {}) {
+    let projectIds;
+    if (projectId !== null && projectId !== undefined) {
+      assertSafeProjectId(projectId);
+      projectIds = [projectId];
+    } else if (existsSync(this.projectsDir)) {
+      projectIds = readdirSync(this.projectsDir).filter(name => {
+        try {
+          assertSafeProjectId(name);
+          return existsSync(this._projectPrsDir(name));
+        } catch {
+          return false;
+        }
+      });
+    } else {
+      return [];
+    }
+    const allowedStates = Array.isArray(states)
+      ? new Set(states)
+      : (state ? new Set([state]) : null);
+    const items = [];
+    for (const pid of projectIds) {
+      for (const entry of this.listPRs(pid)) {
+        if (!entry.mergeDispatch) continue;
+        if (entry.status === 'merged' || entry.status === 'closed') continue;
+        if (allowedStates && !allowedStates.has(entry.mergeDispatch.state)) continue;
+        const pr = this.getPR(pid, entry.id);
+        if (!pr?.mergeDispatch || pr.status === 'merged' || pr.status === 'closed') continue;
+        if (allowedStates && !allowedStates.has(pr.mergeDispatch.state)) continue;
+        items.push({
+          projectId: pid,
+          prId: pr.id,
+          status: pr.status,
+          pr,
+          mergeDispatch: pr.mergeDispatch,
+        });
+      }
+    }
+    items.sort((a, b) => {
+      const aKey = a.mergeDispatch.nextWakeAt || a.mergeDispatch.updatedAt || '';
+      const bKey = b.mergeDispatch.nextWakeAt || b.mergeDispatch.updatedAt || '';
+      return aKey.localeCompare(bKey) || a.prId.localeCompare(b.prId);
+    });
+    return items;
   }
 
   // New draft routes refuse symlinks on the PR record before reading it.
@@ -467,7 +964,8 @@ export class PrStore {
 
   /**
    * List PRs in this project. Reads index.json (cheap). Pass status='open' or
-   * an array of statuses to filter.
+   * an array of statuses to filter. `risk` is null for a PR that was never
+   * classified; readers must not treat that as Tier 1.
    */
   listPRs(projectId, { status = null } = {}) {
     const idx = this._readJson(this._indexPath(projectId), { prs: [] });
@@ -512,7 +1010,7 @@ export class PrStore {
       const allowed = Array.isArray(status) ? new Set(status) : new Set([status]);
       entries = entries.filter(e => allowed.has(e.status));
     }
-    return entries;
+    return entries.map(e => ({ ...e, risk: e.risk ?? null }));
   }
 
   /**
@@ -554,6 +1052,21 @@ export class PrStore {
     } else if (typeof review.approvedSourceSha === 'string' && review.approvedSourceSha.trim()) {
       approvedSourceSha = review.approvedSourceSha.trim();
     }
+    // reviewedSourceSha records the source revision the review actually covered.
+    // Approvals default to approvedSourceSha; a non-approval keeps it only when
+    // the caller observed a SHA — never guessed from the mutable PR head.
+    let reviewedSourceSha = null;
+    if (typeof review.reviewedSourceSha === 'string' && review.reviewedSourceSha.trim()) {
+      reviewedSourceSha = review.reviewedSourceSha.trim();
+    } else if (review.status === 'approved') {
+      reviewedSourceSha = approvedSourceSha;
+    }
+    const DISPATCH_OUTCOMES = ['verdict', 'parse_failed', 'stale', 'unverified'];
+    const dispatchOutcome = typeof review.dispatchOutcome === 'string' && DISPATCH_OUTCOMES.includes(review.dispatchOutcome)
+      ? review.dispatchOutcome
+      : null;
+
+    const authorizationRequirement = normalizeAuthorizationRequirement(review, approvedSourceSha);
 
     const now = new Date().toISOString();
     const newReview = {
@@ -564,7 +1077,9 @@ export class PrStore {
       approvedSourceSha,
       findings: Array.isArray(review.findings) ? review.findings : [],
       summary: review.summary || '',
-      ...(review.reviewedSourceSha ? { reviewedSourceSha: review.reviewedSourceSha } : {}),
+      ...(authorizationRequirement ? { authorizationRequirement } : {}),
+      ...(reviewedSourceSha ? { reviewedSourceSha } : {}),
+      ...(dispatchOutcome ? { dispatchOutcome } : {}),
       ...(Array.isArray(review.inlineComments) ? { inlineComments: review.inlineComments } : {}),
       ...(review.loopRunId ? { loopRunId: review.loopRunId } : {}),
       ...(review.evidencePacketSha256 ? { evidencePacketSha256: review.evidencePacketSha256 } : {}),
@@ -576,10 +1091,35 @@ export class PrStore {
     pr.reviews.push(newReview);
     pr.updatedAt = now;
 
+    if (authorizationRequirement) {
+      if (pr.authorizationRequirement?.approvedSourceSha === approvedSourceSha && Array.isArray(pr.authorizationRequirement.items)) {
+        pr.authorizationRequirement = {
+          approvedSourceSha,
+          items: mergeAuthorizationItems(pr.authorizationRequirement.items, authorizationRequirement.items),
+        };
+      } else {
+        pr.authorizationRequirement = {
+          approvedSourceSha,
+          items: authorizationRequirement.items.map(item => ({ ...item })),
+        };
+      }
+    } else if (
+      review.status === 'approved'
+      && pr.authorizationRequirement
+      && pr.authorizationRequirement.approvedSourceSha !== approvedSourceSha
+    ) {
+      delete pr.authorizationRequirement;
+    }
+
     // Status transition based on the most-recent review
-    if (review.status === 'approved') pr.status = 'approved';
-    else if (review.status === 'changes-requested') pr.status = 'changes-requested';
-    // 'commented' leaves status unchanged
+    if (review.status === 'approved') {
+      pr.status = 'approved';
+      delete pr.reviewDispatch;
+    } else if (review.status === 'changes-requested') {
+      pr.status = 'changes-requested';
+      delete pr.reviewDispatch;
+    }
+    // 'commented' leaves status and active reviewDispatch claims/waits unchanged
 
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
     if (!ok) throw new Error(`addReview: atomic write failed for ${pr.id}`);
@@ -604,6 +1144,30 @@ export class PrStore {
   _applyShaApprovalInvalidation(pr, newHeadSha) {
     if (!pr || !newHeadSha) return false;
     let invalidated = false;
+    if (pr.reviewDispatch && pr.reviewDispatch.sourceSha !== newHeadSha) {
+      delete pr.reviewDispatch;
+      invalidated = true;
+    }
+    if (pr.mergeDispatch && pr.mergeDispatch.approvedSourceSha !== newHeadSha) {
+      if (
+        pr.mergeDispatch.state !== 'stale'
+        || pr.mergeDispatch.reason !== 'stale_approval'
+        || pr.mergeDispatch.claim !== null
+        || pr.mergeDispatch.grantId !== null
+        || pr.mergeDispatch.nextWakeAt !== null
+      ) {
+        pr.mergeDispatch = {
+          ...pr.mergeDispatch,
+          state: 'stale',
+          reason: 'stale_approval',
+          nextWakeAt: null,
+          claim: null,
+          grantId: null,
+          updatedAt: new Date().toISOString(),
+        };
+        invalidated = true;
+      }
+    }
     if (Array.isArray(pr.reviews)) {
       for (const r of pr.reviews) {
         // Fail-closed (Finding #8): missing approvedSourceSha OR mismatched SHA is stale on HEAD change
@@ -616,6 +1180,10 @@ export class PrStore {
     }
     if (pr.approvedSourceSha !== undefined && pr.approvedSourceSha !== newHeadSha) {
       pr.approvedSourceSha = null;
+      invalidated = true;
+    }
+    if (pr.authorizationRequirement && pr.authorizationRequirement.approvedSourceSha !== newHeadSha) {
+      delete pr.authorizationRequirement;
       invalidated = true;
     }
     // Phase 2A: Stale Loop-managed verificationProof and clear derived ciTests projection on SHA change
@@ -658,6 +1226,7 @@ export class PrStore {
     pr.headSha = nextHeadSha;
     const changed = this._applyShaApprovalInvalidation(pr, newHeadSha) || headChanged;
     if (changed) {
+      this._refreshRisk(pr);
       pr.updatedAt = new Date().toISOString();
       const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
       if (!ok) throw new Error(`invalidateApprovalOnShaChange: atomic write failed for ${pr.id}`);
@@ -689,6 +1258,7 @@ export class PrStore {
     pr.headSha = commitSha;
     // Codex R2 + Phase 1A invariant: new commit / postIntegrationHeadSha invalidates prior approval
     this._applyShaApprovalInvalidation(pr, commitSha);
+    this._refreshRisk(pr);
 
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
     if (!ok) throw new Error(`recordCommit: atomic write failed for ${pr.id}`);
@@ -736,7 +1306,7 @@ export class PrStore {
    * the current source HEAD (Codex R2 hard requirement). Throws if it doesn't.
    * Caller passes the current source HEAD as `currentSourceSha`.
    */
-  markMerged(projectId, prId, { mergeCommit, currentSourceSha }) {
+  markMerged(projectId, prId, { mergeCommit, currentSourceSha, expectedTargetSha, mergeTreeSha, policyDigest }) {
     const pr = this.getPR(projectId, prId);
     if (!pr) throw new Error(`markMerged: PR ${prId} not found`);
     if (pr.status !== 'approved') throw new Error(`markMerged: PR ${prId} is ${pr.status}, not approved`);
@@ -757,7 +1327,27 @@ export class PrStore {
       );
     }
 
+    // Optional binding verification: fail closed on malformed values or mismatch
+    // against durable mergeDispatch bindings without echoing untrusted input (A08).
+    const bindingChecks = [
+      ['expectedTargetSha', expectedTargetSha, 'targetSha'],
+      ['mergeTreeSha', mergeTreeSha, 'mergeTreeSha'],
+      ['policyDigest', policyDigest, 'policyDigest'],
+    ];
+    for (const [optKey, expected, recordKey] of bindingChecks) {
+      if (expected === undefined) continue;
+      if (typeof expected !== 'string' || !expected.trim()) {
+        throw new Error(`markMerged: invalid ${optKey} binding`);
+      }
+      const recorded = pr.mergeDispatch?.[recordKey];
+      if (recorded !== undefined && recorded !== null && recorded !== expected.trim()) {
+        throw new Error(`markMerged: ${optKey} binding mismatch`);
+      }
+    }
+
     pr.status = 'merged';
+    delete pr.reviewDispatch;
+    delete pr.mergeDispatch;
     pr.mergedAt = new Date().toISOString();
     pr.mergeCommit = mergeCommit || null;
     pr.updatedAt = pr.mergedAt;
@@ -777,6 +1367,8 @@ export class PrStore {
     if (!pr) throw new Error(`closePR: PR ${prId} not found`);
     if (pr.status === 'merged') throw new Error(`closePR: PR ${prId} already merged`);
     pr.status = 'closed';
+    delete pr.reviewDispatch;
+    delete pr.mergeDispatch;
     pr.updatedAt = new Date().toISOString();
     pr.operatorActions.push({ action: 'close', at: pr.updatedAt, by, note: reason });
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));
@@ -827,6 +1419,7 @@ export class PrStore {
     if (boundHeadSha) {
       pr.headSha = boundHeadSha;
       this._applyShaApprovalInvalidation(pr, boundHeadSha);
+      this._refreshRisk(pr);
     }
     pr.updatedAt = now;
     const ok = this._atomicWrite(this._prPath(projectId, pr.id), JSON.stringify(pr, null, 2));

@@ -164,10 +164,6 @@ import { escapeHtml } from './markdown-sanitize.js';
     return document.getElementById('checkpoints-panel');
   }
 
-  function getHeaderElement() {
-    return document.getElementById('checkpoints-header');
-  }
-
   function getBadgeElement() {
     return document.getElementById('checkpoints-badge');
   }

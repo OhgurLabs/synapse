@@ -1074,3 +1074,18 @@
 .status-dot.pending {
   background: var(--text-muted);
 }
+
+.agent-provider-badge {
+  --provider: var(--outline);
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  background: color-mix(in srgb, var(--provider, var(--outline)) 15%, transparent);
+  color: var(--provider, var(--text-soft));
+  border: 1px solid color-mix(in srgb, var(--provider, var(--outline)) 35%, transparent);
+}

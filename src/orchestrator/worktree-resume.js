@@ -170,6 +170,21 @@ export function getSubtaskSalvageRefPrefix(taskId, subtaskId) {
 }
 
 /**
+ * Pin a settled timeout's saved commit on its task-scoped salvage ref.
+ * Create-only: repeating the call is a no-op, and a ref that already points at
+ * a different commit is left alone. Returns the ref, or null if it is not pinned.
+ */
+export function pinSubtaskSalvageRef({ projectDir, taskId, subtaskId, attemptId, headSha } = {}) {
+  assertNotRuntimeTree(projectDir, 'pinSubtaskSalvageRef');
+  if (!resolveCommitBySha(projectDir, headSha)) return null;
+  const ref = buildSalvageRef(taskId, subtaskId, attemptId);
+  try {
+    runGit(projectDir, ['update-ref', '-m', 'synapse timeout salvage', ref, headSha, '0'.repeat(headSha.length)]);
+  } catch { /* exists already: only acceptable when it pins the same commit */ }
+  return resolveCommitByRef(projectDir, ref) === headSha ? ref : null;
+}
+
+/**
  * Apply a salvaged restart commit `S` onto an isolated subtask worktree that
  * was ALREADY created by `createSubtaskWorktree()` from the current
  * `campaignBranch` (`B_now`).
@@ -226,7 +241,7 @@ export function applySalvagedResume({
     throw err;
   }
 
-  const salvageRef = (resumeBranch && refTarget) ? normalizeVerifyRef(resumeBranch) : targetSha;
+  const salvageRef = (resumeBranch && refTarget === targetSha) ? normalizeVerifyRef(resumeBranch) : targetSha;
   const currentBaseSha = runGit(canonicalWorktree, ['rev-parse', '--verify', 'HEAD']);
   const normalizedOrigBase = (origBaseSha && FULL_SHA_RE.test(String(origBaseSha).trim().toLowerCase()))
     ? String(origBaseSha).trim().toLowerCase()
@@ -339,6 +354,9 @@ export function applySalvagedResume({
   }
 
   const headSha = runGit(canonicalWorktree, ['rev-parse', '--verify', 'HEAD']);
+  if (!isCommitAncestor(canonicalWorktree, targetSha, headSha)) {
+    throw new Error(`Case B merge did not land target commit ${targetSha} (HEAD ${headSha})`);
+  }
   log.info('Applied salvaged resume via 3-way merge (Case B)', {
     worktreePath: canonicalWorktree,
     subtaskBranch: actualBranch,
@@ -362,7 +380,8 @@ export function applySalvagedResume({
 }
 
 /**
- * Build a structured `[RESUMED AFTER RESTART]` handoff prompt block instructing
+ * Build a structured `[RESUMED AFTER RESTART]` (or, for `cause: 'timeout'`,
+ * `[RESUMED AFTER TIMEOUT]`) handoff prompt block instructing
  * the next agent attempt to inspect git history/diff first, preserve completed
  * edits, finish remaining criteria, and verify without redoing finished work.
  */
@@ -374,7 +393,12 @@ export function buildResumedPromptSection({
   mode = null,
   diffCommand = null,
   applied = undefined,
+  cause = null,
+  priorConflict = null,
 } = {}) {
+  const isTimeout = cause === 'timeout';
+  const tag = isTimeout ? 'RESUMED AFTER TIMEOUT' : 'RESUMED AFTER RESTART';
+  const interruption = isTimeout ? 'stopped by its execution limit' : 'interrupted by a restart/shutdown';
   const conflictObj = (conflict && typeof conflict === 'object') ? conflict : null;
   const isConflicted = Boolean(conflictObj || conflict === true || mode === 'merge_conflict');
   const isNotApplied = !isConflicted && applied === false;
@@ -390,10 +414,10 @@ export function buildResumedPromptSection({
     : [];
 
   const lines = [
-    '[RESUMED AFTER RESTART]',
+    `[${tag}]`,
     isNotApplied
-      ? 'This subtask was interrupted by a restart/shutdown. The salvaged edits were NOT automatically applied to this checkout and exist only on the salvage ref.'
-      : 'This subtask was interrupted by a restart/shutdown and resumed from a salvaged snapshot.',
+      ? `This subtask was ${interruption}. The salvaged edits were NOT automatically applied to this checkout and exist only on the salvage ref.`
+      : `This subtask was ${interruption} and resumed from a salvaged snapshot.`,
     `- resumeBranch: ${resumeBranch || '(none)'}`,
     `- resumeHeadSha: ${resumeHeadSha || '(none)'}`,
   ];
@@ -433,6 +457,12 @@ export function buildResumedPromptSection({
     lines.push('Review the salvage diff carefully and reapply any needed completed edits without redoing finished work.');
   }
 
+  if (priorConflict?.salvageRef) {
+    lines.push('');
+    lines.push(`NOTE: Edits from an even earlier attempt conflicted and were never merged. They remain on ${priorConflict.salvageRef}.`);
+    lines.push(`- Check with \`git diff HEAD...${priorConflict.salvageRef}\` whether anything still needs to be carried over.`);
+  }
+
   lines.push('');
   lines.push('Instructions:');
   if (isNotApplied) {
@@ -444,7 +474,7 @@ export function buildResumedPromptSection({
   }
   lines.push('3. Finish only the remaining acceptance criteria for this subtask.');
   lines.push('4. Run verification tests before completing.');
-  lines.push('[/RESUMED AFTER RESTART]');
+  lines.push(`[/${tag}]`);
 
   return lines.join('\n');
 }

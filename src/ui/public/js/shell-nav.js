@@ -68,7 +68,6 @@ import {
     const tabs = [];
     const tab = document.getElementById('nav-tab-' + view);
     if (tab) tabs.push(tab);
-    tabs.push(...document.querySelectorAll('#mobile-tab-bar [data-view="' + view + '"]'));
     return tabs;
   }
 
@@ -126,7 +125,7 @@ import {
         if (event.detail > 0 && window.innerWidth <= 1024) window.SynapseSidebar?.closeMobileDrawer?.();
       });
     }
-    for (const list of [document.getElementById('sidebar-nav-tabs'), document.getElementById('mobile-tab-bar')]) {
+    for (const list of [document.getElementById('sidebar-nav-tabs')]) {
       if (!list) continue;
       list.addEventListener('keydown', (ev) => {
         const tab = ev.target.closest('[role="tab"]');
@@ -428,6 +427,15 @@ import {
         li.append(row);
         if (DISMISSABLE[decision.kind]) {
           li.className = 'work-decision-row';
+          if (decision.kind === 'failed-task' && window.SynapseAuth?.userRole !== 'viewer') {
+            const requeue = document.createElement('button');
+            requeue.type = 'button';
+            requeue.className = 'work-decision-requeue';
+            requeue.textContent = 'Requeue';
+            requeue.setAttribute('aria-label', `Requeue failed task: ${decision.label}`);
+            requeue.addEventListener('click', () => window.SynapseTasks.requeueTask(projectId, taskId, requeue));
+            li.append(requeue);
+          }
           const dismiss = document.createElement('button');
           dismiss.type = 'button';
           dismiss.className = 'work-decision-dismiss';

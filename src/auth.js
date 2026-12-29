@@ -75,6 +75,14 @@ function _decryptAuthData(envelope, keyDir) {
   const plain = decipher.update(ciphertext) + decipher.final('utf-8');
   return JSON.parse(plain);
 }
+
+export function encryptAuthData(plainObj, keyDir) {
+  return _encryptAuthData(plainObj, keyDir);
+}
+
+export function decryptAuthData(envelope, keyDir) {
+  return _decryptAuthData(envelope, keyDir);
+}
 // ────────────────────────────────────────────────────────────────────────────
 const DEFAULT_EXPIRY_DAYS = 30;
 const DEFAULT_GRACE_MS = 60 * 60 * 1000; // 1 hour grace for old token after rotation

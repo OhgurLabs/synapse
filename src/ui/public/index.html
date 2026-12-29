@@ -125,11 +125,6 @@
           <button type="button" id="btn-steer" class="btn-icon-header steer-open steer-primary" data-close-popover aria-label="Steer">Steer</button>
         </div>
         <button type="button" class="btn-icon-header" id="btn-webhooks" data-close-popover>Webhooks</button>
-        <!-- Credentials and Workflows stay hidden in v1: nothing in the UI consumes
-             credentials, and the workflows modal is read-only. Their modals open
-             from the CLI, REST and /workflow. -->
-        <button type="button" class="btn-icon-header" id="btn-credentials" style="display:none">Credentials</button>
-        <button type="button" class="btn-icon-header" id="btn-workflows" style="display:none">Workflows</button>
       </div>
     </div>
   </header>
@@ -402,38 +397,6 @@
     </div>
   </div>
 
-  <!-- Credential management modal -->
-  <div class="modal-overlay" id="modal-credentials" role="dialog" aria-modal="true" aria-label="Credentials">
-    <div class="modal" style="min-width:400px;max-width:480px">
-      <h2>Credentials</h2>
-      <p style="font-size:11px;color:var(--text-faint);margin:-4px 0 12px">Encrypted secrets for workflows and triggers. Use <code>{{credential:name}}</code> in templates.</p>
-      <div id="cred-list-container" class="cred-list"></div>
-      <div class="wh-divider"></div>
-      <h3 style="font-size:13px;color:var(--text-soft);margin-bottom:8px">Add Credential</h3>
-      <label for="cred-name">Name (alphanumeric, start with letter)</label>
-      <input id="cred-name" placeholder="my-api-key" autocomplete="off">
-      <label for="cred-value">Value (encrypted at rest)</label>
-      <input id="cred-value" type="password" placeholder="sk-..." autocomplete="off">
-      <label for="cred-desc">Description (optional)</label>
-      <input id="cred-desc" placeholder="OpenAI API key for workflows" autocomplete="off">
-      <div class="modal-actions">
-        <button class="btn-cancel" data-close-modal="modal-credentials">Close</button>
-        <button class="btn-create" id="cred-create-btn">Add Credential</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Workflow management modal -->
-  <div class="modal-overlay" id="modal-workflows" role="dialog" aria-modal="true" aria-label="Workflows">
-    <div class="modal" style="min-width:480px;max-width:600px">
-      <h2>Workflows</h2>
-      <div id="wfl-list-container" class="wfl-list"></div>
-      <div class="modal-actions">
-        <button class="btn-cancel" data-close-modal="modal-workflows">Close</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Weight-override modal and validation-panel overlay removed: both were
        orphaned DOM — no JS module opened them, no listener was bound to their
        buttons, and the #skip-canary-checkbox was never read (onboarding.js
@@ -468,7 +431,7 @@
       </div>
       <div class="agent-settings-body synapse-dialog-body" id="agent-settings-body">
         <!-- Validation Error Banner (shown when agent has a recent probe failure) -->
-        <div class="agent-validation-banner" id="agent-validation-banner" style="display:none; background: #3a1818; border: 1px solid #a03030; border-radius: 4px; padding: 10px 14px; margin-bottom: 14px; color: #ffbaba;">
+        <div class="agent-validation-banner" id="agent-validation-banner">
           <strong>Last validation error:</strong>
           <span id="agent-validation-banner-text"></span>
         </div>
@@ -503,23 +466,23 @@
           </div>
           <div class="agent-settings-field">
             <label for="agent-field-model">Model</label>
-            <input type="text" id="agent-field-model" placeholder="e.g. claude-sonnet-4-6">
-            <span class="field-hint">Must be the exact identifier the harness expects. Format depends on harness — claude/codex/gemini use the cloud model name (claude-sonnet-4-6, gpt-5.4); opencode uses provider/model notation (e.g. zai-coding-plan/glm-5.2, or your local server's model name).</span>
+            <input type="text" id="agent-field-model" placeholder="Model identifier expected by the selected harness">
+            <span class="field-hint">Must be the exact identifier the selected harness expects. Format depends on the harness descriptor (e.g. model name or provider/model notation).</span>
             <div class="field-error" id="error-model"></div>
           </div>
           <div class="agent-settings-field">
             <label for="agent-field-displaymodel">Display Model <span class="field-hint" style="margin-left:6px;">(optional — short label for agent cards, ≤11 chars)</span></label>
-            <input type="text" id="agent-field-displaymodel" placeholder="e.g. sonnet-4-6, qwen-35b, gpt-5.4" maxlength="20">
+            <input type="text" id="agent-field-displaymodel" placeholder="Optional short label (e.g. model-family)" maxlength="20">
           </div>
           <div class="agent-settings-field">
             <label for="agent-field-provider">Harness</label>
             <select id="agent-field-provider" disabled style="opacity: 0.6; cursor: not-allowed;">
               <!-- Options populated dynamically from /api/providers when the modal opens —
-                   includes the bespoke 4 (claude/codex/gemini/opencode) PLUS any BYOH
-                   descriptor with identity.mode='routable'. Adding a new harness via
-                   descriptor automatically lights up here without editing this HTML. -->
+                   includes all built-in and BYOH descriptors with identity.mode='routable'.
+                   Adding a new harness via descriptor automatically lights up here without
+                   editing this HTML. -->
             </select>
-            <span class="field-hint">The CLI binary Synapse spawns for this agent. Configure the harness's auth + provider connection outside Synapse (claude login, opencode auth, etc.) before creating the agent. Cannot be changed after creation.</span>
+            <span class="field-hint">The CLI binary Synapse spawns for this agent. Configure the harness's auth and provider connection outside Synapse before creating the agent. Cannot be changed after creation.</span>
           </div>
           <div class="agent-settings-field">
             <label for="agent-field-color">Color</label>
@@ -613,26 +576,17 @@
           <h3 class="agent-settings-section-title">Harness & CLI</h3>
           <div class="agent-settings-field">
             <label for="agent-field-clipath">CLI Binary</label>
-            <input type="text" id="agent-field-clipath" placeholder="claudecode, opencode, /usr/local/bin/hermes">
+            <input type="text" id="agent-field-clipath" placeholder="Harness command name or absolute path">
             <span class="field-hint">The executable name or full path to launch this agent's harness. Defaults to the provider's standard CLI.</span>
           </div>
-          <!-- Endpoint kept hidden — was a legacy ollama-variant field; modern
-               descriptor-based harnesses use Base URL + capabilities.baseUrlOverride
-               from the descriptor instead. Retained for agents.json back-compat. -->
-          <div class="agent-settings-field" style="display:none">
-            <label for="agent-field-endpoint">Endpoint</label>
-            <input type="text" id="agent-field-endpoint">
-          </div>
-          <!-- Base URL + API Key Env: unhidden in Phase 3 because BYOH harnesses
-               (aider with OPENAI_API_BASE, future droid/aider/etc.) genuinely
-               need operator-controlled endpoint + auth env-var routing. The
-               descriptor's capabilities.baseUrlOverride names the env var that
-               receives Base URL at spawn time. Leave blank for harnesses that
-               manage their own auth (claude, codex, gemini, grok). -->
+          <!-- Base URL + API Key Env: operator-controlled endpoint + auth env-var
+               routing for descriptor-based harnesses that declare
+               capabilities.baseUrlOverride. Leave blank for harnesses that
+               manage their own auth. -->
           <div class="agent-settings-field">
-            <label for="agent-field-baseurl">Base URL <span class="field-hint" style="margin-left:6px;">(optional — for openai-compat / aider-style harnesses)</span></label>
+            <label for="agent-field-baseurl">Base URL <span class="field-hint" style="margin-left:6px;">(optional — for custom endpoint harnesses)</span></label>
             <input type="text" id="agent-field-baseurl" placeholder="http://localhost:8080/v1">
-            <span class="field-hint">For harnesses with descriptor capabilities.baseUrlOverride (e.g. aider → OPENAI_API_BASE). Leave blank for harnesses that manage their own auth (claude, codex, grok).</span>
+            <span class="field-hint">For harnesses whose descriptor declares capabilities.baseUrlOverride. Leave blank for harnesses that manage their own auth.</span>
           </div>
           <div class="agent-settings-field">
             <label for="agent-field-apikeyenv">API Key Env Var <span class="field-hint" style="margin-left:6px;">(optional)</span></label>

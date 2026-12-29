@@ -6,27 +6,49 @@ import { join } from 'path';
 import { execSync } from 'child_process';
 import { homedir, userInfo } from 'os';
 import { randomBytes } from 'crypto';
-import { detectAllHarnesses, knownProviderIds } from './harnesses/registry.js';
+import { detectAllHarnesses, getDescriptor, knownProviderIds } from './harnesses/registry.js';
 import { formatMcpInitSnippets } from './mcp-init-snippets.js';
 import { PROVIDER_DEFAULT_MODELS } from './model-defaults.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join as pathJoin } from 'node:path';
 
-const rl = createInterface({ input: process.stdin, output: process.stdout });
-
+let rl = null;
 let stdinClosed = false;
 
+function getRl() {
+  if (!rl) {
+    rl = createInterface({ input: process.stdin, output: process.stdout });
+    rl.on('close', () => { stdinClosed = true; });
+    process.stdin.on('end', () => { stdinClosed = true; });
+  }
+  return rl;
+}
+
+function closeRl() {
+  if (rl) {
+    rl.close();
+  }
+}
+
 function prompt(q) {
+  const iface = getRl();
   return new Promise((res) => {
-    if (stdinClosed || rl.closed) { res(''); return; }
+    if (stdinClosed || iface.closed) { res(''); return; }
     const timeout = setTimeout(() => { res(''); }, 5000);
-    rl.question(q, (answer) => { clearTimeout(timeout); res(answer || ''); });
+    iface.question(q, (answer) => { clearTimeout(timeout); res(answer || ''); });
   });
 }
 
-rl.on('close', () => { stdinClosed = true; });
-process.stdin.on('end', () => { stdinClosed = true; });
+// Index stability is LOAD-BEARING: fixed-stdin automation (beta-iteration
+// harness) and docs reference menu numbers, so the legacy seven keep their
+// positions FROZEN. Registry-known providers not in that prefix are
+// APPENDED (de-ollama Phase 3, #103) — a new descriptor appears in the
+// wizard automatically, at the end, without shifting anyone's index.
+// PROVIDERS in orchestrator/agents.js is descriptor-derived, so every
+// appended id is instantiable.
+export const STABLE_PROVIDER_PREFIX = Object.freeze(['claude', 'codex', 'gemini', 'ollama', 'glm', 'pi', 'omp']);
 
+// Minimal color fallbacks for harnesses that do not declare descriptor.color.
 const PROVIDER_COLORS = {
   claude: '#d97706',
   codex: '#10a37f',
@@ -37,17 +59,17 @@ const PROVIDER_COLORS = {
   omp: '#6c3483',
 };
 
-const PROVIDER_LABELS = {
-  claude: 'Claude Code',
-  codex: 'Codex CLI',
-  gemini: 'Gemini CLI',
+// Display-label overrides only where a multi-provider descriptor (e.g.
+// opencode) backs distinct user-facing backend labels.
+const PROVIDER_LABEL_OVERRIDES = {
   // 'ollama' is the legacy internal key for any local OpenAI-compatible
   // server (Ollama daemon, llama.cpp llama-server, vLLM, LM Studio…).
   // The connection is plain OpenAI /v1 — don't present it as Ollama-only.
   ollama: 'OpenAI-compatible (Ollama, llama.cpp, vLLM…)',
   glm: 'GLM',
-  pi: 'Pi',
-  omp: 'oh-my-pi (Pi + orchestrator extension)',
+  llama: 'llama.cpp / OpenAI-compatible',
+  llamacpp: 'llama.cpp / OpenAI-compatible',
+  'llama-cpp': 'llama.cpp / OpenAI-compatible',
 };
 
 // Single shared table (src/model-defaults.js) — also feeds
@@ -55,16 +77,63 @@ const PROVIDER_LABELS = {
 // copies drifted (stale gpt-5.3-codex failed first dispatch); never fork it.
 const DEFAULT_MODELS = PROVIDER_DEFAULT_MODELS;
 
-// Model choices offered by the setup wizard for each provider.
-const PROVIDER_MODELS = {
-  claude: ['claude-opus-5', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
-  codex: ['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra'],
-  gemini: ['gemini-3-flash-preview', 'gemini-3-pro-preview', 'gemini-2.5-pro'],
-  ollama: [],
-  glm: ['zai-coding-plan/glm-5.2', 'zai-coding-plan/glm-5-turbo', 'glm-5.1'],
-  pi: [],  // free-form: BYOK, model list depends on the user's configured providers
-  omp: [], // same binary as pi; extension changes behavior, not the model surface
-};
+export function buildProviderMenu(registryIds = knownProviderIds()) {
+  let appended = [];
+  try {
+    appended = registryIds.filter(p => !STABLE_PROVIDER_PREFIX.includes(p)).sort();
+  } catch { /* registry failure must not break the wizard — prefix still works */ }
+  return [...STABLE_PROVIDER_PREFIX, ...appended];
+}
+
+export function providerLabel(provider) {
+  if (PROVIDER_LABEL_OVERRIDES[provider]) return PROVIDER_LABEL_OVERRIDES[provider];
+  const desc = getDescriptor(provider);
+  if (desc?.label) return desc.label;
+  return provider;
+}
+
+export function providerColor(provider) {
+  const desc = getDescriptor(provider);
+  if (desc?.color) return desc.color;
+  return PROVIDER_COLORS[provider] || '#6b7280';
+}
+
+export function providerModelsFor(provider, { ollamaModelsFn = getOllamaModels } = {}) {
+  if (provider === 'ollama') return ollamaModelsFn();
+  const desc = getDescriptor(provider);
+  // Multi-provider descriptors (e.g. opencode backing glm/llama) must not
+  // leak unrelated model lists; fall back to PROVIDER_DEFAULT_MODELS if set.
+  if (desc && desc.id === provider && Array.isArray(desc.defaultModels)) {
+    return [...desc.defaultModels];
+  }
+  if (desc && desc.id !== provider) {
+    return DEFAULT_MODELS[provider] ? [DEFAULT_MODELS[provider]] : [];
+  }
+  return DEFAULT_MODELS[provider] ? [DEFAULT_MODELS[provider]] : [];
+}
+
+export const PROVIDER_LABELS = Object.freeze(
+  Object.fromEntries(buildProviderMenu().map(p => [p, providerLabel(p)]))
+);
+
+// Model choices offered by the setup wizard for each provider (sourced from DESCRIPTORS).
+export const PROVIDER_MODELS = Object.freeze(
+  Object.fromEntries(buildProviderMenu().map(p => [p, p === 'ollama' ? [] : providerModelsFor(p)]))
+);
+
+export async function shouldPromptEndpoint(provider, { capabilitiesForFn = null, getDescriptorFn = getDescriptor } = {}) {
+  const capsFn = capabilitiesForFn || (await import('./provider-capabilities.js')).capabilitiesFor;
+  const caps = capsFn(provider);
+  const desc = getDescriptorFn(provider);
+  const isLocal = caps?.locality === 'local';
+  const hasBaseUrlEnv = Boolean(desc?.baseUrlEnv);
+  return {
+    prompt: isLocal || hasBaseUrlEnv,
+    isLocal,
+    hasBaseUrlEnv,
+    defaultEndpoint: isLocal ? (provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:8080') : '',
+  };
+}
 
 const ROLE_SKILLS = {
   architect: ['architecture', 'design', 'plan', 'decompose', 'review'],
@@ -108,7 +177,7 @@ function buildAgentConfig(id, name, provider, model, role, endpoint = null) {
     name,
     provider,
     model,
-    color: PROVIDER_COLORS[provider] || '#6b7280',
+    color: providerColor(provider),
     role,
     status: 'active',
     permissions: [],
@@ -140,8 +209,8 @@ Files created:
   ./.synapse/agents.json    Empty agent registry — add agents in the UI
 
 Re-running init on an already-configured directory prompts before
-overwriting. To run non-interactively, see the upcoming flag-driven
-init mode (planned post-beta).
+overwriting. Pass \`--print-mcp [--port PORT]\` to print inbound MCP
+connection snippets without starting the interactive wizard.
 `);
     process.exit(0);
   }
@@ -163,7 +232,7 @@ init mode (planned post-beta).
     const overwrite = await askYesNo('Found existing configuration. Reinitialize?', false);
     if (!overwrite) {
       console.log('\nAborted.');
-      rl.close();
+      closeRl();
       return;
     }
   }
@@ -192,7 +261,7 @@ init mode (planned post-beta).
     const confirm = await askInput('Confirm password', '');
     if (confirm !== pwInput) {
       console.log('\n  Passwords did not match. Aborting.');
-      rl.close();
+      closeRl();
       return;
     }
     password = pwInput;
@@ -312,7 +381,7 @@ ${row('    2. Open  ', `http://localhost:${port}`)}
 ╚═════════════════════════════════════════════════════════╝
 `);
 
-  rl.close();
+  closeRl();
 }
 
 async function agentAdd(cwd) {
@@ -320,27 +389,15 @@ async function agentAdd(cwd) {
   console.log('  BYOH: Install and authenticate the CLI yourself.');
   console.log('  Synapse will use whatever your CLI is already logged into.\n');
 
-  // Index stability is LOAD-BEARING: fixed-stdin automation (beta-iteration
-  // harness) and docs reference menu numbers, so the legacy seven keep their
-  // positions FROZEN. Registry-known providers not in that prefix are
-  // APPENDED (de-ollama Phase 3, #103) — a new descriptor appears in the
-  // wizard automatically, at the end, without shifting anyone's index.
-  // PROVIDERS in orchestrator/agents.js is descriptor-derived, so every
-  // appended id is instantiable.
-  const STABLE_PROVIDER_PREFIX = ['claude', 'codex', 'gemini', 'ollama', 'glm', 'pi', 'omp'];
-  let registryProviders = [];
-  try {
-    registryProviders = knownProviderIds().filter(p => !STABLE_PROVIDER_PREFIX.includes(p)).sort();
-  } catch { /* registry failure must not break the wizard — prefix still works */ }
-  const providers = [...STABLE_PROVIDER_PREFIX, ...registryProviders];
+  const providers = buildProviderMenu();
   const provider = await askSelect('Provider', providers.map(p => ({
-    label: `${PROVIDER_LABELS[p] || p} (${p})`,
+    label: `${providerLabel(p)} (${p})`,
     value: p,
   })));
 
   const defaultName = provider.charAt(0).toUpperCase() + provider.slice(1);
   const name = await askInput('Agent name', defaultName);
-  if (!name) { console.log('\nAborted.'); rl.close(); return; }
+  if (!name) { console.log('\nAborted.'); closeRl(); return; }
 
   const id = name.toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -349,17 +406,12 @@ async function agentAdd(cwd) {
     const config = JSON.parse(readFileSync(agentsPath, 'utf-8'));
     if (config.agents?.some(a => a.id === id)) {
       console.log(`\nAgent "${id}" already exists.`);
-      rl.close();
+      closeRl();
       return;
     }
   }
 
-  let models;
-  if (provider === 'ollama') {
-    models = getOllamaModels();
-  } else {
-    models = PROVIDER_MODELS[provider] || [];
-  }
+  const models = providerModelsFor(provider);
 
   let model;
   if (models.length > 1) {
@@ -371,7 +423,7 @@ async function agentAdd(cwd) {
     console.log(`  Model: ${model}`);
   } else {
     model = await askInput('Model', DEFAULT_MODELS[provider] || '');
-    if (!model) { console.log('\nAborted.'); rl.close(); return; }
+    if (!model) { console.log('\nAborted.'); closeRl(); return; }
   }
 
   const roles = ['developer', 'architect', 'reviewer'];
@@ -381,10 +433,23 @@ async function agentAdd(cwd) {
   })), 0);
 
   let endpoint = null;
-  if (provider === 'ollama') {
-    // Any OpenAI-compatible /v1 server works here. 11434 = Ollama daemon,
-    // 8080 = llama.cpp llama-server, 8000 = vLLM — no universal default.
-    endpoint = await askInput('OpenAI-compatible endpoint (e.g. http://localhost:11434, :8080 for llama.cpp)', 'http://localhost:11434');
+  const endpointMeta = await shouldPromptEndpoint(provider);
+  if (endpointMeta.prompt) {
+    if (endpointMeta.isLocal) {
+      // Any OpenAI-compatible /v1 server works here. 11434 = Ollama daemon,
+      // 8080 = llama.cpp llama-server, 8000 = vLLM — no universal default.
+      const answer = await askInput(
+        'OpenAI-compatible endpoint (e.g. http://localhost:11434, :8080 for llama.cpp)',
+        endpointMeta.defaultEndpoint,
+      );
+      endpoint = answer || null;
+    } else {
+      const answer = await askInput(
+        `Endpoint override (${getDescriptor(provider)?.baseUrlEnv}, optional — Enter for default)`,
+        '',
+      );
+      endpoint = answer || null;
+    }
   }
 
   const agent = buildAgentConfig(id, name, provider, model, role, endpoint);
@@ -406,14 +471,14 @@ async function agentAdd(cwd) {
 
   console.log(`\n  Added: ${name} (${provider}/${model}) as ${role}`);
   console.log('  Restart Synapse to pick up the new agent.\n');
-  rl.close();
+  closeRl();
 }
 
 async function agentList(cwd) {
   const agentsPath = join(cwd, '.synapse', 'agents.json');
   if (!existsSync(agentsPath)) {
     console.log('No agents configured. Run: synapse init');
-    rl.close();
+    closeRl();
     return;
   }
   const config = JSON.parse(readFileSync(agentsPath, 'utf-8'));
@@ -427,30 +492,41 @@ async function agentList(cwd) {
     }
     console.log('');
   }
-  rl.close();
+  closeRl();
+}
+
+function buildAuthHeaders(authToken) {
+  return authToken ? { Authorization: `Bearer ${authToken}` } : {};
 }
 
 async function agentPause(cwd, agentId) {
-  const { baseUrl } = loadEnv(cwd);
-  const res = await fetch(`${baseUrl}/api/agents/${agentId}/pause`, { method: 'POST' });
+  const { baseUrl, authToken } = loadEnv(cwd);
+  const res = await fetch(`${baseUrl}/api/agents/${agentId}/pause`, {
+    method: 'POST',
+    headers: buildAuthHeaders(authToken),
+  });
   const data = await res.json();
   if (data.ok) console.log(`Agent "${agentId}" paused.`);
   else console.log(`Failed: ${data.error || res.statusText}`);
-  rl.close();
+  closeRl();
 }
 
 async function agentResume(cwd, agentId) {
-  const { baseUrl } = loadEnv(cwd);
-  const res = await fetch(`${baseUrl}/api/agents/${agentId}/resume`, { method: 'POST' });
+  const { baseUrl, authToken } = loadEnv(cwd);
+  const res = await fetch(`${baseUrl}/api/agents/${agentId}/resume`, {
+    method: 'POST',
+    headers: buildAuthHeaders(authToken),
+  });
   const data = await res.json();
   if (data.ok) console.log(`Agent "${agentId}" resumed.`);
   else console.log(`Failed: ${data.error || res.statusText}`);
-  rl.close();
+  closeRl();
 }
 
 function loadEnv(cwd) {
   const envPath = join(cwd, '.env');
   let port = '8080';
+  let authToken = process.env.SYNAPSE_AUTH_TOKEN || null;
   if (existsSync(envPath)) {
     const envContent = readFileSync(envPath, 'utf-8');
     // SYNAPSE_SERVER_PORT is the canonical var (matches config.js). Anchored
@@ -459,8 +535,15 @@ function loadEnv(cwd) {
     const portMatch = envContent.match(/^SYNAPSE_SERVER_PORT=(\d+)/m)
       || envContent.match(/^PORT=(\d+)/m);
     if (portMatch) port = portMatch[1];
+    if (!authToken) {
+      const tokenMatch = envContent.match(/^SYNAPSE_AUTH_TOKEN=(.+)$/m);
+      if (tokenMatch) {
+        const raw = tokenMatch[1].trim();
+        authToken = raw.replace(/^(['"])(.*)\1$/, '$2') || null;
+      }
+    }
   }
-  return { port, baseUrl: `http://localhost:${port}` };
+  return { port, baseUrl: `http://localhost:${port}`, authToken };
 }
 
 async function startServer(cwd) {
@@ -734,34 +817,44 @@ function serviceStatus() {
   }
 }
 
-const command = process.argv[2];
-const cwd = process.cwd();
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
 
-switch (command) {
-  case 'init':
-    if (process.argv.includes('--print-mcp')) {
-      const portArgIdx = process.argv.indexOf('--port');
-      const port = (portArgIdx >= 0 && process.argv[portArgIdx + 1]) ? process.argv[portArgIdx + 1] : (process.env.SYNAPSE_PORT || '8080');
-      const { text } = formatMcpInitSnippets({ serverUrl: `http://127.0.0.1:${port}` });
-      console.log(text);
-      rl.close();
-      process.exit(0);
-    }
-    await wizard(cwd);
-    break;
-  case 'start':
-    await startServer(cwd);
-    break;
-  case 'service': {
-    // Non-interactive commands must release the module-scope readline or the
-    // open stdin handle keeps node alive forever — `synapse service install`
-    // hung every terminal (and every scripted/ssh invocation) on success.
-    const sub = process.argv[3];
-    if (sub === 'install') { serviceInstall(cwd); rl.close(); }
-    else if (sub === 'uninstall') { serviceUninstall(); rl.close(); }
-    else if (sub === 'status') { serviceStatus(); rl.close(); }
-    else {
-      console.log(`
+async function main() {
+  const command = process.argv[2];
+  const cwd = process.cwd();
+
+  switch (command) {
+    case 'init':
+      if (process.argv.includes('--print-mcp')) {
+        const portArgIdx = process.argv.indexOf('--port');
+        const port = (portArgIdx >= 0 && process.argv[portArgIdx + 1]) ? process.argv[portArgIdx + 1] : (process.env.SYNAPSE_SERVER_PORT || process.env.SYNAPSE_PORT || '8080');
+        const { text } = formatMcpInitSnippets({ serverUrl: `http://127.0.0.1:${port}` });
+        console.log(text);
+        closeRl();
+        process.exit(0);
+      }
+      await wizard(cwd);
+      break;
+    case 'start':
+      await startServer(cwd);
+      break;
+    case 'service': {
+      // Non-interactive commands must release the module-scope readline or the
+      // open stdin handle keeps node alive forever — `synapse service install`
+      // hung every terminal (and every scripted/ssh invocation) on success.
+      const sub = process.argv[3];
+      if (sub === 'install') { serviceInstall(cwd); closeRl(); }
+      else if (sub === 'uninstall') { serviceUninstall(); closeRl(); }
+      else if (sub === 'status') { serviceStatus(); closeRl(); }
+      else {
+        console.log(`
 Usage: synapse service <install|uninstall|status>
 
   install    Install + enable a systemd service (boot + crash recovery)
@@ -771,14 +864,14 @@ Usage: synapse service <install|uninstall|status>
   Run \`synapse service install\` from your initialized directory
   (the one containing .env). System unit if root/sudo, else --user.
 `);
-      process.exit(sub ? 1 : 0);
+        process.exit(sub ? 1 : 0);
+      }
+      break;
     }
-    break;
-  }
-  case 'agent':
-    const subcmd = process.argv[3];
-    if (subcmd === '--help' || subcmd === '-h') {
-      console.log(`
+    case 'agent': {
+      const subcmd = process.argv[3];
+      if (subcmd === '--help' || subcmd === '-h') {
+        console.log(`
 Usage: synapse agent <subcommand>
 
 Subcommands:
@@ -787,24 +880,26 @@ Subcommands:
   pause ID    Pause an agent — no restart needed
   resume ID   Resume a paused agent
 `);
-      process.exit(0);
+        process.exit(0);
+      }
+      if (subcmd === 'add') await agentAdd(cwd);
+      else if (subcmd === 'list') await agentList(cwd);
+      else if (subcmd === 'pause') await agentPause(cwd, process.argv[4]);
+      else if (subcmd === 'resume') await agentResume(cwd, process.argv[4]);
+      else {
+        console.log('Usage: synapse agent <add|list|pause|resume>');
+        process.exit(1);
+      }
+      break;
     }
-    if (subcmd === 'add') await agentAdd(cwd);
-    else if (subcmd === 'list') await agentList(cwd);
-    else if (subcmd === 'pause') await agentPause(cwd, process.argv[4]);
-    else if (subcmd === 'resume') await agentResume(cwd, process.argv[4]);
-    else {
-      console.log('Usage: synapse agent <add|list|pause|resume>');
-      process.exit(1);
-    }
-    break;
-  default:
-    console.log(`
+    default:
+      console.log(`
 Synapse CLI — Multi-agent orchestration
 BYOH: Bring Your Own Harness. Synapse connects the agents you already have.
 
 Usage:
   synapse init             First-run setup wizard
+  synapse init --print-mcp Print inbound MCP config snippets (uses --port, SYNAPSE_SERVER_PORT, or SYNAPSE_PORT)
   synapse start            Start the server (foreground)
   synapse service install  Install as a systemd service (boot + crash recovery)
   synapse agent add        Add an agent (detects your installed CLIs)
@@ -816,5 +911,10 @@ Getting started:
   synapse init             # Creates .env, .synapse/, agents.json
   synapse start            # Starts the Synapse server
 `);
-    process.exit(0);
+      process.exit(0);
+  }
+}
+
+if (isMainModule()) {
+  await main();
 }

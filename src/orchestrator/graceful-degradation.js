@@ -15,39 +15,42 @@
 
 import { createLogger } from '../logger.js';
 import { STATES } from './circuit-breaker.js';
+import { knownProviderIds } from '../harnesses/registry.js';
+import { capabilitiesFor } from '../provider-capabilities.js';
 
 const log = createLogger('graceful-degradation');
 
 /**
- * Capability category definitions - maps roles to provider types
+ * Capability category definitions — maps category keys to role/capability
+ * requirements rather than hardcoded provider allowlists (ORCH-06).
  */
 export const CAPABILITY_CATEGORIES = Object.freeze({
   // Code execution roles - need execution-capable providers
-  code_execution: ['claude', 'codex', 'ollama', 'gemini'],
-  
-  // Architecture roles - prefer Claude but can use others
-  architecture: ['claude', 'codex', 'gemini', 'ollama'],
-  
-  // Review roles - multiple providers available
-  review: ['claude', 'codex', 'gemini', 'ollama'],
-  
+  code_execution: Object.freeze({ roles: ['developer', 'implementer', 'architect', 'reviewer'], requiresExecution: true, excludeGovernor: true }),
+
+  // Architecture roles
+  architecture: Object.freeze({ roles: ['architect'], requiresExecution: false, excludeGovernor: true }),
+
+  // Review roles
+  review: Object.freeze({ roles: ['reviewer', 'architect'], requiresExecution: false, excludeGovernor: true }),
+
   // Development roles - execution focused
-  development: ['claude', 'codex', 'ollama', 'gemini'],
-  
-  // Research roles - prefer Gemini
-  research: ['gemini', 'claude', 'codex', 'ollama'],
-  
-  // Ops roles - can use any provider
-  ops: ['claude', 'codex', 'gemini', 'ollama'],
-  
+  development: Object.freeze({ roles: ['developer', 'implementer'], requiresExecution: true, excludeGovernor: true }),
+
+  // Research roles
+  research: Object.freeze({ roles: ['researcher', 'architect'], requiresExecution: false, excludeGovernor: true }),
+
+  // Ops roles - can use any non-governor provider
+  ops: Object.freeze({ roles: null, requiresExecution: false, excludeGovernor: true }),
+
   // Developer role
-  developer: ['claude', 'codex', 'ollama', 'gemini'],
-  
+  developer: Object.freeze({ roles: ['developer', 'implementer'], requiresExecution: true, excludeGovernor: true }),
+
   // Researcher role
-  researcher: ['gemini', 'claude', 'codex', 'ollama'],
-  
+  researcher: Object.freeze({ roles: ['researcher'], requiresExecution: false, excludeGovernor: true }),
+
   // Any available fallback
-  any: ['claude', 'codex', 'gemini', 'ollama'],
+  any: Object.freeze({ roles: null, requiresExecution: false, excludeGovernor: true }),
 });
 
 /**
@@ -61,17 +64,23 @@ export class GracefulDegradationHandler {
    * @param {Function} opts.onPauseWork - Callback to pause work queue for category
    * @param {Function} opts.onResumeWork - Callback to resume work queue for category
    * @param {number} opts.checkIntervalMs - How often to check for recovery (default: 5s)
+   * @param {object|Function} [opts.agents] - Live agent map or getter returning agent map
+   * @param {string[]|Function} [opts.knownProviders] - Known provider IDs or getter
    */
   constructor({
     circuitBreaker,
     onPauseWork,
     onResumeWork,
     checkIntervalMs = 5000,
+    agents = null,
+    knownProviders = null,
   } = {}) {
     this._circuitBreaker = circuitBreaker;
     this._onPauseWork = onPauseWork;
     this._onResumeWork = onResumeWork;
     this._checkIntervalMs = checkIntervalMs;
+    this._agents = agents;
+    this._knownProviders = knownProviders;
     
     // category → { paused: boolean, pausedAt: number, reason: string, recovering: boolean }
     this._degradedCategories = new Map();
@@ -81,6 +90,65 @@ export class GracefulDegradationHandler {
     
     // Manual intervention tracking
     this._manualInterventionTriggers = [];
+  }
+
+  /**
+   * Resolve the live provider IDs eligible for a capability category using
+   * configured agents (matched by role and capabilitiesFor) or knownProviderIds().
+   * @param {string} category
+   * @returns {string[]}
+   */
+  _resolveCategoryProviders(category) {
+    const spec = CAPABILITY_CATEGORIES[category] || CAPABILITY_CATEGORIES.any;
+    const rawAgents = typeof this._agents === 'function' ? this._agents() : this._agents;
+    const agentEntries = rawAgents && typeof rawAgents === 'object'
+      ? Object.values(rawAgents).filter(Boolean)
+      : [];
+
+    if (agentEntries.length > 0) {
+      const matched = new Set();
+      for (const agent of agentEntries) {
+        if (agent._status && agent._status !== 'active') continue;
+        if (agent.status === 'inactive') continue;
+        if (spec.excludeGovernor && agent.role === 'governor') continue;
+        const caps = capabilitiesFor(agent);
+        if (spec.requiresExecution && caps.execution === false) continue;
+        if (Array.isArray(spec.roles) && spec.roles.length > 0) {
+          if (!spec.roles.includes(agent.role)) continue;
+        }
+        const provider = String(agent.provider || '').trim().toLowerCase();
+        if (provider) matched.add(provider);
+      }
+      if (matched.size > 0) return [...matched];
+      // If no live agent strictly matches the role filter, fall back to all
+      // non-governor active agents satisfying execution capability.
+      for (const agent of agentEntries) {
+        if (agent._status && agent._status !== 'active') continue;
+        if (agent.status === 'inactive') continue;
+        if (spec.excludeGovernor && agent.role === 'governor') continue;
+        const caps = capabilitiesFor(agent);
+        if (spec.requiresExecution && caps.execution === false) continue;
+        const provider = String(agent.provider || '').trim().toLowerCase();
+        if (provider) matched.add(provider);
+      }
+      if (matched.size > 0) return [...matched];
+    }
+
+    const rawKnown = typeof this._knownProviders === 'function'
+      ? this._knownProviders()
+      : this._knownProviders;
+    const baseProviders = Array.isArray(rawKnown) && rawKnown.length > 0
+      ? rawKnown
+      : knownProviderIds();
+    const providers = new Set();
+    for (const raw of baseProviders) {
+      const p = String(raw || '').trim().toLowerCase();
+      if (!p) continue;
+      const caps = capabilitiesFor(p);
+      if (spec.requiresExecution && caps.execution === false) continue;
+      providers.add(p);
+    }
+    return [...providers];
   }
   
   /**
@@ -150,7 +218,7 @@ export class GracefulDegradationHandler {
     for (const [category, status] of this._degradedCategories) {
       if (status.paused && !status.recovering) {
         // Check if any provider in this category is now available
-        const providers = CAPABILITY_CATEGORIES[category] || CAPABILITY_CATEGORIES.any;
+        const providers = this._resolveCategoryProviders(category);
         const hasAvailableProvider = providers.some(provider => {
           if (!this._circuitBreaker) return false;
           return this._circuitBreaker.canRequest(provider);
@@ -180,7 +248,7 @@ export class GracefulDegradationHandler {
    * @returns {{ degraded: boolean, reason: string|null, availableCount: number }}
    */
   evaluateCategoryDegradation(category, availableProviders = null) {
-    const providers = CAPABILITY_CATEGORIES[category] || CAPABILITY_CATEGORIES.any;
+    const providers = this._resolveCategoryProviders(category);
     
     // If no circuit breaker, use availableProviders filter
     if (!this._circuitBreaker) {
@@ -189,7 +257,7 @@ export class GracefulDegradationHandler {
       
       return {
         degraded,
-        reason: degraded ? `No providers available: ${providers.join(', ')}` : null,
+        reason: degraded ? `No providers available for "${category}": ${providers.join(', ')}` : null,
         availableCount,
       };
     }
@@ -397,11 +465,15 @@ export class GracefulDegradationHandler {
       actions.push('Escalate to platform team - extended outage detected');
     }
     
-    // Category-specific recommendations
+    // Category-specific recommendations derived from live category providers (ORCH-06)
+    const categoryProviders = this._resolveCategoryProviders(category);
+    const providerHint = categoryProviders.length > 0
+      ? ` (${categoryProviders.join(', ')})`
+      : '';
     if (category === 'code_execution') {
-      actions.push('Verify code execution providers (claude, codex, ollama) are healthy');
+      actions.push(`Verify code execution providers${providerHint} are healthy`);
     } else if (category === 'architecture') {
-      actions.push('Verify architecture provider (claude) is healthy');
+      actions.push(`Verify architecture providers${providerHint} are healthy`);
     }
     
     return actions;

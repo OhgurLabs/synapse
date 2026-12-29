@@ -8,6 +8,7 @@ import { computeBackoffWithJitter } from './utils/backoff.js';
 import { createLogger } from './logger.js';
 import config from './config.js';
 import { assertSafeProjectId } from './safe-id.js';
+import { costTier, isLocalInference } from './provider-capabilities.js';
 import { prioritizeCandidates, priorityComparator } from './agent-priority.js';
 import {
   getDb,
@@ -28,7 +29,7 @@ import {
   applyOwnershipTransfer,
   applyEscalationResolution,
 } from './orchestrator/consult-protocol.js';
-import { policyWithDefaults, tierForAgent } from './orchestrator/escalation-policy.js';
+import { meetsTierFloor, policyWithDefaults, tierForAgent } from './orchestrator/escalation-policy.js';
 import {
   classifyProviderFailure,
   normalizeProviderAttempts,
@@ -52,6 +53,7 @@ const INTERRUPTED_RESUME_HARD_STOP_REASONS = new Set([
   'crash_resume_cap_exceeded',
   'restart_resume_cap_exceeded',
   'restart_resume_window_exceeded',
+  'timeout_recovery_unsafe',
 ]);
 
 /**
@@ -193,6 +195,50 @@ function applyTaskFailureReason(task, reason) {
  * the exhausted subtask(s) with a fresh bounded retry/escalation budget
  * while keeping providerAttempts history intact for soft preference.
  */
+/**
+ * Operator-initiated requeue (failed/awaiting_operator -> queued) grants a fresh
+ * retry and review budget so manually requeued work does not immediately hit the
+ * previous run's exhausted requeue brake or review-cycle cap. System/strategist
+ * requeues manage their own bounded counters and must never clear them.
+ */
+function resetBudgetsOnOperatorRequeue(task, toStatus, actor) {
+  if (toStatus !== 'queued' || actor === 'system' || actor === 'strategist') return;
+  delete task.requeueCount;
+  delete task.requeueExhausted;
+  delete task.backlogRetryCount;
+  task.reviewCycle = 0;
+  task.reviewIterationCount = 0;
+  task.reviewIterations = 0;
+  delete task.reworkInProgress;
+  if (task.reviewAndRevise && typeof task.reviewAndRevise === 'object') {
+    task.reviewAndRevise = { ...task.reviewAndRevise, currentIteration: 0 };
+  }
+  const nextMeta = (task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata))
+    ? { ...task.metadata }
+    : {};
+  delete nextMeta.reviewBudgetExhausted;
+  delete nextMeta.retryDisposition;
+  nextMeta.validationBudgetEpoch = new Date().toISOString();
+  if (nextMeta.escalation && typeof nextMeta.escalation === 'object' && !Array.isArray(nextMeta.escalation)) {
+    const nextEsc = { ...nextMeta.escalation };
+    delete nextEsc.requeueCount;
+    delete nextEsc.reviewCycle;
+    delete nextEsc.missingVerdictCycles;
+    delete nextEsc.replanCount;
+    nextMeta.escalation = nextEsc;
+  }
+  task.metadata = nextMeta;
+  if (task.meta && typeof task.meta === 'object' && !Array.isArray(task.meta)) {
+    const nextTaskMeta = { ...task.meta };
+    delete nextTaskMeta.haltedByNoFixRejection;
+    delete nextTaskMeta.verificationSnapshotSha;
+    delete nextTaskMeta.candidateHeadSha;
+    delete nextTaskMeta.candidateGeneration;
+    delete nextTaskMeta.integratedCommitShas;
+    task.meta = nextTaskMeta;
+  }
+}
+
 function reopenExhaustedSubtasksOnOperatorResume(task, fromStatus, toStatus, actor, hardStopBeforeClear, updatedAt) {
   if (
     fromStatus !== 'awaiting_operator'
@@ -222,7 +268,7 @@ function reopenExhaustedSubtasksOnOperatorResume(task, fromStatus, toStatus, act
       delete nextMeta.parkReason;
       if (reason === 'crash_resume_cap_exceeded') {
         nextMeta.crashResumeCount = 0;
-      } else {
+      } else if (reason !== 'timeout_recovery_unsafe') {
         nextMeta.restartResumeCount = 0;
         nextMeta.restartResumeTimestamps = [];
       }
@@ -318,6 +364,44 @@ export function isTaskDismissed(task) {
 }
 
 export const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
+
+/** hardStop.reason of approved work that waits for the operator to promote it (A13). */
+export const OPERATOR_PROMOTION_HOLD_REASON = 'requires_operator_approval';
+
+/** True when a finished review recorded that this task's code needs operator authority to merge. */
+function needsOperatorPromotion(task) {
+  return task?.metadata?.hardStop?.reason === OPERATOR_PROMOTION_HOLD_REASON
+    || (task?.subtasks || []).some(st => st?.status === 'done' && st.authorizationRequirement?.items?.length > 0);
+}
+
+function operatorPromotionError(taskId) {
+  const err = new Error(`Task ${taskId} is approved but needs operator promotion; only an operator can complete it`);
+  err.code = 'OPERATOR_AUTHORIZATION_REQUIRED';
+  err.statusCode = 409;
+  return err;
+}
+
+const REVIEWER_SUBTASK_ROLES = new Set(['reviewer', 'verifier', 'auditor']);
+
+/**
+ * True for a review row: a reviewer, verifier or auditor subtask, or any audit.
+ * The completion path, the review gate and the ownership check below must all
+ * use this one test, or a verdict is parsed and then dropped, or never parsed.
+ */
+export function isReviewerSubtask(subtask) {
+  const role = String(subtask?.role || '').trim().toLowerCase();
+  const suggestedRole = String(subtask?.suggestedRole || '').trim().toLowerCase();
+  return REVIEWER_SUBTASK_ROLES.has(role)
+    || REVIEWER_SUBTASK_ROLES.has(suggestedRole)
+    || subtask?.meta?.auditTask === true;
+}
+
+/** Only the agent a review row belongs to may record its verdict or authorization. */
+function ownsReviewRow(st, agent) {
+  if (!isReviewerSubtask(st)) return false;
+  // A requeued row has no assignee; its earlier reviewer may still report late.
+  return st.assignee ? st.assignee === agent : (st.workerHistory || []).includes(agent);
+}
 const NON_TERMINAL_SUBTASK_STATUSES = new Set(['queued', 'claimed', 'executing', 'awaiting_operator']);
 export const KNOWN_TASK_CATEGORIES = new Set([
   'general',
@@ -354,14 +438,6 @@ function hasNonTerminalSubtasks(task) {
   return (task?.subtasks || []).some(st => NON_TERMINAL_SUBTASK_STATUSES.has(st?.status));
 }
 
-// Fallback routing patterns by provider (used when agent has no skills defined)
-const PROVIDER_ROUTING = {
-  ollama: /\b(implement|code|fix|bug|refactor|test|debug|build|patch|migrate|deploy|configure|setup|ship|create|write|modify|edit)\b/i,
-  codex:  /\b(implement|code|fix|bug|refactor|test|audit|debug|build|patch|migrate|deploy)\b/i,
-  claude: /\b(analyze|document|explain|review|design|plan|draft|summarize|assess|audit)\b/i,
-  gemini: /\b(research|search|find|compare|explore|investigate|scan|benchmark|survey)\b/i,
-};
-
 // Provider cost tiers — lower = preferred for autonomous work.
 // Protects expensive/rate-limited providers (claude) from being burned on subtasks.
 // When multiple agents match by skill, prefer the cheapest available.
@@ -386,7 +462,7 @@ export const AGENT_COST_TIER = {};
 
 export function getAgentCostTier(agentId, provider) {
   if (AGENT_COST_TIER[agentId] !== undefined) return AGENT_COST_TIER[agentId];
-  return PROVIDER_COST_TIER[provider] ?? 1;
+  return costTier(provider && typeof provider === 'object' ? provider : { provider });
 }
 
 /**
@@ -431,8 +507,7 @@ function applyComplexityGate(agentIds, agentMap, complexity, complexityGate) {
  *
  * Priority logic:
  *   1. If subtask has suggestedRole + complexity from planner, route by role+complexity:
- *      - implementer → cheapest eligible by cost tier (complexity gate applied);
- *        implementerPriority is DEPRECATED — cost tier IS the priority
+ *      - implementer → cheapest eligible by cost tier (complexity gate applied)
  *      - reviewer → dedicated reviewer role first, then any Claude agent
  *      - architect → the roster's architect
  *      - researcher → Gem (Gemini)
@@ -444,7 +519,7 @@ function applyComplexityGate(agentIds, agentMap, complexity, complexityGate) {
  * @param {Object} agentMap - { id: agentInstance } map (agents must have .skills and .provider)
  * @param {Object} [subtaskMeta] - optional { complexity, suggestedRole } from planner
  * @param {Function} [permissionFilter] - optional permission filter function
- * @param {Object} [taskConfig] - optional { implementerPriority, complexityGate } from config.tasks
+ * @param {Object} [taskConfig] - optional { complexityGate } from config.tasks
  * Returns agent id.
  */
 export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subtaskMeta = {}, permissionFilter = null, taskConfig = null, scoreboard = null, contributorAgentIds = [], taskCategory = null, isAgentCoolingDown = null, circuitBreaker = null, busyAgents = null, agentPriority = null) {
@@ -483,7 +558,7 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     // Role defaults (reviewer → L2, architect → L3) apply when escalationTier
     // is unset. An explicit tier still wins inside tierForAgent.
     const effectivePolicy = policyWithDefaults(subtaskMeta.escalationPolicy);
-    const tiered = availableAgentIds.filter(id => tierForAgent(agentMap[id], effectivePolicy) === subtaskMeta.requiredTier);
+    const tiered = availableAgentIds.filter(id => meetsTierFloor(agentMap[id], subtaskMeta.requiredTier, effectivePolicy));
     if (tiered.length === 0) return null;
     availableAgentIds = tiered;
   }
@@ -637,8 +712,8 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
         // #105: operator rank first; cost tier is the fallback default.
         const pc = priorityCmp(a, b);
         if (pc !== 0) return pc;
-        const ta = getAgentCostTier(a, agentMap[a]?.provider);
-        const tb = getAgentCostTier(b, agentMap[b]?.provider);
+        const ta = getAgentCostTier(a, agentMap[a]);
+        const tb = getAgentCostTier(b, agentMap[b]);
         if (ta !== tb) return ta - tb;
         // Tiebreaker: prefer agent with higher success rate from scoreboard
         if (scoreboard) {
@@ -694,7 +769,7 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     if (!agent?.skills?.length) continue;
     const score = agent.skills.filter(s => lower.includes(s)).length;
     if (score > 0) {
-      const tier = getAgentCostTier(id, agent.provider);
+      const tier = getAgentCostTier(id, agent);
       scored.push({ id, score, tier });
     }
   }
@@ -712,8 +787,8 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
     if (sc !== 0) return sc;
     const pc = priorityCmp(a, b);
     if (pc !== 0) return pc;
-    const ta = getAgentCostTier(a, agentMap[a]?.provider);
-    const tb = getAgentCostTier(b, agentMap[b]?.provider);
+    const ta = getAgentCostTier(a, agentMap[a]);
+    const tb = getAgentCostTier(b, agentMap[b]);
     if (ta !== tb) return ta - tb;
     if (scoreboard) {
       const sa = scoreboard.getScore(a)?.successRate ?? 0.5;
@@ -729,7 +804,7 @@ export function routeSubtask(subtaskText, availableAgentIds, agentMap = {}, subt
  * Serialize a task and subtask into a JSON-serializable bundle.
  * Used for preserving context during rejection → rework cycles.
  *
- * @param {Object} task - Task object from tasks.json
+ * @param {Object} task - Task object from state.sqlite
  * @param {Object} [subtask] - Optional subtask object being worked on
  * @returns {Object} JSON-serializable bundle with task and subtask context
  */
@@ -1046,13 +1121,6 @@ export class TaskManager {
   /** Reset the audit counter after an audit runs. */
   resetAuditCounter(projectId) {
     this._completedSinceAudit.set(projectId, 0);
-  }
-
-  _tasksPath(projectId) {
-    // Defense in depth: projectId is path-joined even though most callers
-    // already came through StateManager.validateId on project create.
-    assertSafeProjectId(projectId);
-    return join(this.stateManager.projectsDir, projectId, 'tasks.json');
   }
 
   _eventsPath(projectId) {
@@ -1821,6 +1889,9 @@ export class TaskManager {
         throw err;
       }
 
+      // reconcileTask is the only way to finish work that needs operator authority.
+      if (newStatus === 'done' && needsOperatorPromotion(task)) throw operatorPromotionError(taskId);
+
       // Lifecycle invariant: terminal tasks must not contain non-terminal subtasks.
       // 'done' requires all subtasks terminal. For 'failed'/'cancelled', normalize
       // any in-flight subtasks to failed to preserve terminal consistency.
@@ -1849,14 +1920,7 @@ export class TaskManager {
       if (newStatus === 'planning' && !task.startedAt) {
         task.startedAt = task.updatedAt;
       }
-      // Operator-initiated requeue resets the automatic-retry budget; system
-      // requeues (heartbeat/strategist) manage their own counters and must
-      // not clear them.
-      if (newStatus === 'queued' && agent !== 'system' && agent !== 'strategist') {
-        delete task.requeueCount;
-        delete task.requeueExhausted;
-        delete task.backlogRetryCount;
-      }
+      resetBudgetsOnOperatorRequeue(task, newStatus, agent);
       reopenExhaustedSubtasksOnOperatorResume(
         task,
         oldStatus,
@@ -2030,6 +2094,14 @@ export class TaskManager {
         }
 
         if (normalizedStatus === 'done') {
+          if (needsOperatorPromotion(task)) {
+            if (!isOperatorActor(actor)) throw operatorPromotionError(taskId);
+            if (!normalizedCommitSha) {
+              const err = new Error('commitSha of the promoted work is required to complete a task held for operator promotion');
+              err.code = 'COMMIT_SHA_REQUIRED';
+              throw err;
+            }
+          }
           if (hasNonTerminalSubtasks(task)) {
             if (!reconcileSubtasks) {
               const err = new Error('Cannot mark task done: non-terminal subtasks remain (queued/claimed/executing).');
@@ -2071,6 +2143,7 @@ export class TaskManager {
         task.status = normalizedStatus;
         task.updatedAt = now;
         clearHardStopOnResume(task, priorStatus, normalizedStatus);
+        resetBudgetsOnOperatorRequeue(task, normalizedStatus, agent);
         reopenExhaustedSubtasksOnOperatorResume(
           task,
           priorStatus,
@@ -2348,7 +2421,11 @@ export class TaskManager {
         if (review) review.meta = { ...(review.meta || {}), expectedFindingIds: [...ids] };
       }
 
-      const startId = task.subtasks.length + 1;
+      const maxExistingSubtaskNum = task.subtasks.reduce((max, s) => {
+        const m = /^st_(\d+)$/.exec(String(s?.id || ''));
+        return m ? Math.max(max, Number(m[1])) : max;
+      }, task.subtasks.length);
+      const startId = maxExistingSubtaskNum + 1;
       for (let i = 0; i < subtasks.length; i++) {
         const st = subtasks[i];
         task.subtasks.push({
@@ -2478,7 +2555,7 @@ export class TaskManager {
     return updatedTask;
   }
 
-  updateSubtask(projectId, taskId, subtaskId, { status, result, error, failureReason, lastFailedAgentId, complexity, failedProviders, retryCount, verdict, meta, text, cooldownUntil, retryAttempts, lastRetryAt, nextRetryAt, backoffMs, assignee, toolResults }, agent = 'system') {
+  updateSubtask(projectId, taskId, subtaskId, { status, result, error, failureReason, lastFailedAgentId, complexity, failedProviders, retryCount, verdict, authorizationRequirement, meta, text, cooldownUntil, retryAttempts, lastRetryAt, nextRetryAt, backoffMs, assignee, toolResults }, agent = 'system') {
     let updatedTask = null;
     this._mutateTaskWithRetry(projectId, taskId, (d, task) => {
       if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -2499,6 +2576,25 @@ export class TaskManager {
       if (agent !== 'system' && (status === 'done' || status === 'failed') &&
           st.assignee && st.assignee !== agent) {
         throw new Error(`Ownership check failed: subtask ${subtaskId} is assigned to ${st.assignee}, not ${agent}`);
+      }
+
+      // Review outcomes belong to the reviewer (A13). Decided before any write,
+      // so one call cannot turn a worker row into an audit row and then use it.
+      // The rest of the update still applies: a completion is not lost over this.
+      const refused = [];
+      const mayReview = ownsReviewRow(st, agent);
+      const setVerdict = verdict !== undefined && mayReview;
+      if (verdict !== undefined && !setVerdict) refused.push('verdict');
+      const setAuthorization = authorizationRequirement !== undefined && mayReview && st.status !== 'done';
+      if (authorizationRequirement !== undefined && !setAuthorization) refused.push('authorizationRequirement');
+      let metaPatch = meta;
+      if (agent !== 'system' && meta && Object.hasOwn(meta, 'auditTask') && meta.auditTask !== st.meta?.auditTask) {
+        const { auditTask: _ignored, ...rest } = meta;
+        metaPatch = rest;
+        refused.push('meta.auditTask');
+      }
+      if (refused.length > 0) {
+        log.warn('Ignored review fields from an agent that does not own the review', { projectId, taskId, subtaskId, agent, refused });
       }
 
       // Done is a hard terminal for status changes. Claim-timeout and escalate
@@ -2569,9 +2665,10 @@ export class TaskManager {
       if (complexity !== undefined) st.complexity = complexity;
       if (failedProviders !== undefined) st.failedProviders = failedProviders;
       if (retryCount !== undefined) st.retryCount = retryCount;
-      if (verdict !== undefined) st.verdict = verdict;
+      if (setVerdict) st.verdict = verdict;
+      if (setAuthorization) st.authorizationRequirement = authorizationRequirement;
       const prevMetaLastDispatch = st.meta?.lastDispatch;
-      if (meta !== undefined) st.meta = { ...(st.meta || {}), ...meta };
+      if (metaPatch !== undefined) st.meta = { ...(st.meta || {}), ...metaPatch };
       if (st.meta?.lastDispatch) {
         const cleaned = stripTerminalDispatchPreviews(st.meta.lastDispatch, st.status);
         if (cleaned !== st.meta.lastDispatch) {
@@ -3261,6 +3358,7 @@ export class TaskManager {
       target.backoffMs = 0;
       delete target.cooldownUntil;
       delete target.verdict;
+      delete target.authorizationRequirement; // the review runs again and restates it
       target.meta = nextMeta;
       target.updatedAt = now;
     };
@@ -3491,7 +3589,11 @@ export class TaskManager {
    * Settle retry, escalation, or terminal failure for one owned timeout
    * inside a single versioned write. The write is a no-op unless status is
    * executing, assignee is the agent, and attempt id plus fence still match.
-   * Returns { outcome: 'retry' | 'escalate' | 'fail' | 'stale' }.
+   * Returns { outcome: 'retry' | 'escalate' | 'fail' | 'parked' | 'stale' }.
+   * resumeMeta (saved commit, original base, task-scoped ref) lands in the
+   * same write, so no worker can claim the retry without it. park = { cause,
+   * ...evidence } stops in awaiting_operator instead of requeueing, without
+   * spending the retry budget.
    * beforeTerminalWrite may replace ownership on the live row immediately
    * before an escalate/fail mutation; the four fields are rechecked and a
    * mismatch returns stale without applying that mutation.
@@ -3499,7 +3601,7 @@ export class TaskManager {
   settleOwnedTimeout(projectId, taskId, subtaskId, {
     agentId, attemptId, fenceToken, reason, provider, beforeTerminalWrite,
     error = null, exitInfo = null, salvaged = false, lastPreservationSha = null,
-    recordProviderFailure = true, allowEscalation = true,
+    recordProviderFailure = true, allowEscalation = true, resumeMeta = null, park = null,
   } = {}) {
     const owns = (st) => Boolean(st)
       && st.status === 'executing'
@@ -3523,6 +3625,31 @@ export class TaskManager {
           currentFenceToken: st?.meta?.fenceToken ?? null,
         });
         outcome = { outcome: 'stale' };
+        return d;
+      }
+      if (resumeMeta) st.meta = { ...(st.meta || {}), ...resumeMeta, attemptId, fenceToken };
+      if (park) {
+        const now = new Date().toISOString();
+        const fromStatus = task.status;
+        st.status = 'awaiting_operator';
+        st.assignee = null;
+        st.claimedUntil = null;
+        st.completedAt = null;
+        delete st.claimedAt;
+        delete st.claimedBy;
+        delete st.claimToken;
+        st.error = `${reason || 'Timed out'} — parked: saved work cannot be resumed safely (${park.cause})`;
+        st.meta = { ...(st.meta || {}), attemptId: null, fenceToken: null, lastTimeoutReason: reason || null, parkReason: 'timeout_recovery_unsafe' };
+        st.updatedAt = now;
+        task.status = 'awaiting_operator';
+        task.completedAt = null;
+        task.metadata = {
+          ...(task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata) ? task.metadata : {}),
+          hardStop: { ...park, reason: 'timeout_recovery_unsafe', fromStatus, subtaskId, attemptId, parkedAt: now },
+        };
+        task.updatedAt = now;
+        validateTaskIntegrity(task);
+        outcome = { outcome: 'parked', cause: park.cause };
         return d;
       }
       const decision = boundedRetryDecision(st);
@@ -3670,6 +3797,16 @@ export class TaskManager {
       });
       log.error('Subtask failed', { projectId, taskId, subtaskId, agent: 'system', error: outcome.error });
       this._renderTodoMd(projectId);
+    } else if (outcome.outcome === 'parked') {
+      this._appendEvent(projectId, {
+        action: 'subtask_parked_awaiting_operator',
+        taskId,
+        subtaskId,
+        agent: 'system',
+        reason: `timeout_recovery_unsafe: ${outcome.cause}`,
+      });
+      log.warn('Timed-out subtask parked: unsafe to resume', { projectId, taskId, subtaskId, attemptId, cause: outcome.cause });
+      this._renderTodoMd(projectId);
     }
     return outcome;
   }
@@ -3804,6 +3941,7 @@ export class TaskManager {
       const nextMeta = {
         ...prevMeta,
         ...mergedResume,
+        resumeCause: null,
         attemptId: null,
         fenceToken: null,
         crashResumeCount: nextCrashCount,
@@ -4217,7 +4355,7 @@ export class TaskManager {
       log.debug('isTaskComplete: no subtasks', { projectId, taskId });
       return false;
     }
-    const isComplete = task.subtasks.every(s => s.status === 'done' || s.status === 'failed');
+    const isComplete = task.subtasks.every(s => s.status === 'done' || s.status === 'failed' || s.status === 'cancelled');
     log.debug('isTaskComplete: checking completion', {
       projectId,
       taskId,
@@ -4261,6 +4399,14 @@ export class TaskManager {
         st.updatedAt = new Date().toISOString();
       }
 
+      if (task.meta && typeof task.meta === 'object' && !Array.isArray(task.meta)) {
+        const nextTaskMeta = { ...task.meta };
+        delete nextTaskMeta.verificationSnapshotSha;
+        delete nextTaskMeta.candidateHeadSha;
+        delete nextTaskMeta.candidateGeneration;
+        delete nextTaskMeta.integratedCommitShas;
+        task.meta = nextTaskMeta;
+      }
       // Update daemon metadata
       task.daemon.cycleCount = (task.daemon.cycleCount || 0) + 1;
       task.daemon.lastCycleAt = new Date().toISOString();
@@ -4505,7 +4651,7 @@ export class TaskManager {
     const data = this.load(projectId, { clone: false });
     if (data.tasks.length === 0) return;
 
-    const lines = ['# Task Progress', '', '*Auto-generated from tasks.json — do not edit manually.*', ''];
+    const lines = ['# Task Progress', '', '*Auto-generated from state.sqlite — do not edit manually.*', ''];
 
     for (const task of data.tasks) {
       const icon = task.status === 'done' ? '[x]' :
@@ -4630,8 +4776,9 @@ export class TaskManager {
    * Format task context for agent prompts.
    * Returns a compact string agents see when executing subtasks.
    * @param {Object} [campaignManager] - optional CampaignManager for campaign context injection
+   * @param {Object} [agent] - full agent metadata (model/endpoint/backend) for locality-aware budgets
    */
-  formatForAgentContext(projectId, taskId, subtaskId, campaignManager = null, learningsManager = null, vaultQuery = null, agentRole = null, provider = null, agentId = null, agentMemoryStore = null, contextMeta = null) {
+  formatForAgentContext(projectId, taskId, subtaskId, campaignManager = null, learningsManager = null, vaultQuery = null, agentRole = null, provider = null, agentId = null, agentMemoryStore = null, contextMeta = null, agent = null) {
     const task = this.getTaskReadOnly(projectId, taskId);
     if (!task) return null;
 
@@ -4681,12 +4828,20 @@ export class TaskManager {
       try {
         const taskFiles = (task.taskFiles || []).map(f => f.path || f);
         const role = agentRole || st.suggestedRole || 'developer';
-        const prov = provider || 'claude';
+        const prov = provider || agent?.provider || 'unknown';
         const scoredNotes = vaultQuery.findRelevant({
           projectId, subtaskText: st.text, taskFiles, agentRole: role, provider: prov,
         });
         if (scoredNotes.length > 0) {
-          const budget = vaultQuery._config.maxChars[prov] ?? 2000;
+          const maxCharsMap = vaultQuery._config?.maxChars || {};
+          const conservativeBudget = maxCharsMap.ollama ?? 800;
+          // Missing/unknown, local inference, or unconfigured BYOH providers
+          // receive the conservative local budget rather than an explicit cloud budget (CORE-24).
+          const hasExplicit = Object.prototype.hasOwnProperty.call(maxCharsMap, prov);
+          // Use the full agent when available so model/endpoint/backend locality
+          // reaches the budget decision (CORE-24/A17), not just the provider name.
+          const localityProbe = agent ? (agent.provider ? agent : { ...agent, provider: prov }) : prov;
+          const budget = (!isLocalInference(localityProbe) && hasExplicit) ? maxCharsMap[prov] : conservativeBudget;
           const vaultCtx = vaultQuery.formatForContext(scoredNotes, budget);
           if (vaultCtx) {
             lines.push(vaultCtx);
@@ -4812,7 +4967,15 @@ export class TaskManager {
           lines.push('');
           lines.push('=== OUTSTANDING REVIEW FEEDBACK (act on this) ===');
           for (const f of ctx.reviewFeedback) {
-            lines.push(`- [${f.status}] @${f.reviewerId} (iteration ${f.iteration}): ${f.feedback}`);
+            const summaryText = f.summary ?? f.feedback ?? '';
+            lines.push(`- [${f.status}] @${f.reviewerId} (iteration ${f.iteration}): ${summaryText}`);
+            for (const finding of (Array.isArray(f.findings) ? f.findings : [])) {
+              const where = [finding.file, finding.line != null ? `line ${finding.line}` : null].filter(Boolean).join(':');
+              const idTag = finding.ledgerId || finding.findingId || '';
+              const prefix = [idTag, finding.severity].filter(Boolean).join('/');
+              const detail = [finding.issue, finding.fix || finding.suggestion].filter(Boolean).join(' -> ');
+              lines.push(`    · ${prefix ? `[${prefix}] ` : ''}${where ? where + ' — ' : ''}${detail || JSON.stringify(finding)}`);
+            }
             for (const c of (f.suggestedChanges || [])) {
               const where = [c.file, c.line != null ? `line ${c.line}` : null].filter(Boolean).join(' ');
               lines.push(`    · ${where ? where + ' — ' : ''}${c.suggestion || JSON.stringify(c)}`);
@@ -4856,6 +5019,10 @@ export class TaskManager {
       lines.push('Each finding: {"severity": "critical|serious|moderate", "file": "path/to/file", "line": 42, "issue": "what is wrong", "fix": "how to fix"}');
       lines.push('');
       lines.push('For "approved" status, use findings: []. Only use "rejected" for real, concrete issues requiring revision.');
+      lines.push('');
+      lines.push('Missing permission is not a defect. If the work is correct but changes a protected or control file that only the operator may promote, use "approved" with findings: [] and add:');
+      lines.push('  "authorizationItems": [{"file": "path/to/protected-file", "authority": "operator approval", "reason": "why it needs the operator"}]');
+      lines.push('The task then waits for the operator. Report every defect as a finding, never as an authorization item.');
       lines.push('=== END REVIEWER INSTRUCTIONS ===');
     } else {
       lines.push('', 'Instructions: Complete the subtask above. Be thorough but focused. Report what you did and any findings.');

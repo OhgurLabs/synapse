@@ -59,21 +59,23 @@ import { ExecutionContract, SharedPoolArbiter } from './orchestrator/execution-c
 import { providerMetricsStore } from './orchestrator/provider-metrics-store.js';
 import { createStrategistSystem } from './orchestrator/strategist.js';
 import { createCommandHandlers } from './orchestrator/commands.js';
-import { createAgentInteraction, createLoopVerbatimDispatch, RATE_LIMIT_SEMANTICS, getCooldownDurationForReason, providerRouteAllowed, quotaBucketKey, rateLimitBreakerKey } from './orchestrator/agent-interaction.js';
+import { createAgentInteraction, createLoopVerbatimDispatch, RATE_LIMIT_SEMANTICS, getCooldownDurationForReason, providerRouteAllowed, breakerKeyForAgent, breakerOpenCoolsAgent } from './orchestrator/agent-interaction.js';
 import { createRolePauseTracker } from './orchestrator/role-pause-tracker.js';
 import { createApprovalAuditTrail } from './audit-trail.js';
 import { createExecutionSystem } from './orchestrator/execution.js';
 import { createPrReviewDispatcher } from './orchestrator/pr-review-dispatcher.js';
 import { createPrMergeDispatcher } from './orchestrator/pr-merge-dispatcher.js';
+import { createPrRiskResolver } from './orchestrator/pr-risk.js';
 import { ScheduledReportStore } from './orchestrator/scheduled-report-store.js';
 import { createRAGOrchestration } from './orchestrator/rag-orchestration.js';
 import { createDispatchSystem, createTurnQueue } from './orchestrator/dispatch.js';
 import { createShutdownHandler } from './orchestrator/shutdown.js';
-import { createDrainController } from './orchestrator/drain.js';
+import { createDrainController, listActiveExecutions } from './orchestrator/drain.js';
 import { createExportJobQueue } from './orchestrator/export-job-queue.js';
 import { closeStateDbs, resolveProjectStateDbPath } from './orchestrator/state-db.js';
 import { createGovernanceWorkflow } from './orchestrator/governance-workflow.js';
-import { CircuitBreaker } from './orchestrator/circuit-breaker.js';
+import { CircuitBreaker, buildManualProviderFallbacks } from './orchestrator/circuit-breaker.js';
+import { knownProviderIds } from './harnesses/registry.js';
 import { createGracefulDegradationHandler } from './orchestrator/graceful-degradation.js';
 import { CbTransitionStore } from './orchestrator/cb-transition-store.js';
 import { ScheduleManager, createSchedulerLoop, parseScheduleCommand } from './scheduler.js';
@@ -257,7 +259,7 @@ const sandbox = new ProcessSandbox({
   maxPerProvider: config.sandbox.maxPerProvider,
   envFilter: config.sandbox.envFilter,
   stopGraceMs: config.agents.stopGraceMs,
-  maxProcessLifetimeMs: config.sandbox.maxProcessLifetimeMs,  // 45 min — must exceed ollama inference timeout
+  maxProcessLifetimeMs: config.sandbox.maxProcessLifetimeMs,  // 45 min — must exceed local inference timeout
 });
 
 // Inject sandbox into all agents (current + future)
@@ -376,7 +378,7 @@ setRateLimitListeners(events);
 // Persistent store for pull-request records. One-file-per-PR + index.json
 // manifest under .synapse/projects/<id>/prs/. Atomic temp+rename writes.
 // Phase 2: emits pr:opened so the review dispatcher can auto-assign reviewers.
-const prStore = createPrStore(stateManager.baseDir, { events });
+const prStore = createPrStore(stateManager.baseDir, { events, computeRisk: createPrRiskResolver({ stateManager }) });
 log.info('PR store initialized', { dir: join(stateManager.baseDir, 'projects') });
 bindTimelineIngest({ events, timelineStore, sqliteTimelineStore });
 const eventIngestionService = new EventIngestionService({
@@ -485,15 +487,15 @@ const circuitBreakerOverrides = config.agents.circuitBreaker.overrides
 const circuitBreakerAgentThresholds = config.agents.circuitBreaker.agentThresholds
   ? new Map(Object.entries(config.agents.circuitBreaker.agentThresholds).map(([agentId, thresholds]) => [agentId, thresholds]))
   : null;
-const knownProviders = Object.keys(config.agents.defaults || {});
+const knownProviders = [...new Set([
+  ...knownProviderIds(),
+  ...Object.keys(config.agents.defaults || {}),
+])];
 // Serves ONLY the manual provider-failover endpoint (operator-triggered
-// reroute). AUTOMATIC failover no longer reads this: it follows the
-// operator's priority ranks within the project roster (#103 rank-walk).
-const providerFallbacks = {
-  claude: ['codex', 'gemini', 'ollama'],
-  codex: ['gemini', 'ollama'],
-  gemini: ['ollama'],
-};
+// reroute). Derived from registered/active providers via shared helper
+// (ORCH-14). AUTOMATIC failover follows the operator's priority ranks within
+// the project roster (#103 rank-walk).
+const providerFallbacks = buildManualProviderFallbacks({ knownProviders });
 const circuitBreaker = new CircuitBreaker({
   failureThreshold: config.agents.circuitBreaker.failureThreshold,
   cooldownMs: config.agents.circuitBreaker.cooldownMs,
@@ -504,7 +506,7 @@ const circuitBreaker = new CircuitBreaker({
   agentThresholds: circuitBreakerAgentThresholds,
   resolveProvider: (agentId) => {
     const a = agents?.[agentId];
-    return a ? rateLimitBreakerKey(a.provider, a.model) : null;
+    return a ? breakerKeyForAgent(a) : null;
   },
   knownProviders,
   providerFallbacks,
@@ -516,6 +518,8 @@ const cbTransitionStore = new CbTransitionStore({
 
 const gracefulDegradation = createGracefulDegradationHandler({
   circuitBreaker,
+  agents: () => agents,
+  knownProviders: () => knownProviderIds(),
   onPauseWork: (category) => {
     log.warn('Graceful degradation: pausing work', { category });
   },
@@ -556,7 +560,7 @@ for (const eventName of ['circuit_breaker:open', 'circuit_breaker:half_open', 'c
     // not by a single fallback per provider. A 10-minute z.ai blip (timeout/empty_response)
     // gets a 10-15min cooldown; an actual parsed rate-limit message gets the full reset
     // window. This prevents one bad subprocess hang from blocking the provider for hours.
-    if (eventName === 'circuit_breaker:open' && data.provider && data.trigger?.source !== 'pinCooldownUntil') {
+    if (eventName === 'circuit_breaker:open' && data.provider && !String(data.provider).endsWith(':local') && data.trigger?.source !== 'pinCooldownUntil') {
       try {
         const rawKey = String(data.provider);
         const isBucketKey = rawKey.includes(':');
@@ -573,10 +577,7 @@ for (const eventName of ['circuit_breaker:open', 'circuit_breaker:half_open', 'c
           }
 
           for (const [agentId, agent] of Object.entries(agents)) {
-            const matchesScope = isBucketKey
-              ? quotaBucketKey(agent.provider, agent.model) === rawKey
-              : agent.provider === rawKey;
-            if (matchesScope) {
+            if (breakerOpenCoolsAgent(rawKey, agent)) {
               const existing = agentCooldowns.get(agentId);
               if (!existing || existing.until < until) {
                 agentCooldowns.set(agentId, {
@@ -771,6 +772,13 @@ function resolveHomeChannel() {
 }
 
 setOnAgentIntroduced((agentId, agentName, response, errorText) => {
+  if (!errorText && response) {
+    try {
+      wakeReviewEligibility?.(null, { agentId });
+    } catch (e) {
+      log.warn('Failed to wake PR review eligibility after agent introduction', { agentId, agentName, error: e.message });
+    }
+  }
   const target = resolveHomeChannel();
   if (!target) {
     log.warn('No project available for agent intro — skipping', { agentId, agentName });
@@ -884,6 +892,7 @@ const agentInteraction = createAgentInteraction({
   verifyPersonaIntegrity, registerPersonaHash, auditDispatch, resolvePermissions, circuitBreaker,
   errorRegistry, CATEGORIES, memoryWriteBackService, parseExplicitMemoryCommands,
   fleetContext,
+  onCooldownCleared: (agentId) => wakeReviewEligibility(null, { agentId }),
 });
 const { getAgentResponse, isAgentCoolingDown, setAgentCooldown,
   agentCooldowns, persistCooldowns, fallbackStates, getAgentTimeout, withTimeout, RATE_LIMIT_RE, MODEL_NOT_FOUND_RE,
@@ -930,7 +939,16 @@ for (const p of stateManager.listProjects()) {
 }
 const drainController = createDrainController({
   gitCwd: process.cwd(),
-  getActiveExecutions: () => sandbox.getActiveProcesses?.() ?? [],
+  // Results are committed after the process exits, so count that work as well.
+  getActiveExecutions: () => {
+    const { inFlightPlanningTasks, inFlightAuditTasks } = lifecycle.getHealthState();
+    return listActiveExecutions({
+      processes: sandbox.getActiveProcesses?.() ?? [],
+      executionContract: sharedExecutionContract,
+      inFlightPlanning: inFlightPlanningTasks,
+      inFlightReviews: inFlightAuditTasks,
+    });
+  },
   getActiveLoopRuns: () => {
     if (typeof loopStore.countActiveLoopRuns !== 'function') {
       throw new Error('loop store cannot count active runs');
@@ -1100,6 +1118,9 @@ const lifecycle = createLifecycleSystem({
   handleRepairTaskTerminal,
   reconcileSelfHealRemediations,
   isPauseAllActive: () => selfHealPauseAllActive,
+  // A released cookie can free a reviewer. The PR review dispatcher is created
+  // after lifecycle (it takes lifecycle's cookies), so this resolves at call time.
+  onAgentCheckin: (agentId) => wakeReviewEligibility(null, { agentId }),
 });
 lifecycle.setStrategistEvaluate(strategistEvaluate);
 strategist.setPaceGate?.({ isPaceAllowed: lifecycle.isPaceAllowed, recordPaceDispatch: lifecycle.recordPaceDispatch });
@@ -1209,7 +1230,7 @@ const { dispatchExecution } = createExecutionSystem({
 // reviewer agent, computes the diff, dispatches the reviewer, parses the
 // verdict, and persists the review via prStore.addReview. Direct .send()
 // dispatch (strategist pattern), not subtask-routed. Soft-fails throughout.
-const { dispatchReview } = createPrReviewDispatcher({
+const { dispatchReview, reconcilePendingReviews, dispose: disposePrReviewDispatcher, wakeEligibility: wakeReviewEligibility } = createPrReviewDispatcher({
   getAgents: () => agents, prStore, events, stateManager, addMessage,
   PROJECT_DIR,
   busyAgents: lifecycle.getAgentCookies(),  // alias to agentCookies; .has(id) works
@@ -1217,16 +1238,19 @@ const { dispatchReview } = createPrReviewDispatcher({
   circuitBreaker,
   isPaceAllowed: lifecycle.isPaceAllowed,
   recordPaceDispatch: lifecycle.recordPaceDispatch,
+  drainController,
 });
 
 // ─── PR Merge Dispatcher (BYOH PR workflow Phase 3) ───────────────────────
-// Subscribes to pr:approved. Evaluates merge policy (synapse-project hard-
-// block, requiresOperatorApproval, autoMergePolicy, stale-approval check).
-// If policy allows, runs `git merge --no-ff` in the project's workingDir,
-// captures the merge commit, calls prStore.markMerged. Per-project mutex
-// serializes concurrent merges. Soft-fails on conflict (git merge --abort).
-const { dispatchMerge } = createPrMergeDispatcher({
+// Subscribes to pr:approved, pr:authorization-granted, authorization:changed,
+// and project:repo-config-updated. Evaluates merge policy, live risk, proof,
+// and optional authorizationService grants, performs immutable-object merging
+// with atomic target-tip CAS, and resumes durable waiting PRs on startup.
+const { dispatchMerge, resumeWaiting: resumeMergeWaiting } = createPrMergeDispatcher({
   prStore, events, stateManager, addMessage, PROJECT_DIR,
+});
+resumeMergeWaiting({ trigger: 'startup' }).catch(err => {
+  log.error('PR merge dispatcher startup resumeWaiting failed', { error: err.message });
 });
 
 strategist.setPrSupport?.({ prStore, dispatchReview });
@@ -1603,6 +1627,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   loopStore, loopEngine, loopService,
   councilStore, councilService,
   drainController,
+  wakeReviewEligibility,
   getShutdownHandler: () => shutdownHandler,
   triggerShutdown: (signal, options) => (
     shutdownHandler && typeof shutdownHandler.shutdown === 'function'
@@ -1619,6 +1644,7 @@ const { startServer, getServer, setUpgradeHandler, close: closeApiServer } = cre
   strategistDecompose, strategistDecomposeCampaign, strategistInject, strategistEvaluate, strategistTick,
   addMessage, SERVER_START_TIME, getCloudBudgetStatus, getVectorStore,
   getPaceGateStatus: lifecycle.getPaceGateStatus,
+  isPaceBucketListed: lifecycle.isPaceBucketListed,
   wakeIdleAgents: lifecycle.wakeIdleAgents,
   triggerPlanningPass: lifecycle.triggerPlanningPass,
   wakePacedAgents: lifecycle.wakePacedAgents,
@@ -1687,6 +1713,16 @@ const pluginApi = {
     recoverTasks();
   } catch (err) {
     log.error('Pre-listen task/handoff recovery failed', { error: err.message, stack: err.stack });
+  }
+
+  // Resume automatic PR reviews from durable waits/claims after a restart.
+  try {
+    const reconciled = await reconcilePendingReviews();
+    if (reconciled && (reconciled.armed || reconciled.dispatched || reconciled.reclaimed)) {
+      log.info('PR review startup reconciliation complete', reconciled);
+    }
+  } catch (err) {
+    log.error('PR review startup reconciliation failed', { error: err.message, stack: err.stack });
   }
 
   // Scan for campaigns interrupted by previous shutdown and resume or flag for review
@@ -1821,6 +1857,9 @@ const shutdown = createShutdownHandler({
   websocketDeltaServer: () => websocketDeltaServer, // Provide getter to access delta server
   closeApiServer,
   closeables: [
+    // Stops retry/wake timers, drops event listeners and aborts in-flight reviews; a restart
+    // then reclaims the abandoned claims through reconcilePendingReviews (A12).
+    { label: 'PR review dispatcher', resource: { close: disposePrReviewDispatcher } },
     { label: 'loop store', resource: loopStore },
     { label: 'council store', resource: councilStore },
     { label: 'export job store', resource: exportJobQueue },

@@ -1905,18 +1905,37 @@ export class StateManager {
 
   getChannelActiveThread(projectId, channelId, userId = 'default') {
     validateId(userId, 'user ID');
-    // Read from user-scoped file
+    // Read from user-scoped file; if it exists and is corrupt, never fall back to legacy threads.json.
     const path = this._userActiveThreadsPath(projectId, userId);
     if (existsSync(path)) {
       try {
         const data = JSON.parse(readFileSync(path, 'utf-8'));
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          log.warn('Corrupt JSON file, using defaults', { path, error: 'Expected JSON object' });
+          return null;
+        }
         return data[channelId] || null;
-      } catch (err) { log.warn('Corrupt JSON file, using defaults', { path, error: err.message }); /* fall through */ }
+      } catch (err) {
+        log.warn('Corrupt JSON file, using defaults', { path, error: err.message });
+        return null;
+      }
     }
-    // Backward compat: fall back to legacy threads.json channelActiveThread for default user
+    // One-shot migration: when active-threads.json is absent for the default user,
+    // migrate legacy threads.json channelActiveThread once and stop falling back thereafter.
     if (userId === 'default') {
-      const data = this.loadThreads(projectId);
-      return data.channelActiveThread?.[channelId] || null;
+      const legacyData = this.loadThreads(projectId);
+      const legacyMap = legacyData?.channelActiveThread;
+      if (legacyMap && typeof legacyMap === 'object' && !Array.isArray(legacyMap) && Object.keys(legacyMap).length > 0) {
+        try {
+          this._ensureUserDir(projectId, userId);
+          const tmp = path + '.tmp.' + process.pid;
+          writeFileSync(tmp, JSON.stringify(legacyMap, null, 2) + '\n');
+          renameSync(tmp, path);
+        } catch (err) {
+          log.warn('Failed to persist migrated active-threads.json', { path, error: err.message });
+        }
+        return legacyMap[channelId] || null;
+      }
     }
     return null;
   }

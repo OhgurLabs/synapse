@@ -331,6 +331,11 @@ export function loadRetainedWorktreeState(projectDir) {
  */
 const SALVAGE_SECRET_PATH_RE = /(?:^|\/)(\.env(?:\.[^/]+)?|auth\.json|\.?credentials[^/]*|.*\.(?:pem|key|p12|pfx))$/i;
 
+/** Paths an automatic salvage must neither commit nor replay into a retry. */
+export function findUnsafeSalvagePaths(paths = []) {
+  return [...new Set([...findProtectedVaultPaths(paths), ...paths.filter(p => SALVAGE_SECRET_PATH_RE.test(p))])];
+}
+
 export function listDirtyWorktreePaths(worktreePath) {
   const dirty = new Set();
   for (const args of [
@@ -435,9 +440,7 @@ export function preserveTimeoutWorktree({
     hadDirty = Boolean(status && status.trim());
     if (hadDirty) {
       const dirtyPaths = listDirtyWorktreePaths(worktreePath);
-      const protectedVault = findProtectedVaultPaths(dirtyPaths);
-      const secretPaths = dirtyPaths.filter(p => SALVAGE_SECRET_PATH_RE.test(p));
-      blockedPaths = [...new Set([...protectedVault, ...secretPaths])];
+      blockedPaths = findUnsafeSalvagePaths(dirtyPaths);
       if (blockedPaths.length > 0) {
         log.warn('Refusing to stage protected/secret dirty paths during timeout salvage — retaining worktree fail-closed', {
           projectDir, worktreePath, blockedPaths,
@@ -831,12 +834,13 @@ export function createSubtaskWorktree({
 
   const dirName = normalizeWorktreesDirName(wtCfg.dirName);
   const legacyBase = campaignBranch || getCurrentBranch(projectDir) || repoConfig?.branch || 'main';
+  const resolvedBaseBranch = (baseBranch && !FULL_SHA_RE.test(String(baseBranch))) ? String(baseBranch) : legacyBase;
   const explicitBase = baseSha || baseBranch || null;
-  const startPoint = String(explicitBase || legacyBase);
+  const startPoint = String(explicitBase || resolvedBaseBranch);
   const pinnedSha = explicitBase !== null && FULL_SHA_RE.test(String(explicitBase)) ? String(explicitBase) : null;
   const safeAttemptDir = sanitizeToken(attemptId || `att-${Date.now()}`, 48);
   const worktreePath = assertConfinedWorktreePath(projectDir, join(projectDir, dirName, safeAttemptDir), dirName);
-  const subtaskBranch = subtaskBranchName(subtaskId, attemptId, legacyBase);
+  const subtaskBranch = subtaskBranchName(subtaskId, attemptId, resolvedBaseBranch);
 
   mkdirSync(pathResolve(realpathSync(projectDir), dirName), { recursive: true });
   assertConfinedWorktreePath(projectDir, worktreePath, dirName);
@@ -864,7 +868,7 @@ export function createSubtaskWorktree({
   }
 
   log.info('Created isolated subtask worktree', {
-    projectDir, worktreePath, subtaskBranch, baseBranch: startPoint, baseSha: resolvedBaseSha, subtaskId, attemptId,
+    projectDir, worktreePath, subtaskBranch, baseBranch: resolvedBaseBranch, startPoint, baseSha: resolvedBaseSha, subtaskId, attemptId,
   });
 
   return {
@@ -872,7 +876,7 @@ export function createSubtaskWorktree({
     workdir: worktreePath,
     worktreePath,
     subtaskBranch,
-    baseBranch: startPoint,
+    baseBranch: resolvedBaseBranch,
     baseSha: resolvedBaseSha,
     dirName,
     reason: 'created',

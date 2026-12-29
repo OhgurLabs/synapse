@@ -8,7 +8,9 @@ import { startSpan, endSpan, setSpanStatus, addSpanEvent } from '../tracing.js';
 import { computeBackoffWithJitter } from '../utils/backoff.js';
 import { toProviderError } from '../utils/provider-error.js';
 import { isLocalInference } from '../provider-capabilities.js';
-import { LoopRouteDeferredError, RATE_LIMIT_SEMANTICS, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
+import { getDescriptor } from '../harnesses/registry.js';
+import { rankIndexOf } from '../agent-priority.js';
+import { breakerKeyForAgent, breakerProviderForAgent, LoopRouteDeferredError, RATE_LIMIT_SEMANTICS, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
 import { createChatTurn } from './chat-latency.js';
 import { isAgentPaused } from './agents.js';
 import { parseStructuredJson } from './structured-json.js';
@@ -20,7 +22,7 @@ import { readSteeringRev } from './steering-delivery.js';
 import { recordDispatchOccupancy } from '../fleet-context.js';
 import { createActivityWatchdog } from './activity-watchdog.js';
 
-export { providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
+export { breakerKeyForAgent, breakerOpenCoolsAgent, breakerProviderForAgent, providerRouteAllowed, quotaBucketKey, quotaKeyForAgent } from './provider-route.js';
 
 const log = createLogger('agent-interaction');
 
@@ -51,11 +53,19 @@ export function abortChatTurns(agent) {
   } catch { /* pool shutdown is best-effort during abort */ }
 }
 
-// API inference has no execution tools. These CLI harnesses have enforced
-// chat tool restrictions in the runner.
+// API inference has no execution tools. CLI harnesses declare read-only
+// consult support via descriptor capabilities.readOnlyConsult (ORCH-09).
 export function canDispatchReadOnlyConsult(agent) {
-  return typeof agent?.send === 'function' &&
-    (!agent.descriptor || ['claude', 'codex', 'omp'].includes(agent.descriptor.id));
+  if (typeof agent?.send !== 'function') return false;
+  if (!agent.descriptor) return true;
+  if (typeof agent.descriptor.capabilities?.readOnlyConsult === 'boolean') {
+    return agent.descriptor.capabilities.readOnlyConsult;
+  }
+  const registered = getDescriptor(agent.descriptor.id || agent.provider);
+  if (typeof registered?.capabilities?.readOnlyConsult === 'boolean') {
+    return registered.capabilities.readOnlyConsult;
+  }
+  return false;
 }
 
 export async function dispatchRecordedConsult({
@@ -949,48 +959,22 @@ function getRateLimitStatus() {
   return status;
 }
 
-function roleProviderFallbackRank(role, provider, candidateId) {
-  // Role-specific fallback order (operator preference).
-  // Weights are spaced to outrank the generic provider/model diversity bonuses.
-  const local = isLocalInference(provider);
+export function roleProviderFallbackRank(role, agentOrProvider, candidateId, rankIdx = null) {
+  // Declarative fallback scoring (ORCH-09): operator priority ranks first,
+  // then locality preference by role — zero hardcoded provider names.
+  const local = isLocalInference(agentOrProvider);
+  let score = 0;
+  if (rankIdx && rankIdx.has(candidateId)) {
+    score += 1000 - Math.min(rankIdx.get(candidateId), 900);
+  }
   if (role === 'developer') {
-    if (local) return 90;   // local & free first (ollama, llama, llamacpp)
-    if (provider === 'grok') return 75;
-    if (provider === 'codex') return 70;
-    if (provider === 'antigravity') return 60;
-    if (provider === 'claude') return 50;
-    if (provider === 'gemini') return 20;
-    return 0;
+    score += local ? 50 : 20; // prefer free local inference for dev fallback
+  } else if (role === 'reviewer' || role === 'architect' || role === 'governor') {
+    score += local ? 20 : 50; // keep local GPU opt-in unless ranked/role-matched
+  } else {
+    score += local ? 20 : 30;
   }
-  if (role === 'reviewer') {
-    if (provider === 'codex') return 90;
-    if (provider === 'antigravity') return 80;
-    if (provider === 'grok') return 75;
-    if (provider === 'claude') return 70;
-    if (local) return 20;
-    return 0;
-  }
-  if (role === 'architect') {
-    if (provider === 'antigravity') return 90;
-    if (provider === 'claude') return 90;
-    if (provider === 'grok') return 80;
-    if (provider === 'codex') return 70;
-    if (local) return 20;
-    return 0;
-  }
-  if (role === 'governor') {
-    if (provider === 'codex') return 90;
-    if (provider === 'grok') return 80;
-    if (provider === 'antigravity') return 75;
-    if (provider === 'claude') return 70;
-    if (local) return 20;
-    return 0;
-  }
-  if (provider === 'antigravity' || provider === 'claude') return 70;
-  if (provider === 'grok') return 60;
-  if (provider === 'codex') return 50;
-  if (provider === 'gemini') return 20;
-  return 0;
+  return score;
 }
 
 export function createAgentInteraction(deps) {
@@ -1001,6 +985,7 @@ export function createAgentInteraction(deps) {
     verifyPersonaIntegrity, registerPersonaHash, auditDispatch, resolvePermissions,
     circuitBreaker, errorRegistry, memoryWriteBackService, parseExplicitMemoryCommands,
     fleetContext = null,
+    onCooldownCleared = null,
   } = deps;
 
   const RATE_LIMIT_COOLDOWN_MS = config.orchestrator.rateLimitCooldownMs;
@@ -1040,7 +1025,7 @@ export function createAgentInteraction(deps) {
       const data = JSON.parse(readFileSync(cooldownStatePath, 'utf8'));
       const now = Date.now();
       for (const [agentName, entry] of Object.entries(data?.entries || {})) {
-        // Skip Ollama cooldowns - Ollama has no provider rate limits
+        // Skip local inference cooldowns — local endpoints have no provider rate limits
         const agent = agents[agentName];
         if (agent && isLocalInference(agent)) {
           log.info('Skipping local-inference cooldown (no provider limits)', { agent: agentName, provider: agent.provider });
@@ -1087,9 +1072,16 @@ export function createAgentInteraction(deps) {
     const confidence = logMeta?.confidence || (isRateLimitReason ? 'hard' : 'soft');
     const source = logMeta?.source || (isRateLimitReason ? 'unknown' : 'fallback');
 
-    if (semantics?.propagate === 'model' && provider && confidence === 'hard' && isRateLimitReason) {
+    // Local inference agents have no provider rate limits (ORCH-10/D17): never
+    // propagate a cloud rate-limit cooldown from a local source or to a local
+    // peer, including BYOH GGUF and endpoint-local agents sharing a cloud
+    // provider name.
+    const localSource = isLocalInference(agent);
+    const isCloudPeer = (a) => !isLocalInference(a);
+
+    if (!localSource && semantics?.propagate === 'model' && provider && confidence === 'hard' && isRateLimitReason) {
       for (const [id, a] of Object.entries(agents)) {
-        if (id !== agentName && a.model === model) {
+        if (id !== agentName && a.model === model && isCloudPeer(a)) {
           const existing = agentCooldowns.get(id);
           if (!existing || existing.until < until) {
             agentCooldowns.set(id, { until, reason: `${model}_bucket`, propagatedFrom: agentName, model, confidence, source: 'propagated' });
@@ -1103,14 +1095,14 @@ export function createAgentInteraction(deps) {
           }
         }
       }
-    } else if (semantics?.propagate === 'bucket' && provider && isRateLimitReason) {
+    } else if (!localSource && semantics?.propagate === 'bucket' && provider && isRateLimitReason) {
       const bucket = quotaBucketKey(provider, model);
       const propagatedUntil = confidence === 'hard'
         ? until
         : Math.min(until, Date.now() + SOFT_PROPAGATED_COOLDOWN_CAP_MS);
       if (bucket) {
         for (const [id, a] of Object.entries(agents)) {
-          if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket) {
+          if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket && isCloudPeer(a)) {
             const existing = agentCooldowns.get(id);
             if (!existing || existing.until < propagatedUntil) {
               agentCooldowns.set(id, { until: propagatedUntil, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
@@ -1119,14 +1111,14 @@ export function createAgentInteraction(deps) {
           }
         }
       }
-    } else if (semantics?.propagate === 'provider' && provider && isRateLimitReason) {
+    } else if (!localSource && semantics?.propagate === 'provider' && provider && isRateLimitReason) {
       // Propagate hard cooldowns for full reset; cap soft propagated cooldowns so an
       // unverified match cannot freeze the whole sibling fleet for hours.
       const propagatedUntil = confidence === 'hard'
         ? until
         : Math.min(until, Date.now() + SOFT_PROPAGATED_COOLDOWN_CAP_MS);
       for (const [id, a] of Object.entries(agents)) {
-        if (id !== agentName && a.provider === provider) {
+        if (id !== agentName && a.provider === provider && isCloudPeer(a)) {
           const existing = agentCooldowns.get(id);
           if (!existing || existing.until < propagatedUntil) {
             agentCooldowns.set(id, { until: propagatedUntil, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model, confidence, source: 'propagated' });
@@ -1141,7 +1133,7 @@ export function createAgentInteraction(deps) {
     const propagatesBucket = semantics?.propagate === 'bucket' || semantics?.propagate === 'provider';
     if (isRateLimitReason && confidence === 'hard' && propagatesBucket && circuitBreaker && typeof circuitBreaker.pinCooldownUntil === 'function' && until > Date.now()) {
       const bucketKey = rateLimitBreakerKey(provider, model);
-      if (bucketKey && !isLocalInference(agent)) {
+      if (bucketKey && !localSource) {
         // Pin silently only if the breaker is already OPEN (prevents single-429 cascade & 60s flapping)
         try { circuitBreaker.pinCooldownUntil(bucketKey, until, { forceOpen: false, emit: false }); } catch { /* non-fatal */ }
       }
@@ -1158,12 +1150,12 @@ export function createAgentInteraction(deps) {
   (function propagateLoadedCooldowns() {
     for (const [agentName, entry] of agentCooldowns.entries()) {
       const agent = agents[agentName];
-      if (!agent) continue;
+      if (!agent || isLocalInference(agent)) continue;
       const provider = agent.provider;
       const semantics = RATE_LIMIT_SEMANTICS[provider];
       if (semantics?.propagate === 'provider') {
         for (const [id, a] of Object.entries(agents)) {
-          if (id !== agentName && a.provider === provider && !agentCooldowns.has(id)) {
+          if (id !== agentName && a.provider === provider && !agentCooldowns.has(id) && !isLocalInference(a)) {
             agentCooldowns.set(id, { until: entry.until, reason: `${provider}_provider_bucket`, propagatedFrom: agentName, model: a.model, confidence: entry.confidence, source: 'propagated' });
             log.info('Rate limit propagated on load (same provider)', { agent: id, from: agentName, provider, confidence: entry.confidence });
           }
@@ -1172,7 +1164,7 @@ export function createAgentInteraction(deps) {
         const bucket = quotaBucketKey(provider, agent.model);
         if (bucket) {
           for (const [id, a] of Object.entries(agents)) {
-            if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket && !agentCooldowns.has(id)) {
+            if (id !== agentName && a.provider === provider && quotaBucketKey(a.provider, a.model) === bucket && !agentCooldowns.has(id) && !isLocalInference(a)) {
               agentCooldowns.set(id, { until: entry.until, reason: `${bucket}_bucket`, propagatedFrom: agentName, model: a.model, confidence: entry.confidence, source: 'propagated' });
               log.info('Rate limit propagated on load (same quota bucket)', { agent: id, from: agentName, provider, bucket, confidence: entry.confidence });
             }
@@ -1188,11 +1180,11 @@ export function createAgentInteraction(deps) {
   setTimeout(() => {
     for (const [agentName] of agentCooldowns.entries()) {
       const agent = agents[agentName];
-      if (!agent) continue;
+      if (!agent || isLocalInference(agent)) continue;
       const semantics = RATE_LIMIT_SEMANTICS[agent.provider];
       if (semantics?.propagate !== 'agent') continue;
       for (const [id, a] of Object.entries(agents)) {
-        if (id !== agentName && a.provider === agent.provider && !agentCooldowns.has(id)) {
+        if (id !== agentName && a.provider === agent.provider && !agentCooldowns.has(id) && !isLocalInference(a)) {
           discoverRateLimit(id).catch(() => {});
         }
       }
@@ -1210,15 +1202,26 @@ export function createAgentInteraction(deps) {
   const discoverProbeTimes = new Map();
   let _probeIntervalId = null;
 
+  // One probe request under a hard timeout. The losing timer is cleared either way so a probe
+  // that answers does not leave a 25s timer holding the event loop.
+  async function sendProbe(agent) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        agent.send('Reply with exactly: RATE_PROBE_OK', PROJECT_DIR, { bypassPermissions: false }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('probe timeout')), 25_000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function probeRateLimitedAgent(agentName) {
     if (!isAgentCoolingDown(agentName)) return;
     const agent = agents[agentName];
     if (!agent || typeof agent.send !== 'function') return;
     try {
-      const response = await Promise.race([
-        agent.send('Reply with exactly: RATE_PROBE_OK', PROJECT_DIR, { bypassPermissions: false }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('probe timeout')), 25_000)),
-      ]);
+      const response = await sendProbe(agent);
       if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
         // Still rate limited — parse fresh reset time
         const mins = setAgentCooldown(agentName, response);
@@ -1241,6 +1244,10 @@ export function createAgentInteraction(deps) {
         fallbackStates.delete(agentName);
         persistCooldowns();
         log.info('Rate limit probe: agent recovered', { agent: agentName });
+        // The agent may be a reviewer a PR is waiting on; let the owner re-check eligibility.
+        if (typeof onCooldownCleared === 'function') {
+          try { onCooldownCleared(agentName); } catch (err) { log.warn('Cooldown-cleared hook failed', { agent: agentName, error: err.message }); }
+        }
       }
     } catch (err) {
       const errText = err.message || '';
@@ -1259,10 +1266,7 @@ export function createAgentInteraction(deps) {
     const agent = agents[agentName];
     if (!agent || typeof agent.send !== 'function') return;
     try {
-      const response = await Promise.race([
-        agent.send('Reply with exactly: RATE_PROBE_OK', PROJECT_DIR, { bypassPermissions: false }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('probe timeout')), 25_000)),
-      ]);
+      const response = await sendProbe(agent);
       if (response && isRateLimitResponse(response, { rateLimitRe: RATE_LIMIT_RE })) {
         const mins = setAgentCooldown(agentName, response);
         log.info('Rate limit discovery: sibling is limited', { agent: agentName, cooldownMins: mins });
@@ -1405,10 +1409,10 @@ export function createAgentInteraction(deps) {
     const agent = agents[agentName];
     if (!agent) return 0;
     
-    // Ollama has no provider rate limits — skip rate limit cooldown entirely
+    // Local inference has no provider rate limits — skip rate limit cooldown entirely
     const semantics = RATE_LIMIT_SEMANTICS[agent.provider];
     if (semantics?.noRateLimits || isLocalInference(agent)) {
-      log.warn('Rate limit skip: Ollama has no provider limits', { agent: agentName, provider: agent.provider, sample: String(response || '').slice(0, 250) });
+      log.warn('Rate limit skip: local inference has no provider limits', { agent: agentName, provider: agent.provider, sample: String(response || '').slice(0, 250) });
       return 0;
     }
     
@@ -1534,6 +1538,10 @@ export function createAgentInteraction(deps) {
           label,
           checkActivity: watchdogOpts.checkActivity || null,
           onProgress: watchdogOpts.onProgress || null,
+          checkpointMs: watchdogOpts.checkpointMs ?? null,
+          checkpointWindowMs: watchdogOpts.checkpointWindowMs ?? null,
+          progress: watchdogOpts.progress || null,
+          onCheckpoint: watchdogOpts.onCheckpoint || null,
           onTimeout: triggerTimeout,
         });
         watchdogOpts.onWatchdog?.(watchdog);
@@ -1577,11 +1585,13 @@ export function createAgentInteraction(deps) {
 
     if (candidates.length === 0) return null;
 
+    const priority = stateManager?.getEffectiveAgentPriority?.(projectId) ?? null;
+    const rankIdx = rankIndexOf(priority);
     const scored = candidates.map(([id, a]) => {
       let score = 0;
       if (a.role === agent.role) score += 100;
-      else if (a.provider === 'ollama' && ['architect', 'reviewer', 'governor'].includes(agent.role)) score += 5;
-      score += roleProviderFallbackRank(agent.role, a.provider, id);
+      else if (isLocalInference(a) && ['architect', 'reviewer', 'governor'].includes(agent.role)) score += 5;
+      score += roleProviderFallbackRank(agent.role, a, id, rankIdx);
       if (a.provider !== agent.provider) score += 20;
       if (a.model !== agent.model) score += 10;
       return { id, score };
@@ -1741,7 +1751,8 @@ export function createAgentInteraction(deps) {
 
     // Circuit breaker check — reject if agent circuit is open
     const provider = agent.provider || name;
-    if (circuitBreaker && !circuitBreaker.canRequest({ agentId: name, provider })) {
+    const breakerProvider = breakerProviderForAgent(agent, provider);
+    if (circuitBreaker && !circuitBreaker.canRequest({ agentId: name, provider: breakerProvider })) {
       // Record classified error
       if (errorRegistry) {
         const classified = classifyError(
@@ -2083,9 +2094,9 @@ export function createAgentInteraction(deps) {
         }
 
         if (circuitBreaker) {
-          circuitBreaker.recordSuccess(provider);
-          const bucketKey = rateLimitBreakerKey(provider, agent?.model);
-          if (bucketKey && bucketKey !== provider) circuitBreaker.recordSuccessProvider?.(bucketKey);
+          circuitBreaker.recordSuccess(breakerProvider);
+          const bucketKey = breakerKeyForAgent(agent, provider);
+          if (bucketKey && bucketKey !== breakerProvider) circuitBreaker.recordSuccessProvider?.(bucketKey);
           circuitBreaker.recordAgentSuccess(name);
         }
 
@@ -2170,7 +2181,7 @@ export function createAgentInteraction(deps) {
             : isTimeout ? 'timeout'
             : isTransientError ? 'transient'
             : 'unknown';
-          circuitBreaker.recordFailure(provider, null, cbReason);
+          circuitBreaker.recordFailure(breakerProvider, null, cbReason);
           circuitBreaker.recordAgentFailure(name, null, cbReason);
         }
 
@@ -2451,6 +2462,7 @@ export function createAgentInteraction(deps) {
     stopRateLimitProbe,
     startFallbackCleanup,
     stopFallbackCleanup,
+    selectHandoffAgent,
     RATE_LIMIT_RE,
     MODEL_NOT_FOUND_RE,
     RATE_LIMIT_SEMANTICS,

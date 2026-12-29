@@ -4,6 +4,18 @@ import { createLogger } from '../logger.js';
 import { parseConversationOptions } from './chat-protocol.js';
 import { assertSafeId, assertSafeProjectId } from '../safe-id.js';
 import { createPolicyEngine, principalAllowsProject, evaluateAccess } from './policy.js';
+import {
+  checkProofIntegrity,
+  computeMergeTreeShaAsync,
+  computePolicyDigest,
+  evaluateMergePolicy,
+  gitRevParse,
+  isProofRequired,
+  latestApprovedSourceSha,
+  resolveAutoMergeBlock,
+  verifyAuthorizationWithService,
+} from './pr-merge-dispatcher.js';
+import { createPrRiskResolver } from './pr-risk.js';
 
 const ALLOWED_MCP_FETCH_SITES = new Set(['same-origin', 'same-site', 'none']);
 const MCP_BODY_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH']);
@@ -162,6 +174,7 @@ function checkSession(sessionId, identity) {
 export function createMcpServer(deps) {
   const {
     credentialVault, stateManager, campaignManager, taskManager,
+    prStore = null, authorizationService = null,
     addMessage, agents, config, auth,
     mergeCampaignBranch, rollbackLastMerge,
     queueTurn, handleUserMessage,
@@ -890,9 +903,144 @@ export function createMcpServer(deps) {
         if (!campaign.branch) return { content: [{ type: 'text', text: 'Campaign has no branch to merge' }], isError: true };
         const projectDir = stateManager.getProject(projectId)?.projectDir;
         if (!projectDir) return { content: [{ type: 'text', text: 'Project directory not found' }], isError: true };
-        const repoConfig = stateManager.getProjectRepoConfig?.(projectId);
-        const result = await mergeCampaignBranch(projectDir, args.campaign, campaign.title, repoConfig);
+        const repoConfig = stateManager.getProjectRepoConfig?.(projectId) || {};
+        const selfModifying = Boolean(
+          repoConfig.selfModifying === true
+          || stateManager.getProject(projectId)?.selfModifying === true,
+        );
+        const openPr = prStore?.findOpenPRForBranch?.(projectId, campaign.branch) || null;
+        const targetBranch = openPr?.targetBranch || repoConfig.branch || repoConfig.defaultBranch || 'main';
+        const autoMergeBlock = resolveAutoMergeBlock(repoConfig, projectDir);
+        const policy = repoConfig.autoMergePolicy || 'operator';
+
+        const resolveRisk = createPrRiskResolver({ stateManager });
+        const safeRisk = (rec) => {
+          try { return resolveRisk(rec); } catch { return { tier: 2, reasons: ['risk_computation_failed'] }; }
+        };
+        const safeSha = (ref) => {
+          try { return gitRevParse(projectDir, ref); } catch { return null; }
+        };
+        const liveSourceSha = safeSha(`refs/heads/${campaign.branch}`);
+        const liveTargetSha = safeSha(`refs/heads/${targetBranch}`);
+
+        if (args.expectedSourceSha && (!liveSourceSha || liveSourceSha !== args.expectedSourceSha)) {
+          return { content: [{ type: 'text', text: 'Merge refused: source_moved' }], isError: true };
+        }
+        if (args.expectedTargetSha && (!liveTargetSha || liveTargetSha !== args.expectedTargetSha)) {
+          return { content: [{ type: 'text', text: 'Merge refused: target_moved' }], isError: true };
+        }
+
+        // Refuse bypassing operator-only, external, never, blocked, or self-modifying gates.
+        if (autoMergeBlock.blocked) {
+          return { content: [{ type: 'text', text: 'Merge refused: auto_merge_blocked' }], isError: true };
+        }
+        if (selfModifying || repoConfig.requireOperatorApprovalAlways === true || repoConfig.enforcePRForAllWrites === true) {
+          return { content: [{ type: 'text', text: 'Merge refused: requires_operator_approval' }], isError: true };
+        }
+        if (policy === 'operator') {
+          return { content: [{ type: 'text', text: 'Merge refused: policy_operator' }], isError: true };
+        }
+        if (policy === 'external') {
+          return { content: [{ type: 'text', text: 'Merge refused: policy_external' }], isError: true };
+        }
+        if (policy === 'never') {
+          return { content: [{ type: 'text', text: 'Merge refused: policy_never' }], isError: true };
+        }
+        if (!/^n-approvals:\d+$/.test(policy)) {
+          return { content: [{ type: 'text', text: 'Merge refused: policy_unknown' }], isError: true };
+        }
+
+        let mergeBinding = null;
+        if (openPr) {
+          if (openPr.status !== 'approved') {
+            return { content: [{ type: 'text', text: 'Merge refused: not_approved' }], isError: true };
+          }
+          if (openPr.mergeDispatch && ['waiting', 'claimed', 'stale', 'blocked'].includes(openPr.mergeDispatch.state)) {
+            return { content: [{ type: 'text', text: `Merge refused: ${openPr.mergeDispatch.reason || 'merge_waiting'}` }], isError: true };
+          }
+          const approvedSha = latestApprovedSourceSha(openPr);
+          if (!approvedSha || !liveSourceSha || approvedSha !== liveSourceSha) {
+            return { content: [{ type: 'text', text: 'Merge refused: stale_approval' }], isError: true };
+          }
+          if (openPr.mergeDispatch?.targetSha && liveTargetSha && openPr.mergeDispatch.targetSha !== liveTargetSha) {
+            return { content: [{ type: 'text', text: 'Merge refused: target_moved' }], isError: true };
+          }
+          const liveRisk = safeRisk({ ...openPr, headSha: liveSourceSha });
+          const decision = evaluateMergePolicy({ ...openPr, risk: liveRisk }, repoConfig, projectDir);
+          if (decision.action !== 'merge') {
+            return { content: [{ type: 'text', text: `Merge refused: ${decision.reason}` }], isError: true };
+          }
+          let proofDigest = null;
+          if (isProofRequired(openPr) || openPr.verificationProof || openPr.mergeDispatch?.proofDigest) {
+            const proofCheck = checkProofIntegrity(openPr, approvedSha, openPr.mergeDispatch);
+            if (!proofCheck.ok) {
+              return { content: [{ type: 'text', text: `Merge refused: ${proofCheck.reason}` }], isError: true };
+            }
+            proofDigest = proofCheck.proofDigest;
+          }
+          const policyDigest = computePolicyDigest({ repoConfig, risk: liveRisk, selfModifying });
+          let mergeTreeSha = null;
+          if (args.grantId || openPr.mergeDispatch?.grantId || openPr.authorizationRequirement) {
+            if (!liveSourceSha || !liveTargetSha) {
+              return { content: [{ type: 'text', text: 'Merge refused: merge_failed' }], isError: true };
+            }
+            const treeRes = await computeMergeTreeShaAsync(projectDir, { targetSha: liveTargetSha, sourceSha: liveSourceSha });
+            if (!treeRes.ok) {
+              return { content: [{ type: 'text', text: `Merge refused: ${treeRes.reason}` }], isError: true };
+            }
+            mergeTreeSha = treeRes.mergeTreeSha;
+            const authCheck = await verifyAuthorizationWithService(authorizationService, {
+              projectId,
+              pr: openPr,
+              action: 'merge',
+              approvedSourceSha: approvedSha,
+              targetBranch,
+              targetSha: liveTargetSha,
+              mergeTreeSha,
+              policyDigest,
+              proofDigest,
+              expectedGrantId: args.grantId || openPr.mergeDispatch?.grantId || null,
+            });
+            if (!authCheck.ok) {
+              return { content: [{ type: 'text', text: `Merge refused: ${authCheck.reason}` }], isError: true };
+            }
+          }
+          mergeBinding = {
+            expectedTargetSha: liveTargetSha,
+            ...(mergeTreeSha ? { mergeTreeSha } : {}),
+            policyDigest,
+          };
+        } else {
+          // A no-PR campaign branch has 0 PR approvals: approval-quorum policies cannot be satisfied without a PR.
+          if (/^n-approvals:[1-9]\d*$/i.test(policy)) {
+            return { content: [{ type: 'text', text: 'Merge refused: needs_more_approvals' }], isError: true };
+          }
+          const liveRisk = liveSourceSha
+            ? safeRisk({ projectId, sourceBranch: campaign.branch, targetBranch, headSha: liveSourceSha })
+            : null;
+          if (!liveRisk || liveRisk.tier !== 1) {
+            return { content: [{ type: 'text', text: 'Merge refused: requires_operator_approval' }], isError: true };
+          }
+        }
+
+        const result = await mergeCampaignBranch(
+          projectDir,
+          args.campaign,
+          campaign.title,
+          repoConfig,
+          {
+            ...(liveSourceSha ? { expectedSourceSha: liveSourceSha } : {}),
+            ...(liveTargetSha ? { expectedTargetSha: liveTargetSha } : {}),
+          },
+        );
         if (!result.success) return { content: [{ type: 'text', text: `Merge failed: ${result.error}` }], isError: true };
+        if (openPr && prStore?.markMerged) {
+          prStore.markMerged(projectId, openPr.id, {
+            mergeCommit: result.mergeCommit || null,
+            currentSourceSha: result.currentSourceSha || liveSourceSha || null,
+            ...(mergeBinding || {}),
+          });
+        }
         campaignManager.updateCampaignStatus(projectId, args.campaign, 'completed', 'Merged via MCP');
         return { content: [{ type: 'text', text: `Campaign "${campaign.title}" merged and completed` }] };
       }

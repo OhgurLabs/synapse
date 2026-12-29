@@ -298,7 +298,9 @@ export function buildArgs(desc, message, model, extraCliArgs, options, harnessOp
   }
 
   if (isAgyExec && !hasPrintTimeoutFlag && !options.isVerbatim) {
-    const rawMs = Number(options.timeoutMs);
+    // A renewable run may outlive its ordinary limit, so the harness's own
+    // timer must sit at the emergency bound.
+    const rawMs = Number(options.renewable ? options.hardCeilingMs : options.timeoutMs);
     if (Number.isFinite(rawMs) && rawMs > 0) {
       const bufferedMs = applyAntigravityTimeoutBuffer(rawMs, { isExecution: true });
       args.push('--print-timeout', `${Math.ceil(bufferedMs / 1000)}s`);
@@ -444,7 +446,8 @@ export class CliAgent {
     this.provider = this.descriptor.identity?.providers?.[0] || this.descriptor.id;
 
     this.name = config.name || this.descriptor.label || this.descriptor.id;
-    this.color = config.color || '#888';
+    // An omitted color inherits the provider palette in the UI.
+    this.color = config.color;
     this.model = config.model || (this.descriptor.defaultModels || [])[0] || '';
     this.persona = config.persona || null;
     this.projectDir = config.projectDir || process.cwd();
@@ -821,12 +824,12 @@ export class CliAgent {
         const chunk = stdoutDecoder.write(d);
         stdout += chunk;
         directWatchdog?.touch(d.length);
-        options?.onActivity?.(d.length);
+        options?.onActivity?.(d.length, d, 'stdout', { text: chunk.slice(0, 512), bytes: d.length, stream: 'stdout' });
       });
       child.stderr.on('data', (d) => {
         stderr += d;
         directWatchdog?.touch(d.length);
-        options?.onActivity?.(d.length);
+        options?.onActivity?.(d.length, d, 'stderr', { text: String(d).slice(0, 512), bytes: d.length, stream: 'stderr' });
       });
 
       const runTeardownBounded = async (reason) => {
@@ -1045,7 +1048,8 @@ export class CliAgent {
         if (sbStdoutActivityCutoffBytes !== null && total >= sbStdoutActivityCutoffBytes) return;
         sandboxTouch?.('stdout');
         sbWatchdog?.touch(chunk.length);
-        options?.onActivity?.(chunk.length);
+        const chunkText = Buffer.isBuffer(chunk) ? chunk.toString('utf8', 0, Math.min(chunk.length, 512)) : String(chunk).slice(0, 512);
+        options?.onActivity?.(chunk.length, chunk, 'stdout', { text: chunkText, bytes: chunk.length, stream: 'stdout' });
       });
     }
     if (child.stderr) {
@@ -1055,7 +1059,8 @@ export class CliAgent {
         if (sbStderrActivityCutoffBytes !== null && total >= sbStderrActivityCutoffBytes) return;
         sandboxTouch?.('stderr');
         sbWatchdog?.touch(chunk.length);
-        options?.onActivity?.(chunk.length);
+        const chunkText = Buffer.isBuffer(chunk) ? chunk.toString('utf8', 0, Math.min(chunk.length, 512)) : String(chunk).slice(0, 512);
+        options?.onActivity?.(chunk.length, chunk, 'stderr', { text: chunkText, bytes: chunk.length, stream: 'stderr' });
       });
     }
     let onAbort = null;

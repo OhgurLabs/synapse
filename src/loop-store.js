@@ -19,9 +19,12 @@ import {
 import { join, dirname } from 'path';
 import { modelClass } from './roster.js';
 import { createLogger } from './logger.js';
+import { INACTIVE_LOOP_PHASES } from './loop-drain-phases.js';
 
 const log = createLogger('loop-store');
 const ajv = new Ajv({ allErrors: true, strict: false });
+const COUNT_DRAIN_BLOCKING_RUNS_SQL = `SELECT count(*) AS n FROM loop_runs
+  WHERE phase NOT IN (${INACTIVE_LOOP_PHASES.map(() => '?').join(', ')})`;
 
 export const LOOP_ID_RE = /^[a-z][a-z0-9-]{0,63}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -802,9 +805,7 @@ export class LoopStore {
     if (!cols.includes('phase')) {
       throw new Error('loop_runs.phase column missing');
     }
-    const row = this.db.prepare(
-      "SELECT count(*) AS n FROM loop_runs WHERE phase NOT IN ('terminal', 'queued')"
-    ).get();
+    const row = this.db.prepare(COUNT_DRAIN_BLOCKING_RUNS_SQL).get(...INACTIVE_LOOP_PHASES);
     const n = Number(row?.n);
     if (!Number.isFinite(n) || n < 0) {
       throw new Error('loop_runs active count unavailable');

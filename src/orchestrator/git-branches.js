@@ -654,7 +654,7 @@ function isLiveRuntimePath(dir) {
   try { real = realpathSync(dir); } catch { return false; }
   const roots = [];
   if (RUNTIME_ROOT) roots.push(RUNTIME_ROOT);
-  for (const candidate of ['/path/to/synapse']) {
+  for (const candidate of rootsFromEnv('SYNAPSE_LIVE_RUNTIME_ROOTS')) {
     try { roots.push(realpathSync(candidate)); } catch { roots.push(candidate); }
   }
   return roots.some(root => {
@@ -898,9 +898,12 @@ export function promoteToOrigin(projectDir, repoConfig) {
   return { ok: true, reason: 'pushed', branch, from: remote.slice(0, 8), to: local.slice(0, 8) };
 }
 
-export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoConfig) {
+export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle, repoConfig, options = {}) {
   const cfg = resolveRepoConfig(repoConfig);
   const branchName = campaignBranchName(campaignId);
+  const expectedSourceSha = options?.expectedSourceSha ?? null;
+  const expectedTargetSha = options?.expectedTargetSha ?? null;
+  const EXPECTED_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 
   if (cfg.mode === 'none') {
     return { success: true, skipped: true, reason: 'repoConfig.mode is "none"' };
@@ -914,7 +917,19 @@ export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle,
     return { success: false, error: err.message };
   }
 
-  return withRepoIntegrationLock(resolvedDir, () => {
+  if (expectedSourceSha !== null && !EXPECTED_SHA_RE.test(String(expectedSourceSha))) {
+    return { success: false, reason: 'invalid_expected_sha', error: 'Invalid expectedSourceSha' };
+  }
+  if (expectedTargetSha !== null && !EXPECTED_SHA_RE.test(String(expectedTargetSha))) {
+    return { success: false, reason: 'invalid_expected_sha', error: 'Invalid expectedTargetSha' };
+  }
+
+  // Only legal when the caller already holds withRepoIntegrationLock(resolvedDir).
+  const runLocked = options?.skipLock === true
+    ? (fn) => Promise.resolve().then(fn)
+    : (fn) => withRepoIntegrationLock(resolvedDir, fn);
+
+  return runLocked(() => {
     try {
       // Report tracked modifications before checkout so callers know which
       // paths to clean up. Leave untracked file conflicts to Git's checkout.
@@ -931,24 +946,120 @@ export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle,
         };
       }
       const targetBranch = cfg.branch || 'main';
-      const current = getCurrentBranch(resolvedDir);
-      if (current !== targetBranch) {
-        runGit(resolvedDir, ['checkout', targetBranch]);
-      }
       if (!branchExists(resolvedDir, branchName)) {
         log.error('Campaign branch not found for merge', { branchName });
         return { success: false, error: 'Branch not found' };
       }
       let currentSourceSha = null;
       try {
-        currentSourceSha = String(runGit(resolvedDir, ['rev-parse', branchName]) || '').trim() || null;
+        currentSourceSha = String(runGit(resolvedDir, ['rev-parse', '--verify', `refs/heads/${branchName}^{commit}`]) || '').trim() || null;
       } catch { currentSourceSha = null; }
-      const mergeMsg = `Merge campaign: ${campaignTitle}\n\nCampaign-ID: ${campaignId}\nBranch: ${branchName}\nMerged-by: synapse`;
-      runGit(resolvedDir, ['merge', '--no-ff', branchName, '-m', mergeMsg]);
-      let mergeCommit = null;
+      if (expectedSourceSha && currentSourceSha !== expectedSourceSha) {
+        log.warn('Refusing campaign merge: source branch moved from expected SHA', {
+          branchName, campaignId,
+        });
+        return { success: false, reason: 'source_moved', currentSourceSha, error: 'Source branch moved from expected SHA' };
+      }
+      let currentTargetSha = null;
       try {
-        mergeCommit = String(runGit(resolvedDir, ['rev-parse', 'HEAD']) || '').trim() || null;
-      } catch { mergeCommit = null; }
+        currentTargetSha = String(runGit(resolvedDir, ['rev-parse', '--verify', `refs/heads/${targetBranch}^{commit}`]) || '').trim() || null;
+      } catch { currentTargetSha = null; }
+      if (expectedTargetSha && currentTargetSha !== expectedTargetSha) {
+        log.warn('Refusing campaign merge: target branch moved from expected SHA', {
+          targetBranch, campaignId,
+        });
+        return { success: false, reason: 'target_moved', currentTargetSha, error: 'Target branch moved from expected SHA' };
+      }
+      const current = getCurrentBranch(resolvedDir);
+      if (current !== targetBranch) {
+        runGit(resolvedDir, ['checkout', targetBranch]);
+      }
+      if (expectedTargetSha || expectedSourceSha) {
+        let postCheckoutTargetSha = null;
+        try {
+          postCheckoutTargetSha = String(runGit(resolvedDir, ['rev-parse', '--verify', `refs/heads/${targetBranch}^{commit}`]) || '').trim() || null;
+        } catch { postCheckoutTargetSha = null; }
+        if (expectedTargetSha && postCheckoutTargetSha !== expectedTargetSha) {
+          return { success: false, reason: 'target_moved', currentTargetSha: postCheckoutTargetSha, error: 'Target branch moved before merge' };
+        }
+        currentTargetSha = postCheckoutTargetSha;
+      }
+      const mergeMsg = `Merge campaign: ${campaignTitle}\n\nCampaign-ID: ${campaignId}\nBranch: ${branchName}\nMerged-by: synapse`;
+      let mergeCommit = null;
+      if (expectedSourceSha) {
+        if (!isSafeBranchRef(targetBranch)) {
+          return { success: false, reason: 'invalid_ref', error: 'Invalid target branch ref' };
+        }
+        const pinnedTargetSha = expectedTargetSha || currentTargetSha;
+        if (!pinnedTargetSha || !EXPECTED_SHA_RE.test(pinnedTargetSha)) {
+          return { success: false, reason: 'merge_failed', error: 'Could not resolve pinned target commit SHA' };
+        }
+        let mergeTreeSha;
+        try {
+          const treeOut = String(runGit(resolvedDir, ['merge-tree', '--write-tree', pinnedTargetSha, expectedSourceSha]) || '');
+          mergeTreeSha = (treeOut.split('\n')[0] || '').trim();
+        } catch (treeErr) {
+          const firstLine = String(treeErr?.stdout || '').split('\n')[0]?.trim() || '';
+          if (treeErr?.status === 1 && EXPECTED_SHA_RE.test(firstLine)) {
+            return { success: false, reason: 'conflict', error: 'Merge conflict' };
+          }
+          throw treeErr;
+        }
+        if (!EXPECTED_SHA_RE.test(mergeTreeSha)) {
+          return { success: false, reason: 'merge_failed', error: 'Failed to compute merge tree' };
+        }
+        // Fail before creating/updating refs if an untracked file in the worktree would be overwritten.
+        runGit(resolvedDir, ['read-tree', '-n', '-m', '-u', pinnedTargetSha, mergeTreeSha]);
+        mergeCommit = String(runGit(
+          resolvedDir,
+          ['commit-tree', mergeTreeSha, '-p', pinnedTargetSha, '-p', expectedSourceSha, '-m', mergeMsg],
+        ) || '').trim() || null;
+        if (!mergeCommit || !EXPECTED_SHA_RE.test(mergeCommit)) {
+          return { success: false, reason: 'merge_failed', error: 'Failed to create merge commit' };
+        }
+        const parentLine = String(runGit(resolvedDir, ['rev-list', '--parents', '-n', '1', mergeCommit]) || '').trim();
+        const [verifiedCommit, ...parents] = parentLine.split(/\s+/);
+        if (
+          verifiedCommit !== mergeCommit
+          || parents.length !== 2
+          || parents[0] !== pinnedTargetSha
+          || parents[1] !== expectedSourceSha
+        ) {
+          return {
+            success: false,
+            reason: 'parent_mismatch',
+            error: 'Merge commit parents did not match pinned target/source SHAs',
+          };
+        }
+        try {
+          runGit(resolvedDir, ['update-ref', `refs/heads/${targetBranch}`, mergeCommit, pinnedTargetSha]);
+        } catch (casErr) {
+          let actualTargetSha = null;
+          try {
+            actualTargetSha = String(runGit(resolvedDir, ['rev-parse', '--verify', `refs/heads/${targetBranch}^{commit}`]) || '').trim() || null;
+          } catch { actualTargetSha = null; }
+          if (actualTargetSha && actualTargetSha !== pinnedTargetSha) {
+            log.warn('Refusing campaign merge: target branch moved before CAS update', {
+              targetBranch, campaignId,
+            });
+            return {
+              success: false,
+              reason: 'target_moved',
+              currentTargetSha: actualTargetSha,
+              error: 'Target branch moved before merge',
+            };
+          }
+          throw casErr;
+        }
+        runGit(resolvedDir, ['read-tree', '-m', '-u', pinnedTargetSha, mergeCommit]);
+        currentSourceSha = expectedSourceSha;
+        currentTargetSha = pinnedTargetSha;
+      } else {
+        runGit(resolvedDir, ['merge', '--no-ff', currentSourceSha || branchName, '-m', mergeMsg]);
+        try {
+          mergeCommit = String(runGit(resolvedDir, ['rev-parse', 'HEAD']) || '').trim() || null;
+        } catch { mergeCommit = null; }
+      }
       log.info('Merged campaign branch', { branchName, campaignId, mergeCommit });
 
       // GitHub push (gated). The flag is OFF by default for beta — the schema
@@ -964,7 +1075,7 @@ export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle,
           log.error('GitHub push failed (merge already committed locally)', {
             branchName, remote: cfg.remote, error: pushErr.message,
           });
-          return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushErr.message };
+          return { success: true, mergeCommit, currentSourceSha, currentTargetSha, pushFailed: true, pushError: pushErr.message };
         }
       }
       if (cfg.mode === 'git') {
@@ -978,6 +1089,7 @@ export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle,
             success: true,
             mergeCommit,
             currentSourceSha,
+            currentTargetSha,
             pushSkipped: true,
             pushSkipReason: pushResult.reason,
             push: pushResult,
@@ -987,10 +1099,10 @@ export async function mergeCampaignBranch(projectDir, campaignId, campaignTitle,
           log.error('Git push failed (merge already committed locally)', {
             branchName, error: pushResult.error,
           });
-          return { success: true, mergeCommit, currentSourceSha, pushFailed: true, pushError: pushResult.error };
+          return { success: true, mergeCommit, currentSourceSha, currentTargetSha, pushFailed: true, pushError: pushResult.error };
         }
       }
-      return { success: true, mergeCommit, currentSourceSha };
+      return { success: true, mergeCommit, currentSourceSha, currentTargetSha };
     } catch (err) {
       try { runGit(resolvedDir, ['merge', '--abort']); } catch {}
       log.error('Failed to merge campaign branch', { branchName, error: err.message });

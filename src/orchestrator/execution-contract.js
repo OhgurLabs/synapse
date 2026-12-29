@@ -24,6 +24,7 @@ import config from '../config.js';
 import { quotaBucketKey } from './agent-interaction.js';
 import { classifyExitSignal } from './execution-exit.js';
 import { reapEscapedDescendants } from '../containment.js';
+import { backendKeyFor } from '../provider-inference.js';
 
 export { classifyExitSignal };
 
@@ -73,11 +74,17 @@ export function resolveAgentPoolKey(agentOrProvider, model = null) {
     if (agentOrProvider.poolKey) return String(agentOrProvider.poolKey);
     const provider = String(agentOrProvider.provider || '').toLowerCase();
     const m = String(agentOrProvider.model || '').toLowerCase();
+    // Local inference (GGUF/golden model, private endpoint, explicit backend,
+    // or local provider) shares the local-gpu pool regardless of provider name.
+    const backendKey = backendKeyFor({ ...agentOrProvider, provider });
+    if (backendKey) return backendKey;
     if (provider === 'claude' || provider === 'anthropic') return 'anthropic-shared';
     if (provider === 'antigravity') return quotaBucketKey(provider, m);
     return provider || 'default';
   }
   const provider = String(agentOrProvider).toLowerCase();
+  const backendKey = backendKeyFor({ provider, model });
+  if (backendKey) return backendKey;
   if (provider === 'claude' || provider === 'anthropic') return 'anthropic-shared';
   if (provider === 'antigravity') return quotaBucketKey(provider, String(model || '').toLowerCase());
   return provider || 'default';
@@ -1009,7 +1016,18 @@ export class ExecutionContract {
     if (!att || att.status !== 'active') return false;
     if (att.abortController?.signal?.aborted) return false;
     const maxLease = leaseMs ?? this.leaseMs;
-    if (maxLease && (now - att.startedAt) > maxLease) return false;
+    if (maxLease && (now - Math.max(att.startedAt, att.renewedAt || 0)) > maxLease) return false;
+    return true;
+  }
+
+  /**
+   * Extend the in-memory lease of the attempt that still holds its fence.
+   * A cancelled, finished, aborted or superseded attempt cannot renew.
+   */
+  renewAttempt(attemptId, fenceToken) {
+    const att = this._attemptsById.get(attemptId);
+    if (!att || !this.isFenceValid(att.subtaskKey, attemptId, fenceToken)) return false;
+    att.renewedAt = Date.now();
     return true;
   }
 

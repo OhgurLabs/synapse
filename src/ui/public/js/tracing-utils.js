@@ -16,13 +16,11 @@ import { isSafeHref } from './markdown-sanitize.js';
 (function () {
   'use strict';
 
-  const DEFAULT_JAEGER_URL = 'http://localhost:16686';
-
   function buildJaegerTraceUrl(traceId) {
-    const rawBase = window.__SYNAPSE_JAEGER_URL__ || DEFAULT_JAEGER_URL;
+    const rawBase = window.__SYNAPSE_JAEGER_URL__ || healthCache?.tracing?.uiUrl || null;
     if (typeof rawBase !== 'string') return null;
     const trimmed = rawBase.trim();
-    if (!isSafeHref(trimmed) || /^mailto:/i.test(trimmed)) return null;
+    if (!trimmed || !isSafeHref(trimmed) || /^mailto:/i.test(trimmed)) return null;
     const base = trimmed.replace(/\/+$/, '');
     return `${base}/trace/${encodeURIComponent(traceId.trim())}`;
   }

@@ -878,6 +878,7 @@ export async function approveLoopRun({
           status: 'approved',
           summary: `Operator ${principalId} approved Loop ${run.pin.loopId}@v${run.pin.loopVersion} (${runId}) at ${approvedSourceSha} ${packetTag} ${approvalTag}`,
           approvedSourceSha,
+          reviewedSourceSha: approvedSourceSha,
           loopRunId: runId,
           evidencePacketSha256: exported.evidencePacketSha256,
           approvalEventId: approval.eventId,

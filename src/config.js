@@ -27,7 +27,8 @@
 //   Tasks:       SYNAPSE_TASK_HEARTBEAT_MS, SYNAPSE_HEARTBEAT_STALL_MS, SYNAPSE_TASK_MAX_REQUEUES, SYNAPSE_TASK_PLANNING_MAX_TURNS,
 //                 SYNAPSE_TASK_PLANNING_TIMEOUT_MS, SYNAPSE_TASK_PLANNING_THINKING, SYNAPSE_TASK_EXEC_MAX_TURNS,
 //                 SYNAPSE_TASK_TIMEOUT_CLAUDE_MS, SYNAPSE_TASK_TIMEOUT_CODEX_MS,
-//                 SYNAPSE_TASK_TIMEOUT_GEMINI_MS, SYNAPSE_TASK_TIMEOUT_OLLAMA_MS,
+//                 SYNAPSE_TASK_TIMEOUT_GEMINI_MS, SYNAPSE_TASK_TIMEOUT_LOCAL_MS,
+//                 SYNAPSE_TASK_STUCK_TIMEOUT_LOCAL_MS (legacy *_OLLAMA_MS keys remain accepted),
 //                 SYNAPSE_AUDIT_INTERVAL, SYNAPSE_AUDIT_ON_FAILURE,
 //                 SYNAPSE_TASK_MAX_CONCURRENT, SYNAPSE_TASK_STUCK_TIMEOUT_MS
 //   Router:      SYNAPSE_DIRECTED_ROUTING, SYNAPSE_LOCAL_FIRST, SYNAPSE_CLOUD_BUDGET_MAX_DAY,
@@ -84,11 +85,16 @@
 
 import { isAbsolute } from 'path';
 import { PROVIDER_DEFAULT_MODELS } from './model-defaults.js';
-import { knownProviderIds } from './harnesses/registry.js';
-import { localProviders } from './provider-inference.js';
+import { DESCRIPTORS, knownProviderIds } from './harnesses/registry.js';
+import { localProviders, LOCAL_PROVIDER_ALIASES } from './provider-inference.js';
 import { parseBindHost } from './bind-host.js';
 
 export const DEFAULT_WORKTREES_DIR = '.synapse-worktrees';
+
+/** Operator restart: how long to wait for active work when no time is given. */
+export const DEFAULT_RESTART_DRAIN_TIMEOUT_MS = 1_800_000;
+/** Longest wait an operator restart accepts. Fixed; larger requests get a 400. */
+export const MAX_RESTART_DRAIN_TIMEOUT_MS = 14_400_000;
 
 export function normalizeWorktreesDirName(value, fallback = DEFAULT_WORKTREES_DIR) {
   if (value === undefined || value === null) return fallback;
@@ -169,7 +175,7 @@ function envBool(key, fallback) {
 // Helper for per-provider circuit breaker overrides: only return a value if ENV var is set
 function envIntOverride(key, min, max) {
   const v = process.env[key];
-  if (v === undefined) return undefined;
+  if (v === undefined || v.trim() === '') return undefined;
   const n = Number(v);
   if (!Number.isInteger(n)) {
     console.warn(`[config] ${key}=${JSON.stringify(v)} is not an integer; ignoring override`);
@@ -180,33 +186,34 @@ function envIntOverride(key, min, max) {
   return n;
 }
 
+// Track pace keys explicitly configured via non-empty integer env vars so
+// getPaceGateStatus() can distinguish active env overrides from defaults.
+const explicitPaceEnvKeys = new Set();
+function paceEnvInt(paceKey, envKey, fallback, min, max) {
+  const v = process.env[envKey];
+  if (v !== undefined && v.trim() !== '' && Number.isInteger(Number(v))) {
+    explicitPaceEnvKeys.add(paceKey);
+  }
+  return envInt(envKey, fallback, min, max);
+}
+
 
 // de-ollama Phase 3 (#103): the circuit-breaker override machinery derives
 // its provider set from the harness registry (identity.providers union) so a
 // new descriptor's CB env vars are scanned and validated without editing
 // this file. The legacy five remain a hard FLOOR: if the registry ever
 // changes shape, boot behavior can only broaden, never lose a provider.
-// Local-inference provider aliases.
-//
-// The capability migration moved provider capability checks into
-// provider-capabilities.js, whose LEGACY_STATIC already knows ollama/llama/
-// llamacpp are the same local box. What it did NOT migrate are the config
-// tables below: they are plain objects indexed by the RAW provider string, so
-// renaming the provider ollama -> llama silently dropped every local default
-// and fell through to cloud values. Measured consequence on 2026-08-20: the
-// local 27B got a 10-minute cloud budget instead of the 40 minutes authored
-// for it and died at exactly 900s (600000 x 1.5 for medium complexity), and
-// the work it abandoned was finished by paid cloud models.
-//
-// The values are NOT guesses - the `ollama` entries were written for this
-// hardware ("40 min (local qwen via opencode/llama.cpp)", "2 local GPUs").
-// Aliasing recovers authored intent rather than inventing new numbers.
+// Local-inference provider aliases come from src/provider-inference.js
+// (single source of truth shared with LEGACY_STATIC and parity guards).
 //
 // DELIBERATELY NOT ALIASED: `pace.maxPerProvider` and `pace.maxPerModel`.
 // Local providers are exempt from pacing by a different mechanism
 // (`pace.localProviders`), and `/api/settings/pace` ENUMERATES that table into
 // operator-facing defaults - aliases there would be phantom entries.
-const LOCAL_PROVIDER_ALIASES = Object.freeze(['llama', 'llamacpp', 'llama-cpp']);
+// Operator overrides follow the inference backend, including local models
+// behind generic harnesses. Preserve old provider defaults when unset.
+const localExecutionTimeoutMs = envInt('SYNAPSE_TASK_TIMEOUT_LOCAL_MS', null, 1000, 86400000);
+const localStuckTimeoutMs = envInt('SYNAPSE_TASK_STUCK_TIMEOUT_LOCAL_MS', null, 1000, 86400000);
 
 /**
  * Copy a local-provider entry onto its aliases so a provider-keyed lookup
@@ -222,7 +229,7 @@ function withLocalAliases(table, sourceKey = 'ollama') {
 }
 
 const CB_PROVIDER_FLOOR = ['claude', 'codex', 'gemini', 'glm', 'ollama', ...LOCAL_PROVIDER_ALIASES];
-function cbProviderIds() {
+export function cbProviderIds() {
   try {
     return [...new Set([...CB_PROVIDER_FLOOR, ...knownProviderIds()])];
   } catch {
@@ -237,7 +244,9 @@ function buildCircuitBreakerOverrides() {
   const overrides = {};
 
   for (const provider of providers) {
-    const providerUpper = provider.toUpperCase();
+    // Normalize hyphenated/non-alphanumeric provider ids (e.g. llama-cpp -> LLAMA_CPP)
+    // so env override names are valid POSIX identifiers (CORE-07).
+    const providerUpper = provider.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase();
     const failureThreshold = envIntOverride(`SYNAPSE_CB_FAILURE_THRESHOLD_${providerUpper}`, 1, 100);
     const cooldownMs = envIntOverride(`SYNAPSE_CB_COOLDOWN_MS_${providerUpper}`, 1000, 600000);
     const maxFailureAgeMs = envIntOverride(`SYNAPSE_CB_MAX_FAILURE_AGE_MS_${providerUpper}`, 60000, 86400000);
@@ -398,6 +407,44 @@ function validateCircuitBreakerOverrides(overrides) {
   }
 }
 
+// Opt-in provider/bucket pacing caps (antigravity and its quota buckets).
+// Kept out of clean-install pace.maxPerProvider/maxPerDay/maxPerWeek defaults
+// unless explicitly configured via env, while remaining available as internal
+// fallbacks in pace.bucketFallbacks for cap resolution when active.
+function buildPaceBucketTable(spec) {
+  const configured = {};
+  const fallbacks = {};
+  for (const [bucket, [envKey, fallback]] of Object.entries(spec)) {
+    const parsed = envIntOverride(envKey, 0);
+    fallbacks[bucket] = parsed ?? fallback;
+    if (parsed !== undefined) {
+      configured[bucket] = parsed;
+      explicitPaceEnvKeys.add(bucket);
+    }
+  }
+  return { configured, fallbacks: Object.freeze(fallbacks) };
+}
+
+const antigravityPaceHourly = buildPaceBucketTable({
+  antigravity:              ['SYNAPSE_PACE_MAX_ANTIGRAVITY', 12],
+  'antigravity:gemini':     ['SYNAPSE_PACE_MAX_ANTIGRAVITY_GEMINI', 16],
+  'antigravity:claude-gpt': ['SYNAPSE_PACE_MAX_ANTIGRAVITY_CLAUDE_GPT', 6],
+  'antigravity:argon':      ['SYNAPSE_PACE_MAX_ANTIGRAVITY_ARGON', 4],
+});
+
+const antigravityPaceDaily = buildPaceBucketTable({
+  antigravity:              ['SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY', 80],
+  'antigravity:gemini':     ['SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_GEMINI', 120],
+  'antigravity:claude-gpt': ['SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_CLAUDE_GPT', 36],
+  'antigravity:argon':      ['SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_ARGON', 24],
+});
+
+const antigravityPaceWeekly = buildPaceBucketTable({
+  'antigravity:gemini':     ['SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_GEMINI', 750],
+  'antigravity:claude-gpt': ['SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_CLAUDE_GPT', 210],
+  'antigravity:argon':      ['SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_ARGON', 140],
+});
+
 const serverPort = envInt('SYNAPSE_SERVER_PORT', 8080, 1, 65535);
 
 const config = Object.freeze({
@@ -505,22 +552,40 @@ const config = Object.freeze({
       ollama:   envInt('SYNAPSE_TIMEOUT_OLLAMA_MS', 900000),   // 15 min (legacy wrapper-HTTP path)
       glm:      envInt('SYNAPSE_TIMEOUT_GLM_MS', 900000),      // 15 min (legacy wrapper-HTTP path)
     })),
-    defaults: Object.freeze({
+    defaults: Object.freeze(withLocalAliases((() => {
       // Models come from src/model-defaults.js — the SINGLE table shared
       // with the CLI wizard. (Two hand-maintained copies drifted; the stale
       // one surfaced as onboarding offers and failed first dispatch.)
-      claude:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.claude, color: '#d97706' }),
-      codex:    Object.freeze({ model: PROVIDER_DEFAULT_MODELS.codex,  color: '#10a37f' }),
-      gemini:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.gemini, color: '#4285f4' }),
-      // opencode dispatches to whatever provider/model the user has configured
-      // via `opencode auth`; the model string is in opencode's `provider/model`
-      // form. No meaningful default — the user supplies it.
-      opencode: Object.freeze({ model: PROVIDER_DEFAULT_MODELS.opencode, color: '#a855f7' }),
-      glm:      Object.freeze({ model: PROVIDER_DEFAULT_MODELS.glm,      color: '#1565c0' }),
-      // Local llama-server model names vary per install — no meaningful
-      // default; the user supplies the exact model their server hosts.
-      ollama:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.ollama,   color: '#ff6b35' }),
-    }),
+      const out = {
+        claude:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.claude,   color: '#d97706' }),
+        codex:    Object.freeze({ model: PROVIDER_DEFAULT_MODELS.codex,    color: '#10a37f' }),
+        gemini:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.gemini,   color: '#4285f4' }),
+        // opencode dispatches to whatever provider/model the user has configured
+        // via `opencode auth`; the model string is in opencode's `provider/model`
+        // form. No meaningful default — the user supplies it.
+        opencode: Object.freeze({ model: PROVIDER_DEFAULT_MODELS.opencode, color: '#a855f7' }),
+        glm:      Object.freeze({ model: PROVIDER_DEFAULT_MODELS.glm,      color: '#1565c0' }),
+        // Local llama-server model names vary per install — no meaningful
+        // default; the user supplies the exact model their server hosts.
+        ollama:   Object.freeze({ model: PROVIDER_DEFAULT_MODELS.ollama,   color: '#ff6b35' }),
+      };
+      // Fill missing entries from DESCRIPTORS so newer BYOH harnesses appear
+      // without hand-editing this table (CORE-04).
+      for (const desc of DESCRIPTORS) {
+        const ids = Array.isArray(desc.identity?.providers) && desc.identity.providers.length
+          ? desc.identity.providers
+          : [desc.id];
+        for (const pid of ids) {
+          if (!(pid in out) && !LOCAL_PROVIDER_ALIASES.includes(pid)) {
+            out[pid] = Object.freeze({
+              model: PROVIDER_DEFAULT_MODELS[pid] ?? PROVIDER_DEFAULT_MODELS[desc.id] ?? desc.defaultModels?.[0] ?? '',
+              color: '#888888',
+            });
+          }
+        }
+      }
+      return out;
+    })())),
     circuitBreaker: ({ // not frozen — operator-tunable (see router comment)
       failureThreshold:  envInt('SYNAPSE_CB_FAILURE_THRESHOLD', 3, 1, 100),
       cooldownMs:        envInt('SYNAPSE_CB_COOLDOWN_MS', 60000, 1000, 600000),
@@ -541,12 +606,31 @@ const config = Object.freeze({
     threshold:        envFloat('SYNAPSE_COMPACTION_THRESHOLD', 0.7),
     recentMessagesKeep: envInt('SYNAPSE_COMPACTION_RECENT_KEEP', 20),
     summaryMaxChars:  envInt('SYNAPSE_COMPACTION_SUMMARY_MAX', 8000),
-    contextLimits: Object.freeze({
-      claude: 200000 * 4,    // ~200K tokens * 4 chars/token
-      codex:  128000 * 4,    // ~128K tokens
-      gemini: 1000000 * 4,   // ~1M tokens
-      glm:   200000 * 4,     // ~200K tokens
-    }),
+    contextLimits: Object.freeze(withLocalAliases((() => {
+      const localLimit = envInt('SYNAPSE_COMPACTION_CONTEXT_OLLAMA', 32768 * 4, 4096, 4000000);
+      const byohDefault = envInt('SYNAPSE_COMPACTION_CONTEXT_DEFAULT', 128000 * 4, 4096, 4000000);
+      const out = {
+        claude: 200000 * 4,    // ~200K tokens * 4 chars/token
+        codex:  128000 * 4,    // ~128K tokens
+        gemini: 1000000 * 4,   // ~1M tokens
+        glm:    200000 * 4,    // ~200K tokens
+        ollama: localLimit,    // conservative local default (~32K tokens)
+        local:  localLimit,
+      };
+      // Conservative defaults for BYOH providers not listed above (CORE-06).
+      for (const desc of DESCRIPTORS) {
+        const ids = Array.isArray(desc.identity?.providers) && desc.identity.providers.length
+          ? desc.identity.providers
+          : [desc.id];
+        for (const pid of ids) {
+          if (pid in out || LOCAL_PROVIDER_ALIASES.includes(pid)) continue;
+          const descLocality = desc.providerCapabilities?.[pid]?.locality ?? desc.capabilities?.locality;
+          out[pid] = desc.capabilities?.contextLimitChars
+            ?? (descLocality === 'local' ? localLimit : byohDefault);
+        }
+      }
+      return out;
+    })())),
   }),
 
   threading: Object.freeze({
@@ -593,13 +677,14 @@ const config = Object.freeze({
     // Per-provider rate windows — dispatches allowed within rolling window.
     // Subscription rate limits: Claude Max ~45/5h, ChatGPT Plus ~80/3h, Gemini free ~30/1h.
     // Override via env: SYNAPSE_RATE_MAX_CLAUDE=45, SYNAPSE_RATE_WINDOW_CLAUDE_MS=18000000, etc.
-    rateWindows: Object.freeze({
+    rateWindows: Object.freeze(withLocalAliases({
       claude:  { max: envInt('SYNAPSE_RATE_MAX_CLAUDE', 45),  windowMs: envInt('SYNAPSE_RATE_WINDOW_CLAUDE_MS', 5 * 3600000),  label: '5h' },
       codex:   { max: envInt('SYNAPSE_RATE_MAX_CODEX', 80),   windowMs: envInt('SYNAPSE_RATE_WINDOW_CODEX_MS', 3 * 3600000),   label: '3h' },
       gemini:  { max: envInt('SYNAPSE_RATE_MAX_GEMINI', 30),   windowMs: envInt('SYNAPSE_RATE_WINDOW_GEMINI_MS', 3600000),      label: '1h' },
       glm:    { max: envInt('SYNAPSE_RATE_MAX_GLM', 400),     windowMs: envInt('SYNAPSE_RATE_WINDOW_GLM_MS', 5 * 3600000),  label: '5h' },
       ollama:  null, // local — unlimited
-    }),
+      local:   null, // local — unlimited
+    })),
     soloBudget:          envInt('SYNAPSE_ROUTER_SOLO_BUDGET', 2),
     pairBudget:          envInt('SYNAPSE_ROUTER_PAIR_BUDGET', 4),
     confidenceThreshold: envFloat('SYNAPSE_ROUTER_CONFIDENCE', 0.6, 0, 1),
@@ -628,7 +713,7 @@ const config = Object.freeze({
     // and queues indefinitely for the top-ranked agent. 0 disables the grace window.
     rankGraceMs: envInt('SYNAPSE_RANK_GRACE_MS', 15000),
     heartbeatStallMs:    envInt('SYNAPSE_HEARTBEAT_STALL_MS', 300000),
-    maxRequeues:         envInt('SYNAPSE_TASK_MAX_REQUEUES', 1),
+    maxRequeues:         envInt('SYNAPSE_TASK_MAX_REQUEUES', 3),
     // Bounded same-provider retry defaults for single-provider rosters facing
     // transient errors (empty_response, timeout, stream/network) before hard stop.
     sameProviderMaxRetries: envInt('SYNAPSE_SAME_PROVIDER_MAX_RETRIES', 2, 0, 10),
@@ -646,27 +731,24 @@ const config = Object.freeze({
     // requeues after this window even though the agent is still in setup.
     preparingGraceMs:    envInt('SYNAPSE_TASK_PREPARING_GRACE_MS', 180000), // 3 min default
     // Per-provider overrides — local inference is much slower than cloud APIs
+    localExecutionTimeoutMs,
+    localStuckTimeoutMs,
     stuckSubtaskTimeoutMsByProvider: Object.freeze(withLocalAliases({
-      ollama: envInt('SYNAPSE_TASK_STUCK_TIMEOUT_OLLAMA_MS', 1800000), // 30 min (9-35B local inference + large context)
+      ollama: localStuckTimeoutMs ?? envInt('SYNAPSE_TASK_STUCK_TIMEOUT_OLLAMA_MS', 1800000), // 30 min (9-35B local inference + large context)
     })),
-    // DEPRECATED: implementerPriority is no longer used.
-    // Routing now uses cheapestOf(allImplementers()) — cost tier is the priority.
-    // Complexity gates (below) control what tasks each agent can pick up.
-    implementerPriority: ['codex', 'claude', 'gemini'],
     // Max complexity per provider for implementation tasks
     // Agents exceeding their gate are excluded from routing
     complexityGate: Object.freeze(withLocalAliases({
       ollama: envStr('SYNAPSE_TASK_OLLAMA_MAX_COMPLEXITY', 'high'),
       // codex and claude have no gate (unrestricted)
     })),
-    // Per-provider concurrent cap — pull model: agents are their own throttle.
-    // Only ollama is capped (one slot per GPU). All other providers: missing key = unlimited.
-    // Agents' own busy state prevents double-execution; no artificial cap needed.
-    maxConcurrentPerProvider: Object.freeze(withLocalAliases({
-      ollama: envInt('SYNAPSE_TASK_MAX_CONCURRENT_OLLAMA', 3), // 2 local GPUs + 1 strategist queue slot
+    // Per-provider concurrent cap for cloud providers requiring explicit
+    // orchestration throttling. Local inference concurrency is governed solely
+    // by sandbox.maxPerProvider / sandbox.maxPerBackend (single source of truth).
+    maxConcurrentPerProvider: Object.freeze({
       claude: envInt('SYNAPSE_TASK_MAX_CONCURRENT_CLAUDE', 4), // cap=4: Anthropic Max allows ~3 concurrent sessions; SIGTERMs requeue cleanly so marginal overshoot is OK
-      glm:   envInt('SYNAPSE_TASK_MAX_CONCURRENT_GLM', 3),     // cap=3: GLM Coding Plan concurrent request limit
-    })),
+      glm:    envInt('SYNAPSE_TASK_MAX_CONCURRENT_GLM', 3),    // cap=3: GLM Coding Plan concurrent request limit
+    }),
     // Autonomous task execution — agents need room to work
     planningMaxTurns:    envInt('SYNAPSE_TASK_PLANNING_MAX_TURNS', 30),
     // 8 min wall for JSON decomposition. A local xhigh planner previously held
@@ -686,6 +768,15 @@ const config = Object.freeze({
     localInactivityTimeoutMs: envInt('SYNAPSE_TASK_LOCAL_INACTIVITY_TIMEOUT_MS', 1500000, 1000, 86400000),
     hardCeilingMs:            envInt('SYNAPSE_TASK_HARD_CEILING_MS', 3600000, 1000, 86400000),
     hardCeilingConfigured:    envIntOverride('SYNAPSE_TASK_HARD_CEILING_MS', 1000, 86400000) !== undefined,
+    // The ordinary ceiling above is a progress CHECKPOINT for default runs: a
+    // worker with fresh meaningful progress is renewed one window at a time, up
+    // to this emergency bound. An explicit SYNAPSE_TASK_HARD_CEILING_MS or agent
+    // timeout stays a hard cap. An explicit per-provider/global task timeout also
+    // stays a hard cap unless the operator sets the emergency ceiling explicitly,
+    // which opts those runs into renewal.
+    emergencyCeilingMs:         envInt('SYNAPSE_TASK_EMERGENCY_CEILING_MS', 21600000, 1000, 86400000), // 6h
+    emergencyCeilingConfigured: envIntOverride('SYNAPSE_TASK_EMERGENCY_CEILING_MS', 1000, 86400000) !== undefined,
+    progressWindowMs:           envInt('SYNAPSE_TASK_PROGRESS_WINDOW_MS', 900000, 1000, 86400000),      // 15m
     globalExecutionTimeoutMs: envIntOverride('SYNAPSE_TASK_TIMEOUT_MS', 1000, 86400000) ?? null,
     explicitExecutionTimeouts: Object.freeze(withLocalAliases((() => {
       const g = envIntOverride('SYNAPSE_TASK_TIMEOUT_MS', 1000, 86400000) !== undefined;
@@ -697,7 +788,7 @@ const config = Object.freeze({
         antigravity: has('SYNAPSE_TASK_TIMEOUT_ANTIGRAVITY_MS'),
         grok: has('SYNAPSE_TASK_TIMEOUT_GROK_MS'),
         glm: has('SYNAPSE_TASK_TIMEOUT_GLM_MS'),
-        ollama: has('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS'),
+        ollama: localExecutionTimeoutMs != null || has('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS'),
       };
     })())),
     executionTimeouts: Object.freeze(withLocalAliases((() => {
@@ -710,7 +801,7 @@ const config = Object.freeze({
         antigravity: resolveTimeout('SYNAPSE_TASK_TIMEOUT_ANTIGRAVITY_MS', 900000),
         grok:        resolveTimeout('SYNAPSE_TASK_TIMEOUT_GROK_MS', 600000),
         glm:         resolveTimeout('SYNAPSE_TASK_TIMEOUT_GLM_MS', 600000),
-        ollama:      resolveTimeout('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS', 2400000),
+        ollama:      localExecutionTimeoutMs ?? resolveTimeout('SYNAPSE_TASK_TIMEOUT_OLLAMA_MS', 2400000),
       };
     })())),
     // Audit: periodically dispatch a reviewer to check completed work
@@ -719,7 +810,7 @@ const config = Object.freeze({
       onFailure:   true,                                            // always audit when subtasks failed
     }),
     review: Object.freeze({
-      maxFixCycles:       envInt('SYNAPSE_REVIEW_MAX_FIX_CYCLES', 2),   // max fix→re-review loops before failing
+      maxFixCycles:       envInt('SYNAPSE_REVIEW_MAX_FIX_CYCLES', 3),   // max fix→re-review loops before failing
       structuredFindings: true,                                          // request JSON findings from reviewers
     }),
    // Review-and-Revise: Multi-agent deliberation workflow for iterative refinement
@@ -757,39 +848,42 @@ const config = Object.freeze({
     // Providers that run locally (no rate limits, no cloud quotas) — never pace-gated.
     // ENV: SYNAPSE_PACE_LOCAL_PROVIDERS=ollama,llama,llama-cpp (comma-separated, overrides default)
     localProviders,
-    // Cloud provider/bucket caps per rolling 1h window. Tune live via PATCH /api/settings/pace.
+    // Cloud provider caps per rolling 1h window. Tune live via PATCH /api/settings/pace.
     // Gemini uses maxPerModel (below) instead — provider-level entry kept for unknown Gemini models.
+    // Opt-in bucket caps (antigravity and antigravity:*) are only enumerated here when set via env;
+    // their internal defaults live in bucketFallbacks below so clean-install GET /api/settings/pace
+    // does not expose phantom entries.
     maxPerProvider: Object.freeze({
-      claude:                    envInt('SYNAPSE_PACE_MAX_CLAUDE', 15),
-      codex:                     envInt('SYNAPSE_PACE_MAX_CODEX',  10),
-      gemini:                    envInt('SYNAPSE_PACE_MAX_GEMINI', 15),
-      glm:                       envInt('SYNAPSE_PACE_MAX_GLM', 70),
-      grok:                      envInt('SYNAPSE_PACE_MAX_GROK', 15),
-      antigravity:               envInt('SYNAPSE_PACE_MAX_ANTIGRAVITY', 12),
-      'antigravity:gemini':      envInt('SYNAPSE_PACE_MAX_ANTIGRAVITY_GEMINI', 16),
-      'antigravity:claude-gpt':  envInt('SYNAPSE_PACE_MAX_ANTIGRAVITY_CLAUDE_GPT', 6),
-      'antigravity:argon':       envInt('SYNAPSE_PACE_MAX_ANTIGRAVITY_ARGON', 4),
+      claude:                    paceEnvInt('claude', 'SYNAPSE_PACE_MAX_CLAUDE', 15),
+      codex:                     paceEnvInt('codex', 'SYNAPSE_PACE_MAX_CODEX',  10),
+      gemini:                    paceEnvInt('gemini', 'SYNAPSE_PACE_MAX_GEMINI', 15),
+      glm:                       paceEnvInt('glm', 'SYNAPSE_PACE_MAX_GLM', 70),
+      grok:                      paceEnvInt('grok', 'SYNAPSE_PACE_MAX_GROK', 15),
+      ...antigravityPaceHourly.configured,
     }),
-    // Cloud provider/bucket caps per rolling 24h window — spreads 7-day quotas across the full week.
+    // Cloud provider caps per rolling 24h window — spreads 7-day quotas across the full week.
     maxPerDay: Object.freeze({
-      claude:                    envInt('SYNAPSE_PACE_MAX_DAY_CLAUDE', 120),
-      codex:                     envInt('SYNAPSE_PACE_MAX_DAY_CODEX',  80),
-      gemini:                    envInt('SYNAPSE_PACE_MAX_DAY_GEMINI', 120),
-      glm:                       envInt('SYNAPSE_PACE_MAX_DAY_GLM', 240),
-      grok:                      envInt('SYNAPSE_PACE_MAX_DAY_GROK', 120),
-      antigravity:               envInt('SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY', 80),
-      'antigravity:gemini':      envInt('SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_GEMINI', 120),
-      'antigravity:claude-gpt':  envInt('SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_CLAUDE_GPT', 36),
-      'antigravity:argon':       envInt('SYNAPSE_PACE_MAX_DAY_ANTIGRAVITY_ARGON', 24),
+      claude:                    paceEnvInt('claude', 'SYNAPSE_PACE_MAX_DAY_CLAUDE', 120),
+      codex:                     paceEnvInt('codex', 'SYNAPSE_PACE_MAX_DAY_CODEX',  80),
+      gemini:                    paceEnvInt('gemini', 'SYNAPSE_PACE_MAX_DAY_GEMINI', 120),
+      glm:                       paceEnvInt('glm', 'SYNAPSE_PACE_MAX_DAY_GLM', 240),
+      grok:                      paceEnvInt('grok', 'SYNAPSE_PACE_MAX_DAY_GROK', 120),
+      ...antigravityPaceDaily.configured,
     }),
     // Optional rolling 7-day caps per bucket (configurable via env or PATCH /api/settings/pace).
     maxPerWeek: Object.freeze({
-      codex:                     envInt('SYNAPSE_PACE_MAX_WEEK_CODEX',  500),
-      grok:                      envInt('SYNAPSE_PACE_MAX_WEEK_GROK', 750),
-      'antigravity:gemini':      envInt('SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_GEMINI', 750),
-      'antigravity:claude-gpt':  envInt('SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_CLAUDE_GPT', 210),
-      'antigravity:argon':       envInt('SYNAPSE_PACE_MAX_WEEK_ANTIGRAVITY_ARGON', 140),
+      codex:                     paceEnvInt('codex', 'SYNAPSE_PACE_MAX_WEEK_CODEX',  500),
+      grok:                      paceEnvInt('grok', 'SYNAPSE_PACE_MAX_WEEK_GROK', 750),
+      ...antigravityPaceWeekly.configured,
     }),
+    // Internal fallback caps for opt-in provider/bucket keys — consulted during cap resolution
+    // and for actively configured agents, NOT enumerated into clean-install API defaults.
+    bucketFallbacks: Object.freeze({
+      maxPerProvider: antigravityPaceHourly.fallbacks,
+      maxPerDay:      antigravityPaceDaily.fallbacks,
+      maxPerWeek:     antigravityPaceWeekly.fallbacks,
+    }),
+    explicitEnvKeys: Object.freeze([...explicitPaceEnvKeys]),
     // Gemini: per-model rate limits (each model has its own quota bucket).
     // Flash models have higher limits; Pro models are more restricted.
     // Override via ENV: SYNAPSE_PACE_MAX_GEMINI_MODEL_<SLUG>=N (dots/dashes → underscores, uppercase)
@@ -959,6 +1053,8 @@ const config = Object.freeze({
       envInt('SYNAPSE_SANDBOX_MAX_LIFETIME_MS', 4200000),
       envInt('SYNAPSE_TASK_HARD_CEILING_MS', 3600000, 1000, 86400000) + 300000
     ),
+    // An explicit lifetime also bounds progress renewals (see resolveRunBounds).
+    maxProcessLifetimeConfigured: envIntOverride('SYNAPSE_SANDBOX_MAX_LIFETIME_MS') !== undefined,
     // Per-provider concurrency caps
     // ENV override: SYNAPSE_SANDBOX_MAX_PER_PROVIDER_OLLAMA=2
     maxPerProvider: Object.freeze(withLocalAliases({
@@ -1119,13 +1215,22 @@ const config = Object.freeze({
     // teardown, detached worktree salvage, and SQLite WAL checkpoints.
     // Set to 0 in unit tests to skip drain wait instantly.
     shutdownDrainTimeoutMs:    envInt('SYNAPSE_SHUTDOWN_DRAIN_TIMEOUT_MS', 12_000, 0, 85_000),
-    poolLimits: Object.freeze({
-      'anthropic-shared':       envInt('SYNAPSE_POOL_LIMIT_ANTHROPIC_SHARED', 4, 1, 64),
-      'antigravity:gemini':     envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_GEMINI', 4, 1, 64),
-      'antigravity:claude-gpt': envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_CLAUDE_GPT', 2, 1, 64),
-      'antigravity:argon':      envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_ARGON', 2, 1, 64),
-      'llama':                  envInt('SYNAPSE_POOL_LIMIT_LLAMA', 2, 1, 64),
-    }),
+    // Wait before an operator restart begins teardown. Separate from the limit
+    // above, which still governs SIGTERM/SIGINT.
+    restartDrainTimeoutMs:     envInt('SYNAPSE_RESTART_DRAIN_TIMEOUT_MS', DEFAULT_RESTART_DRAIN_TIMEOUT_MS, 0, MAX_RESTART_DRAIN_TIMEOUT_MS),
+    restartDrainMaxMs:         MAX_RESTART_DRAIN_TIMEOUT_MS,
+    poolLimits: Object.freeze(withLocalAliases((() => {
+      const localPoolLimit = envInt('SYNAPSE_POOL_LIMIT_LLAMA', 2, 1, 64);
+      return {
+        'anthropic-shared':       envInt('SYNAPSE_POOL_LIMIT_ANTHROPIC_SHARED', 4, 1, 64),
+        'antigravity:gemini':     envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_GEMINI', 4, 1, 64),
+        'antigravity:claude-gpt': envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_CLAUDE_GPT', 2, 1, 64),
+        'antigravity:argon':      envInt('SYNAPSE_POOL_LIMIT_ANTIGRAVITY_ARGON', 2, 1, 64),
+        'local-gpu':              localPoolLimit,
+        ollama:                   localPoolLimit,
+        llama:                    localPoolLimit,
+      };
+    })())),
   }),
 
   // Phase 1A: Per-subtask Git Worktree Transactionality

@@ -11,9 +11,10 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } fr
 import { join } from 'node:path';
 import config from './config.js';
 import { createLogger } from './logger.js';
-import { PROVIDER_COST_TIER, COST_TIER_LABELS, getAgentCostTier } from './tasks.js';
+import { COST_TIER_LABELS, getAgentCostTier } from './tasks.js';
 import { rankIndexOf } from './agent-priority.js';
-import { isLocal, isLocalInference } from './provider-capabilities.js';
+import { costTier, isLocal, isLocalInference } from './provider-capabilities.js';
+import { RATE_LIMIT_SEMANTICS, breakerProviderForAgent, quotaBucketKey } from './orchestrator/provider-route.js';
 import { rosterAllowsAgentAnyRole } from './roster.js';
 import { isAgentPaused } from './orchestrator/agents.js';
 import { STATES } from './orchestrator/circuit-breaker.js';
@@ -40,11 +41,15 @@ function isProviderCircuitOpen(circuitBreaker, provider) {
 // --- Reuse existing patterns from orchestrator/tasks ---
 const EXECUTION_RE = /\b(implement|execute|build|fix|create|write|refactor|rename|deploy|install|configure|setup|migrate|modify|edit|patch|make|ship)\b/i;
 const DISCUSSION_OVERRIDE_RE = /\b(what do you think|thoughts on|discuss|analyze|design|plan|consider|evaluate|opinion|perspective|delegate|assign|prioritize|review|audit|assess|recommend)\b/i;
-const PROVIDER_ROUTING = {
-  claude: /\b(analyze|write|document|explain|review|design|plan|draft|summarize|assess)\b/i,
-  codex:  /\b(implement|code|fix|bug|refactor|test|audit|debug|build|patch|migrate|deploy)\b/i,
-  gemini: /\b(research|search|find|compare|explore|investigate|scan|benchmark|survey|implement|code|fix|bug|refactor|test|debug|build)\b/i,
-};
+// Role/skill routing patterns (provider-agnostic fallback when no role/rank match fired)
+const ROLE_ROUTING = Object.freeze({
+  architect:   /\b(analyze|design|plan|architect|assess|trade-?off)\b/i,
+  reviewer:    /\b(review|audit|validate|verify|qa)\b/i,
+  developer:   /\b(implement|code|fix|bug|refactor|test|debug|build|patch|migrate|deploy|configure|setup|ship|create|write|modify|edit)\b/i,
+  implementer: /\b(implement|code|fix|bug|refactor|test|debug|build|patch|migrate|deploy|configure|setup|ship|create|write|modify|edit)\b/i,
+  researcher:  /\b(research|search|find|compare|explore|investigate|scan|benchmark|survey|document|explain|summarize|draft)\b/i,
+  ops:         /\b(status|health|deploy|monitor|restart|ops)\b/i,
+});
 const DELEGATION_RE = /(?:^|\n)\s*@(\w+)\s+(implement|execute|build|fix|create|write|refactor|deploy|install|configure|setup|migrate|modify|edit|patch|ship|apply|update)\b/is;
 
 // --- Message classification ---
@@ -217,9 +222,10 @@ export function getCloudBudgetStatus() {
 
   const providers = {};
   for (const [name, win] of Object.entries(windows)) {
+    const tier = costTier(name);
     if (!win) {
-      // Unlimited provider (ollama)
-      providers[name] = { used: 0, max: 0, remaining: 0, windowMs: 0, windowLabel: 'unlimited', costTier: COST_TIER_LABELS[PROVIDER_COST_TIER[name]] || 'free' };
+      // Unlimited provider (local)
+      providers[name] = { used: 0, max: 0, remaining: 0, windowMs: 0, windowLabel: 'unlimited', costTier: COST_TIER_LABELS[tier] || 'free' };
       continue;
     }
     const used = countInWindow(name, win.windowMs);
@@ -229,11 +235,11 @@ export function getCloudBudgetStatus() {
       remaining: Math.max(0, win.max - used),
       windowMs: win.windowMs,
       windowLabel: win.label,
-      costTier: COST_TIER_LABELS[PROVIDER_COST_TIER[name]] || 'unknown',
+      costTier: COST_TIER_LABELS[tier] || 'unknown',
     };
   }
-  // Aggregate totals (excluding ollama)
-  const cloud = Object.entries(providers).filter(([n]) => n !== 'ollama');
+  // Aggregate totals (excluding local providers)
+  const cloud = Object.entries(providers).filter(([n]) => !isLocal(n));
   const totalUsed = cloud.reduce((s, [, p]) => s + p.used, 0);
   const totalMax = cloud.reduce((s, [, p]) => s + p.max, 0);
   return { used: totalUsed, max: totalMax, remaining: totalMax - totalUsed, providers };
@@ -298,15 +304,15 @@ export const ROUTING_MATRIX = Object.freeze({
   },
   research: {
     mode: 'solo',
-    primary: { role: 'researcher', provider: 'gemini' },
+    primary: { role: 'researcher' },
     secondary: null,
     escalation: { role: 'architect' },
     budget: { maxRounds: 2, maxResponses: 2 },
   },
   design_decision: {
     mode: 'pair',
-    primary: { role: 'architect', provider: 'claude' },
-    secondary: { role: 'reviewer', provider: 'codex' },
+    primary: { role: 'architect' },
+    secondary: { role: 'reviewer' },
     escalation: { role: 'developer' },
     budget: { maxRounds: 2, maxResponses: 4 },
   },
@@ -512,14 +518,16 @@ export function computeRoutingWeights(candidateStats, config = {}, providerWeigh
   const filteredStats = circuitBreaker
     ? candidateStats.filter(s => {
         if (!s?.provider) return true;
-        const isOpen = isProviderCircuitOpen(circuitBreaker, s.provider);
-        console.log(`[DEBUG computeRoutingWeights] Agent ${s.id} provider ${s.provider}: CB ${isOpen ? 'OPEN' : 'CLOSED'}`);
+        const isOpen = isProviderCircuitOpen(circuitBreaker, s.breakerProvider ?? s.provider);
+        log.debug('computeRoutingWeights circuit breaker check', { agentId: s.id, provider: s.provider, circuitOpen: isOpen });
         return !isOpen;
       })
     : candidateStats;
 
-  console.log('[DEBUG computeRoutingWeights] Input stats:', candidateStats.map(s => s.id));
-  console.log('[DEBUG computeRoutingWeights] Filtered stats:', filteredStats.map(s => s.id));
+  log.debug('computeRoutingWeights candidate stats', {
+    inputIds: candidateStats.map(s => s.id),
+    filteredIds: filteredStats.map(s => s.id),
+  });
 
   if (filteredStats.length === 0) return [];
 
@@ -830,7 +838,7 @@ export function weightedPerformanceSelect(candidates, performanceStore, taskCate
     ? candidates.filter(id => {
         const agent = agentMap[id];
         if (!agent?.provider) return true;
-        return !isProviderCircuitOpen(circuitBreaker, agent.provider);
+        return !isProviderCircuitOpen(circuitBreaker, breakerProviderForAgent(agent));
       })
     : candidates;
 
@@ -932,16 +940,18 @@ export function weightedPerformanceSelect(candidates, performanceStore, taskCate
     return {
       id,
       provider,
+      breakerProvider: breakerProviderForAgent(agentMap?.[id]),
       totalDispatches: s?.totalDispatches || 0,
       successRate: (s?.totalDispatches >= 5) ? rate : null,
     };
   });
 
-  // DEBUG: Log stats before passing to computeRoutingWeights
   if (circuitBreaker) {
-    console.log('[DEBUG weightedPerformanceSelect] Stats before computeRoutingWeights:', JSON.stringify(stats, null, 2));
-    console.log('[DEBUG weightedPerformanceSelect] availableCandidates:', availableCandidates);
-    console.log('[DEBUG weightedPerformanceSelect] original candidates:', candidates);
+    log.debug('weightedPerformanceSelect stats before computeRoutingWeights', {
+      stats,
+      availableCandidates,
+      originalCandidates: candidates,
+    });
   }
 
   const missingProviders = stats.filter(s => s.provider === null).map(s => s.id);
@@ -962,8 +972,8 @@ export function weightedPerformanceSelect(candidates, performanceStore, taskCate
             const agent = agentMap[id];
             const provider = agent?.provider;
             if (!provider) return [id, null];
-            // Use configured provider costs if available, otherwise fall back to PROVIDER_COST_TIER
-            const cost = providerCostMap?.[provider] ?? PROVIDER_COST_TIER[provider] ?? 1.0;
+            // Use configured provider costs if available, otherwise fall back to costTier()
+            const cost = providerCostMap?.[provider] ?? costTier(agent);
             return [id, cost !== undefined ? cost : null];
           })
       )
@@ -1167,24 +1177,37 @@ export function weightedPerformanceSelect(candidates, performanceStore, taskCate
   };
 }
 
+function sharedBucketKeyForAgent(agent) {
+  if (!agent?.provider) return null;
+  const p = String(agent.provider).trim().toLowerCase();
+  const sem = RATE_LIMIT_SEMANTICS[p];
+  if (sem?.propagate === 'agent' || sem?.propagate === 'none' || sem?.noRateLimits) return null;
+  if (isLocalInference(agent)) return null;
+  return quotaBucketKey(p, agent.model);
+}
+
 function selectByOrderedCandidates(candidates, available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns = null, routingConfig = null, penalties = null, circuitBreaker = null) {
   for (const matcher of candidates) {
     const matches = available.filter(aid => {
       const a = agentMap[aid];
       if (!a || isAgentCoolingDown(aid) || !matcher(aid, a)) return false;
-      if (circuitBreaker && a.provider && !circuitBreaker.canRequest(a.provider)) return false;
-      
-      // Codex shared bucket check: filter out agents if their provider's shared bucket is limited
-      if (agentCooldowns && a.provider === 'codex') {
-        for (const [id, entry] of agentCooldowns.entries()) {
-          const other = agentMap[id];
-          if (other?.provider === 'codex' && entry && Date.now() < entry.until) {
-            // Skip this agent if another codex agent is rate limited (shared bucket)
-            return false;
+      if (circuitBreaker && a.provider && !circuitBreaker.canRequest(breakerProviderForAgent(a))) return false;
+
+      // Shared rate-limit bucket check driven by quotaBucketKey() / RATE_LIMIT_SEMANTICS
+      if (agentCooldowns && typeof agentCooldowns.entries === 'function') {
+        const myBucket = sharedBucketKeyForAgent(a);
+        if (myBucket) {
+          const now = Date.now();
+          for (const [id, entry] of agentCooldowns.entries()) {
+            if (id === aid) continue;
+            const other = agentMap[id];
+            if (other && entry && now < entry.until && sharedBucketKeyForAgent(other) === myBucket) {
+              return false;
+            }
           }
         }
       }
-      
+
       return true;
     });
     if (matches.length === 0) continue;
@@ -1219,7 +1242,7 @@ function selectRoleFallback(spec, available, agentMap, isAgentCoolingDown, perfo
         topRankId && topAgent && available.includes(topRankId) &&
         (!topAgent._status || topAgent._status === 'active') &&
         !isAgentCoolingDown(topRankId) &&
-        (!circuitBreaker || ((!topAgent.provider || circuitBreaker.canRequest(topAgent.provider)) && (!circuitBreaker.canAgentRequest || circuitBreaker.canAgentRequest(topRankId)))) &&
+        (!circuitBreaker || ((!topAgent.provider || circuitBreaker.canRequest(breakerProviderForAgent(topAgent))) && (!circuitBreaker.canAgentRequest || circuitBreaker.canAgentRequest(topRankId)))) &&
         roleEligiblePredicate(topRankId, topAgent)
       );
       if (!topAvailable) {
@@ -1245,53 +1268,60 @@ function selectRoleFallback(spec, available, agentMap, isAgentCoolingDown, perfo
     });
   }
 
+  const byLocalThenCost = (rolePredicate, preferLocal = true) => {
+    if (preferLocal) {
+      return [
+        (id, a) => rolePredicate(id, a) && isLocalInference(a),
+        (id, a) => rolePredicate(id, a) && !isLocalInference(a) && costTier(a) <= 0,
+        (id, a) => rolePredicate(id, a) && !isLocalInference(a) && costTier(a) === 1,
+        (id, a) => rolePredicate(id, a) && !isLocalInference(a) && costTier(a) >= 2,
+        rolePredicate,
+      ];
+    }
+    return [
+      (id, a) => rolePredicate(id, a) && !isLocalInference(a) && costTier(a) <= 1,
+      (id, a) => rolePredicate(id, a) && !isLocalInference(a) && costTier(a) >= 2,
+      (id, a) => rolePredicate(id, a) && isLocalInference(a),
+      rolePredicate,
+    ];
+  };
+
   if (spec.role === 'architect') {
     // Baker model: architect receives all build directives and decomposes into
-    // subtasks. Preference is by role+provider tier, never by agent id.
-    return selectByOrderedCandidates([
-      (_id, a) => a.role === 'architect' && a.provider === 'claude',
-      (_id, a) => a.role === 'architect' && a.provider === 'codex',
-      (_id, a) => a.role === 'architect' && isLocalInference(a),  // local & free (capability, not name — Phase 2.4)
-      (_id, a) => a.role === 'architect',                             // any architect
-    ], available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker);
+    // subtasks. Preference is by role + locality/cost tier, never by provider name or agent id.
+    return selectByOrderedCandidates(
+      byLocalThenCost((_id, a) => a.role === 'architect', false),
+      available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker
+    );
   }
 
   if (spec.role === 'reviewer') {
-    // Reviewer-role agents first (cost-tier ordered), then architects: an
+    // Reviewer-role agents first (local/cost-tier ordered), then architects: an
     // architect designs and therefore reviews; a reviewer is an architect
     // restricted to review only. Developers are never review candidates
     // (operator ruling 2026-08-15) — selectAgent returns null rather than
     // falling through to any_available for this role.
     return selectByOrderedCandidates([
-      (_id, a) => a.role === 'reviewer' && isLocalInference(a),   // local & free (capability, not name — Phase 2.4)
-      (_id, a) => a.role === 'reviewer' && a.provider === 'gemini',
-      (_id, a) => a.role === 'reviewer' && a.provider === 'claude',
-      (_id, a) => a.role === 'reviewer' && a.provider === 'codex',
-      (_id, a) => a.role === 'reviewer',                           // any reviewer
-      (_id, a) => a.role === 'architect' && a.provider === 'claude',
-      (_id, a) => a.role === 'architect' && a.provider === 'codex',
-      (_id, a) => a.role === 'architect',                          // any architect as last resort
+      ...byLocalThenCost((_id, a) => a.role === 'reviewer', true),
+      ...byLocalThenCost((_id, a) => a.role === 'architect', false),
     ], available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker);
   }
 
   if (spec.role === 'developer') {
     // Cookies model: cheapest first. Reviewers are review-only architects and
-    // are NOT developer fallbacks (operator ruling 2026-08-15).
+    // are NOT developer fallbacks (operator ruling 2026-08-15). Governors stay
+    // outside ordinary execution (D10).
     return selectByOrderedCandidates([
-      (_id, a) => a.role === 'developer' && isLocalInference(a),  // local & free (capability, not name — Phase 2.4)
-      (_id, a) => a.role === 'developer' && a.provider === 'gemini',
-      (_id, a) => a.role === 'developer' && a.provider === 'claude',
-      (_id, a) => a.role === 'developer' && a.provider === 'codex',
-      (_id, a) => a.role !== 'reviewer' && a.provider === 'gemini',
-      (_id, a) => a.role !== 'reviewer' && a.provider === 'claude',
-      (_id, a) => a.role !== 'reviewer' && a.provider === 'codex',
+      ...byLocalThenCost((_id, a) => a.role === 'developer', true),
+      ...byLocalThenCost((_id, a) => a.role !== 'reviewer' && a.role !== 'governor', true),
     ], available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker);
   }
-  if (spec.role === "researcher") {
-    return selectByOrderedCandidates([
-      (_id, a) => a.role === "researcher" && isLocalInference(a),  // local & free (capability, not name — Phase 2.4)
-      (_id, a) => a.role === "researcher" && a.provider === "gemini",
-    ], available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker);
+
+  if (spec.role === 'researcher') {
+    return selectByOrderedCandidates(
+      byLocalThenCost((_id, a) => a.role === 'researcher', true),
+      available, agentMap, isAgentCoolingDown, performanceStore, taskCategory, agentCooldowns, routingConfig, penalties, circuitBreaker
+    );
   }
 
   return null;
@@ -1313,13 +1343,26 @@ function selectRoleFallback(spec, available, agentMap, isAgentCoolingDown, perfo
 export function selectAgent(spec, available, agentMap, text, isAgentCoolingDown, rankAgentsByRelevance, complexity, performanceStore, taskCategory, agentCooldowns = null, routingConfig = null, penalties = null, circuitBreaker = null) {
   if (!spec || available.length === 0) return null;
 
-  // Helper to check if an agent is eligible (not cooling down and circuit breaker closed)
+  // Helper to check if an agent is eligible (not cooling down, shared bucket open, and circuit breaker closed)
   const isAgentAvailable = (id) => {
-    if (routingConfig?.isRouteAllowed?.(id, agentMap[id], routingConfig.intent ?? 'autonomous') === false || isAgentCoolingDown(id)) return false;
+    const agent = agentMap[id];
+    if (routingConfig?.isRouteAllowed?.(id, agent, routingConfig.intent ?? 'autonomous') === false || isAgentCoolingDown(id)) return false;
+    if (agentCooldowns && typeof agentCooldowns.entries === 'function' && agent) {
+      const myBucket = sharedBucketKeyForAgent(agent);
+      if (myBucket) {
+        const now = Date.now();
+        for (const [otherId, entry] of agentCooldowns.entries()) {
+          if (otherId === id) continue;
+          const other = agentMap[otherId];
+          if (other && entry && now < entry.until && sharedBucketKeyForAgent(other) === myBucket) {
+            return false;
+          }
+        }
+      }
+    }
     if (circuitBreaker) {
-      const agent = agentMap[id];
       // Check provider-level CB (primary gate)
-      if (agent?.provider && !circuitBreaker.canRequest(agent.provider)) return false;
+      if (agent?.provider && !circuitBreaker.canRequest(breakerProviderForAgent(agent))) return false;
       // Check agent-level CB (defense in depth)
       if (circuitBreaker.canAgentRequest && !circuitBreaker.canAgentRequest(id)) return false;
     }
@@ -1418,7 +1461,7 @@ export function selectAgent(spec, available, agentMap, text, isAgentCoolingDown,
         const rb = activeRankIdx.has(b) ? activeRankIdx.get(b) : Number.MAX_SAFE_INTEGER;
         if (ra !== rb) return ra - rb;
       }
-      return getAgentCostTier(a, agentMap[a]?.provider) - getAgentCostTier(b, agentMap[b]?.provider);
+      return getAgentCostTier(a, agentMap[a]) - getAgentCostTier(b, agentMap[b]);
     });
     if (roleMatches.length > 0) {
       if (roleMatches.length > 1 && ((performanceStore && taskCategory) || activeRankIdx)) {
@@ -1439,7 +1482,7 @@ export function selectAgent(spec, available, agentMap, text, isAgentCoolingDown,
       const a = agentMap[id];
       if (!a || !isAgentAvailable(id)) return false;
       return spec.provider ? a.provider === spec.provider : isLocalInference(a);
-    }).sort((a, b) => getAgentCostTier(a, agentMap[a]?.provider) - getAgentCostTier(b, agentMap[b]?.provider));
+    }).sort((a, b) => getAgentCostTier(a, agentMap[a]) - getAgentCostTier(b, agentMap[b]));
     if (providerMatches.length > 0) {
       if (providerMatches.length > 1 && performanceStore && taskCategory) {
         const providerWeights = routingConfig?.providerWeights || null;
@@ -1449,18 +1492,32 @@ export function selectAgent(spec, available, agentMap, text, isAgentCoolingDown,
     }
   }
 
-  // Priority 4: provider-routing regex match (skill-agnostic fallback)
-  for (const id of available) {
+  // Priority 4: role/skill routing match (provider-agnostic fallback)
+  const textLower = String(text || '').toLowerCase();
+  const roleSkillMatches = available.filter(id => {
     const a = agentMap[id];
-    if (!a || !isAgentAvailable(id)) continue;
-    const pattern = PROVIDER_ROUTING[a.provider];
-    if (pattern && pattern.test(text)) return makeSelectionResult(id, taskCategory, 'regex_fallback');
+    if (!a || !isAgentAvailable(id) || a.role === 'governor') return false;
+    if (spec.role === 'developer' && a.role === 'reviewer') return false;
+    if (Array.isArray(a.skills) && a.skills.some(s => s && textLower.includes(String(s).toLowerCase()))) {
+      return true;
+    }
+    const pattern = ROLE_ROUTING[a.role];
+    return Boolean(pattern && pattern.test(text));
+  }).sort((a, b) => getAgentCostTier(a, agentMap[a]) - getAgentCostTier(b, agentMap[b]));
+  if (roleSkillMatches.length > 0) {
+    return makeSelectionResult(roleSkillMatches[0], taskCategory, 'role_skill_fallback');
   }
 
   // Priority 5: any available — pre-sort by cost tier, then weighted probability selection
+  // Reviewers never fall back as developers (operator ruling 2026-08-15); governors stay outside execution (D10).
   const fallbackCandidates = available
-    .filter(id => agentMap[id] && isAgentAvailable(id))
-    .sort((a, b) => getAgentCostTier(a, agentMap[a]?.provider) - getAgentCostTier(b, agentMap[b]?.provider));
+    .filter(id => {
+      const a = agentMap[id];
+      if (!a || !isAgentAvailable(id) || a.role === 'governor') return false;
+      if (spec.role === 'developer' && a.role === 'reviewer') return false;
+      return true;
+    })
+    .sort((a, b) => getAgentCostTier(a, agentMap[a]) - getAgentCostTier(b, agentMap[b]));
   if (fallbackCandidates.length > 1 && performanceStore && taskCategory) {
     const providerWeights = routingConfig?.providerWeights || null;
     return weightedPerformanceSelect(fallbackCandidates, performanceStore, taskCategory, Math.random, routingConfig, agentMap, providerWeights, penalties, circuitBreaker);
@@ -1995,11 +2052,10 @@ export function shouldAudit() {
 export function recordDispatch(agentId, agentMap) {
   const provider = agentMap[agentId]?.provider;
   if (provider) {
-    // Track cloud budget — bill by CAPABILITY, not name (de-ollama Phase 2.2,
-    // #103): local providers are free; everything else is a cloud dispatch.
-    // The old `provider !== 'ollama'` check billed llama/llamacpp agents to
-    // the cloud budget.
-    if (!isLocal(provider)) {
+    // Track cloud budget — bill by unified local-inference signal (CORE-10):
+    // local providers AND local-model/endpoint BYOH agents are free; everything
+    // else is a cloud dispatch.
+    if (!isLocalInference(agentMap[agentId])) {
       recordCloudDispatch(provider);
     }
   }
@@ -2028,4 +2084,4 @@ You were selected as the reviewer. The primary agent's response is above. Review
 }
 
 // Re-export for tests
-export { EXECUTION_RE, DISCUSSION_OVERRIDE_RE, PROVIDER_ROUTING, DELEGATION_RE, COMPLEXITY_MAP };
+export { EXECUTION_RE, DISCUSSION_OVERRIDE_RE, ROLE_ROUTING, DELEGATION_RE, COMPLEXITY_MAP };

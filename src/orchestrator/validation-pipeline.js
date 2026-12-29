@@ -14,74 +14,51 @@
 import { execFileSync, spawn } from 'child_process';
 import { accessSync, constants as fsConstants } from 'fs';
 import { ERROR_CATEGORIES } from './error-classifier.js';
+import { getDescriptor, knownProviderIds } from '../harnesses/registry.js';
+import { isLocalInference } from '../provider-capabilities.js';
 
-// Provider-specific validation configuration
-const PROVIDER_CHECKS = {
-  claude: {
-    // authCommand probes were REMOVED for all providers (2026-08-01): they
-    // guessed at third-party CLI subcommands ('claude auth status',
-    // 'codex auth whoami') that do not exist in the current CLIs, producing
-    // false "auth failed" verdicts on working installs. Synapse plugs into
-    // harnesses — it does not diagnose them; the canary dispatch is the
-    // honest auth check (a real dispatch either works or it doesn't).
-    cliBinary: 'claude',
+// Global cloud API endpoints for reachability probing when no user-configured
+// endpoint exists on the agent. CLI binaries come declaratively from
+// getDescriptor(provider)?.binaries (ORCH-07).
+// authCommand probes were REMOVED for all providers (2026-08-01): they guessed
+// at third-party CLI subcommands that do not exist in current CLIs; the canary
+// dispatch is the honest auth check.
+const DEFAULT_API_ENDPOINTS = Object.freeze({
+  claude: 'https://api.anthropic.com/v1/messages',
+  codex: 'https://api.openai.com/v1/chat/completions',
+  gemini: 'https://generativelanguage.googleapis.com/v1/models',
+});
+
+function resolveApiEndpoint(provider) {
+  if (Object.prototype.hasOwnProperty.call(DEFAULT_API_ENDPOINTS, provider)) {
+    return DEFAULT_API_ENDPOINTS[provider];
+  }
+  if (provider === 'ollama') {
+    return process.env.SYNAPSE_OLLAMA_URL
+      ? `${process.env.SYNAPSE_OLLAMA_URL.replace(/\/$/, '')}/api/tags`
+      : 'http://localhost:11434/api/tags';
+  }
+  return null;
+}
+
+function buildProviderCheck(provider) {
+  const desc = getDescriptor(provider);
+  const cliBinary = Array.isArray(desc?.binaries) && desc.binaries.length > 0
+    ? desc.binaries[0]
+    : null;
+  return {
+    cliBinary,
     authCommand: null,
     authArgs: null,
     authSuccessPattern: null,
-    apiEndpoint: 'https://api.anthropic.com/v1/messages',
-  },
-  codex: {
-    cliBinary: 'codex',
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: 'https://api.openai.com/v1/chat/completions',
-  },
-  gemini: {
-    cliBinary: 'gemini',
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: 'https://generativelanguage.googleapis.com/v1/models',
-  },
-  ollama: {
-    cliBinary: 'opencode', // opencode is the CLI for ollama provider
-    authCommand: null, // ollama doesn't require auth - endpoint check is sufficient
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: process.env.SYNAPSE_OLLAMA_URL ? `${process.env.SYNAPSE_OLLAMA_URL.replace(/\/$/, '')}/api/tags` : 'http://localhost:11434/api/tags',
-  },
-  // opencode-routed agents (local llama.cpp defs, GLM via zai-coding-plan):
-  // cli + canary are the meaningful checks; endpoints are user-config.
-  opencode: {
-    cliBinary: 'opencode',
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: null,
-  },
-  glm: {
-    cliBinary: 'opencode',
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: null,
-  },
-  pi: {
-    cliBinary: 'pi',
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: null,
-  },
-  omp: {
-    cliBinary: 'pi', // oh-my-pi is a Pi extension — the CLI is pi itself
-    authCommand: null,
-    authArgs: null,
-    authSuccessPattern: null,
-    apiEndpoint: null,
-  },
-};
+    apiEndpoint: resolveApiEndpoint(provider),
+  };
+}
+
+// Derived dynamically from registered harness descriptors (ORCH-07).
+const PROVIDER_CHECKS = Object.fromEntries(
+  knownProviderIds().map(provider => [provider, buildProviderCheck(provider)]),
+);
 
 /**
  * Factory function for creating validation pipeline with injected dependencies.
@@ -261,10 +238,22 @@ export function createValidationPipeline(deps) {
   async function checkApiReachability(provider, providerConfig, agent) {
     const step = 'api_reachability';
 
-    // For ollama, use agent's custom endpoint if configured
+    // For local inference agents with a configured custom endpoint, probe
+    // Ollama's /api/tags or OpenAI-compatible /v1/models (ORCH-07).
+    // baseUrl is canonical and endpoint is its legacy alias: descriptor-backed
+    // agents loaded from agents.json only carry baseUrl.
     let endpoint = providerConfig.apiEndpoint;
-    if (provider === 'ollama' && agent?.endpoint) {
-      endpoint = `${agent.endpoint}/api/tags`;
+    const configuredUrl = agent?.baseUrl || agent?.endpoint;
+    if (configuredUrl && isLocalInference(agent)) {
+      const base = String(configuredUrl).replace(/\/+$/, '');
+      if (provider === 'ollama') {
+        // Ollama serves /api/tags at the root, but baseUrl is often its /v1 URL.
+        endpoint = base.endsWith('/api/tags') ? base : `${base.replace(/\/v1$/, '')}/api/tags`;
+      } else if (/\/(?:models|api\/tags)$/.test(base)) {
+        endpoint = base;
+      } else {
+        endpoint = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+      }
     }
 
     // Providers whose endpoints are user-config (opencode/glm/pi) have no
@@ -413,7 +402,7 @@ export function createValidationPipeline(deps) {
       if (className.includes('Claude')) provider = 'claude';
       else if (className.includes('Codex')) provider = 'codex';
       else if (className.includes('Gemini')) provider = 'gemini';
-      else if (className.includes('Llama')) provider = 'ollama';
+      else if (className.includes('Llama')) provider = 'llama';
     }
 
     // A provider with no PROVIDER_CHECKS entry is NOT a failure. Synapse routes
@@ -435,14 +424,7 @@ export function createValidationPipeline(deps) {
       };
     }
 
-    const providerConfig = PROVIDER_CHECKS[provider] || {
-      cliBinary: null,
-      authCommand: null,
-      authArgs: null,
-      authSuccessPattern: null,
-      apiEndpoint: null,
-      _generic: true,
-    };
+    const providerConfig = PROVIDER_CHECKS[provider] || buildProviderCheck(provider);
     const steps = [];
     const workDir = projectDir || agent.projectDir || process.cwd();
 

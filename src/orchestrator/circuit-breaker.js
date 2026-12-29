@@ -5,6 +5,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameS
 import { dirname } from 'path';
 import { createLogger } from '../logger.js';
 import { emitTelemetry } from '../telemetry.js';
+import { knownProviderIds } from '../harnesses/registry.js';
+import { isLocalInference, localProviders } from '../provider-inference.js';
 
 const log = createLogger('circuit-breaker');
 
@@ -13,6 +15,65 @@ export const STATES = Object.freeze({
   OPEN: 'open',
   HALF_OPEN: 'half_open',
 });
+
+export function normalizeManualProviderName(provider) {
+  const normalized = String(provider || '').toLowerCase();
+  if (normalized === 'anthropic') return 'claude';
+  if (normalized === 'openai') return 'codex';
+  return normalized;
+}
+
+/**
+ * Derive manual provider failover chains from registered/active providers
+ * instead of hardcoded provider tables (ORCH-14).
+ *
+ * Non-local providers precede local inference providers (local serves as
+ * terminal fallback). When `priorityOrder` is supplied, its index order takes
+ * precedence before locality/alphabetical tie-breaking.
+ *
+ * @param {object} [opts]
+ * @param {Iterable<string>|null} [opts.knownProviders]
+ * @param {string[]|null} [opts.priorityOrder]
+ * @returns {Record<string, string[]>}
+ */
+export function buildManualProviderFallbacks({ knownProviders = null, priorityOrder = null } = {}) {
+  const poolSet = new Set();
+  for (const p of knownProviderIds()) {
+    const n = normalizeManualProviderName(p);
+    if (n) poolSet.add(n);
+  }
+  for (const p of localProviders) {
+    const n = normalizeManualProviderName(p);
+    if (n) poolSet.add(n);
+  }
+  if (knownProviders) {
+    for (const p of knownProviders) {
+      const n = normalizeManualProviderName(p);
+      if (n) poolSet.add(n);
+    }
+  }
+  const rankMap = new Map();
+  if (Array.isArray(priorityOrder)) {
+    priorityOrder.forEach((p, idx) => {
+      const n = normalizeManualProviderName(p);
+      if (n && !rankMap.has(n)) rankMap.set(n, idx);
+    });
+  }
+  const ordered = [...poolSet].sort((a, b) => {
+    const ra = rankMap.has(a) ? rankMap.get(a) : Number.POSITIVE_INFINITY;
+    const rb = rankMap.has(b) ? rankMap.get(b) : Number.POSITIVE_INFINITY;
+    if (ra !== rb) return ra - rb;
+    const la = isLocalInference(a) ? 1 : 0;
+    const lb = isLocalInference(b) ? 1 : 0;
+    if (la !== lb) return la - lb;
+    return a.localeCompare(b);
+  });
+  const chains = {};
+  for (const provider of ordered) {
+    chains[provider] = ordered.filter(candidate => candidate !== provider);
+  }
+  return chains;
+}
 
 // Half-open probe admission control. canRequest() is called both as a
 // pre-dispatch gate AND as a pure eligibility filter (router, availability,
@@ -24,6 +85,11 @@ export const STATES = Object.freeze({
 // (recordSuccess/recordFailure) resets the window.
 const HALF_OPEN_PROBE_COALESCE_MS = 2_000;
 const HALF_OPEN_PROBE_TTL_MS = 120_000;
+
+// Local agents on a cloud provider name break separately under '<provider>:local'
+// (see breakerProviderForAgent). Automatic failures stay separate, but operator
+// hold/reset of the bare provider still covers both.
+const LOCAL_KEY_SUFFIX = ':local';
 
 export class CircuitBreaker {
   /**
@@ -80,12 +146,7 @@ export class CircuitBreaker {
   }
 
   _normalizeFallbacks(providerFallbacks) {
-    const defaults = {
-      claude: ['codex', 'gemini', 'ollama'],
-      codex: ['gemini', 'ollama'],
-      gemini: ['ollama'],
-    };
-    const merged = { ...defaults };
+    const merged = buildManualProviderFallbacks({ knownProviders: this._knownProviders });
     if (providerFallbacks && typeof providerFallbacks === 'object') {
       for (const [provider, chain] of Object.entries(providerFallbacks)) {
         merged[this._normalizeProviderName(provider)] = chain;
@@ -104,10 +165,12 @@ export class CircuitBreaker {
   }
 
   _normalizeProviderName(provider) {
-    const normalized = String(provider || '').toLowerCase();
-    if (normalized === 'anthropic') return 'claude';
-    if (normalized === 'openai') return 'codex';
-    return normalized;
+    return normalizeManualProviderName(provider);
+  }
+
+  _isHeldByProvider(key) {
+    return key.endsWith(LOCAL_KEY_SUFFIX)
+      && Boolean(this._providers.get(key.slice(0, -LOCAL_KEY_SUFFIX.length))?.held);
   }
 
   _getOrCreate(provider) {
@@ -362,7 +425,7 @@ export class CircuitBreaker {
     const entry = isProvider ? this._getOrCreate(key) : this._getOrCreateAgent(key);
     const thresholds = isProvider ? this._getThresholds(key) : this._getAgentThresholds(key);
 
-    if (entry.held) {
+    if (entry.held || (isProvider && this._isHeldByProvider(key))) {
       return STATES.OPEN;
     }
 
@@ -370,7 +433,8 @@ export class CircuitBreaker {
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
       const hadPin = Boolean(entry.cooldownUntil);
       const effectiveThreshold = entry.failureReasons.includes('billing') ? 1 : thresholds.failureThreshold;
-      const readyAt = Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
+      const readyAt = this._computeRecoveryAt(entry, thresholds.cooldownMs)
+        ?? Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
       if (!hadPin && recentCount < effectiveThreshold) {
         entry.state = STATES.CLOSED;
         entry.openedAt = null;
@@ -668,7 +732,8 @@ export class CircuitBreaker {
       const recentCount = this._recentFailures(entry, thresholds.maxFailureAgeMs);
       const hadPin = Boolean(entry.cooldownUntil);
       const effectiveThreshold = entry.failureReasons.includes('billing') ? 1 : thresholds.failureThreshold;
-      const readyAt = Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
+      const readyAt = this._computeRecoveryAt(entry, thresholds.cooldownMs)
+        ?? Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
       if (!hadPin && recentCount < effectiveThreshold) {
         entry.state = STATES.CLOSED;
         entry.openedAt = null;
@@ -855,13 +920,28 @@ export class CircuitBreaker {
     return true;
   }
 
+  _effectiveCooldownMs(entry, baseCooldownMs) {
+    const failures = (typeof entry?.consecutiveHalfOpenFailures === 'number' && entry.consecutiveHalfOpenFailures > 0)
+      ? entry.consecutiveHalfOpenFailures
+      : 0;
+    if (failures === 0) return baseCooldownMs;
+    return Math.min(
+      6 * 60 * 60 * 1000,
+      baseCooldownMs * Math.min(64, 2 ** failures),
+    );
+  }
+
+  _computeRecoveryAt(entry, baseCooldownMs) {
+    if (!entry || entry.state !== STATES.OPEN || !entry.openedAt || entry.held) return null;
+    const effectiveCooldownMs = this._effectiveCooldownMs(entry, baseCooldownMs);
+    return Math.max(entry.openedAt + effectiveCooldownMs, entry.cooldownUntil || 0);
+  }
+
   getRecoveryTimeProvider(provider) {
     provider = this._normalizeProviderName(provider);
     const entry = this._providers.get(provider);
-    if (!entry || entry.state !== STATES.OPEN || !entry.openedAt) return null;
-    if (entry.held) return null;
     const thresholds = this._getThresholds(provider);
-    return Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
+    return this._computeRecoveryAt(entry, thresholds.cooldownMs);
   }
 
   /**
@@ -877,10 +957,8 @@ export class CircuitBreaker {
    */
   getAgentRecoveryTime(agentId) {
     const entry = this._agents.get(agentId);
-    if (!entry || entry.state !== STATES.OPEN || !entry.openedAt) return null;
-    if (entry.held) return null;
     const thresholds = this._getAgentThresholds(agentId);
-    return Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
+    return this._computeRecoveryAt(entry, thresholds.cooldownMs);
   }
 
   /**
@@ -893,6 +971,8 @@ export class CircuitBreaker {
     }
 
     const provider = resolved.id;
+    const localKey = `${provider}${LOCAL_KEY_SUFFIX}`;
+    if (this._providers.has(localKey)) this.reset(localKey);
     const hadState = this._providers.has(provider);
     const prevState = hadState ? this._providers.get(provider).state : null;
     this._providers.delete(provider);
@@ -1157,9 +1237,8 @@ export class CircuitBreaker {
       const lastFailure = entry.failureTimestamps.length > 0
         ? new Date(entry.failureTimestamps[entry.failureTimestamps.length - 1]).toISOString()
         : null;
-      const recoveryAt = entry.state === STATES.OPEN && entry.openedAt
-        ? new Date(entry.openedAt + thresholds.cooldownMs).toISOString()
-        : null;
+      const recoveryMs = this._computeRecoveryAt(entry, thresholds.cooldownMs);
+      const recoveryAt = recoveryMs ? new Date(recoveryMs).toISOString() : null;
       result.agents[agentId] = {
         state,
         failures: recentCount,
@@ -1193,6 +1272,7 @@ export class CircuitBreaker {
   /** Read the effective provider gate without starting a probe or pruning failures. */
   peekProviderWait(provider, now = Date.now()) {
     const key = this._normalizeProviderName(provider);
+    if (this._isHeldByProvider(key)) return { blocked: true };
     const entry = this._providers.get(key);
     if (!entry) return null;
     if (entry.held) return { blocked: true };
@@ -1208,8 +1288,9 @@ export class CircuitBreaker {
         }
       }
       const effectiveThreshold = hasRecentBilling ? 1 : thresholds.failureThreshold;
-      if ((entry.cooldownUntil || recent >= effectiveThreshold) &&
-          now < Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0)) {
+      const readyAt = this._computeRecoveryAt(entry, thresholds.cooldownMs)
+        ?? Math.max(entry.openedAt + thresholds.cooldownMs, entry.cooldownUntil || 0);
+      if ((entry.cooldownUntil || recent >= effectiveThreshold) && now < readyAt) {
         return { blocked: true, cooldownUntil: entry.cooldownUntil || null };
       }
     }
@@ -1260,9 +1341,8 @@ export class CircuitBreaker {
       const lastFailure = entry.failureTimestamps.length > 0
         ? new Date(entry.failureTimestamps[entry.failureTimestamps.length - 1]).toISOString()
         : null;
-      const recoveryAt = entry.state === STATES.OPEN && entry.openedAt
-        ? new Date(entry.openedAt + thresholds.cooldownMs).toISOString()
-        : null;
+      const recoveryMs = this._computeRecoveryAt(entry, thresholds.cooldownMs);
+      const recoveryAt = recoveryMs ? new Date(recoveryMs).toISOString() : null;
       result[agentId] = {
         state,
         failures: recentCount,
@@ -1412,8 +1492,13 @@ export class CircuitBreaker {
    * @private
    */
   _loadState() {
-    // Known provider names for distinguishing providers from agents during v3 load
-    const KNOWN_PROVIDERS = ['claude', 'codex', 'gemini', 'ollama', 'llama', 'glm', 'grok', 'antigravity'];
+    // Derive known provider ids from the harness registry, localProviders, and
+    // caller-supplied this._knownProviders (ORCH-04).
+    const knownProviders = new Set([
+      ...knownProviderIds(),
+      ...localProviders,
+      ...this._knownProviders,
+    ]);
 
     try {
       // Ensure parent directory exists
@@ -1459,7 +1544,7 @@ export class CircuitBreaker {
           }
 
           // Determine entry type: provider, agent, or campaign
-          const isProvider = KNOWN_PROVIDERS.includes(key) || key.includes(':') || this._knownProviders.has(key);
+          const isProvider = knownProviders.has(key) || key.includes(':');
           const isCampaign = entry.entryType === 'campaign' || key.startsWith('campaign-');
 
           if (isCampaign) {

@@ -9,9 +9,22 @@ import { parseStructuredJson } from './structured-json.js';
 import { ingestCampaignPerformance } from '../closeout-pipeline.js';
 import { isWithinTimeWindow } from '../utils/time.js';
 import { rosterAllowsAgent } from '../roster.js';
-import { isModelNotFoundResponse, isRateLimitResponse, quotaKeyForAgent, rateLimitBreakerKey, recordProviderTurn } from './agent-interaction.js';
-import { isLocalInference } from '../provider-capabilities.js';
-import { resolveAutoMergeBlock } from './pr-merge-dispatcher.js';
+import { isModelNotFoundResponse, isRateLimitResponse, breakerKeyForAgent, quotaKeyForAgent, recordProviderTurn } from './agent-interaction.js';
+import { concurrencyLimitsFor, isLocalInference } from '../provider-capabilities.js';
+import { rankIndexOf } from '../agent-priority.js';
+import { classifyError, ERROR_CATEGORIES } from './error-classifier.js';
+import {
+  checkProofIntegrity,
+  computeMergeTreeShaAsync,
+  computePolicyDigest,
+  evaluateMergePolicy,
+  gitRevParse,
+  isProofRequired,
+  latestApprovedSourceSha,
+  resolveAutoMergeBlock,
+  verifyAuthorizationWithService,
+} from './pr-merge-dispatcher.js';
+import { createPrRiskResolver } from './pr-risk.js';
 import { runValidationPipeline } from './code-validation.js';
 import { assertNotRuntimeTree } from './git-branches.js';
 import { execFile } from 'child_process';
@@ -44,6 +57,73 @@ export function persistStrategistCooldown(agentId, reason, phaseLabel, setAgentC
     });
     return false;
   }
+}
+
+const NON_CAPABILITY_INFRA_RE = /\b(?:ENOENT|EACCES|EPERM|permission denied|command not found|not executable|malformed|invalid json|unexpected token|syntaxerror|model.*not found|unknown provider|missing binary|no such file or directory)\b|\bspawn\s/i;
+const CAPABILITY_SHORTFALL_RE = /\b(?:max.?turns|turn limit|incomplete|could not solve|failed to (?:fix|implement|pass|satisfy|complete|verify)|tests? fail(?:ed|ing)?|assertion(?:error)?|type(?:error)?|build fail(?:ed|ing)?|lint fail(?:ed|ing)?|compil(?:e|ation) (?:error|fail)|context.?limit|output truncated|stuck|looping|exceeded complexity|requires? higher tier|verification fail(?:ed)?|acceptance criteria)\b/i;
+
+/**
+ * Decide whether a failed non-verbatim subtask should escalate to
+ * complexity='high' on retry (ORCH-21).
+ *
+ * Unknown infra/binary/permission/malformed errors must NOT escalate to 'high'.
+ * Only classified capability/complexity shortfalls trigger escalation.
+ */
+export function shouldEscalateComplexityOnRetry({
+  error = '',
+  retryCount = 0,
+  minRetryCount = 1,
+  verbatim = false,
+  isTransient = () => false,
+} = {}) {
+  if (verbatim === true) return false;
+  if (retryCount < minRetryCount) return false;
+  const text = String(error || '').trim();
+  if (!text) return false;
+  if (isTransient(text)) return false;
+  const classified = classifyError(text);
+  if (
+    classified.category === ERROR_CATEGORIES.PERMISSION_DENIED ||
+    classified.category === ERROR_CATEGORIES.SPAWN_FAILURE ||
+    classified.category === ERROR_CATEGORIES.CIRCUIT_BREAKER_OPEN ||
+    classified.category === ERROR_CATEGORIES.PERSONA_INVALID ||
+    classified.category === ERROR_CATEGORIES.CLI_NOT_FOUND ||
+    classified.category === ERROR_CATEGORIES.AUTH_EXPIRED
+  ) {
+    return false;
+  }
+  if (NON_CAPABILITY_INFRA_RE.test(text)) return false;
+  return CAPABILITY_SHORTFALL_RE.test(text);
+}
+
+/**
+ * Select a closeout researcher by role='researcher' first, then active
+ * project/global priority rank (excluding governors), then non-local (ORCH-11).
+ */
+export function selectCloseoutResearcher(agents, priority = null) {
+  const rankIdx = rankIndexOf(priority);
+  const entries = Object.entries(agents || {}).filter(([, a]) => {
+    if (!a) return false;
+    if (a.role === 'governor') return false;
+    if (a._status && a._status !== 'active') return false;
+    if (a.status === 'inactive') return false;
+    return true;
+  });
+  if (entries.length === 0) return null;
+  const rankOf = ([id]) => (rankIdx && rankIdx.has(id) ? rankIdx.get(id) : Number.POSITIVE_INFINITY);
+  const sorted = entries.slice().sort((x, y) => {
+    const rx = x[1].role === 'researcher' ? 0 : 1;
+    const ry = y[1].role === 'researcher' ? 0 : 1;
+    if (rx !== ry) return rx - ry;
+    if (rankIdx) {
+      const rDiff = rankOf(x) - rankOf(y);
+      if (rDiff !== 0) return rDiff;
+    }
+    const lx = isLocalInference(x[1]) ? 1 : 0;
+    const ly = isLocalInference(y[1]) ? 1 : 0;
+    return lx - ly;
+  });
+  return sorted[0][1] || null;
 }
 
 /** Brain-tier planners outrank grok so Codex decomposes before a grok architect. */
@@ -312,12 +392,14 @@ export function createStrategistSystem(deps) {
       || stateManager.isProjectAdmittedForAutonomousWork?.(project.id ?? project.name) === false);
   }
 
-  function providerConcurrencyCap(provider) {
-    return provider === 'gemini' ? 1 : Number.POSITIVE_INFINITY;
+  function providerConcurrencyCap(providerOrAgent) {
+    const limits = concurrencyLimitsFor(providerOrAgent, config);
+    const cap = limits.providerCap ?? limits.backendCap;
+    return Number.isFinite(cap) && cap > 0 ? cap : Number.POSITIVE_INFINITY;
   }
 
-  function tryAcquireProviderSlot(provider) {
-    const cap = providerConcurrencyCap(provider);
+  function tryAcquireProviderSlot(provider, agent = null) {
+    const cap = providerConcurrencyCap(agent || provider);
     if (!Number.isFinite(cap)) return true;
     const current = providerInFlight.get(provider) || 0;
     if (current >= cap) return false;
@@ -325,8 +407,8 @@ export function createStrategistSystem(deps) {
     return true;
   }
 
-  function releaseProviderSlot(provider) {
-    const cap = providerConcurrencyCap(provider);
+  function releaseProviderSlot(provider, agent = null) {
+    const cap = providerConcurrencyCap(agent || provider);
     if (!Number.isFinite(cap)) return;
     const current = providerInFlight.get(provider) || 0;
     if (current <= 1) providerInFlight.delete(provider);
@@ -357,9 +439,11 @@ export function createStrategistSystem(deps) {
 
   let _prStore = deps.prStore || null;
   let _dispatchReview = deps.dispatchReview || null;
-  function setPrSupport({ prStore = null, dispatchReview = null } = {}) {
+  let _authorizationService = deps.authorizationService || null;
+  function setPrSupport({ prStore = null, dispatchReview = null, authorizationService = null } = {}) {
     if (prStore) _prStore = prStore;
     if (dispatchReview) _dispatchReview = dispatchReview;
+    if (authorizationService) _authorizationService = authorizationService;
   }
 
   /** Detect transient/rate-limit/transport errors that must NOT trigger high-complexity escalation. */
@@ -481,7 +565,7 @@ export function createStrategistSystem(deps) {
       const agentProvider = agentRef?.provider || id;
       // This site only fires on a confirmed rate-limit text match (see the
       // RATE_LIMIT_RE check in the caller), so the CB reason is 'rate_limit'.
-      circuitBreaker.recordFailure(rateLimitBreakerKey(agentProvider, agentRef?.model), null, 'rate_limit');
+      circuitBreaker.recordFailure(breakerKeyForAgent(agentRef, agentProvider), null, 'rate_limit');
     }
     if (announce) {
       addMessage(projectId, channelId, 'System',
@@ -547,7 +631,7 @@ export function createStrategistSystem(deps) {
       if (stateManager.isProjectAdmittedForAutonomousWork?.(projectId, Date.now(), quotaKeyForAgent(architect)) === false) continue;
       if (_paceGate) {
         const paceCheck = _paceGate.isPaceAllowed(provider, architect.model, { agent: architect,
-          inFlight: providerInFlight.get(provider) ?? 0, concurrencyCap: providerConcurrencyCap(provider) });
+          inFlight: providerInFlight.get(provider) ?? 0, concurrencyCap: providerConcurrencyCap(architect) });
         if (!paceCheck.allowed) {
           log.info('Strategist architect pace cap reached; trying fallback', {
             projectId, phaseLabel, architect: architect.name, provider, model: architect.model,
@@ -558,7 +642,7 @@ export function createStrategistSystem(deps) {
         }
       }
       let acquiredSlot = false;
-      if (!tryAcquireProviderSlot(provider)) {
+      if (!tryAcquireProviderSlot(provider, architect)) {
         log.info('Strategist provider concurrency cap reached; trying fallback', {
           projectId, phaseLabel, architect: architect.name, provider, attempt: i + 1,
         });
@@ -623,7 +707,7 @@ export function createStrategistSystem(deps) {
           projectId, phaseLabel, architect: architect.name, error: err.message, attempt: i + 1,
         });
       } finally {
-        if (acquiredSlot) releaseProviderSlot(provider);
+        if (acquiredSlot) releaseProviderSlot(provider, architect);
         if (thinkingKey) {
           const remaining = thinkingRequests.get(thinkingKey) - 1;
           if (remaining > 0) thinkingRequests.set(thinkingKey, remaining);
@@ -761,6 +845,10 @@ export function createStrategistSystem(deps) {
       !activeMilestoneTaskIds.has(t.id) &&
       !ownedByParkedCampaign(t) &&
       !t.subtasks?.some(st => st.meta?.verbatim === true) &&
+      t.requeueExhausted !== true &&
+      t.metadata?.reviewBudgetExhausted !== true &&
+      t.metadata?.retryDisposition !== 'operator_only' &&
+      t.meta?.haltedByNoFixRejection !== true &&
       (t.backlogRetryCount || backlogRetryCounts.get(t.id) || 0) < MAX_BACKLOG_RETRIES
     );
     if (failedBacklog.length === 0) return;
@@ -788,55 +876,82 @@ export function createStrategistSystem(deps) {
 
     const task = failedBacklog[0];
     const retryCount = Math.max(task.backlogRetryCount || 0, backlogRetryCounts.get(task.id) || 0) + 1;
-    const escalateComplexity = retryCount >= 2;
-    try {
-      // Un-terminalize the parent task first so that updateSubtask calls on its subtasks succeed
-      taskManager.updateTaskStatus(
-        projectId,
-        task.id,
-        'queued',
-        'strategist',
-        `Backlog auto-retry #${retryCount}${escalateComplexity ? ' (escalated)' : ''}`
-      );
-    } catch (err) {
-      log.warn('Failed to update task status in backlog sweep', { projectId, taskId: task.id, error: err.message });
-      return;
-    }
-
+    const willEscalateAny = Array.isArray(task.subtasks) && task.subtasks.some(st =>
+      st.status === 'failed' && shouldEscalateComplexityOnRetry({
+        error: st.error || task.lastError,
+        retryCount,
+        minRetryCount: 2,
+        verbatim: st.meta?.verbatim === true,
+        isTransient: isTransientOrRateLimitError,
+      })
+    );
     let failedSubtasksReset = 0;
-    if (Array.isArray(task.subtasks)) {
-      for (const st of task.subtasks) {
-        if (st.status !== 'failed') continue;
-        const transientFail = isTransientOrRateLimitError(st.error || task.lastError);
-        const updates = {
-          status: 'queued',
-          error: `Backlog auto-retry #${retryCount}`,
-          assignee: null,
-          claimedUntil: null,
-          retryCount: 0,
-        };
-        if (escalateComplexity && !transientFail) updates.complexity = 'high';
-        try {
+    let escalatedAny = false;
+    let committedAtomic = false;
+    const retryReason = `Backlog auto-retry #${retryCount}${willEscalateAny ? ' (escalated)' : ''}`;
+    try {
+      if (typeof taskManager._saveWithRetry === 'function') {
+        const isoNow = new Date().toISOString();
+        taskManager._saveWithRetry(projectId, (d) => {
+          const t = d.tasks.find(x => x.id === task.id);
+          if (!t || t.status !== 'failed') return d;
+          if (t.requeueExhausted === true || t.metadata?.reviewBudgetExhausted === true
+              || t.metadata?.retryDisposition === 'operator_only' || t.meta?.haltedByNoFixRejection === true) {
+            return d;
+          }
+          t.status = 'queued';
+          t.updatedAt = isoNow;
+          t.backlogRetryCount = retryCount;
+          if (!Array.isArray(t.history)) t.history = [];
+          t.history.push({ from: 'failed', to: 'queued', by: 'strategist', reason: retryReason, timestamp: isoNow });
+          for (const st of (Array.isArray(t.subtasks) ? t.subtasks : [])) {
+            if (st.status !== 'failed') continue;
+            const shouldEscalate = shouldEscalateComplexityOnRetry({
+              error: st.error || t.lastError,
+              retryCount,
+              minRetryCount: 2,
+              verbatim: st.meta?.verbatim === true,
+              isTransient: isTransientOrRateLimitError,
+            });
+            st.status = 'queued';
+            st.error = `Backlog auto-retry #${retryCount}`;
+            st.assignee = null;
+            st.claimedUntil = null;
+            st.retryCount = 0;
+            st.updatedAt = isoNow;
+            if (shouldEscalate) {
+              st.complexity = 'high';
+              escalatedAny = true;
+            }
+            failedSubtasksReset++;
+          }
+          committedAtomic = true;
+          return d;
+        });
+      } else {
+        // Fallback for unit-test stubs without _saveWithRetry
+        taskManager.updateTaskStatus(projectId, task.id, 'queued', 'strategist', retryReason);
+        for (const st of (Array.isArray(task.subtasks) ? task.subtasks : [])) {
+          if (st.status !== 'failed') continue;
+          const shouldEscalate = shouldEscalateComplexityOnRetry({
+            error: st.error || task.lastError,
+            retryCount,
+            minRetryCount: 2,
+            verbatim: st.meta?.verbatim === true,
+            isTransient: isTransientOrRateLimitError,
+          });
+          const updates = { status: 'queued', error: `Backlog auto-retry #${retryCount}`, assignee: null, claimedUntil: null, retryCount: 0 };
+          if (shouldEscalate) { updates.complexity = 'high'; escalatedAny = true; }
           taskManager.updateSubtask(projectId, task.id, st.id, updates, 'strategist');
           failedSubtasksReset++;
-        } catch (err) {
-          log.debug('Backlog sweep subtask reset skipped', {
-            projectId, taskId: task.id, subtaskId: st.id, error: err.message,
-          });
         }
+        committedAtomic = true;
       }
-    }
-
-    try {
+      if (!committedAtomic) return;
       backlogRetryCounts.set(task.id, retryCount);
-      taskManager._saveWithRetry(projectId, (d) => {
-        const t = d.tasks.find(x => x.id === task.id);
-        if (t) t.backlogRetryCount = retryCount;
-        return d;
-      });
       lastBacklogSweepAt.set(projectId, now);
       addMessage(projectId, 'general', 'System',
-        `Backlog auto-retry: queued failed task **${task.title}** (#${retryCount})${failedSubtasksReset ? ` and reset ${failedSubtasksReset} failed subtask(s)` : ''}${escalateComplexity ? ' with escalated complexity' : ''}.`,
+        `Backlog auto-retry: queued failed task **${task.title}** (#${retryCount})${failedSubtasksReset ? ` and reset ${failedSubtasksReset} failed subtask(s)` : ''}${escalatedAny ? ' with escalated complexity' : ''}.`,
         'system');
       log.info('Backlog failed-task auto-retry queued', {
         projectId,
@@ -949,9 +1064,26 @@ export function createStrategistSystem(deps) {
       return { ...empty, outsideTimeWindow: true, skipReason, activeCount };
     }
 
-    const candidates = unblocked
-      .filter(ms => !activatingMilestones.has(ms.id))
-      .slice(0, slots);
+    const hasActiveExclusive = milestones.some(m => m.status === 'active' && m.exclusiveBranch === true);
+    if (hasActiveExclusive) {
+      return { ...empty, activeCount };
+    }
+    const eligibleUnblocked = unblocked.filter(ms =>
+      !activatingMilestones.has(ms.id) && (activeCount === 0 || ms.exclusiveBranch !== true)
+    );
+    let candidates;
+    if (eligibleUnblocked.length === 0) {
+      candidates = [];
+    } else if (activeCount === 0 && eligibleUnblocked[0].exclusiveBranch === true) {
+      // Exclusive-branch milestones must run completely solo (1 slot only).
+      candidates = [eligibleUnblocked[0]];
+    } else {
+      // Exclude any trailing exclusiveBranch milestones from a parallel normal batch.
+      candidates = eligibleUnblocked.filter(ms => ms.exclusiveBranch !== true).slice(0, slots);
+    }
+    if (candidates.length === 0) {
+      return { ...empty, activeCount };
+    }
     // Match campaigns.js updateCampaignStatus and updateMilestoneStatus auto-pause interception:
     // if ANY candidate in the batch is a before-work approval gate, hold only the gate(s) so
     // transitioning the campaign to awaiting_approval never leaves a sibling milestone active.
@@ -1201,8 +1333,8 @@ export function createStrategistSystem(deps) {
             });
             continue;
           }
-          const escalateComplexity = retryCount >= 1; // Only escalate after first retry fails
           let requeuedCount = 0;
+          let escalatedAny = false;
           for (const taskId of activeMilestone.tasks) {
             const task = getLoadedTask(taskId);
             if (!task || task.status !== 'failed') continue;
@@ -1210,7 +1342,7 @@ export function createStrategistSystem(deps) {
               // Un-terminalize parent task BEFORE resetting subtasks because
               // TaskManager.updateSubtask rejects terminal tasks.
               taskManager.updateTaskStatus(projectId, taskId, 'queued', 'strategist',
-                `Auto-retry #${retryCount + 1} from campaign strategist${escalateComplexity ? ' (escalated)' : ''}`);
+                `Auto-retry #${retryCount + 1} from campaign strategist`);
               requeuedCount++;
             } catch (err) {
               log.warn('Campaign auto-retry failed to requeue task', {
@@ -1222,9 +1354,18 @@ export function createStrategistSystem(deps) {
               for (const st of task.subtasks) {
                 if (st.status !== 'failed') continue;
                 try {
-                  const transientFail = isTransientOrRateLimitError(st.error || task.lastError);
+                  const shouldEscalate = shouldEscalateComplexityOnRetry({
+                    error: st.error || task.lastError,
+                    retryCount,
+                    minRetryCount: 1,
+                    verbatim: st.meta?.verbatim === true,
+                    isTransient: isTransientOrRateLimitError,
+                  });
                   const updates = { status: 'queued', error: `Campaign auto-retry #${retryCount + 1}` };
-                  if (escalateComplexity && !transientFail) updates.complexity = 'high';
+                  if (shouldEscalate) {
+                    updates.complexity = 'high';
+                    escalatedAny = true;
+                  }
                   taskManager.updateSubtask(projectId, taskId, st.id, updates, 'strategist');
                 } catch (err) {
                   log.warn('Campaign auto-retry failed to reset subtask', {
@@ -1238,7 +1379,7 @@ export function createStrategistSystem(deps) {
             _wakeHooks?.triggerPlanningPass?.(projectId);
             milestoneRetryCounts.set(activeMilestone.id, retryCount + 1);
             addMessage(projectId, channelId, 'System',
-              `Campaign milestone "${activeMilestone.title}" has ${progress.failed} failed task(s). Auto-retrying (#${retryCount + 1}/${maxRetries})${escalateComplexity ? ' with escalated complexity' : ''}...`, 'system');
+              `Campaign milestone "${activeMilestone.title}" has ${progress.failed} failed task(s). Auto-retrying (#${retryCount + 1}/${maxRetries})${escalatedAny ? ' with escalated complexity' : ''}...`, 'system');
           }
         } else {
           const contingencyMsg = activeMilestone.contingency
@@ -1401,23 +1542,155 @@ export function createStrategistSystem(deps) {
       return;
     }
 
-    // Verbatim one-shot: complete, tell the operator where the result lives,
-    // and STOP. No LLM closeout, no follow-on generation — the run must end
-    // exactly where an outside one-shot ends (A/B parity).
-    if (campaignType === 'verbatim') {
-      campaignManager.updateCampaignStatus(projectId, campaignId, 'completed', 'Verbatim one-shot build completed');
-      performanceStore?.markCampaignCompleted(campaignId);
-      broadcastToChannel(projectId, channelId, { type: 'campaign_completed', campaignId });
-      const projDir = stateManager.getProject(projectId)?.projectDir;
-      // Merge the campaign branch back to main BEFORE announcing where the
-      // result lives. The normal merge happens in closeout, which verbatim
-      // skips — found live: 'the deliverables should be there' while
-      // index.html sat on an unmerged synapse/campaign-* branch and the
-      // workspace looked empty.
-      if (projDir) {
+    // Shared merge-gate policy check (used by both verbatim and non-verbatim completion paths).
+    const projCfgForGate = stateManager.getProject(projectId);
+    const projDirForGate = projCfgForGate?.projectDir || null;
+    const repoCfgForGate = stateManager?.getProjectRepoConfig?.(projectId) || projCfgForGate?.repoConfig || {};
+    const autoMergeBlock = resolveAutoMergeBlock(repoCfgForGate, projDirForGate);
+    const explicitPolicy = repoCfgForGate.autoMergePolicy || null;
+    const gatePolicyApplies = Boolean(
+      autoMergeBlock.blocked ||
+      repoCfgForGate.selfModifying === true ||
+      repoCfgForGate.requireOperatorApprovalAlways === true ||
+      repoCfgForGate.enforcePRForAllWrites === true ||
+      explicitPolicy === 'never' ||
+      explicitPolicy === 'operator' ||
+      explicitPolicy === 'external'
+    );
+
+    // Verbatim one-shot: when not operator-gated, check tracked PR, merge policy,
+    // live risk, proof, and exact SHAs BEFORE calling mergeCampaignBranch, and mark
+    // completed only after the merge succeeds (or is skipped). If gatePolicyApplies
+    // is true, fall through into the gate PR / needs_review path below without
+    // auto-merging or marking completed. No LLM closeout, no follow-on generation (A/B parity).
+    if (campaignType === 'verbatim' && !gatePolicyApplies) {
+      let mergedPr = null;
+      let mergedPrBinding = null;
+      let mergedSourceSha = null;
+      if (projDirForGate) {
+        const targetBranch = repoCfgForGate.defaultBranch || repoCfgForGate.branch || 'main';
+        const openPr = (campaign.branch && _prStore?.findOpenPRForBranch)
+          ? _prStore.findOpenPRForBranch(projectId, campaign.branch)
+          : null;
+        const resolveRisk = createPrRiskResolver({ stateManager });
+        const safeRisk = (rec) => {
+          try { return resolveRisk(rec); } catch { return { tier: 2, reasons: ['risk_computation_failed'] }; }
+        };
+        const safeSha = (ref) => {
+          try { return gitRevParse(projDirForGate, ref); } catch { return null; }
+        };
+        const liveSourceSha = campaign.branch ? safeSha(`refs/heads/${campaign.branch}`) : null;
+        const liveTargetSha = safeSha(`refs/heads/${targetBranch}`);
+
+        const blockVerbatim = (reasonCode) => {
+          log.warn('Verbatim campaign merge blocked by gate', {
+            projectId, campaignId, reason: reasonCode, prId: openPr?.id || null,
+          });
+          addMessage(projectId, channelId, 'System',
+            `Note: verbatim build finished but auto-merge was blocked (${reasonCode}). ` +
+            `Campaign was NOT marked completed; the result remains on the campaign branch.`, 'system');
+        };
+
+        if (openPr) {
+          if (openPr.status !== 'approved') {
+            blockVerbatim('not_approved');
+            return;
+          }
+          if (openPr.mergeDispatch && ['waiting', 'claimed', 'stale', 'blocked'].includes(openPr.mergeDispatch.state)) {
+            blockVerbatim(openPr.mergeDispatch.reason || 'merge_waiting');
+            return;
+          }
+          const approvedSha = latestApprovedSourceSha(openPr);
+          if (!approvedSha || !liveSourceSha || approvedSha !== liveSourceSha) {
+            blockVerbatim('stale_approval');
+            return;
+          }
+          if (openPr.mergeDispatch?.targetSha && liveTargetSha && openPr.mergeDispatch.targetSha !== liveTargetSha) {
+            blockVerbatim('target_moved');
+            return;
+          }
+          const liveRisk = safeRisk({ ...openPr, headSha: liveSourceSha });
+          const decision = evaluateMergePolicy({ ...openPr, risk: liveRisk }, repoCfgForGate, projDirForGate);
+          if (decision.action !== 'merge') {
+            blockVerbatim(decision.reason);
+            return;
+          }
+          let proofDigest = null;
+          if (isProofRequired(openPr) || openPr.verificationProof || openPr.mergeDispatch?.proofDigest) {
+            const proofCheck = checkProofIntegrity(openPr, approvedSha, openPr.mergeDispatch);
+            if (!proofCheck.ok) {
+              blockVerbatim(proofCheck.reason);
+              return;
+            }
+            proofDigest = proofCheck.proofDigest;
+          }
+          const selfModifying = Boolean(repoCfgForGate.selfModifying === true || projCfgForGate?.selfModifying === true);
+          const policyDigest = computePolicyDigest({ repoConfig: repoCfgForGate, risk: liveRisk, selfModifying });
+          let mergeTreeSha = null;
+          if (openPr.mergeDispatch?.grantId || openPr.authorizationRequirement) {
+            if (!liveSourceSha || !liveTargetSha) {
+              blockVerbatim('merge_failed');
+              return;
+            }
+            const treeRes = await computeMergeTreeShaAsync(projDirForGate, { targetSha: liveTargetSha, sourceSha: liveSourceSha });
+            if (!treeRes.ok) {
+              blockVerbatim(treeRes.reason);
+              return;
+            }
+            mergeTreeSha = treeRes.mergeTreeSha;
+            const authCheck = await verifyAuthorizationWithService(_authorizationService, {
+              projectId,
+              pr: openPr,
+              action: 'merge',
+              approvedSourceSha: approvedSha,
+              targetBranch: openPr.targetBranch || targetBranch,
+              targetSha: liveTargetSha,
+              mergeTreeSha,
+              policyDigest,
+              proofDigest,
+              expectedGrantId: openPr.mergeDispatch?.grantId || null,
+            });
+            if (!authCheck.ok) {
+              blockVerbatim(authCheck.reason);
+              return;
+            }
+          }
+          mergedPr = openPr;
+          mergedSourceSha = liveSourceSha;
+          mergedPrBinding = {
+            expectedTargetSha: liveTargetSha,
+            ...(mergeTreeSha ? { mergeTreeSha } : {}),
+            policyDigest,
+          };
+        } else if (liveSourceSha) {
+          // A no-PR verbatim branch has 0 PR approvals: any explicit approval-quorum or
+          // non-automatic merge policy must block rather than silently auto-merging.
+          if (typeof explicitPolicy === 'string' && explicitPolicy.trim() && explicitPolicy !== 'auto') {
+            const noPrReason = /^n-approvals:/i.test(explicitPolicy) ? 'needs_more_approvals' : 'requires_operator_approval';
+            blockVerbatim(noPrReason);
+            return;
+          }
+          const liveRisk = safeRisk({
+            projectId,
+            sourceBranch: campaign.branch,
+            targetBranch,
+            headSha: liveSourceSha,
+          });
+          // For greenfield non-PR verbatim one-shots without project-owned blast-radius rules,
+          // bundled Synapse path rules report 'unmapped_path' for arbitrary deliverables (e.g. deliverable.txt).
+          // Enforce live risk whenever the target repo defines rules or the project is self-modifying.
+          const projectRulesActive = liveRisk?.rulesSource === 'target' || repoCfgForGate.selfModifying === true || projCfgForGate?.selfModifying === true;
+          if (projectRulesActive && (!liveRisk || liveRisk.tier !== 1)) {
+            blockVerbatim('requires_operator_approval');
+            return;
+          }
+          mergedSourceSha = liveSourceSha;
+        }
+
+        let mergeError = null;
+        let mergeResult = null;
         try {
           const { mergeCampaignBranch } = await import('./git-branches.js');
-          const repoCfg = stateManager?.getProjectRepoConfig?.(projectId);
           // The campaign renderer regenerates CAMPAIGNS.md/TASKS.md as
           // UNTRACKED files on main while the branch tracks them — git's
           // ort strategy refuses to overwrite untracked files, failing the
@@ -1426,23 +1699,50 @@ export function createStrategistSystem(deps) {
           try {
             const { execFileSync } = await import('child_process');
             for (const f of ['CAMPAIGNS.md', 'TASKS.md']) {
-              const tracked = execFileSync('git', ['ls-files', '--', f], { cwd: projDir }).toString().trim();
-              if (!tracked) execFileSync('rm', ['-f', f], { cwd: projDir });
+              const tracked = execFileSync('git', ['ls-files', '--', f], { cwd: projDirForGate }).toString().trim();
+              if (!tracked) execFileSync('rm', ['-f', f], { cwd: projDirForGate });
             }
           } catch { /* best-effort pre-clean */ }
-          const merged = await mergeCampaignBranch(projDir, campaignId, campaign.title, repoCfg);
-          if (!merged?.success && !merged?.skipped) {
-            log.warn('Verbatim campaign branch merge failed — result stays on branch', { projectId, campaignId, error: merged?.error });
-            addMessage(projectId, channelId, 'System',
-              `Note: the build finished but its branch could not be merged automatically (${merged?.error || 'unknown'}). The result is on the campaign branch.`, 'system');
+          mergeResult = await mergeCampaignBranch(
+            projDirForGate,
+            campaignId,
+            campaign.title,
+            repoCfgForGate,
+            {
+              ...(mergedSourceSha ? { expectedSourceSha: mergedSourceSha } : {}),
+              ...(liveTargetSha ? { expectedTargetSha: liveTargetSha } : {}),
+            },
+          );
+          if (!mergeResult?.success && !mergeResult?.skipped) {
+            mergeError = mergeResult?.error || 'unknown';
           }
         } catch (err) {
-          log.warn('Verbatim campaign branch merge threw', { projectId, campaignId, error: err.message });
+          mergeError = err?.message || 'unknown';
+          log.warn('Verbatim campaign branch merge threw', { projectId, campaignId, error: mergeError });
+        }
+        if (mergeError !== null) {
+          log.warn('Verbatim campaign branch merge failed — not marking completed; result stays on branch', {
+            projectId, campaignId, error: mergeError,
+          });
+          addMessage(projectId, channelId, 'System',
+            `Note: the build finished but its branch could not be merged automatically (${mergeError}). ` +
+            `Campaign was NOT marked completed; the result is on the campaign branch.`, 'system');
+          return;
+        }
+        if (mergedPr && mergeResult?.success && !mergeResult?.skipped && _prStore?.markMerged) {
+          _prStore.markMerged(projectId, mergedPr.id, {
+            mergeCommit: mergeResult.mergeCommit || null,
+            currentSourceSha: mergeResult.currentSourceSha || mergedSourceSha || null,
+            ...(mergedPrBinding || {}),
+          });
         }
       }
+      campaignManager.updateCampaignStatus(projectId, campaignId, 'completed', 'Verbatim one-shot build completed');
+      performanceStore?.markCampaignCompleted(campaignId);
+      broadcastToChannel(projectId, channelId, { type: 'campaign_completed', campaignId });
       addMessage(projectId, channelId, 'System',
         `One-shot build complete: **${campaign.title}**. ` +
-        `Review the result in ${projDir || 'the project workspace'} — the deliverables the vision describes should be there. ` +
+        `Review the result in ${projDirForGate || 'the project workspace'} — the deliverables the vision describes should be there. ` +
         `No closeout or follow-on campaigns will be generated (A/B parity mode).`, 'system');
       log.info('Verbatim one-shot campaign completed', { projectId, campaignId });
       return;
@@ -1450,16 +1750,6 @@ export function createStrategistSystem(deps) {
 
     // Shared final completion + closeout + vault + firstBuildHold + promoteAndDecompose chain.
     // Called directly for non-gated projects and from pr:merged / campaign-merge once operator merges.
-    const projCfgForGate = stateManager.getProject(projectId);
-    const projDirForGate = projCfgForGate?.projectDir || null;
-    const repoCfgForGate = stateManager?.getProjectRepoConfig?.(projectId) || projCfgForGate?.repoConfig || {};
-    const autoMergeBlock = resolveAutoMergeBlock(repoCfgForGate, projDirForGate);
-    const gatePolicyApplies = Boolean(
-      autoMergeBlock.blocked ||
-      repoCfgForGate.selfModifying === true ||
-      repoCfgForGate.requireOperatorApprovalAlways === true ||
-      repoCfgForGate.enforcePRForAllWrites === true
-    );
     if (gatePolicyApplies) {
       // Fail-closed: if the project requires operator merge approval, NEVER silently complete
       // when campaign.branch or _prStore is missing — park in needs_review with explicit operator alert.
@@ -2569,9 +2859,11 @@ export function createStrategistSystem(deps) {
     addMessage(projectId, channelId, 'System',
       `Campaign **${campaign.title}** completed (${completedMs.length}/${totalMilestones} milestones, ${doneTasks}/${totalTasks} tasks). Starting strategic review...`, 'system');
 
-    // ─── Step 1: Research (Gem or best researcher) ───
-    const researcher = Object.values(agents).find(a => a.role === 'researcher')
-      || Object.values(agents).find(a => a.provider === 'gemini');
+    // ─── Step 1: Research (researcher role, then active rank excluding governor) ───
+    const researcher = selectCloseoutResearcher(
+      agents,
+      stateManager.getEffectiveAgentPriority?.(projectId) ?? null,
+    );
 
     let researchReport = '';
     if (researcher) {
@@ -2624,7 +2916,7 @@ export function createStrategistSystem(deps) {
             used: researcherPace.used, max: researcherPace.max, window: researcherPace.blockedWindow,
           });
           researchReport = '';
-        } else if (!tryAcquireProviderSlot(researcherProvider)) {
+        } else if (!tryAcquireProviderSlot(researcherProvider, researcher)) {
           log.info('Closeout research skipped due provider concurrency cap', {
             projectId, campaignId, researcher: researcher.name, provider: researcherProvider,
           });
@@ -2649,12 +2941,12 @@ export function createStrategistSystem(deps) {
           researchReport = '';
         }
         log.info('Closeout research completed', { projectId, campaignId, researcher: researcher.name });
-          releaseProviderSlot(researcherProvider);
+          releaseProviderSlot(researcherProvider, researcher);
         }
       } catch (err) {
         try {
           const researcherProvider = researcher.provider || getAgentId(researcher) || 'unknown';
-          releaseProviderSlot(researcherProvider);
+          releaseProviderSlot(researcherProvider, researcher);
         } catch {}
         if (handleStrategistRateLimit(researcher, err.message, projectId, channelId, 'closeout research')) {
           researchReport = '';
@@ -2732,7 +3024,7 @@ export function createStrategistSystem(deps) {
       '   - What do competing tools (n8n, CrewAI, AutoGen, LangGraph, OpenClaw) do that we don\'t?',
       '   - UX polish, reliability hardening, developer experience improvements',
       '   - Our unique advantages: subscription-based CLI auth (flat rate), cross-terminal agent communication,',
-      '     multi-ecosystem orchestration (Claude + Codex + Gemini + Ollama). How do we push these further?',
+      '     multi-ecosystem orchestration (Claude + Codex + Gemini + local inference). How do we push these further?',
       '   - Operator experience: can the operator see what\'s happening? Can they steer effectively?',
       '',
       '   This is REQUIRED. Output exactly this format:',

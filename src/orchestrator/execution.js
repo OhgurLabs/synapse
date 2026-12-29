@@ -15,6 +15,8 @@ import { setAgentThinking, setAgentIdle } from './health-aggregator.js';
 import { CATEGORIES } from '../utils/error-registry.js';
 import { startSpan, endSpan, setSpanStatus, addSpanEvent } from '../tracing.js';
 import { classifyFailure } from '../failure-classification.js';
+import { priorityComparator, rankIndexOf } from '../agent-priority.js';
+import { isLocalInference } from '../provider-inference.js';
 
 const log = createLogger('execution');
 
@@ -22,6 +24,79 @@ function getTraceId(span) {
   const traceId = span?.spanContext?.().traceId;
   if (!traceId || /^0+$/.test(traceId)) return null;
   return traceId;
+}
+
+/**
+ * Candidates for the audit and summary turns. Governors never take ordinary
+ * work (D10). When the operator has configured ranks, a local agent is only
+ * used if it is ranked (D09).
+ */
+function rankEligible(ids, agents, priority) {
+  const rankIdx = rankIndexOf(priority);
+  return ids.filter(id => agents[id]
+    && agents[id].role !== 'governor'
+    && !(rankIdx && !rankIdx.has(id) && isLocalInference(agents[id])));
+}
+
+/** Lowest score wins on the first key that differs; ties keep input order. */
+function firstBy(ids, ...comparators) {
+  return ids.slice().sort((a, b) => {
+    for (const compare of comparators) {
+      const diff = compare(a, b);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  })[0] ?? null;
+}
+
+const falseFirst = (predicate) => (a, b) => Number(predicate(a)) - Number(predicate(b));
+
+/**
+ * Pick the agent that audits an execution. Same rules as reviewer selection in
+ * routeSubtask: agents qualified to review (reviewer, architect, or an explicit
+ * code:review grant) come first, ordered by operator rank, then dedicated
+ * reviewers, then cloud before local, then a provider that did not execute.
+ * Other roles audit only when no qualified agent is available. Strict rank
+ * orders but does not collapse the pool, as for any review.
+ *
+ * @param {string[]} candidateIds - available non-executors, registry order
+ * @param {Object} agents - agent registry
+ * @param {{priority?: {ranks: string[], strict: boolean}|null, executors?: string[]}} [opts]
+ * @returns {string|null}
+ */
+export function selectAuditor(candidateIds, agents, { priority = null, executors = [] } = {}) {
+  const executorProviders = new Set(executors.map(id => agents[id]?.provider).filter(Boolean));
+  const isQualified = (id) => ['reviewer', 'architect'].includes(agents[id].role)
+    || (agents[id]._permissions || []).includes('code:review');
+  const eligible = rankEligible(candidateIds, agents, priority)
+    .filter(id => !(agents[id]._denyActions || []).includes('code:review'));
+  return firstBy(eligible,
+    falseFirst(id => !isQualified(id)),
+    priorityComparator(priority),
+    falseFirst(id => agents[id].role !== 'reviewer'),
+    falseFirst(id => isLocalInference(agents[id])),
+    falseFirst(id => executorProviders.has(agents[id].provider)));
+}
+
+/**
+ * Pick the agent that summarizes an execution: researchers first, then an agent
+ * other than the auditor, then operator rank, then cloud before local. Strict
+ * rank allows ranked agents only, so the summary is skipped when none is free.
+ *
+ * @param {string[]} candidateIds - available non-executors, registry order
+ * @param {Object} agents - agent registry
+ * @param {{priority?: {ranks: string[], strict: boolean}|null, auditor?: string|null}} [opts]
+ * @returns {string|null}
+ */
+export function selectSummarizer(candidateIds, agents, { priority = null, auditor = null } = {}) {
+  const rankIdx = rankIndexOf(priority);
+  const eligible = rankEligible(candidateIds, agents, priority)
+    .filter(id => !(rankIdx && priority.strict === true) || rankIdx.has(id));
+  return firstBy(eligible,
+    falseFirst(id => agents[id].role !== 'researcher'),
+    falseFirst(id => id === auditor),
+    priorityComparator(priority),
+    falseFirst(id => isLocalInference(agents[id])));
 }
 
 /**
@@ -1304,213 +1379,202 @@ export function createExecutionSystem(deps) {
       return false;
     });
     const projectRoster = stateManager.getProject(projectId)?.agents ?? null;
-    const auditors = anyExecutionSucceeded
+    const agentPriority = stateManager.getEffectiveAgentPriority?.(projectId) ?? null;
+    // Evaluated again before the summary: the audit turn can pause or cool an agent.
+    // Quota is checked here so a blocked first choice falls through to the next agent.
+    const availableNonExecutors = () => anyExecutionSucceeded
       ? Object.keys(agents).filter(a =>
           !executors.includes(a)
           && !isAgentPaused(a)
-          && agents[a]?._status !== 'inactive'
+          && (!agents[a]?._status || agents[a]._status === 'active')
           && rosterAllowsAgentAnyRole(projectRoster, a, agents[a])
           && !(isAgentCoolingDown && isAgentCoolingDown(a))
+          && providerRouteAllowed(stateManager, projectId, agents[a], 'autonomous')
         )
       : [];
-    if (auditors.length > 0) {
-      // Auditor order: Codex -> Claude -> local (then generic fallbacks).
-      const auditor = auditors.find(a => agents[a]?.role === 'reviewer' && agents[a]?.provider === 'codex')
-        || auditors.find(a => agents[a]?.role === 'reviewer' && agents[a]?.provider === 'claude')
-        || auditors.find(a => agents[a]?.provider === 'codex')
-        || auditors.find(a => agents[a]?.provider === 'claude')
-        || auditors.find(a => agents[a]?.provider === 'ollama')
-        || auditors.find(a => agents[a]?.role === 'developer')
-        || auditors[0];
+    const auditor = selectAuditor(availableNonExecutors(), agents, { priority: agentPriority, executors });
+    if (auditor) {
       const auditAgent = agents[auditor];
+      // Create audit phase span
+      const auditSpan = startSpan('dispatch.audit', {
+        agentId: auditor,
+        provider: auditAgent.provider || 'unknown',
+        model: auditAgent.model || 'unknown',
+        taskCategory: 'audit',
+        executorsAudited: executors.join(','),
+        projectId,
+        channelId: targetChannel,
+      }, parentSpanContext);
 
-      if (auditAgent && providerRouteAllowed(stateManager, projectId, auditAgent, 'autonomous')) {
-        // Create audit phase span
-        const auditSpan = startSpan('dispatch.audit', {
-          agentId: auditor,
-          provider: auditAgent.provider || 'unknown',
-          model: auditAgent.model || 'unknown',
-          taskCategory: 'audit',
-          executorsAudited: executors.join(','),
-          projectId,
-          channelId: targetChannel,
-        }, parentSpanContext);
+      const auditPrompt = buildAuditPrompt(auditor, projectId, targetChannel, executors, executionResults, threadId, threadLabel);
+      const thinkingKey = `${projectId}#${targetChannel}#${auditor}`;
+      setAgentThinking(thinkingAgents, thinkingKey);
+      broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'thinking' });
+      const start = Date.now();
+      const auditAbort = new AbortController();
+      const releaseAudit = registerActiveTurn(auditAgent, auditAbort);
+      try {
+        const rawResponse = await withTimeout(
+          auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: auditAbort.signal }),
+          getAgentTimeout(auditor), `${auditAgent.name} audit`
+        );
+        if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, auditAgent, rawResponse);
+        // Same normalization as the execute-phase site above — agent.send()
+        // returns a ResponseObject for descriptor-backed agents.
+        const response = typeof rawResponse === 'string' ? rawResponse
+          : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
+        const duration = Date.now() - start;
+        setAgentIdle(thinkingAgents, thinkingKey);
+        if (response && !isNoiseResponse(response)) {
+          addMessage(projectId, targetChannel, auditAgent.name, response, 'message', {
+            model: auditAgent.model, threadId, replyTo: userMsg.id,
+          });
+          stats.push({ agentId: auditor, success: true, durationMs: duration, category: 'audit' });
 
-        const auditPrompt = buildAuditPrompt(auditor, projectId, targetChannel, executors, executionResults, threadId, threadLabel);
-        const thinkingKey = `${projectId}#${targetChannel}#${auditor}`;
-        setAgentThinking(thinkingAgents, thinkingKey);
-        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'thinking' });
-        const start = Date.now();
-        const auditAbort = new AbortController();
-        const releaseAudit = registerActiveTurn(auditAgent, auditAbort);
-        try {
-          const rawResponse = await withTimeout(
-            auditAgent.send(auditPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: auditAbort.signal }),
-            getAgentTimeout(auditor), `${auditAgent.name} audit`
-          );
-          if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, auditAgent, rawResponse);
-          // Same normalization as the execute-phase site above — agent.send()
-          // returns a ResponseObject for descriptor-backed agents.
-          const response = typeof rawResponse === 'string' ? rawResponse
-            : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
+          // Record audit success
+          auditSpan.setAttribute('durationMs', duration);
+          auditSpan.setAttribute('success', true);
+          auditSpan.setAttribute('responseLength', response.length);
+          endSpan(auditSpan, { success: true });
+        } else {
+          // No response or noise response
           const duration = Date.now() - start;
-          setAgentIdle(thinkingAgents, thinkingKey);
-          if (response && !isNoiseResponse(response)) {
-            addMessage(projectId, targetChannel, auditAgent.name, response, 'message', {
-              model: auditAgent.model, threadId, replyTo: userMsg.id,
-            });
-            stats.push({ agentId: auditor, success: true, durationMs: duration, category: 'audit' });
-
-            // Record audit success
-            auditSpan.setAttribute('durationMs', duration);
-            auditSpan.setAttribute('success', true);
-            auditSpan.setAttribute('responseLength', response.length);
-            endSpan(auditSpan, { success: true });
-          } else {
-            // No response or noise response
-            const duration = Date.now() - start;
-            auditSpan.setAttribute('durationMs', duration);
-            auditSpan.setAttribute('success', false);
-            auditSpan.setAttribute('noiseResponse', true);
-            endSpan(auditSpan, { success: false });
-          }
-        } catch (err) {
-          const duration = Date.now() - start;
-          setAgentIdle(thinkingAgents, thinkingKey);
-          log.error('Audit error', { agent: auditor, error: err.message });
-
-          // Record audit error
           auditSpan.setAttribute('durationMs', duration);
           auditSpan.setAttribute('success', false);
-          auditSpan.setAttribute('errorMessage', err.message);
-          auditSpan.recordException(err);
-          endSpan(auditSpan, { error: err });
-          if (errorRegistry && CATEGORIES) {
-            const classified = (function() {
-              const msg = err.message || '';
-              if (/permission denied|not permitted|unauthorized|forbidden/i.test(msg)) {
-                return { category: CATEGORIES.PERMISSION_DENIED, message: `Audit agent lacks permissions`, suggestedFix: 'Grant audit agent necessary permissions' };
-              }
-              if (/timed out|timeout|deadline exceeded/i.test(msg)) {
-                return { category: CATEGORIES.TIMEOUT, message: `Audit timed out`, suggestedFix: 'Increase audit timeout' };
-              }
-              return null;
-            })();
-            if (classified) {
-              errorRegistry.record({
-                category: classified.category,
-                agentId: auditor,
-                timestamp: Date.now(),
-                message: classified.message,
-                suggestedFix: classified.suggestedFix,
-                context: { projectId, channelId: targetChannel, threadId, originalError: err.message },
-              });
-            }
-          }
-          stats.push({ agentId: auditor, success: false, durationMs: duration, category: 'audit' });
-        } finally {
-          releaseAudit();
+          auditSpan.setAttribute('noiseResponse', true);
+          endSpan(auditSpan, { success: false });
         }
-        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'idle' });
+      } catch (err) {
+        const duration = Date.now() - start;
+        setAgentIdle(thinkingAgents, thinkingKey);
+        log.error('Audit error', { agent: auditor, error: err.message });
+
+        // Record audit error
+        auditSpan.setAttribute('durationMs', duration);
+        auditSpan.setAttribute('success', false);
+        auditSpan.setAttribute('errorMessage', err.message);
+        auditSpan.recordException(err);
+        endSpan(auditSpan, { error: err });
+        if (errorRegistry && CATEGORIES) {
+          const classified = (function() {
+            const msg = err.message || '';
+            if (/permission denied|not permitted|unauthorized|forbidden/i.test(msg)) {
+              return { category: CATEGORIES.PERMISSION_DENIED, message: `Audit agent lacks permissions`, suggestedFix: 'Grant audit agent necessary permissions' };
+            }
+            if (/timed out|timeout|deadline exceeded/i.test(msg)) {
+              return { category: CATEGORIES.TIMEOUT, message: `Audit timed out`, suggestedFix: 'Increase audit timeout' };
+            }
+            return null;
+          })();
+          if (classified) {
+            errorRegistry.record({
+              category: classified.category,
+              agentId: auditor,
+              timestamp: Date.now(),
+              message: classified.message,
+              suggestedFix: classified.suggestedFix,
+              context: { projectId, channelId: targetChannel, threadId, originalError: err.message },
+            });
+          }
+        }
+        stats.push({ agentId: auditor, success: false, durationMs: duration, category: 'audit' });
+      } finally {
+        releaseAudit();
       }
+      broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: auditor, status: 'idle' });
     }
 
     // Summary phase (only when at least one execution succeeded and an unpaused on-roster summarizer exists)
-    const activeAuditors = auditors.filter(a => !isAgentPaused(a));
-    const summarizer = activeAuditors.find(a => agents[a]?.role === 'researcher')
-      || activeAuditors.find(a => agents[a]?.provider === 'gemini')
-      || activeAuditors[activeAuditors.length - 1];
-    if (anyExecutionSucceeded && summarizer && !isAgentPaused(summarizer)) {
+    const summarizer = selectSummarizer(availableNonExecutors(), agents, { priority: agentPriority, auditor });
+    if (summarizer) {
       const summaryAgent = agents[summarizer];
-      if (summaryAgent && providerRouteAllowed(stateManager, projectId, summaryAgent, 'autonomous')) {
-        // Create summary phase span
-        const summarySpan = startSpan('dispatch.summary', {
-          agentId: summarizer,
-          provider: summaryAgent.provider || 'unknown',
-          model: summaryAgent.model || 'unknown',
-          taskCategory: 'summary',
-          executorsSummarized: executors.join(','),
-          projectId,
-          channelId: targetChannel,
-        }, parentSpanContext);
+      // Create summary phase span
+      const summarySpan = startSpan('dispatch.summary', {
+        agentId: summarizer,
+        provider: summaryAgent.provider || 'unknown',
+        model: summaryAgent.model || 'unknown',
+        taskCategory: 'summary',
+        executorsSummarized: executors.join(','),
+        projectId,
+        channelId: targetChannel,
+      }, parentSpanContext);
 
-        const summaryPrompt = buildSummaryPrompt(summarizer, projectId, targetChannel, executors, executionResults, threadId, threadLabel);
-        const thinkingKey = `${projectId}#${targetChannel}#${summarizer}`;
-        setAgentThinking(thinkingAgents, thinkingKey);
-        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'thinking' });
-        const start = Date.now();
-        const sumAbort = new AbortController();
-        const releaseSummary = registerActiveTurn(summaryAgent, sumAbort);
-        try {
-          const rawResponse = await withTimeout(
-            summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: sumAbort.signal }),
-            getAgentTimeout(summarizer), `${summaryAgent.name} summary`
-          );
-          if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, summaryAgent, rawResponse);
-          // Same normalization as the execute/audit sites — agent.send()
-          // returns a ResponseObject for descriptor-backed agents.
-          const response = typeof rawResponse === 'string' ? rawResponse
-            : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
+      const summaryPrompt = buildSummaryPrompt(summarizer, projectId, targetChannel, executors, executionResults, threadId, threadLabel);
+      const thinkingKey = `${projectId}#${targetChannel}#${summarizer}`;
+      setAgentThinking(thinkingAgents, thinkingKey);
+      broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'thinking' });
+      const start = Date.now();
+      const sumAbort = new AbortController();
+      const releaseSummary = registerActiveTurn(summaryAgent, sumAbort);
+      try {
+        const rawResponse = await withTimeout(
+          summaryAgent.send(summaryPrompt, stateManager.getProject(projectId)?.projectDir || PROJECT_DIR, { bypassPermissions: false, signal: sumAbort.signal }),
+          getAgentTimeout(summarizer), `${summaryAgent.name} summary`
+        );
+        if (!isRateLimitResponse(String(rawResponse?.text ?? rawResponse), { rateLimitRe: RATE_LIMIT_RE })) recordProviderTurn(stateManager, summaryAgent, rawResponse);
+        // Same normalization as the execute/audit sites — agent.send()
+        // returns a ResponseObject for descriptor-backed agents.
+        const response = typeof rawResponse === 'string' ? rawResponse
+          : (rawResponse?.text != null ? String(rawResponse.text) : String(rawResponse ?? ''));
+        const duration = Date.now() - start;
+        setAgentIdle(thinkingAgents, thinkingKey);
+        if (response && !isNoiseResponse(response)) {
+          addMessage(projectId, targetChannel, summaryAgent.name, response, 'message', {
+            model: summaryAgent.model, threadId, replyTo: userMsg.id,
+          });
+          stats.push({ agentId: summarizer, success: true, durationMs: duration, category: 'summary' });
+
+          // Record summary success
+          summarySpan.setAttribute('durationMs', duration);
+          summarySpan.setAttribute('success', true);
+          summarySpan.setAttribute('responseLength', response.length);
+          endSpan(summarySpan, { success: true });
+        } else {
+          // No response or noise response
           const duration = Date.now() - start;
-          setAgentIdle(thinkingAgents, thinkingKey);
-          if (response && !isNoiseResponse(response)) {
-            addMessage(projectId, targetChannel, summaryAgent.name, response, 'message', {
-              model: summaryAgent.model, threadId, replyTo: userMsg.id,
-            });
-            stats.push({ agentId: summarizer, success: true, durationMs: duration, category: 'summary' });
-
-            // Record summary success
-            summarySpan.setAttribute('durationMs', duration);
-            summarySpan.setAttribute('success', true);
-            summarySpan.setAttribute('responseLength', response.length);
-            endSpan(summarySpan, { success: true });
-          } else {
-            // No response or noise response
-            const duration = Date.now() - start;
-            summarySpan.setAttribute('durationMs', duration);
-            summarySpan.setAttribute('success', false);
-            summarySpan.setAttribute('noiseResponse', true);
-            endSpan(summarySpan, { success: false });
-          }
-        } catch (err) {
-          const duration = Date.now() - start;
-          setAgentIdle(thinkingAgents, thinkingKey);
-          log.error('Summary error', { agent: summarizer, error: err.message });
-
-          // Record summary error
           summarySpan.setAttribute('durationMs', duration);
           summarySpan.setAttribute('success', false);
-          summarySpan.setAttribute('errorMessage', err.message);
-          summarySpan.recordException(err);
-          endSpan(summarySpan, { error: err });
-          if (errorRegistry && CATEGORIES) {
-            const classified = (function() {
-              const msg = err.message || '';
-              if (/permission denied|not permitted|unauthorized|forbidden/i.test(msg)) {
-                return { category: CATEGORIES.PERMISSION_DENIED, message: `Summary agent lacks permissions`, suggestedFix: 'Grant summary agent necessary permissions' };
-              }
-              if (/timed out|timeout|deadline exceeded/i.test(msg)) {
-                return { category: CATEGORIES.TIMEOUT, message: `Summary timed out`, suggestedFix: 'Increase summary timeout' };
-              }
-              return null;
-            })();
-            if (classified) {
-              errorRegistry.record({
-                category: classified.category,
-                agentId: summarizer,
-                timestamp: Date.now(),
-                message: classified.message,
-                suggestedFix: classified.suggestedFix,
-                context: { projectId, channelId: targetChannel, threadId, originalError: err.message },
-              });
-            }
-          }
-          stats.push({ agentId: summarizer, success: false, durationMs: duration, category: 'summary' });
-        } finally {
-          releaseSummary();
+          summarySpan.setAttribute('noiseResponse', true);
+          endSpan(summarySpan, { success: false });
         }
-        broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'idle' });
+      } catch (err) {
+        const duration = Date.now() - start;
+        setAgentIdle(thinkingAgents, thinkingKey);
+        log.error('Summary error', { agent: summarizer, error: err.message });
+
+        // Record summary error
+        summarySpan.setAttribute('durationMs', duration);
+        summarySpan.setAttribute('success', false);
+        summarySpan.setAttribute('errorMessage', err.message);
+        summarySpan.recordException(err);
+        endSpan(summarySpan, { error: err });
+        if (errorRegistry && CATEGORIES) {
+          const classified = (function() {
+            const msg = err.message || '';
+            if (/permission denied|not permitted|unauthorized|forbidden/i.test(msg)) {
+              return { category: CATEGORIES.PERMISSION_DENIED, message: `Summary agent lacks permissions`, suggestedFix: 'Grant summary agent necessary permissions' };
+            }
+            if (/timed out|timeout|deadline exceeded/i.test(msg)) {
+              return { category: CATEGORIES.TIMEOUT, message: `Summary timed out`, suggestedFix: 'Increase summary timeout' };
+            }
+            return null;
+          })();
+          if (classified) {
+            errorRegistry.record({
+              category: classified.category,
+              agentId: summarizer,
+              timestamp: Date.now(),
+              message: classified.message,
+              suggestedFix: classified.suggestedFix,
+              context: { projectId, channelId: targetChannel, threadId, originalError: err.message },
+            });
+          }
+        }
+        stats.push({ agentId: summarizer, success: false, durationMs: duration, category: 'summary' });
+      } finally {
+        releaseSummary();
       }
+      broadcastToChannel(projectId, targetChannel, { type: 'status', speaker: summarizer, status: 'idle' });
     }
     return stats;
   }

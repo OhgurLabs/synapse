@@ -11,7 +11,7 @@ record its expiry. Keep unverified summaries out of the active set.
 - **U01–U13** — Preserve drill-down, grouping, individual agent badges, system-only Activity, persistent splitters, and usable phone layouts. Exercise both UI and API. Compare before and after in dark and light themes. Inspect every capture and interaction.
 - **U14–U16** — Test dispatch before project creation. Exercise the actual first build end to end.
 - **D01–D09** — Prove pickup, dependencies, checks, repair, and terminal state. Keep roster eligibility separate from project-over-global work priority.
-- **D10–D25** — Preserve reviewer independence, scoped rosters, repeatable loops, explicit pass checks, reversible retirement, and visible budget controls.
+- **D10–D26** — Preserve reviewer independence, scoped rosters, repeatable loops, explicit pass checks, reversible retirement, visible budget controls, and separate local task time limits.
 - **A01–A13** — Preserve harness choice, credential-derived authority, role limits, workspace isolation, reviewed promotion, and graceful drain.
 - **A14–A18** — Test clean installation from the actual release artifact and state which installer it requires. Keep private state outside exports and enforce pre-push E2E validation.
 
@@ -274,6 +274,12 @@ Keep audience selection distinct from speaking rules, preserving free discussion
 Measure rank grace from creation or last retry, respect explicit assignment, and preserve explicit circuit-breaker rescue exceptions without inferring them from absence alone.
 - **Why** — Mutation-reset timers and inferred rescue flags distort pickup fairness.
 - **Proof** — Rank grace and pickup tests pass.
+- **Owner** — product maintainer.
+
+### D26 · active · local task time limits
+Give local inference its own configurable task time limit, separate from cloud limits. Name its settings for locality, not for one serving product, and select the limit by inference backend so a local model behind a generic harness receives it.
+- **Why** — Local models can be slow but productive, so a limit sized for cloud agents stops useful work. The serving engine can change without changing the rule.
+- **Proof** — Execution and stuck-task limits follow `SYNAPSE_TASK_TIMEOUT_LOCAL_MS` for a local endpoint on any harness. A cloud endpoint on the same harness keeps its own limit, a per-agent limit takes precedence, and the local inactivity stop still applies.
 - **Owner** — product maintainer.
 
 ---

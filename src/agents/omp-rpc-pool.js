@@ -595,7 +595,40 @@ export class OmpRpcPool {
       const turn = worker.turn;
       if (turn && !turn.settled && !isKeepalive) {
         turn.watchdog?.touch(line.length);
-        try { turn.onActivity?.(line.length); } catch { /* activity hook must never break stream */ }
+        let progressDetail;
+        if (event && typeof event === 'object') {
+          const isToolStreamingEvt = evtType === 'tool_execution_update' || evtType === 'tool_execution_end' || evtType === 'tool_result';
+          const isToolStartEvt = evtType === 'tool_execution_start' || evtType === 'tool_use' || evtType === 'tool_call';
+          const assistantDelta = typeof event.assistantMessageEvent?.delta === 'string'
+            ? event.assistantMessageEvent.delta
+            : null;
+          let streamText = typeof event.text === 'string' ? event.text.slice(0, 512)
+            : (typeof event.delta === 'string' ? event.delta.slice(0, 512)
+              : (typeof assistantDelta === 'string' ? assistantDelta.slice(0, 512)
+                : (typeof event.content === 'string' ? event.content.slice(0, 512) : undefined)));
+          if (streamText === undefined && isToolStreamingEvt) {
+            const pr = event.partialResult ?? event.result;
+            if (typeof pr === 'string') {
+              streamText = pr.slice(0, 512);
+            } else if (pr && Array.isArray(pr.content)) {
+              const firstText = pr.content.find(c => typeof c?.text === 'string' && c.text.trim().length > 0)?.text;
+              if (firstText) streamText = firstText.slice(0, 512);
+            }
+          }
+          progressDetail = {
+            kind: event.type || null,
+            tool: isToolStreamingEvt ? null : (isToolStartEvt || event.args != null || event.input != null || event.params != null
+              ? (event.toolName || event.tool || event.name || null)
+              : null),
+            args: isToolStreamingEvt ? null : (event.args ?? event.input ?? event.params ?? event.toolCall?.arguments ?? null),
+            toolCallId: event.toolCallId || event.tool_call_id || null,
+            text: streamText,
+            bytes: line.length,
+          };
+        } else {
+          progressDetail = { text: line.slice(0, 512), bytes: line.length };
+        }
+        try { turn.onActivity?.(line.length, `${line}\n`, 'stdout', progressDetail); } catch { /* activity hook must never break stream */ }
         if (!turn.firstByte) {
           turn.firstByte = true;
           try { turn.onChatMark?.('t_first_byte'); } catch { /* marks must never break the stream */ }

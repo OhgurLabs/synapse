@@ -20,7 +20,6 @@
  *     (routing-storage/timeline/routing-outcomes/routing-audit/
  *      routing-analytics were removed in the dead-UI cleanup — their panels'
  *      markup was stripped from index.html in the dashboard consolidation)
- *     analytics-dashboard.js → window.SynapseAnalyticsDashboard (needs health utilities)
  *
  *   Phase 3 — Message & Task Systems:
  *     messages.js   → window.SynapseMessages (needs agents.agentColors)
@@ -48,6 +47,7 @@ import './sidebar.js';
 import './ui-update-banner.js';
 import './auth.js';
 import './health.js';
+import './provider-meta.js';
 import './agents.js';
 import './budget.js';
 import './guardrails.js';

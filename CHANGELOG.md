@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-release identifiers during beta).
 
+## [0.1.0-beta.30] — 2026-12-28
+
+### Added
+
+- **Declarative provider, capability, and harness registries** (`src/provider-capabilities.js`, `src/router.js`, `src/config.js`, `src/cli/`) —
+  unified local aliases, Phase 1 descriptor capabilities, harness catalogs, single local cap, declarative fallback waterfalls replacing hardcoded allowlists, and registry-sourced CLI provider tables/prompts.
+- **Persistent SHA-pinned finding ledger & `exclusiveBranch` barrier** (`src/orchestrator/lifecycle.js`, `src/campaigns.js`, `src/orchestrator/api.js`, `src/orchestrator/git-worktrees.js`) —
+  tracks review findings across replans with recurrence/reopen state, verification-guarded approval reconciliation (independent reviewer, exact candidate SHA match, zero active implementation work), separate `baseBranch`/`baseSha` worktree pinning, and milestone-level `exclusiveBranch` serialization.
+- **Cross-family pre-beta audit regression coverage** (`src/orchestrator/wave2-engine-guardrails.test.js`, `src/orchestrator/challenge-pass-fixes.test.js`, and merge-safety regression suites) —
+  dedicated tests for review-loop livelock prevention, non-destructive target worktree merges, `sha_superseded` teardown handoff, operator requeue resets, and proof-digest grant binding.
+
+### Changed
+
+- **Desktop app & portable ops scripts** (`desktop/`, `scripts/`) —
+  removed legacy hardcoded remote-host desktop slot in favor of generic remote HTTPS + WS/health/theme parity, fixed ESM launchers, made operational scripts env/API-driven, and removed 12 orphaned legacy scripts.
+- **Autonomous retry and review budgets** (`src/tasks.js`, `src/orchestrator/lifecycle.js`) —
+  raised autonomous `maxRequeues`/`maxFixCycles` defaults to 3, added `validationBudgetEpoch` and candidate/snapshot SHA resets on operator requeue and daemon cycle rollovers, and pruned heavy `reviewFeedbackHistory` / nested `findingLedger` payloads from task summary responses.
+
+### Fixed
+
+- **PR review dispatcher concurrency, backoff & streaming stability** (`src/orchestrator/pr-review-dispatcher.js`, `src/agents/omp-rpc-pool.js`) —
+  resolved atomic reviewer checkout (`tryCheckout`), live git SHA reconciliation, durable `failureBackoffUntil`/`shaAttempts` across restarts, `explicitReview` preservation, `pr_close_abort` cleanup, `sha_superseded` deferred cookie release with immediate `scheduleEligibilityPass` wake-up, and false-positive `stall_loop` aborts on streaming `tool_execution_update` frames.
+- **Merge safety, proof-digest binding & no-PR quorum gates** (`src/orchestrator/pr-merge-dispatcher.js`, `src/orchestrator/api.js`, `src/orchestrator/mcp-server.js`) —
+  moved tracked-modification and colliding-untracked worktree checks before `beforeRefUpdate`, replaced `git reset --hard` target sync with non-destructive `git read-tree -m -u`, bound `computeProofDigest` and rejected stale/mismatched proofs on `isProofRequired` merges, and enforced fail-closed quorum/risk checks on no-PR REST and MCP `campaign.merge`.
+- **Review-loop livelock & escalation deadlock fixes** (`src/orchestrator/lifecycle.js`) —
+  preserved cycle-tagged review fix subtasks across replans (`selectPlanDelta`), covered `major` findings with replan-unique IDs, fixed `meetsTierFloor` + L1-ceiling clamping to prevent single-tier roster deadlocks, guarded `candidateHeadSha` against reviewer commits, and ordered task-scoped diffs newest-first.
+- **Curated release tooling & package hygiene** (`release-tooling/`, `package.json`, `.npmignore`) —
+  fixed `validate-curated-tree.sh` step 4 env handoff (zero stderr), stripped `__pycache__`/`*.pyc` and dev-only causal smoke scripts from curated builds and npm packs, and resolved curated test parity (`33/33`).
+
 ## [0.1.0-beta.29] — 2026-12-26
 
 ### Added

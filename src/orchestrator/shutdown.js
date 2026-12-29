@@ -6,6 +6,7 @@ import {
 } from './restart-handoff.js';
 import { join } from 'path';
 import { writeFileSync, mkdirSync } from 'fs';
+import { INACTIVE_LOOP_PHASES } from '../loop-drain-phases.js';
 
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 12_000;
 const TOTAL_SHUTDOWN_BUDGET_MS = 22_000;
@@ -125,7 +126,7 @@ function snapshotInFlightWork({ stateManager, taskManager, executionContract, lo
       } else if (typeof loopStore.listRuns === 'function') {
         for (const run of loopStore.listRuns()) {
           const phase = run?.phase;
-          if (!phase || phase === 'terminal' || phase === 'queued') continue;
+          if (typeof phase !== 'string' || !phase || INACTIVE_LOOP_PHASES.includes(phase)) continue;
           activeLoopRuns.push({
             runId: run.runId,
             loopId: run.pin?.loopId || run.loopId || null,

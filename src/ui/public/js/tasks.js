@@ -130,6 +130,32 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     await workspace().loadTasks();
   }
 
+  // The same failed task can be visible in the queue, list and detail at once.
+  const requeuing = new Set();
+  async function requeueTask(projectId, taskId, button, status = 'failed') {
+    const path = `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`;
+    if (requeuing.has(path) || window.SynapseAuth?.userRole === 'viewer') return;
+    requeuing.add(path);
+    button.disabled = true;
+    try {
+      const res = await window.SynapseWebSocket.authFetch(path, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'queued', reason: `Operator requeued ${status} task from UI` }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
+      window.SynapseMessages?.showToast?.('Task requeued', 'success');
+      await fetchAllTasks();
+      refreshOpenDetailIfMatching(taskId, projectId);
+    } catch (err) {
+      window.SynapseMessages?.showToast?.(`Requeue failed: ${err.message}`, 'error');
+    } finally {
+      requeuing.delete(path);
+      button.disabled = false;
+    }
+  }
+
   /** Pause, resume or dismiss a task from any surface. */
   async function taskAction(projectId, taskId, action) {
     try {
@@ -391,6 +417,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     tasksPanel.querySelectorAll('.task-btn').forEach(btn => {
       btn.onclick = (e) => {
         e.stopPropagation();
+        if (btn.dataset.action === 'requeue') return requeueTask(btn.dataset.proj, btn.dataset.task, btn);
         taskAction(btn.dataset.proj, btn.dataset.task, btn.dataset.action);
       };
     });
@@ -451,6 +478,9 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     const isDismissed = isFailed && task.dismissed?.status === 'failed' && (task.dismissed.completedAt ?? null) === (task.completedAt ?? null);
     if (isFailed) {
       item.classList.add('is-failed');
+      if (window.SynapseAuth?.userRole !== 'viewer') {
+        btnHtml += `<button type="button" class="task-btn work-primary-btn" data-action="requeue" data-proj="${esc(projectId)}" data-task="${esc(task.id)}" aria-label="Requeue failed task: ${esc(task.title || 'Untitled')}">Requeue</button>`;
+      }
       if (isDismissed) {
         item.classList.add('is-dismissed');
         metaHtml += `<span class="task-meta task-dismissed" title="Failure acknowledged — no longer needs a decision">dismissed</span>`;
@@ -639,7 +669,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     } else if (isDaemonPaused) {
       actionsHtml = `<div class="td-actions"><button class="task-action-btn" data-action="resume">▶ Resume</button></div>`;
     }
-    if (task.status === 'failed' || task.status === 'awaiting_operator') {
+    if (window.SynapseAuth?.userRole !== 'viewer' && (task.status === 'failed' || task.status === 'awaiting_operator')) {
       actionsHtml += `<div class="td-actions"><button class="task-requeue-btn task-action-btn" type="button">↻ Requeue Task</button></div>`;
     }
     // Cancel — the only cancel UI used to live on the removed operator page,
@@ -732,31 +762,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
 
     const requeueBtn = overlay.querySelector('.task-requeue-btn');
     if (requeueBtn) {
-      requeueBtn.onclick = async () => {
-        requeueBtn.disabled = true;
-        const requeueReason = task.status === 'awaiting_operator'
-          ? 'Operator requeued awaiting_operator task from UI'
-          : 'Operator requeued failed task from UI';
-        try {
-          const res = await window.SynapseWebSocket.authFetch(
-            `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(task.id)}`,
-            {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ status: 'queued', reason: requeueReason }),
-            }
-          );
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
-          window.SynapseMessages?.showToast?.('Task requeued', 'success');
-          await fetchAllTasks();
-          if (data.task) renderTaskDetail(data.task, projectId);
-          else await openTaskDetail(projectId, task.id, { refreshOnly: true });
-        } catch (err) {
-          requeueBtn.disabled = false;
-          window.SynapseMessages?.showToast?.(`Requeue failed: ${err.message}`, 'error');
-        }
-      };
+      requeueBtn.onclick = () => requeueTask(projectId, task.id, requeueBtn, task.status);
     }
 
     const convBtn = overlay.querySelector('.td-conversation-btn');
@@ -837,6 +843,7 @@ import { escapeHtml as fallbackEscapeHtml } from './markdown-sanitize.js';
     markConversationUnread,
     clearConversationUnread,
     taskAction,
+    requeueTask,
     get tasksCache() { return cachedTasks(); },
     init,
   };

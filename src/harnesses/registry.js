@@ -16,96 +16,21 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { validateNativeDelegation } from './descriptor-schema.js';
+import { legacyStaticFor } from '../provider-inference.js';
 
-/**
- * Catalog of recognized harnesses. Each entry:
- *   id            — stable identifier for the harness itself
- *   label         — human-readable name
- *   binaries      — candidate binary names to look for on PATH (first match wins)
- *   knownPaths    — fallback install directories to check if PATH lookup fails;
- *                   populated per user at detect time via expandPath()
- *   baseUrlEnv    — env var Synapse injects when an agent has a baseUrl override,
- *                   null if harness manages its own endpoints (e.g., opencode)
- *   providers     — routing/backend labels this harness can back. Multi-value
- *                   harnesses (opencode) carry the full set.
- *   defaultModels — suggested model IDs for the UI dropdown. NOT a gate —
- *                   users can type anything. Suggestions only.
- */
-export const HARNESSES = [
-  {
-    id: 'claudecode',
-    managesOwnAuth: true,
-    label: 'Claude Code',
-    binaries: ['claudecode', 'claude'],
-    knownPaths: ['~/.claude/local/claudecode', '/usr/local/bin/claudecode'],
-    baseUrlEnv: 'ANTHROPIC_BASE_URL',
-    providers: ['claude'],
-    defaultModels: ['claude-fable-5', 'claude-opus-5', 'claude-opus-5-6', 'claude-sonnet-5', 'claude-sonnet-5-6', 'claude-haiku-4-5'],
-  },
-  {
-    id: 'codex',
-    managesOwnAuth: true,
-    label: 'Codex CLI',
-    binaries: ['codex'],
-    knownPaths: ['~/.codex/bin/codex', '/usr/local/bin/codex'],
-    baseUrlEnv: 'OPENAI_BASE_URL',
-    providers: ['codex'],
-    defaultModels: ['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.4-mini', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol'],
-  },
-  {
-    id: 'gemini-cli',
-    managesOwnAuth: true,
-    label: 'Gemini CLI',
-    binaries: ['gemini'],
-    knownPaths: ['~/.gemini/bin/gemini', '/usr/local/bin/gemini'],
-    baseUrlEnv: null, // Gemini CLI does not take an OpenAI-compatible baseUrl override
-    providers: ['gemini'],
-    defaultModels: ['Gemini 3.7 Flash (High)', 'Claude Opus 4.6 (Thinking)', 'Claude Sonnet 4.6 (Thinking)', 'Gemini 3.7 Flash (Medium)', 'Gemini 3.1 Pro (High)', 'GPT-OSS 120B (Medium)'],
-  },
-  {
-    id: 'opencode',
-    managesOwnAuth: true,
-    label: 'opencode',
-    binaries: ['opencode'],
-    knownPaths: ['~/.opencode/bin/opencode', '/usr/local/bin/opencode'],
-    baseUrlEnv: null, // opencode manages providers internally via opencode.json
-    providers: ['glm', 'ollama', 'llama', 'openai', 'anthropic', 'google'],
-    defaultModels: [], // Users pick from their opencode.json; no global suggestions
-  },
-  {
-    id: 'pi',
-    managesOwnAuth: false,
-    label: 'Pi',
-    binaries: ['pi'],
-    knownPaths: ['/usr/local/bin/pi', '~/.local/bin/pi', '~/.npm-global/bin/pi'],
-    // Lab-verified 2026-08-01: pi does NOT honor OPENAI_BASE_URL (401 to
-    // api.openai.com). Custom endpoints go via ~/.pi/agent/models.json.
-    baseUrlEnv: null,
-    providers: ['pi'],
-    defaultModels: [], // BYOK across 20+ providers; users pick provider/model
-  },
-  {
-    id: 'omp',
-    managesOwnAuth: false,
-    label: 'oh-my-pi (omp)',
-    binaries: ['omp'],
-    knownPaths: ['~/.local/bin/omp', '/usr/local/bin/omp', '~/.bun/bin/omp'],
-    baseUrlEnv: null, // custom endpoints configured in ~/.omp/agent/models.yml
-    providers: ['omp'],
-    defaultModels: [
-      'xai-oauth/grok-4.7',
-      'xai-oauth/grok-composer-2.5-fast',
-      'google-antigravity/claude-opus-5-6',
-      'google-antigravity/claude-sonnet-5-6',
-      'openai-codex/gpt-6.1-sol',
-      'openai-codex/gpt-6.1-terra',
-      'openai-codex/gpt-6-luna',
-      'openai-codex/gpt-6.3-astra',
-      'openai-codex/gpt-6.2-astra',
-      'openai-codex/gpt-6.2-sol',
-      'golden/Qwen3.8-Flash-Next',
-    ],
-  },
+// Legacy detection-catalog ID aliases (catalog id -> descriptor id).
+// Preserves 'claudecode'/'gemini-cli' lookup compatibility while consolidating
+// HARNESSES onto DESCRIPTORS (CORE-15).
+export const HARNESS_CATALOG_ALIASES = Object.freeze({
+  claude: 'claudecode',
+  gemini: 'gemini-cli',
+});
+const CATALOG_TO_DESCRIPTOR_ID = Object.freeze(
+  Object.fromEntries(Object.entries(HARNESS_CATALOG_ALIASES).map(([descId, catId]) => [catId, descId]))
+);
+
+// Non-descriptor detection stubs (no execution descriptor shipped yet).
+const DETECTION_ONLY_HARNESSES = Object.freeze([
   {
     id: 'droid',
     managesOwnAuth: true,
@@ -114,16 +39,6 @@ export const HARNESSES = [
     knownPaths: ['/opt/droid/bin/droid', '~/.droid/bin/droid'],
     baseUrlEnv: null, // Factory-managed, no documented override
     providers: ['droid'],
-    defaultModels: [],
-  },
-  {
-    id: 'aider',
-    managesOwnAuth: false,
-    label: 'Aider',
-    binaries: ['aider'],
-    knownPaths: ['~/.local/bin/aider', '/usr/local/bin/aider'],
-    baseUrlEnv: 'OPENAI_API_BASE',
-    providers: ['aider'],
     defaultModels: [],
   },
   {
@@ -138,6 +53,7 @@ export const HARNESSES = [
   },
   {
     id: 'plandex',
+    managesOwnAuth: false,
     label: 'Plandex',
     binaries: ['plandex'],
     knownPaths: ['~/.local/bin/plandex', '/usr/local/bin/plandex'],
@@ -147,6 +63,7 @@ export const HARNESSES = [
   },
   {
     id: 'amp',
+    managesOwnAuth: false,
     label: 'Amp Code',
     binaries: ['amp'],
     knownPaths: ['~/.local/bin/amp', '/usr/local/bin/amp'],
@@ -154,16 +71,7 @@ export const HARNESSES = [
     providers: ['amp'],
     defaultModels: [],
   },
-  {
-    id: 'antigravity',
-    label: 'Antigravity CLI',
-    binaries: ['agy', 'antigravity'],
-    knownPaths: ['~/.local/bin/agy', '~/.gemini/antigravity-cli/bin/agy', '/usr/local/bin/agy'],
-    baseUrlEnv: null,
-    providers: ['antigravity'],
-    defaultModels: ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-helium-high', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-pro-orchestrator-neon'],
-  },
-];
+]);
 
 // ─── Harness descriptors (BYOH Phase 1+) ────────────────────────────────────
 // The new descriptor-driven path. These are consumed by CliAgent in
@@ -188,6 +96,7 @@ export const DESCRIPTORS = [
   {
     id: 'claude',
     label: 'Claude Code',
+    managesOwnAuth: true,
     binaries: ['claudecode', 'claude'],
     knownPaths: ['~/.claude/local/claudecode', '~/.local/bin/claude', '/usr/local/bin/claude'],
     subcommand: null,
@@ -224,10 +133,25 @@ export const DESCRIPTORS = [
       execution: true, streaming: true, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: true,
       baseUrlOverride: 'ANTHROPIC_BASE_URL',
+      locality: 'cloud', cost: 2, rateLimited: true, concurrency: null,
+      maxComplexity: 'high', defaultTimeoutMs: 900000, opaqueModelId: false,
+      readOnlyConsult: true, backingVendor: 'anthropic',
     },
     identity: { mode: 'routable', providers: ['claude'], promotionStatus: 'validated' },
     adapter: null,
     defaultModels: ['claude-fable-5', 'claude-opus-5', 'claude-opus-5-6', 'claude-sonnet-5', 'claude-sonnet-5-6', 'claude-haiku-4-5'],
+    modelLabels: Object.freeze({
+      'claude-fable-5': 'Fable 5',
+      'claude-opus-5': 'Opus 5',
+      'claude-opus-5-6': 'Opus 5.6',
+      'claude-sonnet-5': 'Sonnet 5',
+      'claude-sonnet-5-6': 'Sonnet 5.6',
+      'claude-haiku-4-5': 'Haiku 4.5',
+      'claude-opus-4-6': 'Opus 4.6',
+      'claude-sonnet-4-6': 'Sonnet 4.6',
+      'claude-sonnet-4-5': 'Sonnet 4.5',
+      'claude-sonnet-4-5-20250929': 'Sonnet 4.5',
+    }),
     baseUrlEnv: 'ANTHROPIC_BASE_URL',
   },
 
@@ -235,6 +159,7 @@ export const DESCRIPTORS = [
   {
     id: 'codex',
     label: 'Codex CLI',
+    managesOwnAuth: true,
     binaries: ['codex'],
     knownPaths: ['~/.codex/bin/codex', '~/.local/bin/codex', '/usr/local/bin/codex'],
     subcommand: 'exec',
@@ -268,10 +193,19 @@ export const DESCRIPTORS = [
       execution: true, streaming: false, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: true,
       baseUrlOverride: 'OPENAI_BASE_URL',
+      locality: 'cloud', cost: 1, rateLimited: true, concurrency: null,
+      maxComplexity: 'high', defaultTimeoutMs: 360000, opaqueModelId: false,
+      readOnlyConsult: true, backingVendor: 'openai',
     },
     identity: { mode: 'routable', providers: ['codex'], promotionStatus: 'validated' },
     adapter: null,
     defaultModels: ['gpt-5.6-sol', 'gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.4-mini', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol'],
+    modelLabels: Object.freeze({
+      'gpt-5.4-codex': 'gpt-5.4c',
+      'gpt-5.3-codex-spark': 'gpt-5.3-spark',
+      'gpt-5.1-codex-max': 'gpt-5.1-max',
+      'gpt-5.1-codex-mini': 'gpt-5.1m',
+    }),
     baseUrlEnv: 'OPENAI_BASE_URL',
   },
 
@@ -279,6 +213,7 @@ export const DESCRIPTORS = [
   {
     id: 'gemini',
     label: 'Gemini CLI',
+    managesOwnAuth: true,
     binaries: ['gemini'],
     knownPaths: ['~/.gemini/bin/gemini', '~/.local/bin/gemini', '/usr/local/bin/gemini'],
     subcommand: null,
@@ -304,10 +239,27 @@ export const DESCRIPTORS = [
       execution: true, streaming: false, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: true,
       baseUrlOverride: null,                  // gemini CLI doesn't take OpenAI-compat baseUrl
+      locality: 'cloud', cost: 1, rateLimited: true, concurrency: null,
+      maxComplexity: 'high', defaultTimeoutMs: 270000, opaqueModelId: false,
+      readOnlyConsult: false, backingVendor: 'google',
     },
     identity: { mode: 'routable', providers: ['gemini'], promotionStatus: 'validated' },
     adapter: null,
     defaultModels: ['Gemini 3.7 Flash (High)', 'Claude Opus 4.6 (Thinking)', 'Claude Sonnet 4.6 (Thinking)', 'Gemini 3.7 Flash (Medium)', 'Gemini 3.1 Pro (High)', 'GPT-OSS 120B (Medium)'],
+    modelLabels: Object.freeze({
+      auto: 'gem-3-auto',
+      'gemini-3-auto': 'gem-3-auto',
+      'gemini-3-flash-preview': 'gem-3-flash',
+      'gemini-3-pro-preview': 'gem-3-pro',
+      'gemini-2.5-flash': 'gem-2.5-f',
+      'gemini-2.5-pro': 'gem-2.5-pro',
+      'Gemini 3.7 Flash (High)': 'gem-3.7-f',
+      'Gemini 3.7 Flash (Medium)': 'gem-3.7-f',
+      'Gemini 3.1 Pro (High)': 'gem-3.1-p',
+      'Claude Opus 4.6 (Thinking)': 'Opus 4.6',
+      'Claude Sonnet 4.6 (Thinking)': 'Sonnet 4.6',
+      'GPT-OSS 120B (Medium)': 'OSS 120B',
+    }),
     baseUrlEnv: null,
   },
 
@@ -319,6 +271,7 @@ export const DESCRIPTORS = [
   {
     id: 'opencode',
     label: 'opencode',
+    managesOwnAuth: true,
     binaries: ['opencode'],
     knownPaths: ['~/.opencode/bin/opencode', '~/.local/bin/opencode', '/usr/local/bin/opencode'],
     subcommand: 'run',
@@ -346,13 +299,33 @@ export const DESCRIPTORS = [
       execution: true, streaming: true, tokenReporting: 'estimated',
       synapseSandboxCompatible: true, supportsBypassPermissions: false,
       baseUrlOverride: null,
+      locality: 'cloud', cost: 1, rateLimited: true, concurrency: null,
+      maxComplexity: 'high', defaultTimeoutMs: 900000, opaqueModelId: false,
+      readOnlyConsult: false, backingVendor: null,
     },
+    providerCapabilities: Object.freeze({
+      ollama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, concurrency: 2, opaqueModelId: true }),
+      llama: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, concurrency: 2, opaqueModelId: true }),
+      llamacpp: Object.freeze({ locality: 'local', cost: 0, rateLimited: false, concurrency: 2, opaqueModelId: true }),
+      'llama-cpp': Object.freeze({ locality: 'local', cost: 0, rateLimited: false, concurrency: 2, opaqueModelId: true }),
+    }),
     // opencode backs MULTIPLE providers because its opencode.json defines them.
-    // Synapse's existing config has provider IDs glm/ollama/llama/openai/anthropic/google
-    // routed via opencode. The descriptor identity reflects that fan-out.
-    identity: { mode: 'routable', providers: ['opencode', 'glm', 'ollama', 'llama'], promotionStatus: 'validated' },
+    // Synapse's existing config routes glm and local llama.cpp aliases via opencode.
+    // The descriptor identity reflects that fan-out (CORE-09).
+    identity: { mode: 'routable', providers: ['opencode', 'glm', 'ollama', 'llama', 'llamacpp', 'llama-cpp'], promotionStatus: 'validated' },
     adapter: null,
     defaultModels: [],
+    modelLabels: Object.freeze({
+      'llama-3.3-70b': 'Llama 3.3 70B',
+      'qwen2.5-coder-32b': 'Qwen2.5 32B',
+      'deepseek-r1:70b': 'DeepSeek R1 70B',
+      'deepseek-r1:32b': 'DeepSeek R1 32B',
+      'deepseek-r1:14b': 'DeepSeek R1 14B',
+      'deepseek-r1:8b': 'DeepSeek R1 8B',
+      'deepseek-r1:7b': 'DeepSeek R1 7B',
+      'deepseek-r1:1.5b': 'DeepSeek R1 1.5B',
+      'Qwen3.5-27B-UD-Q4_K_XL.gguf': 'Qwen 3.5 27B',
+    }),
     baseUrlEnv: null,
   },
 
@@ -370,6 +343,7 @@ export const DESCRIPTORS = [
   {
     id: 'hermes',
     label: 'Hermes Agent',
+    managesOwnAuth: true,
     binaries: ['hermes'],
     knownPaths: ['~/.local/bin/hermes', '~/hermes-venv/bin/hermes', '/usr/local/bin/hermes'],
     subcommand: 'chat',
@@ -417,6 +391,15 @@ export const DESCRIPTORS = [
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
       baseUrlOverride: null,   // Hermes manages providers internally via `hermes auth add`
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: false,
+      backingVendor: null,
     },
     identity: {
       mode: 'routable',
@@ -425,6 +408,11 @@ export const DESCRIPTORS = [
     },
     adapter: null,
     defaultModels: ['gpt-5.5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'nous/hermes-3-llama-3.1-405b'],
+    modelLabels: Object.freeze({
+      'claude-opus-4-8': 'Opus 4.8',
+      'claude-sonnet-4-6': 'Sonnet 4.6',
+      'nous/hermes-3-llama-3.1-405b': 'Hermes 405B',
+    }),
     baseUrlEnv: null,
   },
 
@@ -442,6 +430,7 @@ export const DESCRIPTORS = [
   {
     id: 'aider',
     label: 'Aider',
+    managesOwnAuth: false,
     binaries: ['aider'],
     knownPaths: ['~/.local/bin/aider', '~/aider-venv/bin/aider', '/usr/local/bin/aider'],
     subcommand: null,
@@ -482,6 +471,15 @@ export const DESCRIPTORS = [
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
       baseUrlOverride: 'OPENAI_API_BASE',
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: false,
+      backingVendor: null,
     },
     identity: {
       mode: 'routable',
@@ -504,6 +502,7 @@ export const DESCRIPTORS = [
   {
     id: 'pi',
     label: 'Pi',
+    managesOwnAuth: false,
     binaries: ['pi'],
     knownPaths: ['/usr/local/bin/pi', '~/.local/bin/pi', '~/.npm-global/bin/pi'],
 
@@ -549,6 +548,15 @@ export const DESCRIPTORS = [
       // pi ignores OPENAI_BASE_URL (verified 2026-08-01); custom endpoints
       // are configured in ~/.pi/agent/models.json, outside Synapse's reach.
       baseUrlOverride: null,
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: false,
+      backingVendor: null,
     },
 
     // ── Governance ──
@@ -574,6 +582,7 @@ export const DESCRIPTORS = [
   {
     id: 'omp',
     label: 'oh-my-pi (omp)',
+    managesOwnAuth: false,
     binaries: ['omp'],
     knownPaths: ['~/.local/bin/omp', '/usr/local/bin/omp', '~/.bun/bin/omp'],
 
@@ -619,6 +628,15 @@ export const DESCRIPTORS = [
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
       baseUrlOverride: null,
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: true,
+      backingVendor: null,
     },
 
     // ── Governance ──
@@ -651,12 +669,26 @@ export const DESCRIPTORS = [
       'openai-codex/gpt-6.2-sol',
       'golden/Qwen3.8-Flash-Next',
     ],
+    modelLabels: Object.freeze({
+      'google-antigravity/gemini-4-neon-high': 'Neon 4 H',
+      'google-antigravity/gemini-4-carbon-high': 'Carbon 4 H',
+      'google-antigravity/gemini-helium-high': 'Helium H',
+      'google-antigravity/gemini-4-hydrogen-high': 'Hydro 4 H',
+      'google-antigravity/claude-opus-5-5-high': 'Opus 5.5',
+      'google-antigravity/claude-sonnet-5-5-high': 'Sonnet 5.5',
+      'google-antigravity/claude-opus-5-6': 'Opus 5.6',
+      'google-antigravity/claude-sonnet-5-6': 'Sonnet 5.6',
+      'google-antigravity/gemini-pro-orchestrator-neon': 'Orch Neon',
+      'xai-oauth/grok-composer-2.5-fast': 'grok-2.5-f',
+      'golden/Qwen3.8-Flash-Next': 'Qwen3.8-FN',
+    }),
     baseUrlEnv: null,
   },
 
   {
     id: 'grok',
     label: 'Grok Build',
+    managesOwnAuth: true,
     binaries: ['grok'],
     knownPaths: ['~/.grok/bin/grok', '/usr/local/bin/grok'],
 
@@ -713,6 +745,15 @@ export const DESCRIPTORS = [
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
       baseUrlOverride: null,
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: false,
+      backingVendor: 'xai',
     },
 
     // ── Governance ──
@@ -735,6 +776,7 @@ export const DESCRIPTORS = [
   {
     id: 'antigravity',
     label: 'Antigravity CLI',
+    managesOwnAuth: false,
     binaries: ['agy', 'antigravity'],
     knownPaths: ['~/.local/bin/agy', '~/.gemini/antigravity-cli/bin/agy', '/usr/local/bin/agy'],
     subcommand: null,
@@ -768,6 +810,15 @@ export const DESCRIPTORS = [
       synapseSandboxCompatible: true,
       supportsBypassPermissions: true,
       baseUrlOverride: null,
+      locality: 'cloud',
+      cost: 1,
+      rateLimited: true,
+      concurrency: null,
+      maxComplexity: 'high',
+      defaultTimeoutMs: 900000,
+      opaqueModelId: false,
+      readOnlyConsult: false,
+      backingVendor: 'google',
     },
     identity: {
       mode: 'routable',
@@ -776,8 +827,41 @@ export const DESCRIPTORS = [
     },
     adapter: null,
     defaultModels: ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-helium-high', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-pro-orchestrator-neon'],
+    modelLabels: Object.freeze({
+      'gemini-4-neon-high': 'Neon 4 H',
+      'gemini-4-carbon-high': 'Carbon 4 H',
+      'gemini-4-carbon': 'Carbon 4',
+      'gemini-helium-high': 'Helium H',
+      'gemini-4-hydrogen-high': 'Hydro 4 H',
+      'claude-opus-5-5-high': 'Opus 5.5',
+      'claude-sonnet-5-5-high': 'Sonnet 5.5',
+      'gemini-pro-orchestrator-neon': 'Orch Neon',
+    }),
     baseUrlEnv: null,
   },
+];
+
+// Derive supportsMaxTurns from Boolean(maxTurnsFlag) across all DESCRIPTORS
+// so capability metadata can never drift from the invocation contract (ORCH-13).
+for (const d of DESCRIPTORS) {
+  if (!d.capabilities) d.capabilities = {};
+  d.capabilities.supportsMaxTurns = Boolean(d.maxTurnsFlag);
+}
+
+// Catalog of recognized harnesses derived from DESCRIPTORS (CORE-15), preserving
+// legacy detection IDs ('claudecode', 'gemini-cli') and detection-only stubs.
+export const HARNESSES = [
+  ...DESCRIPTORS.map(d => ({
+    id: HARNESS_CATALOG_ALIASES[d.id] || d.id,
+    managesOwnAuth: Boolean(d.managesOwnAuth),
+    label: d.label,
+    binaries: d.binaries,
+    knownPaths: d.knownPaths || [],
+    baseUrlEnv: d.baseUrlEnv ?? null,
+    providers: d.identity?.providers?.length ? [...d.identity.providers] : [d.id],
+    defaultModels: Array.isArray(d.defaultModels) ? [...d.defaultModels] : [],
+  })),
+  ...DETECTION_ONLY_HARNESSES.map(h => ({ ...h })),
 ];
 
 // Convenience lookup by id (or one of its providers).
@@ -848,10 +932,15 @@ export function detectAllHarnesses() {
 }
 
 /**
- * Look up a harness by id. Returns the catalog entry or null.
+ * Look up a harness by id (supports both catalog aliases like 'claudecode'/'gemini-cli'
+ * and descriptor ids like 'claude'/'gemini'). Returns the catalog entry or null.
  */
 export function getHarness(id) {
-  return HARNESSES.find((h) => h.id === id) || null;
+  if (!id) return null;
+  const direct = HARNESSES.find((h) => h.id === id);
+  if (direct) return direct;
+  const aliasedId = HARNESS_CATALOG_ALIASES[id] || CATALOG_TO_DESCRIPTOR_ID[id];
+  return aliasedId ? (HARNESSES.find((h) => h.id === aliasedId) || null) : null;
 }
 
 /**
@@ -896,9 +985,12 @@ export function getHarnessCapabilities(harnessId, provider = null, { sandboxSupp
   if (!h && provider) {
     h = HARNESSES.find(item => Array.isArray(item.providers) && item.providers.includes(provider)) || null;
   }
-  const baseUrlEnv = h ? h.baseUrlEnv : (provider === 'ollama' || provider === 'llama' ? 'OPENAI_BASE_URL' : null);
-  const managesOwnAuth = h ? Boolean(h.managesOwnAuth) : false;
-  const desc = getDescriptor(h?.id || harnessId || provider);
+  const descId = CATALOG_TO_DESCRIPTOR_ID[h?.id] || h?.id || CATALOG_TO_DESCRIPTOR_ID[harnessId] || harnessId || provider;
+  const desc = getDescriptor(descId);
+  const baseUrlEnv = h
+    ? h.baseUrlEnv
+    : (desc?.baseUrlEnv ?? (provider && legacyStaticFor(provider).locality === 'local' ? 'OPENAI_BASE_URL' : null));
+  const managesOwnAuth = h ? Boolean(h.managesOwnAuth) : Boolean(desc?.managesOwnAuth);
   const ndNorm = validateNativeDelegation(desc?.capabilities?.nativeDelegation);
   return {
     harnessId: h?.id || harnessId || null,
@@ -908,6 +1000,7 @@ export function getHarnessCapabilities(harnessId, provider = null, { sandboxSupp
     supportsApiKeyEnv: !managesOwnAuth,
     supportsSandboxLimits: Boolean(sandboxSupported),
     supportsTimeout: true,
+    supportsMaxTurns: Boolean(desc?.capabilities?.supportsMaxTurns ?? desc?.maxTurnsFlag),
     nativeDelegation: ndNorm.ok ? ndNorm.nativeDelegation : { swarm: null, teamwork: null },
     deprecatedFields: ['endpoint'],
   };
